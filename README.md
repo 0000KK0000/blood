@@ -15,7 +15,7 @@ While we finish the final compiler cleanup for open source, five pure-Blood, zer
 
 | Tool | Drop-in for | Headline benchmark | Install |
 |---|---|---|---|
-| **[`bgrep`](https://blood-lang.org/bgrep)** | `rg` / `grep` | Faster than ripgrep on multi-core search, with pure-Blood `-z` decompression | `curl -fsSL https://blood-lang.org/install-bgrep.sh \| sh` |
+| **[`bgrep`](https://blood-lang.org/bgrep)** | `rg` (ripgrep; `-E`/`-r` follow `rg`, not GNU `grep`) | Faster than ripgrep on multi-core search, with pure-Blood `-z` decompression | `curl -fsSL https://blood-lang.org/install-bgrep.sh \| sh` |
 | **[`bfd`](https://blood-lang.org/bfd)** | `fd` | **1.88× faster** than `fd`, **3.58× less RAM** | `curl -fsSL https://blood-lang.org/install-bfd.sh \| sh` |
 | **[`bdu`](https://blood-lang.org/bdu)** | `du` / `dua` / `dust` | **1.12× faster** than `dua`, **12.6× less RAM** than `dust` | `curl -fsSL https://blood-lang.org/install-bdu.sh \| sh` |
 | **[`bjq`](https://blood-lang.org/bjq)** | `jq` / `jaq` | **7.28× faster** than `jaq` (**14.96×** on NDJSON) | `curl -fsSL https://blood-lang.org/install-bjq.sh \| sh` |
