@@ -1974,13 +1974,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     {
         BORROW_SHELL(s, self.shellHandle);
         if (s) {
-            s->left_drag_owner = 0u;
-            s->right_drag_owner = 0u;
-            s->middle_drag_owner = 0u;
-            s->left_drag_sibling = nil;
-            s->right_drag_sibling = nil;
-            s->middle_drag_sibling = nil;
-            s->pointer_on_sibling = false;
+            shell_clear_pointer_latch(s);
             win = s->window;
             resync = s->tabbed || g_close_menu_tabbed || g_close_menu_desired;
             inbox_push(s, (HostEvent){ .kind = UI_EV_BLUR, .t_ns = shell_now_ns(s) });
@@ -2962,7 +2956,6 @@ static uint64_t blood_ui_poll_impl(
                     bool is_extra_mouse = (t == NSEventTypeOtherMouseDown || t == NSEventTypeOtherMouseUp || t == NSEventTypeOtherMouseDragged)
                         && !is_middle_ev;
                     if (t == NSEventTypeMouseMoved || is_btn_drag) {
-                        uint32_t btn = UI_BUTTON_LEFT;
                         uint8_t *owner_ptr = NULL;
                         NSView *__strong *sib_ptr = NULL;
                         if (t == NSEventTypeMouseMoved) {
@@ -2973,19 +2966,15 @@ static uint64_t blood_ui_poll_impl(
                             dst->right_drag_sibling = nil;
                             dst->middle_drag_sibling = nil;
                         } else if (t == NSEventTypeLeftMouseDragged) {
-                            btn = UI_BUTTON_LEFT;
                             owner_ptr = &dst->left_drag_owner;
                             sib_ptr = &dst->left_drag_sibling;
                         } else if (t == NSEventTypeRightMouseDragged) {
-                            btn = UI_BUTTON_RIGHT;
                             owner_ptr = &dst->right_drag_owner;
                             sib_ptr = &dst->right_drag_sibling;
                         } else {
-                            btn = UI_BUTTON_MIDDLE;
                             owner_ptr = &dst->middle_drag_owner;
                             sib_ptr = &dst->middle_drag_sibling;
                         }
-                        (void)btn;
                         bool send_to_sibling = false;
                         bool hit_checked = false;
                         NSView *hit_v = nil;
@@ -4952,9 +4941,6 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->left_drag_owner = 0u;
     s->right_drag_owner = 0u;
     s->middle_drag_owner = 0u;
-    s->left_drag_sibling = nil;
-    s->right_drag_sibling = nil;
-    s->middle_drag_sibling = nil;
     s->pointer_on_sibling = false;
     s->ime_cursor = (UiImeCursor){ 0 };
     s->ime_preedit_len = 0u;
