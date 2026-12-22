@@ -803,6 +803,8 @@ priv service MockPg {
     fn wait_query_gate() -> bool
     fn release_query_gate()
     fn gate_timed_out() -> bool
+    fn send_all_servers(bytes: Vec<u8>)
+    fn close_all_servers()
 }
 
 priv fn open_gate_chan() -> std.sync.Channel<u8> {
@@ -1020,6 +1022,36 @@ priv layer MockPgNet(): std.sys.Net, MockPg needs { std.sim.NetCtrl, std.sim.Clo
     }
     fn gate_timed_out() -> bool {
         std.sync.Shared.with_mutex<MockPgState, bool>(sh, |mut st: MockPgState| -> bool { st.gate_timed_out })
+    }
+    fn send_all_servers(bytes: Vec<u8>) {
+        if bytes.len() == 0u64 { return }
+        let now: u64 = std.sim.ClockCtrl.peek_ns()
+        let sfds: Vec<i32> = std.sync.Shared.with_mutex<MockPgState, Vec<i32>>(sh, |mut st: MockPgState| -> Vec<i32> {
+            let out: Vec<i32> = []
+            for i in 0u64..st.conns.len() {
+                if st.conns[i].server_open { out.push(st.conns[i].server_fd) }
+            }
+            move out
+        })
+        for i in 0u64..sfds.len() {
+            let _ = std.sim.NetCtrl.send_chunk(sfds[i], bytes.clone(), now, std.sim.NetDecision {}) ?? 0u64
+        }
+    }
+    fn close_all_servers() {
+        let now: u64 = std.sim.ClockCtrl.peek_ns()
+        let sfds: Vec<i32> = std.sync.Shared.with_mutex<MockPgState, Vec<i32>>(sh, |mut st: MockPgState| -> Vec<i32> {
+            let out: Vec<i32> = []
+            for i in 0u64..st.conns.len() {
+                if st.conns[i].server_open {
+                    st.conns[i].server_open = false
+                    out.push(st.conns[i].server_fd)
+                }
+            }
+            move out
+        })
+        for i in 0u64..sfds.len() {
+            std.sim.NetCtrl.close(sfds[i], now) ?? ()
+        }
     }
 }
 
@@ -2761,6 +2793,107 @@ test "PoolConfig.from_pg and apply_stmt_cache_config agree fail-closed across co
                 assert out.prepare is .Auto
                 assert out.max_cached_stmts == cap
             },
+        }
+    }
+}
+
+test "Pool discards server-closed idle connections without test_on_checkout" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimPoll, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        provide { MockPgNet() } {
+            let port: u16 = MockPg.port()
+            let cfg: PoolConfig = PoolConfig {
+                pg: test_pg_cfg(port),
+                max_size: 3u64,
+                min_idle: 3u64,
+                acquire_timeout_ms: 0u64,
+            }
+            {
+                let p: Pool = Pool.open(cfg)?
+                defer p.close()
+                let warmed: u64 = p.warmup()?
+                assert warmed == 3u64
+                assert p.stats().idle == 3u64
+                assert MockPg.connects() == 3u64
+
+                provide { Pooled(p) } {
+                    // Record a prior server error to confirm discarding dead idle conns does not overwrite it.
+                    MockPg.set_next_err("23505", "duplicate key value", "", "u_pkey", 0u32)
+                    assert (try sql.exec("INSERT INTO u VALUES(1)", [])).err() == .Some(.UniqueViolation)
+                    assert_last_pg_code("23505")
+
+                    // Simulate pg_terminate_backend on all 3 idle conns (57P01 ErrorResponse + TCP FIN).
+                    let term: Vec<u8> = []
+                    srv_err("57P01", "terminating connection due to administrator command", "", "", 0u32, mut term)
+                    MockPg.send_all_servers(term)
+                    MockPg.close_all_servers()
+
+                    // All 5 queries succeed immediately; the 3 dead conns are evicted and conn 4 handles all 5.
+                    for _ in 0u64..5u64 {
+                        assert sql.scalar<i64>("SELECT conn_id", [])? == 4i64
+                    }
+                    assert Pg.stats().invalidated == 3u64
+                    assert MockPg.connects() == 4u64
+                    assert_last_pg_code("23505")
+
+                    // Simulate silent TCP FIN (no ErrorResponse) on the remaining idle conn.
+                    MockPg.close_all_servers()
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 5i64
+                    assert Pg.stats().invalidated == 4u64
+                    assert MockPg.connects() == 5u64
+
+                    // NoticeResponse and ParameterStatus while idle are absorbed without discarding the conn.
+                    let benign: Vec<u8> = []
+                    let nbody: Vec<u8> = []
+                    nbody.push_byte('V')
+                    nbody.push_str("NOTICE")
+                    nbody.push_byte(0u8)
+                    nbody.push_byte('M')
+                    nbody.push_str("heads up")
+                    nbody.push_byte(0u8)
+                    nbody.push_byte(0u8)
+                    srv_msg('N', nbody.view_of(), mut benign)
+                    let pbody: Vec<u8> = []
+                    pbody.push_str("application_name")
+                    pbody.push_byte(0u8)
+                    pbody.push_str("updated")
+                    pbody.push_byte(0u8)
+                    srv_msg('S', pbody.view_of(), mut benign)
+                    MockPg.send_all_servers(benign)
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 5i64
+                    assert Pg.stats().invalidated == 4u64
+
+                    // Stale NotificationResponse followed by TCP FIN drains the notification and still discards the conn.
+                    let abody: Vec<u8> = []
+                    abody.push_u32_be(42u32)
+                    abody.push_str("ch")
+                    abody.push_byte(0u8)
+                    abody.push_str("stale")
+                    abody.push_byte(0u8)
+                    let notif_then_fin: Vec<u8> = []
+                    srv_msg('A', abody.view_of(), mut notif_then_fin)
+                    MockPg.send_all_servers(notif_then_fin)
+                    MockPg.close_all_servers()
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 6i64
+                    assert Pg.stats().invalidated == 5u64
+
+                    // A burst of MAX_CHECKOUT_POLL_NOTIFICATIONS stale notifications bounds the loop and discards the conn.
+                    let flood: Vec<u8> = []
+                    for _ in 0u64..MAX_CHECKOUT_POLL_NOTIFICATIONS {
+                        srv_msg('A', abody.view_of(), mut flood)
+                    }
+                    MockPg.send_all_servers(flood)
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 7i64
+                    assert Pg.stats().invalidated == 6u64
+
+                    // Unexpected backend frame (stray ReadyForQuery) while idle discards the desynced conn.
+                    let stray: Vec<u8> = []
+                    srv_ready('I', mut stray)
+                    MockPg.send_all_servers(stray)
+                    assert sql.scalar<i64>("SELECT conn_id", [])? == 8i64
+                    assert Pg.stats().invalidated == 7u64
+                }
+            }
+            assert MockPg.closes() == MockPg.connects()
         }
     }
 }
