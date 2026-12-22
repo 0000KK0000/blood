@@ -8,7 +8,7 @@
 |---|---|
 | `untyped_literal` | Annotate/suffix: `let x: u64 = 5`, `5u64`. |
 | `unbound_name`, `dot_call` | Typo; bare `Some(x)` fails as a value: write `.Some(x)`/`.None`. |
-| `syntax_error` | No `/* */`; use `//`/`///`. `region` and `recur` are still keywords: write `r#region`. Parenthesize trailing-brace closures in `if`/`while`/`for` headers. |
+| `syntax_error` | No `/* */`; use `//`/`///`. `region` and `recur` are still keywords: write `r#region`. Parenthesize trailing-brace closures in `if`/`while`/`for`/`match` headers. |
 | `loop_arity_mismatch`, `infinite_loop_without_type` | `continue(..)` passes all state; `loop` needs `break`/`return`. |
 | `moved_read_param`, `region_escape_return` | Read params need `move`/clone; views cannot outlive `provide { std.mem.Arena }`. |
 | `service_wiring` | Helpers need a `fn` clause: `fn f() needs { std.os.Libc }`; `provide` goes at the root or once the helper holds the service. |
