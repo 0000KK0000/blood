@@ -224,6 +224,10 @@ uint64_t ui_gpu_render_scene(
     const ClipRect *clips, uint32_t clip_count,
     float sidebar_w_pt
 );
+// Marks the first 'count' TextRuns passed to the next ui_gpu_render_scene call as lowered
+// IconRuns: caller runs still shape first for MAX_GLYPHS priority, while the icon glyphs draw
+// before caller glyphs within each layer and draw band. Consumed even on early return.
+void     ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count);
 bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);

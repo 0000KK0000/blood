@@ -115,6 +115,7 @@ struct UiGpu {
     uint32_t            prev_clip_count;
     StrokeInst         *strokes;
     ImageInst          *imgs;
+    uint32_t            icon_run_prefix;
 };
 
 static WGPUStringView sv(const char *s) {
@@ -750,8 +751,11 @@ static void draw_layer(
     uint32_t t_start, uint32_t t_count,
     uint32_t i_start, uint32_t i_count,
     const StrokeInst *s_src, uint32_t s_start, uint32_t s_count,
+    uint32_t ig_start, uint32_t ig_count,
     uint32_t g_start, uint32_t g_count,
     uint32_t max_band, const uint32_t mask[UI_BAND_MASK_WORDS],
+    const uint32_t ig_mask[UI_BAND_MASK_WORDS],
+    const uint32_t *ig_first, const uint32_t *ig_count_by_band,
     const uint32_t g_mask[UI_BAND_MASK_WORDS],
     const uint32_t *g_first, const uint32_t *g_count_by_band
 ) {
@@ -763,6 +767,7 @@ static void draw_layer(
         }
         draw_images(g, rp, i_start, i_count);
         draw(rp, g->stroke_pso, s_start, s_count);
+        draw(rp, g->glyph_pso, ig_start, ig_count);
         draw(rp, g->glyph_pso, g_start, g_count);
         return;
     }
@@ -794,10 +799,17 @@ static void draw_layer(
             draw(rp, g->stroke_pso, si, s_end - si);
             si = s_end;
         }
+        if (ig_first && ui_band_mask_has(ig_mask, b)) {
+            draw(rp, g->glyph_pso, ig_first[b], ig_count_by_band[b]);
+        }
         if (ui_band_mask_has(g_mask, b)) {
             draw(rp, g->glyph_pso, g_first[b], g_count_by_band[b]);
         }
     }
+}
+
+void ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count) {
+    if (g) g->icon_run_prefix = count;
 }
 
 // The view this frame draws into: the offscreen target, or the swapchain's next texture. Retries
@@ -848,7 +860,11 @@ uint64_t ui_gpu_render_scene(
     const ClipRect *clips, uint32_t clip_count,
     float sidebar_w_pt
 ) {
-    if (!g || !g->device || !configure_targets(g)) return 0;
+    if (!g) return 0;
+    uint32_t ic_prefix = g->icon_run_prefix;
+    g->icon_run_prefix = 0u;
+    if (ic_prefix > run_count) ic_prefix = run_count;
+    if (!g->device || !configure_targets(g)) return 0;
     ui_text_begin_frame(g->text);
 
     uint32_t base_mask[UI_BAND_MASK_WORDS] = { 0 };
@@ -940,21 +956,26 @@ uint64_t ui_gpu_render_scene(
         if (tn) wgpuQueueWriteBuffer(g->queue, g->tri_buf, 0, g->tris, (size_t)tn * sizeof(TriInst));
     }
 
+    uint32_t base_ig_mask[UI_BAND_MASK_WORDS] = { 0 };
+    uint32_t ov_ig_mask[UI_BAND_MASK_WORDS] = { 0 };
     uint32_t base_g_mask[UI_BAND_MASK_WORDS] = { 0 };
     uint32_t ov_g_mask[UI_BAND_MASK_WORDS] = { 0 };
     if (runs && run_count > 0u && text_bytes) {
         for (uint32_t i = 0u; i < run_count; i++) {
             const TextRun *tr = &runs[i];
             uint32_t b = ui_run_band(tr);
+            bool is_ic = i < ic_prefix;
             if ((tr->align & UI_RUN_OVERLAY) != 0u) {
-                ui_band_mask_set(ov_g_mask, b);
+                ui_band_mask_set(is_ic ? ov_ig_mask : ov_g_mask, b);
                 if (b > ov_max_band) ov_max_band = b;
             } else {
-                ui_band_mask_set(base_g_mask, b);
+                ui_band_mask_set(is_ic ? base_ig_mask : base_g_mask, b);
                 if (b > base_max_band) base_max_band = b;
             }
         }
+        ui_band_mask_or(base_mask, base_ig_mask);
         ui_band_mask_or(base_mask, base_g_mask);
+        ui_band_mask_or(ov_mask, ov_ig_mask);
         ui_band_mask_or(ov_mask, ov_g_mask);
     }
 
@@ -963,12 +984,30 @@ uint64_t ui_gpu_render_scene(
     uint32_t base_g_count[UI_MAX_DRAW_BAND + 1u];
     uint32_t ov_g_first[UI_MAX_DRAW_BAND + 1u];
     uint32_t ov_g_count[UI_MAX_DRAW_BAND + 1u];
-    uint32_t base_g = shape_layer_glyphs(g->text, runs, run_count, text_bytes, text_len, false,
+    // Shape caller TextRuns before lowered icon runs so caller text always keeps MAX_GLYPHS
+    // priority; draw_layer emits the icon glyph ranges ahead of caller glyphs in each band.
+    const TextRun *caller_runs = runs ? (runs + ic_prefix) : NULL;
+    uint32_t caller_rn = run_count - ic_prefix;
+    uint32_t base_g = shape_layer_glyphs(g->text, caller_runs, caller_rn, text_bytes, text_len, false,
         g->glyphs, 0u, g->clips, &cn, fb_cn, base_max_band, base_g_mask,
         base_max_band ? base_g_first : NULL, base_max_band ? base_g_count : NULL);
-    uint32_t ov_g = shape_layer_glyphs(g->text, runs, run_count, text_bytes, text_len, true,
+    uint32_t ov_g = shape_layer_glyphs(g->text, caller_runs, caller_rn, text_bytes, text_len, true,
         g->glyphs, base_g, g->clips, &cn, fb_cn, ov_max_band, ov_g_mask,
         ov_max_band ? ov_g_first : NULL, ov_max_band ? ov_g_count : NULL);
+    uint32_t base_ig_first[UI_MAX_DRAW_BAND + 1u];
+    uint32_t base_ig_count[UI_MAX_DRAW_BAND + 1u];
+    uint32_t ov_ig_first[UI_MAX_DRAW_BAND + 1u];
+    uint32_t ov_ig_count[UI_MAX_DRAW_BAND + 1u];
+    uint32_t base_ig = 0u, ov_ig = 0u;
+    if (ic_prefix > 0u && runs) {
+        base_ig = shape_layer_glyphs(g->text, runs, ic_prefix, text_bytes, text_len, false,
+            g->glyphs, base_g + ov_g, g->clips, &cn, fb_cn, base_max_band, base_ig_mask,
+            base_max_band ? base_ig_first : NULL, base_max_band ? base_ig_count : NULL);
+        ov_ig = shape_layer_glyphs(g->text, runs, ic_prefix, text_bytes, text_len, true,
+            g->glyphs, base_g + ov_g + base_ig, g->clips, &cn, fb_cn, ov_max_band, ov_ig_mask,
+            ov_max_band ? ov_ig_first : NULL, ov_max_band ? ov_ig_count : NULL);
+    }
+    uint32_t gn = base_g + ov_g + base_ig + ov_ig;
     uint32_t upload_cn = cn;
     if (cn < g->prev_clip_count) {
         memset(g->clips + cn, 0, (size_t)(g->prev_clip_count - cn) * sizeof(ClipRect));
@@ -1010,7 +1049,7 @@ uint64_t ui_gpu_render_scene(
             wgpuQueueWriteBuffer(g->queue, g->stroke_buf, 0, g->strokes, (size_t)sn * sizeof(StrokeInst));
         }
     }
-    if (base_g + ov_g) wgpuQueueWriteBuffer(g->queue, g->glyph_buf, 0, g->glyphs, (size_t)(base_g + ov_g) * sizeof(GlyphInst));
+    if (gn) wgpuQueueWriteBuffer(g->queue, g->glyph_buf, 0, g->glyphs, (size_t)gn * sizeof(GlyphInst));
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     g->prev_clip_count = cn;
 
@@ -1031,11 +1070,17 @@ uint64_t ui_gpu_render_scene(
     }
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g->frame_bg, 0, NULL);
     const StrokeInst *s_src = strokes_sorted ? strokes : g->strokes;
-    draw_layer(g, rp, 0u, base_q, 0u, base_t, 0u, base_i, s_src, 0u, base_s, 0u, base_g,
-        base_max_band, base_mask, base_g_mask,
+    draw_layer(g, rp, 0u, base_q, 0u, base_t, 0u, base_i, s_src, 0u, base_s,
+        base_g + ov_g, base_ig, 0u, base_g,
+        base_max_band, base_mask, base_ig_mask,
+        (ic_prefix && base_max_band) ? base_ig_first : NULL, (ic_prefix && base_max_band) ? base_ig_count : NULL,
+        base_g_mask,
         base_max_band ? base_g_first : NULL, base_max_band ? base_g_count : NULL);
-    draw_layer(g, rp, base_q, ov_q, base_t, ov_t, base_i, ov_i, s_src, base_s, ov_s, base_g, ov_g,
-        ov_max_band, ov_mask, ov_g_mask,
+    draw_layer(g, rp, base_q, ov_q, base_t, ov_t, base_i, ov_i, s_src, base_s, ov_s,
+        base_g + ov_g + base_ig, ov_ig, base_g, ov_g,
+        ov_max_band, ov_mask, ov_ig_mask,
+        (ic_prefix && ov_max_band) ? ov_ig_first : NULL, (ic_prefix && ov_max_band) ? ov_ig_count : NULL,
+        ov_g_mask,
         ov_max_band ? ov_g_first : NULL, ov_max_band ? ov_g_count : NULL);
     wgpuRenderPassEncoderEnd(rp);
     wgpuRenderPassEncoderRelease(rp);
@@ -1518,6 +1563,10 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
 
 void ui_gpu_release_image(UiGpu *g, uint32_t image) {
     (void)g; (void)image;
+}
+
+void ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count) {
+    (void)g; (void)count;
 }
 
 UiText *ui_gpu_text(UiGpu *g) {

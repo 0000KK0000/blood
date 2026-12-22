@@ -227,6 +227,16 @@ typedef struct LinuxShell {
     UiImeCommitQueue ime_commits;
 #endif
 
+    bool      theme_light;
+
+    // Reusable per-shell scratch buffers for lowering IconRun entries into TextRuns.
+    TextRun  *icon_runs;
+    size_t    icon_runs_cap;
+    uint8_t  *icon_text;
+    size_t    icon_text_cap;
+    ClipRect *icon_clips;
+    size_t    icon_clips_cap;
+
     // Headless telemetry: frames by kind, and GPU submit samples (microseconds).
     uint32_t  paint_n, relayout_n, rebuild_n;
     uint64_t  gpu_us[BENCH_MAX];
