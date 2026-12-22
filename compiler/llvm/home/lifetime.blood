@@ -1,0 +1,285 @@
+/// Linear single-predecessor block chains and LLVM lifetime marker synthesis
+/// (`lifetime_marks`) for physical frame allocas.
+namespace compiler;
+
+priv fn chain_ord(ch: BlockChains, start: buf<u64>, b: u64, k: u64) -> u64 {
+    ch.base.get(b) + (k - start.get(b))
+}
+
+priv fn single_block_chains(nb: u64) -> BlockChains {
+    let head = std.buf.filled<u64>(nb, 0u64)
+    for b in 0..nb { head.set(b, b) }
+    BlockChains { head, base: std.buf.filled<u64>(nb, 0u64) }
+}
+
+priv fn bump_pred(mut preds: buf<u8>, target: u32, nb: u64) -> bool {
+    let t = target.to_u64()
+    if t >= nb { return false }
+    let p = preds.get(t)
+    if p < 2u8 { preds.set(t, p + 1u8) }
+    true
+}
+
+/// Groups blocks joined by unconditional single-predecessor `Jump` edges (such as
+/// `@inline` `block_expand` splits) into straight-line chains, storing each block's
+/// chain head and cumulative instruction offset so out-of-order block indices still
+/// compare in execution order. Entry block 0 stays a head; non-dense block ids,
+/// out-of-range targets, and isolated unreachable cycles stay single-block.
+priv fn linear_chains(f: BirFunction) -> BlockChains {
+    let nb = f.blocks.len()
+    if nb <= 1 { return single_block_chains(nb) }
+    let preds = std.buf.filled<u8>(nb, 0u8)
+    for b in 0..nb {
+        if f.blocks[b].id.to_u64() != b { return single_block_chains(nb) }
+        let ok = match f.blocks[b].term {
+            BirTerminator.Jump { target } => bump_pred(mut preds, target, nb)
+            BirTerminator.Branch { then_bb, else_bb, .. } => bump_pred(mut preds, then_bb, nb) && bump_pred(mut preds, else_bb, nb)
+            BirTerminator.Switch { cases, default_bb, .. } => {
+                if bump_pred(mut preds, default_bb, nb) {
+                    for sc in cases { if !bump_pred(mut preds, sc.block, nb) { break false } } else { true }
+                } else { false }
+            }
+            BirTerminator.Return { .. } | BirTerminator.Trap { .. } | BirTerminator.Interrupt { .. } => true
+        }
+        if !ok { return single_block_chains(nb) }
+    }
+    let next = std.buf.filled<u64>(nb, std.u64.MAX)
+    let linked = std.buf.filled<bool>(nb, false)
+    for b in 0..nb {
+        if f.blocks[b].term is BirTerminator.Jump { target } {
+            let t = target.to_u64()
+            if t != 0 && t != b && preds.get(t) == 1u8 {
+                next.set(b, t)
+                linked.set(t, true)
+            }
+        }
+    }
+    let head = std.buf.filled<u64>(nb, std.u64.MAX)
+    let base = std.buf.filled<u64>(nb, 0u64)
+    for h in 0..nb {
+        if linked.get(h) { continue }
+        let cur = h
+        let off: u64 = 0
+        while cur != std.u64.MAX && head.get(cur) == std.u64.MAX {
+            head.set(cur, h)
+            base.set(cur, off)
+            off += f.blocks[cur].insts.len()
+            cur = next.get(cur)
+        }
+    }
+    for b in 0..nb {
+        if head.get(b) == std.u64.MAX { head.set(b, b) }
+    }
+    BlockChains { head, base }
+}
+
+/// Ops that initialize a register's cell purely locally without exposing its
+/// address to another function (in particular excluding `sret` calls).
+priv fn local_init_op(op: BirOp) -> bool {
+    op is .MakeArrayRepeat | .MakeStruct | .MakeTuple | .MakeEnum | .LoadPlace | .TakeSlot | .Copy
+}
+
+priv fn plain_init_own(own: Option<OwnershipOp>) -> bool {
+    own is .None | .Some(.Take { .. }) | .Some(.Copy { .. }) | .Some(.CopyReg { .. })
+}
+
+/// Byte size of `%areg_r` matching `reg_alloca_ty_align` (including the 16-byte
+/// `{ i64, i64 }` carrier used for compact `WordPair` enums).
+priv fn reg_alloca_bytes(m: BirModule, mut memo: AbiMemo, ty: u32) -> u64 {
+    if ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is BirTypeNode.Enum { def } {
+        if enum_abi_kind(m, mut memo, def) is .Some(EnumAbiKind.WordPair { .. }) { return 16 }
+    }
+    type_size_align(m, mut memo, ty).size
+}
+
+/// Whether direct `Call` passes `reg` solely by value to parameter(s) proven
+/// `PtrEscape.Cannot` (`nocapture`).
+priv fn call_reg_nocapture(m: BirModule, mut memo: AbiMemo, callee: u32, args: Vec<BirCallArg>, reg: u32) -> bool {
+    let row = fn_row(memo.functions, callee) ?? return false
+    let abi: FnAbi = callee_abi(m, mut memo, callee, m.functions[row].function)
+    let matched = false
+    for i in 0..args.len() {
+        let BirCallArg.ByValue { reg: arg, .. } = args[i] else { continue }
+        if arg != reg { continue }
+        if !(escape_at(abi, i) is PtrEscape.Cannot) { return false }
+        matched = true
+    }
+    matched
+}
+
+/// Record the earliest and latest touch of `slot` within one straight-line block
+/// chain. Uses must leave no address behind; calls also need the callee's
+/// `nocapture` proof (`plain_slot`). Touching a second chain rules the slot out,
+/// and `lifetime_marks` requires the earliest touch in chain order to be a whole store.
+priv fn slot_window(prev: SlotWindow, chain: u64, ord: u64, k: u64, op: BirOp, write: Option<WholeStore>, slot: u32) -> SlotWindow {
+    if !(op is .StorePlace | .LoadPlace | .TakeSlot | .CheckBounds | .VolatileZero | .Call) { return .Skip }
+    let is_write = write is .Some(w) && w.slot == slot
+    match prev {
+        .Unseen => .Local { chain, first_ord: ord, first_k: k, first_is_write: is_write, last_ord: ord, last_k: k }
+        .Local { chain: pc, first_ord, first_k, first_is_write, last_ord, last_k } => {
+            if pc != chain { return .Skip }
+            let (fo, fk, fw) = if ord < first_ord { (ord, k, is_write) }
+                else if ord == first_ord { (first_ord, first_k, first_is_write && is_write) }
+                else { (first_ord, first_k, first_is_write) }
+            let (lo, lk) = if ord > last_ord { (ord, k) } else { (last_ord, last_k) }
+            .Local { chain, first_ord: fo, first_k: fk, first_is_write: fw, last_ord: lo, last_k: lk }
+        }
+        .Skip => .Skip
+    }
+}
+
+/// Candidate windows for single-def, single-use, non-escaping `ScratchAlloca`
+/// aggregate call-argument temporaries (e.g. inline `move Box96 { ... }`).
+priv fn scratch_call_windows(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp>, homes: FrameHomes, lf: LifetimeFacts) -> Vec<RegWindow> {
+    let f = c.f
+    let nr = homes.regs.len()
+    let rwin = Vec.filled(nr, RegWindow.Skip)
+    for r in 0..nr {
+        if !(homes.regs[r] is .ScratchAlloca) { continue }
+        let ty = f.reg_types[r]
+        if !uses_reg_cell(m, mut memo, ty) || !is_aggregate_ty(m, mut memo, ty)
+            || owns_buf(m, ty, mut memo) || interior_mut(m, mut memo, ty) { continue }
+        if r >= c.ownership.regs.len() || c.ownership.regs[r].borrowed || c.ownership.regs[r].needs_zero { continue }
+        if lf.val_escaped.get(r) { continue }
+        let .One { site: k1 } = lf.defs[r] else { continue }
+        let .One { site: k2 } = lf.uses[r] else { continue }
+        if !local_init_op(ops[k1]) { continue }
+        let b1 = lf.blk.get(k1); let b2 = lf.blk.get(k2)
+        if !plain_init_own(f.blocks[b1].insts[k1 - lf.start.get(b1)].ownership) { continue }
+        let ch = lf.chains.head.get(b1)
+        if lf.chains.head.get(b2) != ch { continue }
+        let o1 = chain_ord(lf.chains, lf.start, b1, k1)
+        let o2 = chain_ord(lf.chains, lf.start, b2, k2)
+        if o1 >= o2 { continue }
+        if !(f.blocks[b2].insts[k2 - lf.start.get(b2)].ownership is .None) { continue }
+        let .Call { callee, args, .. } = ops[k2] else { continue }
+        if !call_reg_nocapture(m, mut memo, callee, args, r.to_u32()) { continue }
+        let bytes = reg_alloca_bytes(m, mut memo, ty)
+        if bytes == 0 { continue }
+        rwin[r] = .Local { chain: ch, first_ord: o1, first_k: k1, last_k: k2, bytes }
+    }
+    rwin
+}
+
+/// Mark physical allocas only (`SlotHome.Own` and single-use `ScratchAlloca` call
+/// arguments). A join or a borrowed register can access a slot outside its explicit
+/// BIR uses. H2 (`DestPlace`) and H6 (`DestField`) write into their root's alloca
+/// before the consuming instruction: start at the earliest local-init definition,
+/// and skip the root if any homed def is not a local init (e.g. an `sret` call).
+priv fn lifetime_marks(m: BirModule, mut memo: AbiMemo, c: FnCtx, ops: Vec<BirOp>, homes: FrameHomes, lf: LifetimeFacts, mut windows: Vec<SlotWindow>) -> Vec<LifetimeMark> {
+    let f = c.f
+    let nr = homes.regs.len()
+    for w in mut windows {
+        if w is .Local { first_is_write: false, .. } { w = .Skip }
+    }
+    for h in homes.slots {
+        if h is .Join { root } { windows[root.to_u64()] = .Skip }
+    }
+    let rwin = scratch_call_windows(m, mut memo, c, ops, homes, lf)
+    for r in 0..nr {
+        match homes.regs[r] {
+            .ScratchAlloca | .Dead | .DestSret | .DestField { .. } | .DestBuf { .. } => ()
+            .BorrowedPtr { slot } => windows[slot.to_u64()] = .Skip
+            .BorrowPlace { .. } => {
+                let .One { site: k } = lf.defs[r] else { return [] }
+                let .LoadPlace { place, .. } = ops[k] else { return [] }
+                windows[place.root.to_u64()] = .Skip
+            }
+            .InlinePlace => {
+                match inline_chain_root(ops, homes.regs, lf.defs, windows.len(), r.to_u32()) {
+                    .Slot { id } => windows[id.to_u64()] = .Skip
+                    .Reg { id } => {
+                        let ru = id.to_u64()
+                        if rwin[ru] is .Local { chain, first_ord, first_k, last_k, bytes } {
+                            match lf.uses[r] {
+                                .None => ()
+                                .One { site: ek } => {
+                                    let eb = lf.blk.get(ek)
+                                    if lf.chains.head.get(eb) != chain {
+                                        rwin[ru] = .Skip
+                                    } else if chain_ord(lf.chains, lf.start, eb, ek) > chain_ord(lf.chains, lf.start, lf.blk.get(last_k), last_k) {
+                                        rwin[ru] = .Local { chain, first_ord, first_k, last_k: ek, bytes }
+                                    }
+                                }
+                                .Many => return []
+                            }
+                        }
+                    }
+                    .Sret => ()
+                    .Invalid => return []
+                }
+            }
+            .DestPlace { slot, elide_def } => {
+                let s = slot.to_u64()
+                let .Local { chain, first_ord, first_k, first_is_write, last_ord, last_k } = windows[s] else { continue }
+                let .One { site: k } = lf.defs[r] else { return [] }
+                let b = lf.blk.get(k)
+                let ord = chain_ord(lf.chains, lf.start, b, k)
+                if elide_def || !local_init_op(ops[k]) || lf.chains.head.get(b) != chain {
+                    windows[s] = .Skip
+                } else if ord < first_ord {
+                    windows[s] = .Local { chain, first_ord: ord, first_k: k, first_is_write, last_ord, last_k }
+                }
+            }
+        }
+    }
+    for r in 0..nr {
+        if !(homes.regs[r] is .DestField { .. }) { continue }
+        let root = lf.h6_root_reg.get(r)
+        if root == std.u32.MAX || root.to_u64() >= nr { return [] }
+        let ru = root.to_u64()
+        let (dok, db, dk, dord): (bool, u64, u64, u64) = match lf.defs[r] {
+            .One { site } => {
+                let b = lf.blk.get(site)
+                let ok = local_init_op(ops[site]) && !lf.val_escaped.get(r) && !lf.move_args.get(r)
+                    && !owns_buf(m, f.reg_types[r], mut memo)
+                    && plain_init_own(f.blocks[b].insts[site - lf.start.get(b)].ownership)
+                (ok, b, site, chain_ord(lf.chains, lf.start, b, site))
+            }
+            _ => (false, 0, 0, 0)
+        }
+        match homes.regs[ru] {
+            .DestPlace { slot, .. } => {
+                let s = slot.to_u64()
+                if windows[s] is .Local { chain, first_ord, first_k, first_is_write, last_ord, last_k } {
+                    if !dok || lf.chains.head.get(db) != chain {
+                        windows[s] = .Skip
+                    } else if dord < first_ord {
+                        windows[s] = .Local { chain, first_ord: dord, first_k: dk, first_is_write, last_ord, last_k }
+                    }
+                }
+            }
+            .ScratchAlloca => {
+                if rwin[ru] is .Local { chain, first_ord, first_k, last_k, bytes } {
+                    if !dok || lf.chains.head.get(db) != chain {
+                        rwin[ru] = .Skip
+                    } else if dord < first_ord {
+                        rwin[ru] = .Local { chain, first_ord: dord, first_k: dk, last_k, bytes }
+                    }
+                }
+            }
+            .DestField { .. } => return []
+            _ => ()
+        }
+    }
+    let marks: Vec<LifetimeMark> = []
+    for s in 0..windows.len() {
+        let .Local { first_k, last_k, .. } = windows[s] else { continue }
+        let slot = f.slots[s]
+        if !(homes.slots[s] is .Own) || !plain_slot(c, lf.escaped, s) || !(slot.ownership is .Ordinary)
+            || s >= c.ownership.slots.len() || c.ownership.slots[s].borrowed || staged_def(c, slot.id) is .Some { continue }
+        // Owners can have implicit zeroing and drops at block entry or return.
+        if !is_aggregate_ty(m, mut memo, slot.ty) || owns_buf(m, slot.ty, mut memo) { continue }
+        let bytes = type_size_align(m, mut memo, slot.ty).size
+        if bytes == 0 { continue }
+        marks.push(LifetimeMark { inst: first_k, edge: .Start, target: .Slot { id: slot.id }, bytes })
+        marks.push(LifetimeMark { inst: last_k, edge: .End, target: .Slot { id: slot.id }, bytes })
+    }
+    for r in 0..nr {
+        let .Local { first_k, last_k, bytes, .. } = rwin[r] else { continue }
+        marks.push(LifetimeMark { inst: first_k, edge: .Start, target: .Reg { id: r.to_u32() }, bytes })
+        marks.push(LifetimeMark { inst: last_k, edge: .End, target: .Reg { id: r.to_u32() }, bytes })
+    }
+    marks.sort()
+    marks
+}

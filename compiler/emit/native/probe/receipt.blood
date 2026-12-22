@@ -1,0 +1,367 @@
+/// Symlink-following file reads, per-plan `NativeProbeMemo` caching, header digests,
+/// strict depfile parsing, and `#b2-hdr3:` receipt persistence for `native_probe.blood`.
+namespace blood.emit;
+
+/// `path`'s metadata through links, or `None` when it cannot be statted.
+priv fn np_stat_follow(path: str) -> Option<std.sys.Stat> needs { std.os.Libc } {
+    (try { provide { std.sys.SystemFs } { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } }).ok()
+}
+
+priv fn np_regular_file_follow_present(path: str, non_empty: bool) -> bool needs { std.os.Libc } {
+    np_stat_follow(path) is .Some(st) && st.kind is std.sys.FileKind.File && (!non_empty || st.len > 0u64)
+}
+
+priv fn np_file_id_follow(path: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    match np_stat_follow(path) {
+        .Some(st) => st.file_id()
+        .None => .None
+    }
+}
+
+priv fn np_timestamp_floor_sec(ts: std.time.Timestamp) -> i64 {
+    if ts.ns >= 0 { ts.ns / 1_000_000_000 } else { (ts.ns - 999_999_999) / 1_000_000_000 }
+}
+
+/// `path`'s whole-second mtime and `FileId` from one symlink-following `stat`.
+priv fn np_stat_mtime_and_id_follow(path: str) -> Option<(i64, Option<std.sys.FileId>)> needs { std.os.Libc } {
+    match np_stat_follow(path) {
+        .Some(st) => .Some((np_timestamp_floor_sec(st.modified), st.file_id()))
+        .None => .None
+    }
+}
+
+/// Read a native C/Objective-C source, header, depfile, or object input without blocking on a
+/// writerless FIFO or device node: on `System` disks, opens `path` with `OpenHow.ReadNonBlock`
+/// and verifies `FileKind.File` on the open descriptor via `std.sys.Fs.read_regular_bounded`;
+/// on `Mem`/`Sim` disks, falls back to `blood.drive_core.disk_read`.
+priv fn np_disk_read_regular(mut disk: blood.drive_core.Disk, path: str) -> Vec<u8> fails { NotFound, blood.drive_core.IoFailed } {
+    if !disk.is_system() {
+        return blood.drive_core.disk_read(mut disk, path)?
+    }
+    let bytes = try {
+        provide { std.sys.SystemFs } { std.sys.Fs.read_regular_bounded(path, std.sys.MAX_FILE_LEN)? }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                fail NotFound {}
+            }
+            fail blood.drive_core.fs_io(path, kind)
+        }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn np_memo_rescan_dt(tg: [u8], mut mutes_dt: bool, mut sys_hdr: bool, mut has_dt_macro: bool) {
+    if !mutes_dt { mutes_dt = np_mutes_date_time_scan(tg) }
+    if !sys_hdr { sys_hdr = np_has_system_header_pragma_scan(tg) }
+    if !has_dt_macro { has_dt_macro = np_has_date_time_macro_scan(tg) }
+}
+
+/// Scan unspliced `scan` for memoized probe flags while digesting `raw_bytes`. Keeps `scan`
+/// unexpanded for `np_literal_operands_scan` and `np_dotdot_includes_scan` (which handle `??/`
+/// dialect divergence directly). When any of `mutes_dt`, `sys_hdr`, or `has_dt_macro` is still
+/// false and `raw_bytes` contains `??/`, expands `??/` on `raw_bytes` (C phase 1) before
+/// unsplicing (phase 2) so a `\<nl>` splice cannot synthesize `??/`, and rescans the result
+/// even when no line splice occurs (catching non-splicing `??/` escapes inside literals).
+/// `ponce` delegates to `emit_ir_scan_identity_sensitive`, matching `??` directly alongside
+/// `__pragma`, `##`, and `%:%:`.
+priv fn np_memo_scan(raw_bytes: [u8], scan: [u8], marks: [u64]) -> NativeMemoFile {
+    let (ops, computed, scan_overflow) = np_literal_operands_scan(scan, marks)
+    let (dd_incs, nonlit_inc) = np_dotdot_includes_scan(scan)
+    let ponce = emit_ir_scan_identity_sensitive(scan)
+    let mutes_dt = np_mutes_date_time_scan(scan)
+    let sys_hdr = np_has_system_header_pragma_scan(scan)
+    let has_dt_macro = np_has_date_time_macro_scan(scan)
+    if (!mutes_dt || !sys_hdr || !has_dt_macro) && np_has_slice(raw_bytes, b"??/") {
+        let expanded = np_expand_trigraph_backslash(raw_bytes)
+        match np_unsplice_bytes(expanded.view_of()) {
+            .Some((tg_clean, _)) => np_memo_rescan_dt(tg_clean.view_of(), mut mutes_dt, mut sys_hdr, mut has_dt_macro)
+            .None => np_memo_rescan_dt(expanded.view_of(), mut mutes_dt, mut sys_hdr, mut has_dt_macro)
+        }
+    }
+    NativeMemoFile {
+        digest: blood.digest("b2.native.file.v1", raw_bytes),
+        ponce,
+        mutes_dt,
+        sys_hdr,
+        has_dt_macro,
+        computed_op: computed,
+        scan_overflow,
+        has_nonlit_inc: nonlit_inc,
+        operands: ops,
+        dd_includes: dd_incs,
+    }
+}
+
+priv fn np_memo_build(bytes: [u8]) -> NativeMemoFile {
+    match np_unsplice_bytes(bytes) {
+        .Some((clean, marks)) => np_memo_scan(bytes, clean.view_of(), marks.view_of())
+        .None => {
+            let empty: Vec<u64> = []
+            np_memo_scan(bytes, bytes, empty.view_of())
+        }
+    }
+}
+
+priv fn np_memo_build_vec(bytes: Vec<u8>) -> NativeMemoFile {
+    np_memo_build(bytes.view_of())
+}
+
+/// `memo`'s entry for `bytes`, read from `path`.
+priv fn np_memo_put(mut memo: NativeProbeMemo, path: str, bytes: [u8]) -> NativeMemoFile {
+    let entry = np_memo_build(bytes)
+    memo.files.insert(path.clone(), entry.clone())
+    entry
+}
+
+priv const NP_PREFETCH_CHUNK: u64 = 32u64
+priv const NP_PREFETCH_PAR_MIN: u64 = 4u64
+
+priv fn np_memo_flush(mut memo: NativeProbeMemo, mut todo_paths: Vec<str>, mut todo_raws: Vec<Vec<u8>>) {
+    let count = todo_raws.len()
+    if count == 0u64 { return }
+    let entries: Vec<NativeMemoFile> = if count >= NP_PREFETCH_PAR_MIN {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.par_map(todo_raws.view_of(), np_memo_build_vec) }
+    } else {
+        let out: Vec<NativeMemoFile> = Vec.with_capacity(count)
+        for i in 0..count { out.push(np_memo_build(todo_raws[i].view_of())) }
+        out
+    }
+    todo_raws = []
+    let i: u64 = 0u64
+    for entry in move entries {
+        if i >= count { break }
+        memo.files.insert(todo_paths[i].clone(), entry)
+        i += 1u64
+    }
+    todo_paths = []
+}
+
+/// Read, hash, and scan every unique path in `paths` absent from `memo` once, preserving
+/// first-error order on the calling thread and fanning out pure hashing/scanning across
+/// `PoolTasks` in bounded chunks when a batch has at least `NP_PREFETCH_PAR_MIN` files.
+priv fn np_memo_prefetch(mut disk: blood.drive_core.Disk, mut memo: NativeProbeMemo, paths: [str]) fails { NotFound, blood.drive_core.IoFailed } {
+    let todo_paths: Vec<str> = []
+    let todo_raws: Vec<Vec<u8>> = []
+    let pending = Set.new<str>()
+    for p in paths {
+        if memo.files.get_view(p) is .Some(_) || !pending.insert(p.clone()) { continue }
+        let bytes = np_disk_read_regular(mut disk, p)?
+        todo_paths.push(p.clone())
+        todo_raws.push(bytes)
+        if todo_raws.len() >= NP_PREFETCH_CHUNK {
+            np_memo_flush(mut memo, mut todo_paths, mut todo_raws)
+        }
+    }
+    np_memo_flush(mut memo, mut todo_paths, mut todo_raws)
+}
+
+/// `path`'s mtime in whole seconds and its `FileId`, statted once per memo.
+priv fn np_memo_stat(mut memo: NativeProbeMemo, path: str) -> (i64, std.sys.FileId) needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    let slot = memo.files.index_of_str_opt(path)
+    match slot {
+        .Some(idx) => {
+            let vals = memo.files.values_view()
+            match (vals[idx].mtime_sec, vals[idx].file_id) {
+                (.Some(sec), .Some(fid)) => return (sec, fid)
+                _ => ()
+            }
+        }
+        .None => ()
+    }
+    let .Some(st) = np_stat_follow(path) else { fail blood.drive_core.IoFailed { path: path.clone(), code: std.os.EIO } }
+    let .Some(fid) = st.file_id() else { fail blood.drive_core.IoFailed { path: path.clone(), code: std.os.EIO } }
+    let sec = np_timestamp_floor_sec(st.modified)
+    if slot is .Some(idx) {
+        memo.files.with_value_mut<str, NativeMemoFile>(idx, |mut f: NativeMemoFile| -> () {
+            f.mtime_sec = .Some(sec)
+            f.file_id = .Some(fid)
+        })
+    }
+    (sec, fid)
+}
+
+priv fn np_hash_field(mut h: std.hash.Blake3, text: str) {
+    let pb = std.bytes.of_str("${text.len()}\n")
+    let tb = std.bytes.of_str(text)
+    h.update(pb.view_of())
+    h.update(tb.view_of())
+}
+
+priv fn np_hash_field_bytes(mut h: std.hash.Blake3, bytes: [u8]) {
+    let pb = std.bytes.of_str("${bytes.len()}\n")
+    h.update(pb.view_of())
+    h.update(bytes)
+}
+
+/// The digest a receipt and an object key bind for `paths` (`"b2.native.headers.v2"`): each path
+/// and its bytes' digest; with `date_time` or an input that silences `-Wdate-time`
+/// (`np_mutes_date_time`), the raw `TZ` and every input's mtime (`__TIMESTAMP__`);
+/// when any input may say `#pragma once`, `_Pragma`, `__pragma`, `#import`, token pasting (`##`,
+/// `%:%:`), or trigraphs (`??`), every input's `FileId` (breaking a hardlink keeps the bytes but
+/// changes what Clang skips; `_Pragma`, `__pragma`, token pasting, and trigraphs alone are matched
+/// because a macro or splice can synthesize `once` or a pragma operator). `native_preprocessor_digest` then
+/// adds the raw `SOURCE_DATE_EPOCH`. Also answers whether any input triggers that check.
+priv fn np_headers_digest(mut disk: blood.drive_core.Disk, mut memo: NativeProbeMemo, paths: Vec<str>, date_time: bool) -> (blood.Hash, bool) needs { std.os.Libc } fails { NotFound, blood.drive_core.IoFailed } {
+    let h = std.hash.Blake3.derive_key("b2.native.headers.v2")
+    let ponce = false
+    let dt = date_time
+    np_memo_prefetch(mut disk, mut memo, paths.view_of())?
+    for p in paths {
+        let .Some(f) = memo.files.get_view(p) else { fail NotFound {} }
+        np_hash_field(mut h, p)
+        np_hash_field(mut h, f.digest.hex())
+        if f.ponce { ponce = true }
+        if f.mutes_dt { dt = true }
+    }
+    if disk.is_system() && dt {
+        h.update([2u8])
+        match provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("TZ") } {
+            .Some(tz) => {
+                h.update([1u8])
+                np_hash_field_bytes(mut h, tz.view_of())
+            }
+            .None => h.update([0u8])
+        }
+        for p in paths {
+            let (sec, _) = np_memo_stat(mut memo, p)?
+            np_hash_field(mut h, "$sec")
+        }
+    }
+    if disk.is_system() && ponce {
+        h.update([3u8])
+        for p in paths {
+            let (_, fid) = np_memo_stat(mut memo, p)?
+            np_hash_field(mut h, "${fid.dev}:${fid.high}:${fid.low}")
+        }
+    }
+    let raw = blood.hash_from_bytes(h.finish())
+    (native_preprocessor_digest(raw, provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("SOURCE_DATE_EPOCH") }), ponce)
+}
+
+/// A depfile Clang wrote for `src`, strictly read: `paths` (sorted, unique, each `..` entry
+/// resolved through the kernel to the file Clang opened), `raw` (Clang's own spellings), and the
+/// `(raw, resolved)` pair of every `..` entry.
+priv struct NativeDeps {
+    priv paths: Vec<str>
+    priv raw: Vec<str>
+    priv dotdots: Vec<(str, str)>
+}
+
+/// `text` as the depfile of `src_path`: a rule target, the source itself among the
+/// prerequisites (never a same-named file elsewhere, never through a `..` source path), and every
+/// `..` prerequisite resolvable. `None` refuses it.
+priv fn np_parse_depfile_strict_deps(text: str, src_path: str) -> Option<NativeDeps> needs { std.os.Libc } {
+    if text.trim() == "" { return .None }
+    let n = text.len()
+    let i: u64 = 0
+    let colon_at: Option<u64> = .None
+    while i < n {
+        if text.byte(i) == '\\' && i + 1 < n { i += 2; continue }
+        if text.byte(i) == ':' && !dep_is_drive_colon(text, i) {
+            colon_at = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let .Some(cat) = colon_at else { return .None }
+    if std.text.trim_view(text[0..cat]) == "" { return .None }
+    let raw = native_parse_depfile(text)
+    if raw.len() == 0 { return .None }
+    let check_src = src_path != ""
+    if check_src && np_path_has_dotdot_seg(src_path) { return .None }
+    let want = if check_src { np_lexical_abs_cmp_key(src_path) } else { "" }
+    let saw_src = !check_src
+    let paths: Vec<str> = Vec.with_capacity(raw.len())
+    let dotdots: Vec<(str, str)> = []
+    let seen = Set.new<str>()
+    for p in raw {
+        if np_path_has_dotdot_seg(p) {
+            let .Some(real) = np_resolve_dep_dotdot_path(p) else { return .None }
+            dotdots.push((p.clone(), real.clone()))
+            if seen.insert(real.clone()) { paths.push(real) }
+        } else {
+            if !saw_src && np_lexical_abs_cmp_key(p) == want { saw_src = true }
+            if seen.insert(p.clone()) { paths.push(p.clone()) }
+        }
+    }
+    if !saw_src { return .None }
+    paths.sort()
+    .Some(NativeDeps { paths, raw, dotdots })
+}
+
+/// Write `dep_cache`'s receipt: the header digest, the watched-directory guard and the date-time
+/// bit, then the depfile they were taken from. Answers whether it landed.
+priv fn np_save_receipt(dep_cache: str, hdr: blood.Hash, guard: blood.Hash, date_time: bool, dep_text: str) -> bool needs { std.os.Libc } {
+    let pid: i32 = std.os.current_pid().to_i32()
+    let tmp = "${dep_cache}.tmp.${pid.to_i64()}.${std.rt.temp_nonce(pid, "ndep")}"
+    let bit = if date_time { "1" } else { "0" }
+    let body = std.bytes.of_str("${NATIVE_DEP_CACHE_MAGIC}${hdr.hex()}:${guard.hex()}:$bit\n$dep_text")
+    try {
+        std.os.replace_file(tmp, body.view_of(), std.os.Durability.RenameOnly)?
+        let _ = std.os.rename(tmp, dep_cache)?
+        true
+    } catch {
+        std.os.Errno { .. } => {
+            std.os.unlink_quiet(tmp)
+            false
+        }
+    }
+}
+
+/// The header digest and date-time bit `dep_cache`'s receipt still proves for `src_path`, or
+/// `None` on a miss: no receipt, a changed, missing or unreadable file (a FIFO swapped in reads as
+/// one, and the re-probe is bounded by `probe_timeout_ns`), or a changed listing.
+priv fn np_try_receipt(
+    mut disk: blood.drive_core.Disk,
+    mut memo: NativeProbeMemo,
+    plan: NativePlan,
+    src: NativeSource,
+    dep_cache: str,
+    src_path: str,
+    roots: Vec<str>,
+    flags: Vec<str>,
+) -> Option<(blood.Hash, bool)> needs { std.os.Libc } fails { blood.drive_core.IoFailed } {
+    let text = try {
+        std.text.from_utf8(np_disk_read_regular(mut disk, dep_cache)?)?
+    } catch {
+        NotFound { .. } => return .None
+        blood.drive_core.IoFailed { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    if !text.starts_with(NATIVE_DEP_CACHE_MAGIC) { return .None }
+    let .Some(nl) = (try text.find("\n")).ok() else { return .None }
+    let head = text[NATIVE_DEP_CACHE_MAGIC.len()..nl].clone().split(":")
+    if head.len() != 3 || (head[2] != "0" && head[2] != "1") { return .None }
+    let date_time = head[2] == "1"
+    let .Some(deps) = np_parse_depfile_strict_deps(text[(nl + 1)..text.len()], src_path) else { return .None }
+    if src.external {
+        let checked = Set.new<str>()
+        for p in deps.paths {
+            if checked.insert(p.clone()) && np_stat_follow(p) is .None { return .None }
+        }
+        for r in deps.raw {
+            if checked.insert(r.clone()) && np_stat_follow(r) is .None { return .None }
+        }
+        if np_check_external_deps(plan, src.pkg, src.confine_root, src_path, deps, mut memo) is .Some(msg) {
+            fail blood.drive_core.IoFailed { path: msg, code: std.os.EPERM }
+        }
+    }
+    let now = try {
+        let (h, _) = np_headers_digest(mut disk, mut memo, deps.paths, date_time)?
+        h
+    } catch {
+        NotFound { .. } => return .None
+        blood.drive_core.IoFailed { .. } => return .None
+    }
+    if now.hex() != head[0] { return .None }
+    if !date_time && np_any_local_sys_mute(plan, roots, flags, deps.paths, deps.dotdots, mut memo) {
+        return .None
+    }
+    let .Some((dirs, probe_dd)) = np_watched_dirs(roots, deps.raw, deps.paths, deps.dotdots, mut memo) else { return .None }
+    let .Some(guard) = np_dirs_guard(dirs, mut memo) else { return .None }
+    if guard.hex() != head[1] { return .None }
+    for (raw_dd, res_dd) in move deps.dotdots { memo.dotdot_deps.insert(move raw_dd, move res_dd) }
+    for (raw_dd, res_dd) in move probe_dd { memo.dotdot_deps.insert(move raw_dd, move res_dd) }
+    .Some((now, date_time))
+}

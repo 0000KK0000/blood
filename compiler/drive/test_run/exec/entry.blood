@@ -1,0 +1,709 @@
+namespace blood.drive;
+
+// ---- CLI boundary. Admit the entire Test verb or explicitly refuse here. -------------------
+
+fn k2_test_request(inv: CliInvocation) -> TestRequest needs { std.os.Libc } fails { HostRefusal } {
+    let .Test { req } = inv.cmd else { fail HostRefusal { text: "expected a test request" } }
+    if inv.branch_explicit { fail HostRefusal { text: "--store-branch requires a stored test snapshot; K2 tests a captured checkout" } }
+    if !(blood.drive_core.VerifyMode.from_env() is .Remember) {
+        fail HostRefusal { text: "K2 cannot file or lift cross-route contradictions for BLOOD_VERIFY" }
+    }
+    if blood.runner.test_required_streak() > 1 {
+        fail HostRefusal { text: "K2 runs a single fresh dispatch; BLOOD_TEST_STREAK requires repeated execution" }
+    }
+    // Every output-producing cone is host-effectful, and the VM refuses those outright, so this
+    // pair could only ever print nothing. Refuse it instead of accepting a meaningless flag.
+    if inv.frozen && req.update { fail HostRefusal { text: "`blood test --update` cannot modify source files with --frozen" } }
+    if req.engine is .Vm && req.update { fail HostRefusal { text: "--engine vm cannot run --update; located sites require native execution" } }
+    if req.engine is .Vm && req.show_output { fail HostRefusal { text: "--engine vm cannot capture output; host effects require native execution" } }
+    if blood.runner.bare_sanitizer_env() is .Some(key) { fail HostRefusal { text: blood.runner.bare_sanitizer_notice(key) } }
+    let all_reaching = req.all_reaching || (req.cases is .Default && blood.drive_core.env_is_one(TEST_ALL_REACHING_ENV))
+    let engine = if req.update && req.engine is .Auto { blood.runner.TestEngine.Native } else { req.engine }
+    TestRequest { all_reaching, engine, ..req.clone() }
+}
+
+fn k2_trusted_tape(program: blood.drive_core.PkgProgram, decls: Vec<V2Decl>) -> bool {
+    let tape = [d.name.pkg.clone() for d in decls if d.name.ns == "std" && d.name.label == "Tape"]
+    if tape.len() != 1 { return false }
+    for p in program.pkgs {
+        if p.trust is .Std && program.names.get_view(p.id) is .Some(name) && name == tape[0] { break true }
+    } else { false }
+}
+
+fn k2_is_cwd_anchored(raw: str) -> bool {
+    raw == "." || raw == ".." || raw.starts_with("./") || raw.starts_with(".\\") || raw.starts_with("../") || raw.starts_with("..\\")
+}
+
+@derive(Copy)
+priv enum K2PrefixCheck { Posix, WinRaw, WinFolded, WinVerbatim }
+
+/// Scan the entire tail after `\\?\` (from byte 4, never skipping prefix segments) for any
+/// forward slash or `.`/`..` component that Win32 verbatim paths refuse to normalize.
+fn k2_win_verbatim_has_dots_or_slash(path: str) -> bool {
+    if path.len() < 4u64 { return true }
+    let i = 4u64
+    let seg_start = 4u64
+    while i <= path.len() {
+        if i < path.len() && path.byte(i) == '/' { return true }
+        if i == path.len() || path.byte(i) == '\\' {
+            let seg = path[seg_start..i]
+            if seg == "." || seg == ".." { return true }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+/// True when a Windows `Unc` (`\\srv\sh`) or `VerbatimUnc` (`\\?\UNC\srv\sh`) prefix carries
+/// both a non-empty server and a non-empty share component (rejecting bare `\\srv` / `\\?\UNC\srv`).
+fn k2_win_unc_complete(path: str, pp: std.path.WinPrefix) -> bool {
+    let start = if pp.kind is .VerbatimUnc { 8u64 } else { 2u64 }
+    let verb = pp.kind is .VerbatimUnc
+    if pp.prefix_end <= start { return false }
+    let i = start
+    while i < pp.prefix_end {
+        let b = path.byte(i)
+        if b == '\\' || (!verb && b == '/') { break }
+        i += 1
+    }
+    i > start && i + 1u64 < pp.prefix_end
+}
+
+/// Strip a clean, fully qualified Win32 verbatim drive (`\\?\C:\...`) or UNC (`\\?\UNC\srv\sh\...`)
+/// prefix to its ordinary equivalent. Rejects `\\.\` device paths, drive-relative `C:foo`, incomplete
+/// UNC shares, bare `\\?\C:`, verbatim paths containing `/`, `.` or `..`, and `\\?\Volume{...}`.
+fn k2_win_strip_verbatim(path: str) -> Option<str> {
+    let pp = std.path.parse_win_prefix(path)
+    if pp.kind is .Device || pp.kind is .DriveRel { return .None }
+    if pp.kind is .Unc {
+        return if k2_win_unc_complete(path, pp) { .Some(path.clone()) } else { .None }
+    }
+    if !std.path.win_kind_seps_literal(pp.kind) { return .Some(path.clone()) }
+    if k2_win_verbatim_has_dots_or_slash(path) { return .None }
+    if pp.kind is .VerbatimDrive && pp.root_end > pp.prefix_end {
+        return .Some(path[4u64..path.len()].clone())
+    }
+    if pp.kind is .VerbatimUnc && k2_win_unc_complete(path, pp) {
+        return .Some("\\\\${path[8u64..path.len]}")
+    }
+    .None
+}
+
+/// Apply Win32 ordinary-path lexical `.`/`..` folding before reparse-point resolution while keeping
+/// clean verbatim drive/UNC paths uncollapsed and rejecting unsupported namespaces (`\\.\...`,
+/// `\\?\Volume{...}`, bare `\\?\C:`, `C:rel`, incomplete UNC, and verbatim `/`/`.`/`..`).
+fn k2_win_effective_path(path: str) -> Option<str> {
+    let pp = std.path.parse_win_prefix(path)
+    if pp.kind is .Device || pp.kind is .DriveRel || pp.kind is .Verbatim { return .None }
+    if pp.kind is .Unc && !k2_win_unc_complete(path, pp) { return .None }
+    if pp.kind is .VerbatimDrive {
+        if pp.root_end <= pp.prefix_end || k2_win_verbatim_has_dots_or_slash(path) { return .None }
+        return .Some(path.clone())
+    }
+    if pp.kind is .VerbatimUnc {
+        if !k2_win_unc_complete(path, pp) || k2_win_verbatim_has_dots_or_slash(path) { return .None }
+        return .Some(path.clone())
+    }
+    .Some(std.path.normalize_in(.Windows, path))
+}
+
+/// Anchor a Windows logical path `path` against `base_cwd` without resolving reparse points first.
+/// Rejects drive-relative (`C:sub`), device (`\\.\...`), incomplete UNC, and unsupported verbatim namespaces.
+fn k2_win_anchor_logical(base_cwd: str, path: str) -> Option<str> {
+    let pp = std.path.parse_win_prefix(path)
+    if pp.kind is .Device || pp.kind is .DriveRel || pp.kind is .Verbatim { return .None }
+    if pp.kind is .Unc {
+        return if k2_win_unc_complete(path, pp) { .Some(path.clone()) } else { .None }
+    }
+    if std.path.win_kind_seps_literal(pp.kind) { return k2_win_strip_verbatim(path) }
+    if pp.kind is .DriveAbs { return .Some(path.clone()) }
+    let cwd_ord = k2_win_strip_verbatim(base_cwd) ?? return .None
+    let bp = std.path.parse_win_prefix(cwd_ord)
+    let cwd_rooted = bp.kind is .DriveAbs || (bp.kind is .Unc && k2_win_unc_complete(cwd_ord, bp))
+    if !cwd_rooted { return .None }
+    if pp.kind is .Rooted {
+        return .Some("${cwd_ord[0u64..bp.prefix_end]}$path")
+    }
+    .Some(blood.drive_core.path_join_sep(cwd_ord, path))
+}
+
+/// Resolve `cwd` to a rooted, non-verbatim logical Windows path without resolving reparse points.
+fn k2_win_logical_cwd(cwd: str) -> Option<str> {
+    let pp = std.path.parse_win_prefix(cwd)
+    if pp.kind is .Device || pp.kind is .DriveRel || pp.kind is .Verbatim { return .None }
+    if pp.kind is .Unc {
+        return if k2_win_unc_complete(cwd, pp) { .Some(cwd.clone()) } else { .None }
+    }
+    if std.path.win_kind_seps_literal(pp.kind) { return k2_win_strip_verbatim(cwd) }
+    if pp.kind is .DriveAbs { return .Some(cwd.clone()) }
+    let proc_cwd = blood.drive_core.call_cwd() ?? return .None
+    k2_win_anchor_logical(proc_cwd, cwd)
+}
+
+fn k2_dir_file_id(path: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    provide { std.sys.SystemFs } {
+        let st_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+        match st_res {
+            .Ok(st) if st.kind is .Dir => std.sys.Stat.file_id(st),
+            _ => .None,
+        }
+    }
+}
+
+/// Pure spelling relativization under `root_abs`, preserving exact directory and file casing
+/// (stripping clean Win32 verbatim drive/UNC prefixes first).
+fn k2_under_root_exact(flavor: std.path.PathFlavor, root_abs: str, resolved: str) -> Option<str> {
+    if !(flavor is .Windows) { return qv2_rel_under(flavor, root_abs, resolved, ".") }
+    let root_ord = k2_win_strip_verbatim(root_abs) ?? return .None
+    let res_ord = k2_win_strip_verbatim(resolved) ?? return .None
+    let root_key = qv2_path_key(std.path.normalize_in(.Windows, root_ord))
+    let abs = qv2_path_key(std.path.normalize_in(.Windows, res_ord))
+    if !blood.drive_core.path_is_abs(root_key) || !blood.drive_core.path_is_abs(abs) { return .None }
+    if abs == root_key { return .Some(".") }
+    let pref = if root_key.ends_with("/") { root_key.clone() } else { "$root_key/" }
+    if abs.starts_with(pref) {
+        return .Some(cli_path_key(abs[pref.len()..abs.len()].clone()))
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum K2CwdScope { Inside, Outside, Unknown }
+
+priv fn k2_win_match_root(root_abs: str, target: str, fail_closed: bool) -> (K2CwdScope, str) needs { std.os.Libc } {
+    let root_ord = k2_win_strip_verbatim(root_abs) ?? return (.Unknown, "")
+    let tgt_ord = k2_win_strip_verbatim(target) ?? return (.Unknown, "")
+    let root_id = k2_dir_file_id(root_ord) ?? return (.Unknown, "")
+    let norm = std.path.normalize_in(.Windows, tgt_ord)
+    let np = std.path.parse_win_prefix(norm)
+    if !(np.kind is .DriveAbs || (np.kind is .Unc && k2_win_unc_complete(norm, np))) { return (.Unknown, "") }
+    match k2_dir_file_id(norm) {
+        .Some(id) => if id == root_id { return (.Inside, ".") }
+        .None => if fail_closed { return (.Unknown, "") }
+    }
+    // Walk ancestors from deepest to volume root so the closest matching root prefix wins
+    // (when `!fail_closed`, still handles deleted trailing subdirs like `gone/` whose parent matches).
+    let tail: Option<u64> = .None
+    let i = norm.len()
+    while i > np.root_end {
+        i -= 1
+        if norm.byte(i) == '\\' {
+            match k2_dir_file_id(norm[0u64..i]) {
+                .Some(id) => if id == root_id { tail = .Some(i + 1u64); break }
+                .None => if fail_closed { return (.Unknown, "") }
+            }
+        }
+    }
+    if tail is .None && np.root_end > 0u64 && np.root_end <= norm.len() {
+        match k2_dir_file_id(norm[0u64..np.root_end]) {
+            .Some(id) => if id == root_id { tail = .Some(np.root_end) }
+            .None => if fail_closed { return (.Unknown, "") }
+        }
+    }
+    if tail is .Some(at) { return (.Inside, if fail_closed { "" } else { cli_path_key(norm[at..norm.len()].clone()) }) }
+    (.Outside, "")
+}
+
+/// Classify `resolved_cwd` relative to `root_abs` on Windows using OS `FileId` on `resolved_cwd`
+/// and EVERY ancestor up to the volume root. Any missing/unreadable `FileId` returns `.Unknown`
+/// (fail-closed) rather than `.Outside`.
+fn k2_win_cwd_scope(root_abs: str, resolved_cwd: str) -> K2CwdScope needs { std.os.Libc } {
+    k2_win_match_root(root_abs, resolved_cwd, true).0
+}
+
+/// System-disk relativization under `root_abs`. On POSIX uses exact canonical prefix matching; on
+/// Windows always verifies the matched prefix of `resolved` against `root_abs`'s OS `FileId`
+/// (`dev` + 128-bit file number) — requiring both identities to exist and match — so exact spellings,
+/// Unicode case differences (`C:\ÉCOLE` vs `C:\école`), and 8.3 short aliases resolve via true OS
+/// directory identity without ever conflating distinct case-sensitive directories or losing exact
+/// relative file casing inside the repo.
+fn k2_under_root_system(flavor: std.path.PathFlavor, root_abs: str, resolved: str) -> Option<str> needs { std.os.Libc } {
+    if !(flavor is .Windows) { return k2_under_root_exact(flavor, root_abs, resolved) }
+    let (scope, rel) = k2_win_match_root(root_abs, resolved, false)
+    if scope is .Inside { .Some(rel) } else { .None }
+}
+
+fn k2_system_check_prefixes(path: str, root_end: u64, mode: K2PrefixCheck) -> bool needs { std.sys.Fs } {
+    let win = !(mode is .Posix)
+    let verbatim = mode is .WinVerbatim
+    let check_tail = !(mode is .WinRaw)
+    let i = root_end
+    while i < path.len() {
+        let b = path.byte(i)
+        let is_sep = if verbatim { b == '\\' } else { b == '/' || (win && b == '\\') }
+        if is_sep && i > 0 {
+            let pref = path[0..i].clone()
+            let r = i + 1
+            while r < path.len() {
+                let rb = path.byte(r)
+                let r_sep = if verbatim { rb == '\\' } else { rb == '/' || (win && rb == '\\') }
+                if !r_sep { break }
+                r += 1
+            }
+            let rest = path[r..path.len()].clone()
+            let dot_next = rest == "." || rest == ".." || rest.starts_with("./") || rest.starts_with("../") ||
+                (win && !verbatim && (rest.starts_with(".\\") || rest.starts_with("..\\")))
+            let st_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(pref))
+            match st_res {
+                .Ok(st) => if !(st.kind is .Dir) { return false }
+                .Err(err) => {
+                    if dot_next || !(err.kind is .NotFound) { return false }
+                    if (try std.sys.Fs.stat_os(std.path.OsPath.from_str(pref))).is_ok() { return false }
+                }
+            }
+        }
+        i += 1
+    }
+    if check_tail {
+        let tail_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+        if tail_res is .Err(err) {
+            if !(err.kind is .NotFound) { return false }
+            if (try std.sys.Fs.stat_os(std.path.OsPath.from_str(path))).is_ok() { return false }
+        }
+    }
+    true
+}
+
+/// Resolve `path` on `SystemFs` without falling back to lexical `..` folding on OS errors
+/// (`ELOOP`, `ENOTDIR`, `EACCES`), matching POSIX symlink-before-`..` on Unix and Win32
+/// lexical-`..`-before-reparse-point on ordinary Windows paths while keeping verbatim paths strict.
+fn k2_system_resolve(flavor: std.path.PathFlavor, path: str) -> Option<str> needs { std.os.Libc } {
+    provide { std.sys.SystemFs } {
+        if flavor is .Windows {
+            let pp = std.path.parse_win_prefix(path)
+            let verbatim = std.path.win_kind_seps_literal(pp.kind)
+            let effective = k2_win_effective_path(path) ?? return .None
+            let raw_mode = if verbatim { K2PrefixCheck.WinVerbatim } else { K2PrefixCheck.WinRaw }
+            if !k2_system_check_prefixes(path, pp.root_end, raw_mode) { return .None }
+            let resolved = (try std.sys.Fs.resolve(effective)).ok() ?? return .None
+            if !verbatim {
+                let ep = std.path.parse_win_prefix(effective)
+                if !k2_system_check_prefixes(effective, ep.root_end, .WinFolded) { return .None }
+            }
+            return .Some(resolved)
+        }
+        let resolved = (try std.sys.Fs.resolve(path)).ok() ?? return .None
+        if !k2_system_check_prefixes(path, 0u64, .Posix) { return .None }
+        .Some(resolved)
+    }
+}
+
+fn k2_is_existing_dir(path: str) -> bool needs { std.os.Libc } {
+    provide { std.sys.SystemFs } {
+        let st_res = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))
+        match st_res {
+            .Ok(st) => st.kind is .Dir,
+            .Err(_) => false,
+        }
+    }
+}
+
+/// Resolve an existing directory path under Windows Win32 lexical-`..`-before-reparse semantics,
+/// anchored against logical `base_cwd`, returning its canonical slash key when it is a directory.
+fn k2_win_resolve_existing_dir(base_cwd: str, dir: str) -> Option<str> needs { std.os.Libc } {
+    let anchored = k2_win_anchor_logical(base_cwd, dir) ?? return .None
+    let resolved = k2_system_resolve(.Windows, anchored) ?? return .None
+    let ord = k2_win_strip_verbatim(resolved) ?? return .None
+    if k2_is_existing_dir(ord) { .Some(cli_path_key(ord)) } else { .None }
+}
+
+/// Canonical checkout root base key anchored against `cwd` on Windows so relative roots such as
+/// `..` discovered from a junction `cwd` fold lexically before following reparse points.
+fn k2_checkout_root_base(disk: blood.drive_core.Disk, root: str, cwd: str) -> Option<str> needs { std.os.Libc } {
+    if disk.is_system() && std.path.host_flavor() is .Windows {
+        let pp = std.path.parse_win_prefix(root)
+        if pp.kind is .DriveAbs || pp.kind is .Unc || std.path.win_kind_seps_literal(pp.kind) {
+            let resolved = k2_system_resolve(.Windows, root) ?? return .None
+            let ord = k2_win_strip_verbatim(resolved) ?? return .None
+            return if k2_is_existing_dir(ord) { .Some(cli_path_key(ord)) } else { .None }
+        }
+        let cwd_logical = k2_win_logical_cwd(cwd) ?? return .None
+        return k2_win_resolve_existing_dir(cwd_logical, root)
+    }
+    checkout_dir_key(disk, root)
+}
+
+fn k2_rel_under_root(disk: blood.drive_core.Disk, root: str, base: Option<str>, cwd: str, raw: str) -> Option<str> needs { std.os.Libc } {
+    let flavor = std.path.host_flavor()
+    if base is .Some(root_abs) {
+        if disk.is_system() {
+            if flavor is .Windows {
+                let cwd_logical = k2_win_logical_cwd(cwd) ?? return .None
+                if k2_win_resolve_existing_dir(cwd_logical, ".") is .None { return .None }
+                let joined = blood.drive_core.path_join_sep(cwd_logical, raw)
+                let resolved = k2_system_resolve(flavor, joined) ?? return .None
+                return k2_under_root_system(flavor, root_abs, resolved)
+            }
+            if !k2_is_existing_dir(cwd) { return .None }
+            let cwd_abs = checkout_dir_key(disk, cwd) ?? return .None
+            let joined = std.path.join_in(flavor, cwd_abs, raw)
+            let resolved = k2_system_resolve(flavor, joined) ?? return .None
+            return k2_under_root_system(flavor, root_abs, resolved)
+        }
+        let cwd_abs = checkout_dir_key(disk, cwd) ?? cwd.clone()
+        let joined_key = cli_path_key(blood.drive_core.path_join_sep(cwd_abs, raw))
+        let raw_key = cli_path_key(raw)
+        if raw_key.ends_with(".blood") {
+            let parent_opt: Option<str> = (try std.path.parent_in(std.path.PathFlavor.Windows, joined_key)).ok()
+            let leaf_opt: Option<str> = (try std.path.file_name_in(std.path.PathFlavor.Windows, joined_key)).ok()
+            if parent_opt is .Some(parent) && leaf_opt is .Some(leaf) && checkout_dir_key(disk, parent) is .Some(parent_abs) {
+                return qv2_rel_under_mem(root_abs, parent_abs, leaf)
+            }
+        } else if checkout_dir_key(disk, joined_key) is .Some(dir_abs) {
+            return qv2_rel_under_mem(root_abs, dir_abs, ".")
+        }
+        return qv2_rel_under_mem(root_abs, cwd_abs, raw_key)
+    }
+    if disk.is_system() { return .None }
+    qv2_rel_under_mem(root, cwd, raw)
+}
+
+/// True only when `cwd` resolves cleanly to an existing directory that is proven NOT inside `root`.
+/// Any unresolvable, unsupported-namespace, or in-root `cwd` returns `false` so unanchored operands
+/// fail closed instead of falling back to checkout-relative matching.
+fn k2_cwd_proven_outside(disk: blood.drive_core.Disk, root: str, base: Option<str>, cwd: str) -> bool needs { std.os.Libc } {
+    let flavor = std.path.host_flavor()
+    if !disk.is_system() {
+        return !(k2_rel_under_root(disk, root, base, cwd, ".") is .Some(_))
+    }
+    let .Some(root_abs) = base else { return false }
+    if flavor is .Windows {
+        let cwd_logical = k2_win_logical_cwd(cwd) ?? return false
+        let cwd_resolved = k2_win_resolve_existing_dir(cwd_logical, ".") ?? return false
+        return k2_win_cwd_scope(root_abs, cwd_resolved) is .Outside
+    }
+    if !k2_is_existing_dir(cwd) { return false }
+    let cwd_abs = checkout_dir_key(disk, cwd) ?? return false
+    k2_under_root_system(flavor, root_abs, cwd_abs) is .None
+}
+
+fn k2_abs_under_root(disk: blood.drive_core.Disk, root: str, base: Option<str>, raw: str) -> str needs { std.os.Libc } {
+    let flavor = std.path.host_flavor()
+    let outside = "/outside/${cli_path_key(raw)}"
+    if base is .Some(root_abs) {
+        if disk.is_system() {
+            let resolved = k2_system_resolve(flavor, raw) ?? return outside
+            if k2_under_root_system(flavor, root_abs, resolved) is .Some(rel) { return rel }
+            return outside
+        }
+        let raw_key = cli_path_key(raw)
+        let parent_opt: Option<str> = (try std.path.parent_in(std.path.PathFlavor.Windows, raw_key)).ok()
+        let leaf_opt: Option<str> = (try std.path.file_name_in(std.path.PathFlavor.Windows, raw_key)).ok()
+        if parent_opt is .Some(parent) && leaf_opt is .Some(leaf) && checkout_dir_key(disk, parent) is .Some(parent_abs) {
+            if qv2_rel_under_mem(root_abs, parent_abs, leaf) is .Some(rel) { return rel }
+            return outside
+        }
+        if qv2_rel_under_mem(root_abs, raw_key, ".") is .Some(rel) { return rel }
+        return outside
+    }
+    if !disk.is_system() && qv2_rel_under_mem(root, raw, ".") is .Some(rel) { return rel }
+    outside
+}
+
+/// Resolve file and directory operands from the invocation's working directory under `root`.
+/// Explicitly `cwd`-anchored spellings (`.`, `..`, `./`, `../`) and paths from an in-root or
+/// unresolvable `cwd` never fall back to checkout-relative matching.
+fn k2_checkout_key(disk: blood.drive_core.Disk, root: str, base: Option<str>, cwd: str, raw: str) -> str needs { std.os.Libc } {
+    if raw == "" { return "" }
+    let is_abs = blood.drive_core.path_is_abs(raw) || blood.drive_core.path_is_drive_prefix(raw)
+    if is_abs { return k2_abs_under_root(disk, root, base, raw) }
+    if k2_rel_under_root(disk, root, base, cwd, raw) is .Some(rel) { return rel }
+    let outside = "/outside/${cli_path_key(raw)}"
+    if k2_is_cwd_anchored(raw) || !k2_cwd_proven_outside(disk, root, base, cwd) { return outside }
+    let fallback_cwd = if disk.is_system() && std.path.host_flavor() is .Windows {
+        let .Some(b) = base else { return outside }
+        b.clone()
+    } else {
+        root.clone()
+    }
+    if k2_rel_under_root(disk, root, base, fallback_cwd, raw) is .Some(rel) { return rel }
+    if !disk.is_system() && base is .None && !raw.contains("..") { return lint_rel_key(root, raw) }
+    outside
+}
+
+fn k2_prepared_decls(mut owner: blood.store_v2.Session, cache_dir: str, move decls: Vec<V2Decl>, sites: ImportSites) -> Vec<V2Decl> needs { std.sys.Fs } {
+    if decls.len() == 0 && sites.reuse is .Some((cat_key, _)) {
+        if checkout_directory_in(cache_dir, sites.reuse_slot, cat_key) is .Some(cat) { return move cat.declarations }
+    } else if sites.library.records() != 0 {
+        if (try qv2_entries(mut owner)).ok() is .Some(entries) && decls.len() + sites.library.records() == entries.len() {
+            let raw = sites.library.pack(decls.clone(), [])
+            if (try blood.codec.unpack<CheckoutCatalog>(raw)).ok() is .Some(cat) { return move cat.declarations }
+        }
+    }
+    decls
+}
+
+/// Full verification (`BLOOD_VERIFY=1|full`) disables `$db/k2-reach` so selection neither reads
+/// nor writes cached reachability edges. `Dirty` retains reuse because it only re-runs picked
+/// tests rather than re-deriving the whole store.
+fn k2_reach_cache_mode(frozen: bool, move reach_dir: str, verify: blood.drive_core.VerifyMode) -> K2ReachCache {
+    if verify is .Verify { return .Off }
+    if frozen { K2ReachCache.Read(reach_dir) } else { K2ReachCache.Update(reach_dir) }
+}
+
+/// Whether `pin` is an unaccepted cold-staged head (`k2-staged-checkout` written by
+/// `load --stage-only` or a cold incremental `blood test`) with no matching
+/// `BranchGreen` seal. Missing, unreadable, non-regular, corrupt, or mismatched
+/// markers return `false` so callers fail closed to treating `pin` as an accepted prior.
+priv fn k2_head_is_staged_only(db: str, pin: blood.query.CacheStamp) -> bool needs { std.sys.Fs } {
+    if db == "" || pin.fence.generation.value == 0 { return false }
+    let cache_dir = k2_cache_dir(db)
+    if qv2_read_matching_seal(cache_dir, pin) is .Some(_) { return false }
+    let raw = staged_checkout_file(db).read() ?? return false
+    let .Some((stamp, _)) = (try blood.store_v2.open_envelope<(blood_core.ContentDigest, blood_core.ContentDigest)>(STAGED_CHECKOUT_TAG, raw.view_of())).ok() else { return false }
+    if stamp != blood.query.CacheStamp.digest(pin) { return false }
+    // Re-check `BranchGreen` once so a concurrent acceptance that wrote the seal
+    // right before clearing `k2-staged-checkout` is observed as accepted.
+    qv2_read_matching_seal(cache_dir, pin) is .None
+}
+
+/// Whether `cache_dir` already carries a sealed `HEAD` (either the singleton cache or the
+/// `cohort` subcache test execution publishes into), so opening it installs `cache.parent`
+/// and `seed_std` returns early without consulting `request.proofs`.
+priv fn k2_cache_has_head(cache_dir: str) -> bool needs { std.sys.Fs } {
+    if cache_dir == "" { return false }
+    (std.sys.Fs.exists("$cache_dir/HEAD") ?? false) || (std.sys.Fs.exists("$cache_dir/cohort/HEAD") ?? false)
+}
+
+/// Whether a `test` admission wants `std` proofs for execution and cold reach. `reach_want`
+/// mirrors `qv2_wants_std_proofs` over the same admission sites and staged-edit predicate as
+/// `check`, including marker-free `.Staged` reuse. `exec_want` also attaches proofs when the
+/// execution cache is empty (a fresh scratch `--frozen` directory, or a reopened accepted
+/// `gen >= 1` store with no `k2-tests` `HEAD`), because `seed_std` returns early only when
+/// `cache.parent` comes from `HEAD`; a warm `k2-tests` cache therefore skips the proof disk
+/// probe altogether.
+priv fn k2_test_wants_std_proofs(
+    inv_db: str, frozen: bool, pre_edit_pin: blood.query.CacheStamp, q: blood.query.QueryRequest,
+    sites: ImportSites, staged_only: bool, exec_cache_dir: str
+) -> (bool, bool) needs { std.sys.Fs } {
+    if q.mode is .Cold || q.upstream is .None { return (false, false) }
+    let staged_edit = staged_only || q.staged_genesis is .Some(_) || qv2_edited_from_staged(inv_db, pre_edit_pin, q, sites)
+    let reach_want = qv2_wants_std_proofs(sites, true, staged_edit)
+    let exec_cache_empty = frozen || !k2_cache_has_head(exec_cache_dir)
+    let exec_want = reach_want || exec_cache_empty
+    (exec_want, reach_want)
+}
+
+priv struct K2TestStdProofs {
+    exec: Option<blood.query.StdSource>
+    cold_reach: Option<blood.query.StdSource>
+}
+
+/// Resolve the execution and cold-reach `std` proofs for a `test` admission using
+/// `k2_test_wants_std_proofs`. The execution probe targets scratch `dir` under `--frozen` or
+/// the store's `k2-tests` cache otherwise; cold reach always probes scratch `dir`.
+priv fn k2_test_resolve_std_proofs(
+    disk: blood.drive_core.Disk, lib: QueryStd, sites: ImportSites, q: blood.query.QueryRequest,
+    dir: str, frozen: bool, inv_db: str, pre_edit_pin: blood.query.CacheStamp,
+    staged_only: bool, direct: bool, prior_none: bool, unaccepted_reach: bool, generation: u64
+) -> K2TestStdProofs needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let exec_cache_dir = if frozen { k2_exec_cache_dir(dir, direct) } else if inv_db == "" { "" } else { k2_exec_cache_dir(inv_db, direct) }
+    let (exec_want, reach_want) = k2_test_wants_std_proofs(inv_db, frozen, pre_edit_pin, q, sites, staged_only, exec_cache_dir)
+    let exec_proofs: Option<blood.query.StdSource> = if exec_want {
+        let probe = blood.query.QueryRequest {
+            scope: .Roots([]), index: .BranchGreen, copy_answers: false,
+            cache_dir: if frozen { dir.clone() } else { k2_exec_cache_dir(inv_db, direct) }, ..q.clone()
+        }
+        lib.proofs(disk, lib.pack_path(probe.mode), sites.library.prefetch.clone(), mut probe)
+        move probe.proofs
+    } else { .None }
+    let cold_reach: Option<blood.query.StdSource> = if prior_none && (unaccepted_reach || generation == 0) && reach_want {
+        let probe = blood.query.QueryRequest {
+            scope: .Roots([]), index: .BranchGreen, copy_answers: false,
+            cache_dir: dir.clone(), ..k2_reach_request(q)
+        }
+        lib.proofs(disk, lib.pack_path(probe.mode), sites.library.prefetch.clone(), mut probe)
+        move probe.proofs
+    } else { .None }
+    K2TestStdProofs { exec: move exec_proofs, cold_reach: move cold_reach }
+}
+
+/// Always capture the bytes and rebind. A file stamp or green check is not proof
+/// of the absence of a new candidate, or of a test execution. Keep the durable
+/// owner and the private prepared view separate until the very last fence check.
+priv fn k2_test_checkout(mut disk: blood.drive_core.Disk, inv: CliInvocation, req: TestRequest, root: str, cwd: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
+    blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal
+} {
+    k2_test_checkout_with_fs(mut disk, inv, req, root, cwd, mut lib, identity, mut prof, .None, false)?
+}
+
+fn k2_test_checkout_with_fs(mut disk: blood.drive_core.Disk, inv: CliInvocation, req: TestRequest, root: str, cwd: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, move partial: Option<K2PartialReplay>, system_fs: bool) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
+    blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal
+} {
+    k2_test_checkout_with_replays(mut disk, inv, req, root, cwd, mut lib, identity, mut prof, move partial, system_fs, Map.new())?
+}
+
+fn k2_test_checkout_with_replays(mut disk: blood.drive_core.Disk, inv: CliInvocation, req: TestRequest, root: str, cwd: str, mut lib: QueryStd, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile, move partial: Option<K2PartialReplay>, system_fs: bool, move failed_replays: Map<str, K2FailedReplay>) -> K2Receipt needs { std.os.Libc, std.sys.Fs, std.sys.Process } fails {
+    blood.drive_core.IoFailed, blood.drive_core.BackingRefused, HostRefusal
+} {
+    if inv.frozen { lib.frozen = true }
+    let phase = blood.drive_core.start_span(mut prof, .Discover)
+    defer { let _ = blood.drive_core.finish_span(mut prof, phase) }
+    let store = k2_store_dir(inv.db)
+    let q = qv2_request(inv.db, inv.cmd, identity)
+    let admit_policy = if inv.frozen { blood.drive.admit.AdmitPolicy.frozen() }
+        else { blood.drive.admit.AdmitPolicy.ephemeral(blood.drive.admit.OracleMode.from_cache(q.mode)) }
+    let opened = admit_open_store(
+        mut disk, admit_policy, if inv.frozen { Option<str>.None } else { Option<str>.Some(inv.db.clone()) },
+        store, blood.query.K2_WRITER, inv.branch, .CreateIfMissing, inv.verb,
+    )
+    let owner = match opened {
+        .Ok(value) => value
+        .Err(.MissingHead) => fail HostRefusal { text: FROZEN_MISSING_HEAD_MESSAGE }
+        .Err(.WrongBranch) => fail HostRefusal { text: "this K2 store belongs to another branch" }
+        .Err(.OpenFailed { message }) => fail HostRefusal { text: "cannot open $store: $message" }
+    }
+    // A cold-staged head (`k2-staged-checkout` without `BranchGreen`) accelerates `checkout_edit` only and is not an accepted reachability baseline, so fixing an initial typo cannot trap subsequent runs on `prior incomplete reach`.
+    let pre_edit_pin = blood.query.CacheStamp.of(owner)
+    let staged_only = k2_head_is_staged_only(inv.db, pre_edit_pin)
+    let admitted_seal = k2_sealed_checkout_digests(inv.db, owner.owner())
+    let prior: Option<blood.store_v2.Session> = if req.cases is .Default && req.targets.len() != 0 && owner.owner().generation.value != 0 && !staged_only {
+        .Some(owner.clone())
+    } else { .None }
+    let target = blood.drive_core.host_target_triple()
+    let stage_target = blood.query.CloseTarget { triple: target.clone(), dev_image: false }
+    let K2PreparedCheckout { program, decls: raw_decls, sites, sources: admitted, checkout_digests, staged_genesis, was_cold, .. } = qv2_admit_and_stage_checkout(mut disk, inv, root, mut lib, mut owner, mut q, mut prof, mut phase, move stage_target)?
+    if staged_genesis is .Some(_) { q.staged_genesis = move staged_genesis }
+    let sealed_files = k2_sealed_checkout_map(admitted_seal, program)
+    let captured_files: Option<Map<str, blood_core.ContentDigest>> = if req.update {
+        k2_sealed_checkout_map(.Some(checkout_digests), program)
+    } else { .None }
+    let decls = k2_prepared_decls(mut owner, q.cache_dir, move raw_decls, sites)
+    let base = k2_checkout_root_base(disk, root, cwd)
+    let args = [k2_target_arg(raw, k2_checkout_key(disk, root, base, cwd, raw)) for raw in req.targets]
+    // The direct closure must be part of the target *before* the runtime roots extend it:
+    // the close and stage_unit read one target value, and the second assignment below used
+    // to drop this bit. A VM-only test is still resolved per case and keeps the VM.
+    let direct = k2_direct_enabled(req)
+    let target_base = blood.query.CloseTarget { triple: target.clone(), dev_image: direct }
+    let runtime = if sites.reuse is .Some((_, saved_rt)) { blood.query.CloseTarget { runtime: saved_rt.clone(), ..target_base } }
+        else if sites.library.catalog is .Some(c) { blood.query.CloseTarget { runtime: c.runtime.clone(), ..target_base } }
+        else { qv2_runtime(mut owner, decls, target_base) }
+    q.parameters.insert(blood.query.close_target_key(), blood_core.packed(runtime))
+    if blood.drive_core.env_jobs() is .Some(n) { q.workers = if n > INGEST_MAX_WORKERS { INGEST_MAX_WORKERS } else { n } }
+    let dir = blood.drive_core.scratch_work_dir("k2-plan")?
+    defer { std.os.remove_all(dir) ?? () }
+    let unaccepted_reach = was_cold || staged_only
+    let K2TestStdProofs { exec: exec_proofs, cold_reach: cold_std_proofs } = k2_test_resolve_std_proofs(
+        disk, lib, sites, q, dir, inv.frozen, inv.db, pre_edit_pin, staged_only,
+        direct, prior is .None, unaccepted_reach, owner.owner().generation.value,
+    )
+    blood.drive_core.advance_span(mut prof, mut phase, .Select)
+    let reach_dir = "${inv.db}/k2-reach"
+    let cache_mode = k2_reach_cache_mode(inv.frozen, move reach_dir, blood.drive_core.VerifyMode.from_env())
+    let run_workers = q.workers
+    let run_mode = q.mode
+    let selection = k2_select_cached(mut owner, move prior, decls, q, req, args, dir, move cache_mode, move cold_std_proofs, unaccepted_reach)?
+    if blood.drive_core.env_text("BLOOD_QUERY_PROFILE") == "1" {
+        let info = match selection.reach {
+            .Direct => "graphs=0 replay=0"
+            .Replayed => "graphs=0 replay=1"
+            .Incremental(checks) => "graphs=1 replay=1 checks=$checks"
+            .Computed(n) => "graphs=$n replay=0"
+        }
+        provide { std.sys.SystemStdio } {
+            std.sys.Stdio.eprintln("reach $info")
+            for (step, ns) in selection.times { std.sys.Stdio.eprintln("select $step +${ns / 1000} us") }
+        }
+    }
+    selection.query.proofs = move exec_proofs
+    let trusted = k2_trusted_tape(program, decls)
+    let store_env: Option<blood.runner.TestStoreEnv> = if system_fs && !req.list {
+        .Some(blood.runner.TestStoreEnv {
+            db: inv.db.clone(),
+            branch: inv.branch.clone(),
+            compiler: blood.drive_core.self_image_path() ?? "",
+        })
+    } else { .None }
+    let policy = blood.runner.TestPolicy.with_env(blood.runner.TestPolicy {
+        trusted_tape: trusted, shrink_probes: SIM_SHRINK_MAX_PROBES,
+        release: req.effective_release(), guard: req.effective_guard(), sanitizer: req.sanitizer,
+        store_env,
+    })
+    let limits = blood.runner.TimeoutConfig.from_env()
+    let verdicts = k2_verdicts_for(inv, req, identity, k2_run_library(lib), target, policy, direct)
+    let h = K2TestHost {
+        db: inv.db.clone(), root: root.clone(), dir: dir.clone(), target, direct,
+        identity: identity.clone(), policy, limits, sites,
+        program: .Some(program), lib: .Some(lib.clone()), sealed_files,
+        workers: run_workers, mode: run_mode, frozen: inv.frozen, verdicts, partial, system_fs, failed_replays,
+        branch: inv.branch.clone(), witness_mode: test_witness_build_mode(req)
+    }
+    let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
+    let r = k2_run_selected_with(mut disk, owner, selection, move h, mut prof, mut phase)
+    r.admitted = .Some(admitted)
+    if req.update { r.sealed_files = captured_files }
+    r
+}
+
+fn k2_rejected(inv: CliInvocation, why: str) -> K2Receipt {
+    let listing = inv.cmd is .Test { req: TestRequest { list: true, .. } }
+    k2_reduce(K2Receipt { listing, refusals: [K2Notice { name: "request", why: why.clone() }] })
+}
+
+/// Sanitizes a finished test receipt, annotates any superseded refusal from the store's foreign
+/// owner, and records the annotated receipt in the last-run log.
+priv fn k2_finalize_and_record_receipt(mut receipt: K2Receipt, disk: blood.drive_core.Disk, db: str, frozen: bool, listing: bool, failed_only: bool, filter: str) needs { std.os.Libc } {
+    expect_sanitize_receipt(mut receipt)
+    if db != "" {
+        cli_annotate_k2_receipt(mut receipt, disk, db, k2_store_dir(db))
+    }
+    test_run_log_maybe_record(db, frozen, listing, failed_only, filter, receipt)
+}
+
+pub fn dispatch_test_plan_k2(inv: CliInvocation, identity: blood.emit.BinaryIdentity, mut prof: blood.drive_core.RunProfile) -> blood.diag.Rendered needs { std.os.Libc } {
+    if inv.cmd is .Test { req: TestRequest { last: true, .. } } {
+        return exec_test_last(inv.db, inv.format)
+    }
+    let disk = blood.drive_core.system_disk()
+    let base_req = try { k2_test_request(inv)? } catch {
+        HostRefusal { text, .. } => return k2_render(k2_rejected(inv, text), inv.format)
+    }
+    let failed_only = base_req.failed
+    let run_req = base_req.clone()
+    let run_inv = inv.clone()
+    let failed_replays = Map.new<str, K2FailedReplay>()
+    if failed_only {
+        match resolve_test_failed_targets(inv.db, inv.format) {
+            FailedTargetsOutcome.Done { rendered } => return rendered
+            FailedTargetsOutcome.Targets { targets, replays } => {
+                if base_req.cases is .Default && !base_req.list && !base_req.update && !base_req.trace {
+                    failed_replays = k2_decode_failed_replays(targets, replays)
+                }
+                run_req = TestRequest { targets: [], exact_targets: targets, failed: false, ..base_req.clone() }
+                run_inv = CliInvocation { cmd: Command.Test { req: run_req.clone() }, ..inv.clone() }
+            }
+        }
+    }
+    let receipt = try {
+        let (lib, root) = qv2_library(mut disk, run_inv, identity.image, mut prof)?
+        provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc } {
+            let cwd = blood.drive_core.call_cwd() ?? "."
+            // Non-empty `exact_targets` already bypasses whole-run/list caches (`k2_run_request` /
+            // `k2_list_request`), so when saved replay tokens exist we enter checkout execution
+            // directly with per-pick replay witnesses.
+            let r = if failed_replays.len() != 0u64 {
+                k2_test_checkout_with_replays(mut disk, run_inv, run_req, root, cwd, mut lib, identity, mut prof, .None, true, move failed_replays)?
+            } else {
+                k2_test_remembered_with_fs(mut disk, run_inv, run_req, root, cwd, mut lib, identity, mut prof, true)?
+            }
+            if base_req.update && !inv.frozen {
+                k2_apply_expect_updates(mut disk, root, run_inv, mut lib, identity, mut r, base_req.show_output)
+            }
+            r
+        }
+    } catch {
+        blood.drive_core.BackingRefused { dir, .. } => k2_rejected(inv, "standard library backing refused at $dir")
+        blood.drive_core.IoFailed { path, code } => k2_rejected(inv, "$path: I/O error $code")
+        HostRefusal { text, .. } => k2_rejected(inv, text)
+    }
+    if base_req.slowest > 0u64 && receipt.replayed && receipt.slowest is .None {
+        receipt.slowest = .Some([])
+    }
+    k2_finalize_and_record_receipt(mut receipt, disk, inv.db, inv.frozen, base_req.list, failed_only, k2_request_filter_label(base_req))
+    let render = blood.drive_core.start_span(mut prof, .Render)
+    let rendered = k2_render(receipt, inv.format)
+    let _ = blood.drive_core.finish_span(mut prof, render)
+    rendered
+}

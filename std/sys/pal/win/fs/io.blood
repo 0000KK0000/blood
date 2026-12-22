@@ -1,0 +1,556 @@
+/// Descriptor read, write, overlapped `pread`/`pwrite`, seek, truncate, flush, and
+/// `LockFileEx`/`UnlockFileEx` locking adapters for `pal_win_fs.blood`.
+namespace std;
+
+/// Classifies a Win32 `ReadFile` failure (`ok == 0`) from `(gle, got)`:
+/// - `ERROR_MORE_DATA (234)` with `got > 0` on a message-mode named pipe delivers those `got` bytes.
+/// - `ERROR_BROKEN_PIPE (109)`, `ERROR_HANDLE_EOF (38)`, `ERROR_NO_DATA (232)`, and
+///   `ERROR_PIPE_NOT_CONNECTED (233)` report clean EOF (`0`).
+/// - Every other error returns `None` so the caller maps `gle` via `win32_error_to_errno`.
+pub fn std.sys.win_read_fail_bytes(gle: u32, got: u32) -> Option<u64> {
+    if gle == WIN_ERR_MORE_DATA && got > 0u32 {
+        return Option.Some(got.to_u64())
+    }
+    if gle == WIN_ERR_BROKEN_PIPE
+        || gle == WIN_ERR_HANDLE_EOF
+        || gle == WIN_ERR_NO_DATA
+        || gle == WIN_ERR_PIPE_NOT_CONNECTED
+    {
+        return Option.Some(0u64)
+    }
+    Option.None
+}
+
+/// Reads once from descriptor `raw` into `buf` via `ReadFile`, pinning `raw` around the syscall.
+pub fn std.rt.win_read(raw: i32, mut buf: [u8]) -> u64 fails { std.os.Errno } {
+    if buf.len == 0u64 { return 0u64 }
+    if std.os.target() is .Windows {
+        let pin: WinFdPin = win_fd_pin(raw)?
+        defer win_fd_unpin(move pin)
+        if (pin.flags & std.os.WIN_FD_FLAG_WRONLY) != 0u32 {
+            fail std.os.Errno { code: std.os.EBADF }
+        }
+        if pin.kind is std.os.WinFdKind.Null { return 0u64 }
+        if pin.kind is std.os.WinFdKind.Dir { fail std.os.Errno { code: std.os.EISDIR } }
+        let chunk: u32 = (if buf.len > WIN_IO_CHUNK_MAX { WIN_IO_CHUNK_MAX } else { buf.len }).to_u32()
+        let got: Option<std.rt.WinU32Out> = std.rt.win_u32_out_some()
+        let ok: i32 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.read_file(
+                std.rt.win_opt_ptr(pin.handle),
+                std.rt.win_opt_ptr(win_fs_u8_ptr(buf)),
+                chunk,
+                mut got,
+                Option.None,
+            )
+        }
+        if ok == 0 {
+            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            if std.sys.win_read_fail_bytes(gle, std.rt.win_u32_out_value(got)) is Option.Some(value) {
+                return value
+            }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+        std.rt.win_u32_out_value(got).to_u64()
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Lazily reopens `pin.handle` with `FILE_FLAG_OVERLAPPED` + `WIN_SHARE_ALL` + non-inheritable
+/// flag, selecting `ReOpenFile` access rights from `pin.flags` (`RDWR -> READ|WRITE`,
+/// `WRONLY -> WRITE`, `RDONLY -> READ`), and publishes it into `WinFdSlot.aux_reserved` via CAS
+/// so concurrent `win_pread` and `win_pwrite` calls share one overlapped handle without ever
+/// touching `pin.handle`'s synchronous file pointer or hitting `ERROR_ACCESS_DENIED` across
+/// `pread -> pwrite` / `pwrite -> pread` on `O_RDWR` descriptors.
+/// Closes racing losers immediately; the winner is closed in `wfd_finalize_slot` after the last
+/// pin drops. Returns `0` when `ReOpenFile` fails (e.g. non-reopenable handle).
+priv fn win_overlapped_aux_handle(pin: WinFdPin) -> u64 {
+    if !(std.os.target() is .Windows) {
+        return 0u64
+    }
+    let cached: u64 = win_fd_pin_aux_load(pin)
+    if cached == std.os.WIN_INVALID_HANDLE {
+        return 0u64
+    }
+    if cached != 0u64 {
+        return cached
+    }
+    let access: u32 = if (pin.flags & std.os.WIN_FD_FLAG_RDWR) != 0u32 {
+        WIN_GENERIC_READ | WIN_GENERIC_WRITE
+    } else if (pin.flags & std.os.WIN_FD_FLAG_WRONLY) != 0u32 {
+        WIN_GENERIC_WRITE
+    } else {
+        WIN_GENERIC_READ
+    }
+    let new_h: u64 = provide { std.rt.WinKernelSys } {
+        std.rt.WinKernelSys.re_open_file(
+            pin.handle,
+            access,
+            std.sys.WIN_SHARE_ALL,
+            WIN_FLAG_OVERLAPPED,
+        )
+    }
+    if new_h == 0u64 || new_h == std.os.WIN_INVALID_HANDLE {
+        let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        if gle == WIN_ERR_TOO_MANY_OPEN_FILES
+            || gle == WIN_ERR_NOT_ENOUGH_MEMORY
+            || gle == WIN_ERR_NO_SYSTEM_RESOURCES
+        {
+            return 0u64
+        }
+        let (prev, won): (u64, bool) = win_fd_pin_aux_cas(pin, std.os.WIN_INVALID_HANDLE)
+        if !won && prev != 0u64 && prev != std.os.WIN_INVALID_HANDLE {
+            return prev
+        }
+        return 0u64
+    }
+    let _ = provide { std.rt.WinKernelSys } {
+        std.rt.WinKernelSys.set_handle_information(new_h, WIN_FS_HANDLE_FLAG_INHERIT, 0u32)
+    }
+    let (prev, won): (u64, bool) = win_fd_pin_aux_cas(pin, new_h)
+    if won {
+        new_h
+    } else {
+        let _ = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.close_handle(new_h) }
+        if prev != 0u64 && prev != std.os.WIN_INVALID_HANDLE {
+            prev
+        } else {
+            0u64
+        }
+    }
+}
+
+/// Completes an overlapped `ReadFile` or `WriteFile` on `aux_h` backed by a caller-owned stack
+/// `OVERLAPPED` at `ov_addr`. When `allow_eof` is `true`, maps `ERROR_HANDLE_EOF` to `0`.
+/// If waiting on `ERROR_IO_PENDING` fails abnormally, issues `CancelIoEx` and a blocking
+/// `GetOverlappedResult` drain before failing so the caller's stack `ov` and I/O buffer never
+/// dangle under in-flight DMA.
+priv fn win_overlapped_complete(aux_h: u64, ov_addr: u64, ok: i32, allow_eof: bool) -> u64 fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        if ok != 0 {
+            let sync_got: u32 = 0u32
+            let gor_ok: i32 = provide { std.rt.WinKernelSys } {
+                std.rt.WinKernelSys.get_overlapped_result(aux_h, std.rt.win_opt_ptr(ov_addr), mut sync_got, 0i32)
+            }
+            if gor_ok != 0 {
+                return sync_got.to_u64()
+            }
+            let gor_err: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            if allow_eof && gor_err == WIN_ERR_HANDLE_EOF {
+                return 0u64
+            }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gor_err) }
+        }
+        let err: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        if err == WIN_ERR_IO_PENDING {
+            let async_got: u32 = 0u32
+            let wait_ok: i32 = provide { std.rt.WinKernelSys } {
+                std.rt.WinKernelSys.get_overlapped_result(aux_h, std.rt.win_opt_ptr(ov_addr), mut async_got, 1i32)
+            }
+            if wait_ok != 0 {
+                return async_got.to_u64()
+            }
+            let wait_err: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            if allow_eof && wait_err == WIN_ERR_HANDLE_EOF {
+                return 0u64
+            }
+            // Cancel and drain before returning so stack `ov` and `buf` never dangle under DMA
+            // if `GetOverlappedResult` failed abnormally while the IRP was still pending.
+            let drain_got: u32 = 0u32
+            provide { std.rt.WinKernelSys } {
+                let _ = std.rt.WinKernelSys.cancel_io_ex(aux_h, std.rt.win_opt_ptr(ov_addr))
+                let _ = std.rt.WinKernelSys.get_overlapped_result(aux_h, std.rt.win_opt_ptr(ov_addr), mut drain_got, 1i32);
+                ()
+            }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(wait_err) }
+        }
+        if allow_eof && err == WIN_ERR_HANDLE_EOF {
+            return 0u64
+        }
+        fail std.os.Errno { code: std.sys.win32_error_to_errno(err) }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Lock-free random-access `pread` on Windows.
+///
+/// Keeps `WinFdSlot.raw_handle` synchronous for sequential `read`/`write`/`seek` and lazily opens
+/// an independent `FILE_FLAG_OVERLAPPED` read handle via `ReOpenFile` cached in
+/// `WinFdSlot.aux_reserved`. Validates target, descriptor pin, `WIN_FD_FLAG_WRONLY -> EBADF`,
+/// and descriptor kind (`Dir -> EISDIR`, `Null -> 0`, `!File -> ESPIPE`) before the 0-byte
+/// short-circuit. Every overlapped `ReadFile` passes a stack `WinOverlapped` (zero `Arena`/`RtTls`),
+/// `NULL` `lpNumberOfBytesRead`, and the calling thread's FLS manual-reset `io_event_handle`
+/// (never `hEvent == 0`), completing via [[win_overlapped_complete]] so stack `ov` and `buf` never
+/// dangle under DMA. Falls back safely to save/restore `SetFilePointerEx` (capturing
+/// `GetLastError()` before restoring the cursor) if `ReOpenFile` or FLS event creation fails.
+pub fn std.rt.win_pread(raw: i32, mut buf: [u8], offset: u64) -> u64 fails { std.os.Errno } {
+    if offset > std.sys.MAX_FILE_LEN { fail std.os.Errno { code: std.os.EINVAL } }
+    if std.os.target() is .Windows {
+        let pin: WinFdPin = win_fd_pin(raw)?
+        defer win_fd_unpin(move pin)
+        if (pin.flags & std.os.WIN_FD_FLAG_WRONLY) != 0u32 {
+            fail std.os.Errno { code: std.os.EBADF }
+        }
+        if pin.kind is std.os.WinFdKind.Dir { fail std.os.Errno { code: std.os.EISDIR } }
+        if pin.kind is std.os.WinFdKind.Null { return 0u64 }
+        if !(pin.kind is std.os.WinFdKind.File) { fail std.os.Errno { code: std.os.ESPIPE } }
+        if buf.len == 0u64 { return 0u64 }
+        let chunk: u32 = (if buf.len > WIN_IO_CHUNK_MAX { WIN_IO_CHUNK_MAX } else { buf.len }).to_u32()
+        let aux_h: u64 = win_overlapped_aux_handle(pin)
+        let ev: u64 = if aux_h != 0u64 { std.rt.win_fls_io_event() } else { 0u64 }
+        if aux_h != 0u64 && ev != 0u64 {
+            let ov: std.sys.WinOverlapped = std.sys.WinOverlapped {
+                internal: 0u64,
+                internal_high: 0u64,
+                offset_low: (offset & 0xFFFF_FFFFu64).to_u32(),
+                offset_high: (offset >> 32u64).to_u32(),
+                h_event: ev,
+            }
+            let ov_addr: u64 = win_ov_addr(ov)
+            let none_out: Option<std.rt.WinU32Out> = std.rt.win_u32_out_none()
+            let ok: i32 = provide { std.rt.WinKernelSys } {
+                std.rt.WinKernelSys.read_file(
+                    std.rt.win_opt_ptr(aux_h),
+                    std.rt.win_opt_ptr(win_fs_u8_ptr(buf)),
+                    chunk,
+                    mut none_out,
+                    std.rt.win_opt_ptr(ov_addr),
+                )
+            }
+            return win_overlapped_complete(aux_h, ov_addr, ok, true)?
+        }
+        let saved_pos: i64 = 0i64
+        let save_ok: i32 = provide { WinFsSys } {
+            WinFsSys.set_file_pointer_ex(pin.handle, 0i64, mut saved_pos, 1u32)
+        }
+        if save_ok == 0 {
+            fail std.os.Errno { code: std.os.ESPIPE }
+        }
+        let ov: std.sys.WinOverlapped = std.sys.WinOverlapped {
+            internal: 0u64,
+            internal_high: 0u64,
+            offset_low: (offset & 0xFFFF_FFFFu64).to_u32(),
+            offset_high: (offset >> 32u64).to_u32(),
+            h_event: 0u64,
+        }
+        let ov_addr: u64 = win_ov_addr(ov)
+        let got: Option<std.rt.WinU32Out> = std.rt.win_u32_out_some()
+        let ok: i32 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.read_file(
+                std.rt.win_opt_ptr(pin.handle),
+                std.rt.win_opt_ptr(win_fs_u8_ptr(buf)),
+                chunk,
+                mut got,
+                std.rt.win_opt_ptr(ov_addr),
+            )
+        }
+        let gle: u32 = if ok == 0 {
+            provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+        } else {
+            0u32
+        }
+        let restore_out: i64 = 0i64
+        let _ = provide { WinFsSys } {
+            WinFsSys.set_file_pointer_ex(pin.handle, saved_pos, mut restore_out, 0u32)
+        }
+        if ok == 0 {
+            if gle == WIN_ERR_HANDLE_EOF {
+                return 0u64
+            }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+        std.rt.win_u32_out_value(got).to_u64()
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Lock-free random-access `pwrite` on Windows.
+///
+/// Shares the lazily reopened `FILE_FLAG_OVERLAPPED` handle in `WinFdSlot.aux_reserved`
+/// (`win_overlapped_aux_handle`) so `pin.handle`'s synchronous cursor is never read or mutated.
+/// Validates descriptor kind and flags (`Dir -> EISDIR`, `Pipe/Socket -> ESPIPE`,
+/// `WIN_FD_FLAG_RDONLY -> EBADF`, `WIN_FD_FLAG_APPEND -> EINVAL`) BEFORE the 0-byte
+/// short-circuit. Never falls back to synchronous cursor save/restore: fails cleanly if the
+/// overlapped aux handle or FLS I/O event cannot be obtained. Uses 64-bit `offset_low`/`offset_high`,
+/// `WIN_IO_CHUNK_MAX`, `GetOverlappedResult`, and `CancelIoEx` + blocking drain on abnormal wait
+/// failure so stack `ov` and `bytes` never dangle under DMA.
+pub fn std.rt.win_pwrite(raw: i32, bytes: [u8], offset: u64) -> u64 fails { std.os.Errno } {
+    if offset > std.sys.MAX_FILE_LEN { fail std.os.Errno { code: std.os.EINVAL } }
+    if std.os.target() is .Windows {
+        let pin: WinFdPin = win_fd_pin(raw)?
+        defer win_fd_unpin(move pin)
+        if pin.kind is std.os.WinFdKind.Dir { fail std.os.Errno { code: std.os.EISDIR } }
+        if (pin.flags & std.os.WIN_FD_FLAG_RDONLY) != 0u32 {
+            fail std.os.Errno { code: std.os.EBADF }
+        }
+        if (pin.flags & std.os.WIN_FD_FLAG_APPEND) != 0u32 {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        if pin.kind is std.os.WinFdKind.Null { return bytes.len }
+        if !(pin.kind is std.os.WinFdKind.File) { fail std.os.Errno { code: std.os.ESPIPE } }
+        if bytes.len == 0u64 { return 0u64 }
+        let chunk: u32 = (if bytes.len > WIN_IO_CHUNK_MAX { WIN_IO_CHUNK_MAX } else { bytes.len }).to_u32()
+        let aux_h: u64 = win_overlapped_aux_handle(pin)
+        if aux_h == 0u64 {
+            fail std.os.Errno { code: std.os.EIO }
+        }
+        let ev: u64 = std.rt.win_fls_io_event()
+        if ev == 0u64 {
+            fail std.os.Errno { code: std.os.ENOMEM }
+        }
+        let ov: std.sys.WinOverlapped = std.sys.WinOverlapped {
+            internal: 0u64,
+            internal_high: 0u64,
+            offset_low: (offset & 0xFFFF_FFFFu64).to_u32(),
+            offset_high: (offset >> 32u64).to_u32(),
+            h_event: ev,
+        }
+        let ov_addr: u64 = win_ov_addr(ov)
+        let none_out: Option<std.rt.WinU32Out> = std.rt.win_u32_out_none()
+        let ok: i32 = provide { std.rt.WinKernelSys } {
+            std.rt.WinKernelSys.write_file(
+                std.rt.win_opt_ptr(aux_h),
+                std.rt.win_opt_ptr(win_fs_u8_ptr(bytes)),
+                chunk,
+                mut none_out,
+                std.rt.win_opt_ptr(ov_addr),
+            )
+        }
+        win_overlapped_complete(aux_h, ov_addr, ok, false)?
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Writes once to descriptor `raw` via `WriteFile` (using Arena-allocated atomic EOF `OVERLAPPED`
+/// `0xFFFF_FFFF` when `WIN_FD_FLAG_APPEND` is set).
+///
+/// `priv`: a write to a caller-named raw descriptor with no `needs` row would let any package,
+/// even a `caps: []` one, write to any open handle; [[std.rt.win_write_all]] in this file is
+/// its only caller, and only this file resolves its qualified name.
+priv fn std.sys.win_write(raw: i32, bytes: [u8]) -> u64 fails { std.os.Errno } {
+    if bytes.len == 0u64 { return 0u64 }
+    if std.os.target() is .Windows {
+        let pin: WinFdPin = win_fd_pin(raw)?
+        defer win_fd_unpin(move pin)
+        if pin.kind is std.os.WinFdKind.Dir { fail std.os.Errno { code: std.os.EISDIR } }
+        if (pin.flags & std.os.WIN_FD_FLAG_RDONLY) != 0u32 {
+            fail std.os.Errno { code: std.os.EBADF }
+        }
+        if pin.kind is std.os.WinFdKind.Null { return bytes.len }
+        let chunk: u32 = (if bytes.len > WIN_IO_CHUNK_MAX { WIN_IO_CHUNK_MAX } else { bytes.len }).to_u32()
+        let written: Option<std.rt.WinU32Out> = std.rt.win_u32_out_some()
+        let is_append: bool = (pin.flags & std.os.WIN_FD_FLAG_APPEND) != 0u32 && (pin.kind is std.os.WinFdKind.File)
+        let ok: i32 = if is_append {
+            provide { std.mem.Arena } {
+                let ov: [u8] = std.slice.new<u8>(32u64, 0u8)
+                std.bytes.store_u32_le_slice(mut ov, 16u64, 0xFFFF_FFFFu32)
+                std.bytes.store_u32_le_slice(mut ov, 20u64, 0xFFFF_FFFFu32)
+                provide { std.rt.WinKernelSys } {
+                    std.rt.WinKernelSys.write_file(
+                        std.rt.win_opt_ptr(pin.handle),
+                        std.rt.win_opt_ptr(win_fs_u8_ptr(bytes)),
+                        chunk,
+                        mut written,
+                        std.rt.win_opt_ptr(win_fs_u8_ptr(ov)),
+                    )
+                }
+            }
+        } else {
+            provide { std.rt.WinKernelSys } {
+                std.rt.WinKernelSys.write_file(
+                    std.rt.win_opt_ptr(pin.handle),
+                    std.rt.win_opt_ptr(win_fs_u8_ptr(bytes)),
+                    chunk,
+                    mut written,
+                    Option.None,
+                )
+            }
+        }
+        if ok == 0 {
+            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+        std.rt.win_u32_out_value(written).to_u64()
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Writes all of `bytes` to `raw` on Windows. Standard output (`1`) and standard error (`2`)
+/// delegate to `pal_win_host.blood`'s `win_write_std` when still bound to stdio so interactive
+/// Windows consoles receive UTF-16 `WriteConsoleW`.
+pub fn std.rt.win_write_all(raw: i32, bytes: [u8]) fails { std.os.Errno } {
+    if bytes.len == 0u64 { return }
+    if raw == 1 || raw == 2 {
+        let is_stdio: bool = {
+            let pin: WinFdPin = win_fd_pin(raw)?
+            let yes: bool = (pin.flags & std.os.WIN_FD_FLAG_STDIO) != 0u32 && !(pin.kind is std.os.WinFdKind.Null)
+            win_fd_unpin(move pin)
+            yes
+        }
+        if is_stdio {
+            win_write_std(raw, bytes)?
+            return
+        }
+    }
+    let at: u64 = 0u64
+    while at < bytes.len {
+        let step: u64 = std.sys.win_write(raw, bytes[at..bytes.len])?
+        if step == 0u64 { fail std.os.Errno { code: std.os.EPIPE } }
+        at += step
+    }
+}
+
+/// Repositions `raw`'s file offset via `SetFilePointerEx`.
+pub fn std.rt.win_lseek(raw: i32, offset: i64, whence: i32) -> u64 fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let method: u32 = if whence == std.os.SEEK_SET {
+            0u32
+        } else if whence == std.os.SEEK_CUR {
+            1u32
+        } else if whence == std.os.SEEK_END {
+            2u32
+        } else {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let pin: WinFdPin = win_fd_pin(raw)?
+        defer win_fd_unpin(move pin)
+        if !(pin.kind is std.os.WinFdKind.File) {
+            fail std.os.Errno { code: std.os.ESPIPE }
+        }
+        let out_pos: i64 = 0i64
+        let ok: i32 = provide { WinFsSys } {
+            WinFsSys.set_file_pointer_ex(pin.handle, offset, mut out_pos, method)
+        }
+        if ok == 0 {
+            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            if gle == WIN_ERR_NEGATIVE_SEEK {
+                fail std.os.Errno { code: std.os.EINVAL }
+            }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+        if out_pos < 0i64 { fail std.os.Errno { code: std.os.EINVAL } }
+        out_pos.to_u64()
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Atomically truncates or extends `raw` to exactly `len` bytes via
+/// `SetFileInformationByHandle(FileEndOfFileInfo)` — never mutates or races the file cursor.
+pub fn std.rt.win_ftruncate(raw: i32, len: u64) fails { std.os.Errno } {
+    if len > std.sys.MAX_FILE_LEN { fail std.os.Errno { code: std.os.EINVAL } }
+    if std.os.target() is .Windows {
+        let pin: WinFdPin = win_fd_pin(raw)?
+        defer win_fd_unpin(move pin)
+        if !(pin.kind is std.os.WinFdKind.File) {
+            fail std.os.Errno { code: std.os.EINVAL }
+        }
+        let ok: i32 = provide { std.mem.Arena } {
+            let eof_buf: [u8] = std.slice.new<u8>(WIN_FEOFI_SIZE, 0u8)
+            std.bytes.store_u64_le_slice(mut eof_buf, 0u64, len)
+            provide { WinFsSys } {
+                WinFsSys.set_file_information_by_handle(pin.handle, WIN_FILE_INFO_END_OF_FILE, std.rt.win_opt_ptr(win_fs_u8_ptr(eof_buf)), WIN_FEOFI_SIZE.to_u32())
+            }
+        }
+        if ok == 0 {
+            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Flushes `raw` via `FlushFileBuffers`. Treats directories, `Null` slots, and `ERROR_ACCESS_DENIED`
+/// on read-only handles as clean no-ops.
+pub fn std.rt.win_sync(raw: i32) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let pin: WinFdPin = win_fd_pin(raw)?
+        defer win_fd_unpin(move pin)
+        if pin.kind is std.os.WinFdKind.Null || pin.kind is std.os.WinFdKind.Dir {
+            return
+        }
+        let ok: i32 = provide { WinFsSys } { WinFsSys.flush_file_buffers(pin.handle) }
+        if ok == 0 {
+            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            // A writable database or journal must never acknowledge a failed flush.
+            let writable = (pin.flags & (std.os.WIN_FD_FLAG_RDWR | std.os.WIN_FD_FLAG_WRONLY)) != 0
+            if !writable && gle == WIN_ERR_ACCESS_DENIED { return }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}
+
+/// Takes or releases a whole-file sentinel lock (`0x7FFF_FFFF_0000_0000`, `1`B) or exact
+/// byte-range lock on `raw` via `LockFileEx` / `UnlockFileEx`. Win32 exposes no read-only
+/// `F_GETLK` query, so `RangeTestExclusive` fails `ENOSYS` without mutating lock state;
+/// `RangeUnlock` requires an exact prior lock match and propagates `ERROR_NOT_LOCKED` (`EINVAL`).
+pub fn std.rt.win_flock(raw: i32, mode: std.os.FlockMode) fails { std.os.Errno } {
+    if std.os.target() is .Windows {
+        let pin: WinFdPin = win_fd_pin(raw)?
+        defer win_fd_unpin(move pin)
+        if !(pin.kind is std.os.WinFdKind.File) {
+            fail std.os.Errno { code: std.os.EBADF }
+        }
+        let (off, span): (u64, u64) = match mode {
+            std.os.FlockMode.RangeShared { start, len }
+            | std.os.FlockMode.RangeExclusive { start, len }
+            | std.os.FlockMode.RangeTestExclusive { start, len }
+            | std.os.FlockMode.RangeUnlock { start, len } => {
+                if start > std.sys.MAX_FILE_LEN || len == 0u64 || len > std.sys.MAX_FILE_LEN - start {
+                    fail std.os.Errno { code: std.os.EINVAL }
+                };
+                (start, len)
+            },
+            _ => ((std.sys.WIN_LOCK_OFFSET_HI.to_u64() << 32u64) | std.sys.WIN_LOCK_OFFSET_LO.to_u64(), 1u64),
+        }
+        if mode is std.os.FlockMode.RangeTestExclusive { .. } {
+            fail std.os.Errno { code: std.os.ENOSYS }
+        }
+        let ov: std.sys.WinOverlapped = std.sys.WinOverlapped {
+            internal: 0u64,
+            internal_high: 0u64,
+            offset_low: (off & 0xffff_ffffu64).to_u32(),
+            offset_high: (off >> 32u64).to_u32(),
+            h_event: 0u64,
+        }
+        let len_lo: u32 = (span & 0xffff_ffffu64).to_u32()
+        let len_hi: u32 = (span >> 32u64).to_u32()
+        let ok: i32 = match mode {
+            std.os.FlockMode.Unlock | std.os.FlockMode.RangeUnlock { .. } => provide { WinFsSys } {
+                WinFsSys.unlock_file_ex(pin.handle, 0u32, len_lo, len_hi, mut ov)
+            },
+            std.os.FlockMode.Shared => provide { WinFsSys } {
+                WinFsSys.lock_file_ex(pin.handle, 0u32, 0u32, len_lo, len_hi, mut ov)
+            },
+            std.os.FlockMode.SharedNonBlocking | std.os.FlockMode.RangeShared { .. } => provide { WinFsSys } {
+                WinFsSys.lock_file_ex(pin.handle, WIN_LOCKFILE_FAIL_IMMEDIATELY, 0u32, len_lo, len_hi, mut ov)
+            },
+            std.os.FlockMode.Exclusive => provide { WinFsSys } {
+                WinFsSys.lock_file_ex(pin.handle, WIN_LOCKFILE_EXCLUSIVE_LOCK, 0u32, len_lo, len_hi, mut ov)
+            },
+            std.os.FlockMode.ExclusiveNonBlocking | std.os.FlockMode.RangeExclusive { .. } => provide { WinFsSys } {
+                WinFsSys.lock_file_ex(pin.handle, WIN_LOCKFILE_EXCLUSIVE_LOCK | WIN_LOCKFILE_FAIL_IMMEDIATELY, 0u32, len_lo, len_hi, mut ov)
+            },
+            std.os.FlockMode.RangeTestExclusive { .. } => 0,
+        }
+        if ok == 0 {
+            let gle: u32 = provide { std.rt.WinKernelSys } { std.rt.WinKernelSys.get_last_error() }
+            if mode is std.os.FlockMode.Unlock && gle == WIN_ERR_NOT_LOCKED {
+                return
+            }
+            if gle == WIN_ERR_LOCK_VIOLATION || gle == WIN_ERR_SHARING_VIOLATION {
+                fail std.os.Errno { code: std.os.EAGAIN }
+            }
+            fail std.os.Errno { code: std.sys.win32_error_to_errno(gle) }
+        }
+    } else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+}

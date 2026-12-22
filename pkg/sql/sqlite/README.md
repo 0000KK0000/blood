@@ -1,0 +1,53 @@
+# sql.sqlite
+
+SQLite adapter implementing `sql.Db` over `pkg/bsqlite` (`namespace sql.sqlite`). The package holds no FFI bindings of its own and keeps `pkg/sql` free of storage dependencies.
+
+## Layers
+
+- `Open(path: str, options: OpenOptions)` — file-backed database with `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, and `PRAGMA foreign_keys = ON`. Pass trailing labeled arguments (`readers: 4`, `busy_ms: 2_000`, `stmt_cache: .Off`, `trusted: true`, `scratch: .Some(dir)`) or `.{}` for defaults (`readers = 0`, `busy_ms = 5000`, `stmt_cache = .Lru { cap: 64 }`, `trusted = false`, `scratch = .None`). `trusted: true` is strictly opt-in for caller-vouched local databases (skips the full-DB B-tree/freelist admission walk and enables trusted-gated secondary-index fast paths; never use on untrusted files). `scratch: .Some(dir)` passes a temporary spill directory directly to `open_writer` / `open_writer_trusted` without creating missing parent directories (`""` selects the DB parent; embedded NUL fails `sql.Error.Usage`). When `readers > 0`, opens read-only WAL reader connections, falling back to the writer outside Linux/macOS, when WAL mode is unavailable, or when the file cannot yet be opened as a reader.
+- `Memory` — fresh isolated in-memory writer with `PRAGMA foreign_keys = ON`, `busy_ms = 5000`, and default statement caching (no `std.sys.Fs` required).
+- `MemoryWith(options: MemoryOptions)` — like `Memory` with optional `busy_ms`, `stmt_cache`, and initial `migrations` applied via `sql.migrate` before entering the scope (no `std.sys.Fs` required).
+
+Every layer provides both `sql.Db` and the SQLite-specific peer service `Sqlite` (`pragma_i64`, `pragma_str`, `pragma_exec`, `last_insert_rowid`, `changes`, `wal_checkpoint`, `wal_checkpoint_mode`), maintains a bounded per-connection LRU prepared-statement cache (configurable via `sql.StmtCache`, default `DEFAULT_STMT_CACHE_CAP = 64`, keyed by `(stmt_id, sql)`, bypassed on `stmt_id == 0` or `StmtCache.Off`; `Lru { cap: 0 }` fails with `sql.Error.Usage`), and drains/closes all cached statements and open connections on `provide` exit (rolling back any uncommitted active transaction best-effort).
+
+## Usage
+
+```blood
+@derive(sql.Row)
+pub struct Item {
+    pub id: i64,
+    pub name: str,
+}
+
+provide { sql.sqlite.Memory } {
+    sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+    let created = sql.returning_one<Item>(
+        "INSERT INTO items(name) VALUES(?) RETURNING id, name",
+        [sql.text("alpha")],
+    )?
+    let found = sql.query_one<Item>(
+        "SELECT id, name FROM items WHERE id = ?",
+        [sql.int(created.id)],
+    )?
+    assert found.name == "alpha"
+}
+```
+
+## Transactions and Pooling
+
+- `Db.begin` checks out the sole writer from a capacity-1 `std.sync.Channel<Conn>` (where `Conn` pairs a `bsqlite.Database` with its `StmtCache`) with a bounded wait (`busy_ms`), failing with `sql.Error.Busy` instead of deadlocking when the writer is held.
+- Transaction IDs are monotonic and non-zero (`1..=u64.MAX`) and never reused; once exhausted, `Db.begin` fails with `sql.Error.Transaction`.
+- Nested transactions inside an active `sql.tx` or `sql.tx_write` **must** use `provide { sql.InTx(tx.id()) }` (savepoints), not a second `Db.begin` or top-level `sql.exec`.
+- `TxMode.Deferred` and `TxMode.ReadOnly` run `BEGIN DEFERRED`; `TxMode.Immediate` runs `BEGIN IMMEDIATE`; `TxMode.Exclusive` runs `BEGIN EXCLUSIVE`.
+- On `Open` with `readers > 0`, `TxScope.Auto` `BatchKind.Query` calls (and read-only batches) read from the reader pool when available; use `Exec`, `Returning`, or `sql.tx` (`TxScope.In`) for writes and read-your-writes inside a transaction.
+- If `Db.commit` fails while the SQLite transaction remains open, the transaction stays registered so the caller's `Db.rollback` can clean it up. If a `TxScope.In` call ends the SQLite transaction (e.g. `INSERT OR ROLLBACK` or explicit `COMMIT`/`ROLLBACK`), the `tx_id` is retired immediately and the writer is returned so later calls fail with `sql.Error.Transaction` instead of autocommitting. When that happens mid-batch inside a single `run_batch`, trailing operations are skipped and the whole call fails with `sql.Error.Transaction` (discarding per-op outputs) even when earlier operations already committed.
+- Poisoning is detected directly from `bsqlite.Database.is_poisoned()` (so non-poisoning faults such as `ResourceLimit` keep the connection and in-memory data intact). A poisoned file-backed connection is closed and replaced with a fresh handle; if replacement fails (or on an in-memory database), the pool fails closed with `sql.Error.Transaction`.
+- Only writers configure `journal_mode`, `synchronous`, and `foreign_keys`; read-only WAL readers only apply `busy_ms` (clamped to `0..2^31-1` ms for SQLite, saturated in nanoseconds for pool checkout). Cancellation is cooperative via `busy_ms` rather than preempting an in-flight statement.
+- Non-transaction `run` (`TxScope.Auto`), `run_batch`, and `exec_script` calls that leave an uncommitted transaction open are rolled back before returning the connection and fail with `sql.Error.Transaction`.
+
+## Conversions and Errors
+
+- `BatchKind.Query` and `BatchKind.Returning` (both `Auto` and `In`) step `bsqlite.Statement` directly into `sql.Rows` without an intermediate `bsqlite.RowSet`, cancelling any pending draining `RETURNING` write boundary via `Statement.cancel` on failure (such as a mid-drain UTF-8 `Decode` error).
+- `sql.Val.Bool` binds as `1` / `0` (`INTEGER`); SQLite `TEXT` is validated as UTF-8 on read (failing `sql.Error.Decode` on invalid UTF-8).
+- Passing more than `32_766` bound parameters (matching `sql.Dialect.Sqlite.caps().max_bind_params`) fails with `sql.Error.Usage` in both uncached and cached statement execution.
+- `Db.dialect()` returns `sql.Dialect.Sqlite`.

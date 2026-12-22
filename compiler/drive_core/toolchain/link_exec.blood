@@ -1,0 +1,878 @@
+/// Run a link for the emitter or test runner. Prepare staged inputs, choose a direct linker
+/// or the compiler driver, then sign and publish only a successful result.
+namespace blood.drive_core;
+
+/// Why a link refused: cc could not be started, or ran and answered nonzero.
+pub enum LinkFault { Spawn { at: str, path: str }, Cc { at: str, exit: u32, stderr: str } }
+
+/// One finished link: the binary, how many objects went into it, and the cost.
+pub struct LinkReceipt { bin_path: str, objects: u64, link_ms: u64 }
+
+/// Link `plan` with the native objects and library inputs `inputs` names: cc reads the object
+/// list from a PID+nonce response file and writes a PID+nonce temp binary (a macOS image goes in
+/// `<tmp>.d/` under its final basename, which `ld` hashes into `LC_UUID`), renamed onto
+/// `out_path` only after cc succeeds and an Apple image is ad-hoc signed. Publication follows
+/// `[[link_publish_staged]]`: under the publish lock, the staged binary is renamed onto
+/// `out_path` first (preserving existing sidecars if that rename fails), then `.state-abi.json`,
+/// `.pdb`, `implib`, and `.dSYM` are published or retired without short-circuiting, and a
+/// stale file is best-effort unlinked if a staged sidecar rename fails.
+pub fn link_objects_with(plan: LinkPlan, inputs: LinkInputs, cc_path: str) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
+    let started_ns = std.rt.monotonic_ns()
+    let target = plan.target
+    let raw_cc = cc_path.clone()
+    let resolved_cc = cc_resolve_for_target(cc_path, target)
+    // The plan's LTO and PGO switches come from the compile's identity (`link_package`); here they
+    // only narrow to the driver this link runs, never widen from the environment.
+    let effective = LinkPlan {
+        keep_syms: link_effective_keep_syms(plan, plan.knobs, env_is_one("BLOOD_KEEP_SYMS")),
+        knobs: link_knobs_for_driver(plan.knobs, link_driver_is_clang(target, plan.kind, resolved_cc, plan.knobs.lto)),
+        ..plan.clone()
+    }
+    let pid: i32 = std.os.current_pid().to_i32()
+    let nonce: u64 = link_scratch_nonce(pid, effective.out_path)
+    link_objects_with_raw_nonce(effective, inputs, raw_cc, resolved_cc, pid, nonce, started_ns)?
+}
+
+/// Exclusively create this attempt's private `0700` scratch directory (and Windows PE stage dir
+/// when targeting COFF) via single `mkdir`, failing `EEXIST` without touching any pre-existing
+/// entry. If creating the PE stage dir fails, removes the freshly created scratch dir only.
+priv fn link_open_scratch(plan: LinkPlan, pid: i32, nonce: u64, inputs: LinkInputs) -> LinkScratch needs { std.os.Libc } fails { std.os.Errno } {
+    ensure_parent_dir(plan.out_path)?
+    let scratch_dir = link_scratch_stem(plan.out_path, pid, nonce)
+    std.os.mkdir(scratch_dir.clone(), 448u32)?
+    let scratch = LinkScratch.of(path_join_sep(scratch_dir.clone(), "link"), pid, nonce)
+    scratch.scratch_dir = .Some(scratch_dir.clone())
+    if plan.target.obj_format() is compiler.ObjFormat.Coff {
+        let pdb_mode = if win_ld_flags_has_pdb(inputs.ld_flags) { WinPdbMode.External } else { WinPdbMode.Managed }
+        let st = windows_pe_stage(plan.out_path, plan.kind, pid, nonce, pdb_mode)
+        let mk_err: Option<i32> = try {
+            std.os.mkdir(st.stage_dir.clone(), 448u32)?
+            .None
+        } catch {
+            std.os.Errno { code } => .Some(code)
+        }
+        if mk_err is .Some(code) {
+            let _ = try std.os.remove_all(scratch_dir)
+            fail std.os.Errno { code }
+        }
+        scratch.pe_stage = .Some(st)
+    }
+    scratch
+}
+
+priv fn link_objects_with_nonce(
+    plan: LinkPlan, inputs: LinkInputs, cc_path: str, pid: i32, nonce: u64, started_ns: u64,
+) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
+    let resolved_cc = cc_resolve_for_target(cc_path, plan.target)
+    link_objects_with_raw_nonce(plan, inputs, cc_path.clone(), resolved_cc, pid, nonce, started_ns)?
+}
+
+priv fn link_objects_with_raw_nonce(
+    plan: LinkPlan, inputs: LinkInputs, raw_cc: str, resolved_cc: str, pid: i32, nonce: u64, started_ns: u64,
+) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
+    let scratch = link_open_scratch(plan, pid, nonce, inputs)?
+    let outcome = try {
+        LinkAttempt.Built { receipt: link_objects_staged(plan, inputs, raw_cc, resolved_cc, scratch, started_ns)? }
+    } catch {
+        std.os.Errno { code } => LinkAttempt.Io { code }
+        fault => LinkAttempt.Failed { fault }
+    }
+    // Best effort: the output binary may already be published and a linker's own stderr is the
+    // diagnostic worth reporting, so a transient unlink/rmdir error cannot fail or mask either.
+    // Safe because `link_open_scratch` created `scratch.scratch_dir` (and `pe_stage.stage_dir`)
+    // exclusively via `mkdir` before returning; any `EEXIST` exits before reaching this sweep.
+    link_scratch_sweep(scratch)
+    match outcome {
+        LinkAttempt.Built { receipt } => receipt
+        LinkAttempt.Io { code } => fail std.os.Errno { code }
+        LinkAttempt.Failed { fault } => fail fault
+    }
+}
+
+priv fn link_scratch_nonce(pid: i32, out_path: str) -> u64 {
+    std.rt.temp_nonce(pid, out_path)
+}
+
+priv enum LinkAttempt { Built { receipt: LinkReceipt }, Io { code: i32 }, Failed { fault: LinkFault } }
+
+/// Clang's Linux driver can pick the host's glibc even with a musl triple. Only accept
+/// musl-specific multiarch directories or a native sysroot with musl's loader. Pin both
+/// the CRT search (-B) and the archive search (-L) ahead of the driver's defaults.
+fn musl_link_args(t: Target, kind: LinkKind) -> Vec<str> needs { std.os.Libc } fails { LinkFault } {
+    let triple = t.triple()
+    if !(kind is LinkKind.Executable) {
+        fail LinkFault.Cc { at: "link $triple", exit: 1, stderr: "musl targets support static executables only" }
+    }
+    let arch = t.arch().llvm_name()
+    let root = env_text("BLOOD_MUSL_SYSROOT")
+    let dirs: Vec<str> = ["$root/usr/lib/$arch-linux-musl"]
+    if link_path_exists("$root/lib/ld-musl-$arch.so.1") {
+        dirs.push("$root/usr/lib")
+        dirs.push("$root/lib")
+    }
+    for dir in dirs {
+        if link_path_exists("$dir/crt1.o") && link_path_exists("$dir/crti.o") && link_path_exists("$dir/crtn.o")
+            && link_path_exists("$dir/libc.a") && link_path_exists("$dir/libm.a") {
+            let args: Vec<str> = ["-static", "-B$dir/", "-L$dir"]
+            if root != "" {
+                args.push("--sysroot=$root")
+                args.push("--gcc-toolchain=/usr")
+            }
+            return args
+        }
+    }
+    fail LinkFault.Cc {
+        at: "link $triple", exit: 1,
+        stderr: "missing musl CRT or static libc for $triple: install musl-dev (Debian/Ubuntu) or set BLOOD_MUSL_SYSROOT to a musl sysroot containing usr/lib/$arch-linux-musl/crt1.o and libc.a",
+    }
+}
+
+fn link_stage_response(plan: LinkPlan, inputs: LinkInputs, scratch: LinkScratch) needs { std.os.Libc } fails { std.os.Errno } {
+    let win_res_path: Option<str> = Option.None
+    if scratch.pe_stage is Option.Some(st) {
+        if scratch.scratch_dir is Option.None {
+            std.os.mkdir(st.stage_dir.clone(), 448u32)?
+        }
+        if win_res_should_embed(plan, inputs) {
+            let dpi = win_res_detect_dpi_mode(inputs)
+            let spec = WinResSpec.for_link(plan.out_path, plan.kind, dpi)
+            let res_bytes = win_res_encode(spec)
+            write_file_bytes(st.res_tmp.clone(), res_bytes.view_of())?
+            win_res_path = Option.Some(st.res_tmp.clone())
+        }
+    }
+    write_rsp_exclusive(scratch.rsp, link_rsp_text_with_res(plan, inputs, win_res_path))?
+}
+
+/// Final compiler-driver argv for a link that may inject an Android NDK sysroot. On Android
+/// compiler-driver links, and whenever a non-blank `sysroot` is supplied, blank `--sysroot`
+/// tokens in the package's `ld_flags` are dropped before `link_argv_with_ver` sees them, even
+/// when a valid `--sysroot` is already present. When a non-blank `sysroot` is supplied and the
+/// resulting argv names no sysroot, `--sysroot=<sysroot>` goes in front of it: Clang applies
+/// last-flag-wins to `--sysroot`, so a trailing blank `--sysroot` in `ld_flags` would override an
+/// injected or earlier valid sysroot, and prepending keeps an injected one ahead of every package
+/// `ld_flags` operand, including a dangling two-argument flag that would swallow an appended
+/// value. The blank-token strip runs once before `link_argv_with_ver`, so the argv inspected here
+/// holds no blank `--sysroot` and does not need a second walk. Only this wrapper strips blank
+/// tokens; direct-linker recipes and wasm links call `link_argv_with_ver` or `link_wasm_argv`
+/// directly and see `ld_flags` unchanged.
+pub fn link_argv_with_android_sysroot(
+    plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str, lld: LinkLld, knobs: LinkKnobs, ver_path: str,
+    sysroot: Option<str>,
+) -> Vec<str> {
+    let trimmed = match sysroot { .Some(sr) => sr.trim(), .None => "" }
+    let clean = if plan.target.is_android() || trimmed != "" {
+        LinkInputs { ld_flags: cc_flags_strip_blank_sysroot(inputs.ld_flags.clone()), ..inputs.clone() }
+    } else {
+        inputs.clone()
+    }
+    let argv = link_argv_with_ver(plan, clean, rsp, tmp, lld, knobs, ver_path)
+    if trimmed == "" { return argv }
+    cc_flags_prepend_android_sysroot(move argv, trimmed)
+}
+
+priv struct DirectLinkPaths {
+    rsp: str,
+    ver_path: str,
+    link_out: str,
+    cc_prog: str,
+}
+
+/// A missing recipe or a flag we cannot translate sends the whole link through Clang. The bool
+/// is true when the direct recipe inlined every object path and never read paths.rsp.
+fn direct_link_command(
+    plan: LinkPlan, inputs: LinkInputs, paths: DirectLinkPaths, lld: LinkLld, mold: Option<(str, LinkInputs)>,
+) -> Option<(std.sys.Command, bool)> needs { std.os.Libc } {
+    let target = plan.target
+    match target.obj_format() {
+        compiler.ObjFormat.Coff => {
+            if !(std.os.target() is .Windows) || !win_direct_lld_enabled_from(env_text("BLOOD_WIN_DIRECT_LLD")) { return .None }
+            let .Some(tc) = discover_win_lld_toolchain_cached(toolchain_cache_dir(), paths.cc_prog, target) else { return .None }
+            let .Some(argv) = link_win_lld_argv(plan, inputs, paths.rsp, paths.link_out, tc.lib_paths) else { return .None }
+            Option.Some((link_cc_command(tc.lld_link, argv, false), false))
+        }
+        compiler.ObjFormat.MachO => {
+            if !direct_ld_enabled() || !link_can_use_direct_ld(target, paths.cc_prog, lld) { return .None }
+            let filelist = "${paths.rsp}.filelist"
+            if !(std.os.target() is .MacOs) || !write_darwin_filelist(filelist, plan, inputs) { return .None }
+            let .Some(tc) = discover_darwin_ld_toolchain_cached(toolchain_cache_dir(), paths.cc_prog, target) else { return .None }
+            let .Some(argv) = darwin_direct_ld_argv(tc, plan, inputs, filelist, paths.link_out, paths.ver_path) else { return .None }
+            Option.Some((link_cc_command(tc.ld, argv, false), false))
+        }
+        compiler.ObjFormat.Elf => {
+            if !direct_ld_enabled() || !link_can_use_direct_ld(target, paths.cc_prog, lld) { return .None }
+            let .Some(tc) = discover_elf_lld_toolchain_cached(toolchain_cache_dir(), paths.cc_prog, target, lld, link_is_shared(plan.kind)) else { return .None }
+            let lld_prog = tc.lld.clone()
+            match mold {
+                Option.Some((mp, mi)) => {
+                    match elf_direct_mold_argv(tc.clone(), plan.clone(), mi, paths.link_out.clone(), lld.clone(), paths.ver_path.clone()) {
+                        Option.Some(margv) => return Option.Some((link_cc_command(mp, margv, false), true)),
+                        Option.None => ()
+                    }
+                }
+                Option.None => ()
+            }
+            match elf_direct_lld_argv_with_inline(tc, plan, inputs, paths.rsp, paths.link_out, lld, paths.ver_path) {
+                Option.Some((argv, inlined)) => Option.Some((link_cc_command(lld_prog, argv, false), inlined)),
+                Option.None => Option.None,
+            }
+        }
+        compiler.ObjFormat.Wasm => .None
+    }
+}
+
+/// Run `cmd` through `std.sys.Process`, mapping spawn failure to `LinkFault.Spawn` and nonzero
+/// exit status to `LinkFault.Cc`. Returns exit-0 stderr for callers that inspect or forward it.
+priv fn link_run_process(cmd: std.sys.Command, at: str) -> str needs { std.sys.Process } fails { LinkFault } {
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { path, .. } => fail LinkFault.Spawn { at: at.clone(), path }
+    }
+    let exit: u32 = exit_code(out.status)
+    if exit != 0u32 { fail LinkFault.Cc { at: at.clone(), exit, stderr: out.stderr } }
+    out.stderr
+}
+
+/// Append the cc prerequisite hint for `prog` to `stderr` when `cc_target` is known and
+/// [[diagnose_cc_failure]] offers one.
+priv fn link_decorate_cc_stderr(prog: str, cc_target: Option<Target>, move stderr: str) -> str needs { std.os.Libc } {
+    match cc_target {
+        Option.Some(target) => match diagnose_cc_failure(prog, Option.Some(target), stderr, false) {
+            Option.Some(hint) => "$stderr\n$hint",
+            Option.None => stderr,
+        }
+        Option.None => stderr,
+    }
+}
+
+/// Run a link helper command and encode its exit status as a `LinkFault`. Exit-0 stderr is
+/// rejected with exit `1` when [[stderr_has_stack_frame_overflow]] matches; otherwise it is always
+/// forwarded to stderr, never stdout, so `--json` output stays clean. With `cc_target`, spawn
+/// and failure paths append the cc prerequisite hint for `cmd.program`.
+priv fn link_run_tool(
+    cmd: std.sys.Command, at: str, cc_target: Option<Target>,
+) needs { std.os.Libc } fails { LinkFault } {
+    let stderr: str = provide { std.sys.SystemProcess } {
+        try {
+            link_run_process(cmd, at)?
+        } catch {
+            LinkFault.Spawn { path, .. } => {
+                let shown = match cc_target {
+                    Option.Some(target) => match diagnose_cc_failure(cmd.program, Option.Some(target), "", true) {
+                        Option.Some(hint) => "$path\n$hint"
+                        Option.None => path
+                    }
+                    Option.None => path
+                }
+                fail LinkFault.Spawn { at: at.clone(), path: shown }
+            }
+            LinkFault.Cc { exit, stderr, .. } => fail LinkFault.Cc {
+                at: at.clone(),
+                exit,
+                stderr: link_decorate_cc_stderr(cmd.program, cc_target, move stderr),
+            }
+        }
+    }
+    if stderr_has_stack_frame_overflow(stderr) {
+        fail LinkFault.Cc { at: at.clone(), exit: 1u32, stderr: link_decorate_cc_stderr(cmd.program, cc_target, move stderr) }
+    }
+    if stderr != "" { std.os.eprint(stderr) ?? () }
+}
+
+/// Whether `s` is a non-empty string of ASCII decimal digits.
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.len == 0u64 { return false }
+    for i: u64 in 0u64..s.len {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Whether `stderr` contains LLVM's `stack frame size (<N>) exceeds limit (<M>)` diagnostic on
+/// any single line (ordered, with numeric counts inside parentheses to avoid cross-line or
+/// reversed-order false positives). Shared by Clang compile (`blood.emit`) and LTO link steps.
+pub fn stderr_has_stack_frame_overflow(stderr: str) -> bool {
+    if !std.text.contains(stderr, "stack frame size (") { return false }
+    for line in std.text.split(stderr, "\n") {
+        let parts = std.text.split(line, "stack frame size (")
+        if parts.len() < 2u64 { continue }
+        for i: u64 in 1u64..parts.len() {
+            let mid = std.text.split(parts[i], ") exceeds limit (")
+            if mid.len() < 2u64 || !is_ascii_digits(mid[0]) { continue }
+            let end = std.text.split(mid[1], ")")
+            if end.len() >= 2u64 && is_ascii_digits(end[0]) { return true }
+        }
+    }
+    false
+}
+
+/// Exit-0 linker warnings go strictly to stderr so stdout (`--json`) is never perturbed.
+/// `out_path` is a diagnostic label for the final publish path; the linker writes to a staged
+/// scratch file cleaned up by `link_scratch_sweep` on failure, so `out_path` is never unlinked here.
+fn run_link_command(cmd: std.sys.Command, target: Target, out_path: str) needs { std.os.Libc } fails { LinkFault } {
+    link_run_tool(cmd, "link $out_path", Option.Some(target))?
+}
+
+/// Enumerates and unlinks compiled ThinLTO cache entries through an already-verified `DirFd`,
+/// closing it on every exit path and leaving timestamps and lock files untouched.
+priv fn link_purge_thinlto_dir_fd(move dir_fd: std.os.DirFd) needs { std.os.Libc } {
+    defer std.os.DirFd.close_quiet(move dir_fd)
+    let entries: Vec<std.sys.DirEntry> = (try dir_fd.list_dir()).ok() ?? []
+    for entry in entries {
+        let name = entry.name
+        if name.starts_with("llvmcache-") || name.starts_with("ThinLTO-") {
+            let _ = try dir_fd.unlink_at(name, 0)
+        }
+    }
+}
+
+/// Removes compiled ThinLTO cache entries (`llvmcache-*` / `ThinLTO-*`) from `cache_dir` after a
+/// link fails with a stack-frame-size overflow diagnostic so a subsequent retry cannot hit an
+/// object cached during that link without re-emitting the diagnostic. Enumerates entries directly
+/// from the verified `DirFd` (`open_dir_nofollow` + `fstat` + `euid` + `list_dir` + `unlink_at`)
+/// without reopening `cache_dir` by path, and leaves timestamps and lock files untouched.
+/// Non-`ENOENT` unlink-error quarantine (`s199`) and caller-owned shared-partition purge
+/// coordination (`compiler/emit/cc.blood`) remain separate.
+priv fn link_purge_thinlto_cache_files(cache_dir: str) needs { std.os.Libc } {
+    let clean = trim_trailing_host_seps(cache_dir)
+    if clean == "" { return }
+    let Option.Some { value: dir_fd } = (try std.os.DirFd.open_dir_nofollow(clean)).ok() else { return }
+    let st_opt: Option<std.sys.CStat> = (try dir_fd.borrow().fstat()).ok()
+    let Option.Some { value: st } = st_opt else {
+        std.os.DirFd.close_quiet(move dir_fd)
+        return
+    }
+    if !link_thinlto_owned_by_euid(st) {
+        std.os.DirFd.close_quiet(move dir_fd)
+        return
+    }
+    link_purge_thinlto_dir_fd(move dir_fd)
+}
+
+priv enum PerDbThinLtoLock {
+    Locked(std.os.Fd),
+    Unlocked,
+    DisableCache,
+}
+
+/// Per-DB ThinLTO acquisition that retains the verified partition leaf_fd alongside the held
+/// sibling lock_fd so a purge can enumerate and unlink through the locked inode without
+/// reopening cache_dir by path.
+priv enum PerDbThinLtoAcquired {
+    Locked { lock_fd: std.os.Fd, leaf_fd: std.os.DirFd },
+    Unlocked,
+    DisableCache,
+}
+
+/// Outcome of building the link command and running it while any per-DB ThinLTO lock is held,
+/// so the lock scope ends before overflow-purge handling runs.
+priv enum LinkRunOutcome {
+    Ok,
+    Io { code: i32 },
+    Fault { fault: LinkFault },
+}
+
+/// Releases any advisory lock held on `fd` and closes it on an error or cleanup path.
+priv fn link_drop_thinlto_lock(move fd: std.os.Fd) needs { std.os.Libc } {
+    let _ = try {
+        std.os.flock(fd, std.os.FlockMode.Unlock)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    std.os.close_quiet(move fd)
+}
+
+/// Closes `fd_opt`'s descriptor when present, releasing any held per-DB ThinLTO lock.
+priv fn link_close_opt_fd(move fd_opt: Option<std.os.Fd>) needs { std.os.Libc } {
+    match move fd_opt {
+        Option.Some { value: fd } => link_drop_thinlto_lock(move fd),
+        Option.None => (),
+    }
+}
+
+/// Whether `st` is owned by the effective user (always true on Windows/Wasm, where POSIX
+/// ownership does not apply).
+priv fn link_thinlto_owned_by_euid(st: std.sys.CStat) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows | .Wasm { return true }
+    std.sys.stat_uid(st) == dir_cache_euid()
+}
+
+/// Whether `name` is a safe single path component for a per-DB ThinLTO partition under
+/// `flavor`: non-empty, not `.` or `..`, and no path separator or NUL on any host (nor a
+/// Windows `:` drive or stream prefix).
+priv fn link_thinlto_leaf_name_ok(flavor: std.path.PathFlavor, name: str) -> bool {
+    if name == "" || name == "." || name == ".." { return false }
+    if name.contains("/") || name.contains("\\") || name.contains("\0") { return false }
+    !((flavor is std.path.PathFlavor.Windows) && name.contains(":"))
+}
+
+/// Whether `path` is an euid-owned real directory with `expected_id`, opened without following a
+/// trailing symlink and compared by `FileId` (which includes the device).
+priv fn link_thinlto_dir_matches_path(expected_id: std.sys.FileId, path: str) -> bool needs { std.os.Libc } {
+    if path == "" { return false }
+    let opened: Option<std.os.DirFd> = (try std.os.DirFd.open_dir_nofollow(path)).ok()
+    let Option.Some { value: p_fd } = opened else { return false }
+    defer std.os.DirFd.close_quiet(move p_fd)
+    let st_opt: Option<std.sys.CStat> = (try p_fd.borrow().fstat()).ok()
+    let Option.Some { value: st } = st_opt else { return false }
+    let meta = std.sys.stat_meta(st)
+    if !(meta.kind is std.sys.FileKind.Dir) || !link_thinlto_owned_by_euid(st) { return false }
+    let Option.Some { value: id } = meta.file_id() else { return false }
+    id == expected_id
+}
+
+/// Ensures the per-DB ThinLTO partition `cache_dir` exists under a shared flock on its sibling
+/// `<name>.lock`, returning the held lock descriptor. On Wasm the best-effort `mkdir_all` stays
+/// with the caller (`Unlocked`). Rejects unsafe leaf names and returns `DisableCache` when the
+/// parent and partition cannot be verified as euid-owned real directories, when the sibling
+/// `<name>.lock` cannot be created or opened, or is not an euid-owned regular file (`FileKind.File`), or when the
+/// parent or leaf is no longer the directory opened at its path; every check avoids following
+/// symlinks. The euid ownership checks apply only on POSIX hosts. Path aliasing is handled
+/// upstream (`cc.blood` / `artifacts.blood`); on POSIX `tc_ensure_real_dir_fd` handles missing
+/// path tails beneath an existing real ancestor. Never unlinks `<name>.lock`.
+priv fn link_acquire_per_db_thinlto_lock(cache_dir: str) -> PerDbThinLtoLock needs { std.os.Libc } {
+    link_acquire_per_db_thinlto_lock_with_hook(cache_dir, |_attempt: u64| { () })
+}
+
+/// Kernel of [[link_acquire_per_db_thinlto_lock]] with an explicit post-lock hook so tests can
+/// inject deterministic replacements between the `flock` and the identity re-check.
+priv fn link_acquire_per_db_thinlto_lock_with_hook(
+    cache_dir: str,
+    after_lock: |u64| -> (),
+) -> PerDbThinLtoLock needs { std.os.Libc } {
+    match move link_acquire_per_db_thinlto_lock_with_mode(cache_dir, std.os.FlockMode.Shared, true, after_lock) {
+        PerDbThinLtoAcquired.Locked { lock_fd, leaf_fd } => {
+            std.os.DirFd.close_quiet(move leaf_fd)
+            PerDbThinLtoLock.Locked(move lock_fd)
+        }
+        PerDbThinLtoAcquired.Unlocked => PerDbThinLtoLock.Unlocked,
+        PerDbThinLtoAcquired.DisableCache => PerDbThinLtoLock.DisableCache,
+    }
+}
+
+/// Shared kernel of the per-DB ThinLTO sibling lock: `mode` selects the advisory lock taken on
+/// `<name>.lock`, and `create_dir == false` (the purge path) opens the existing parent via
+/// [[tc_open_existing_real_dir_fd]], requires `cache_dir` to already exist as an euid-owned real
+/// directory, and never creates the parent, partition, or `.lock`. Native per-DB links always
+/// create `<name>.lock`, so when the sibling lock is absent (or disappears after locking) the
+/// purge path returns `DisableCache`, skipping the purge and leaving neither `.lock` nor an
+/// unlocked delete behind. Only `.Wasm` returns `Unlocked`.
+priv fn link_acquire_per_db_thinlto_lock_with_mode(
+    cache_dir: str,
+    mode: std.os.FlockMode,
+    create_dir: bool,
+    after_lock: |u64| -> (),
+) -> PerDbThinLtoAcquired needs { std.os.Libc } {
+    if std.os.target() is .Wasm { return PerDbThinLtoAcquired.Unlocked }
+    let clean = trim_trailing_host_seps(cache_dir)
+    let flavor = std.path.host_flavor()
+    let parent = (try std.path.parent_in(flavor, clean)).ok() ?? ""
+    let name = (try std.path.file_name_in(flavor, clean)).ok() ?? ""
+    if clean == "" || parent == "" || !link_thinlto_leaf_name_ok(flavor, name) {
+        return PerDbThinLtoAcquired.DisableCache
+    }
+    let parse_ok: bool = match tc_parse_host_path_for(host_path_style(), clean, "ThinLTO cache") {
+        Result.Ok(_) => true,
+        Result.Err(_) => false,
+    }
+    if !parse_ok { return PerDbThinLtoAcquired.DisableCache }
+    let parent_res: Result<std.os.DirFd, str> = if !create_dir {
+        match tc_open_existing_real_dir_fd(parent, "ThinLTO cache directory") {
+            Result.Ok(open_opt) => match open_opt {
+                Option.Some { value: fd } => Result.Ok(fd),
+                Option.None => Result.Err("ThinLTO cache directory is missing"),
+            },
+            Result.Err(msg) => Result.Err(msg),
+        }
+    } else if std.os.target() is .Windows {
+        match tc_ensure_real_dir(parent, "ThinLTO cache directory") {
+            Result.Err(msg) => Result.Err(msg),
+            Result.Ok(_) => {
+                let opened: Option<std.os.DirFd> = (try std.os.DirFd.open_dir_nofollow(parent)).ok()
+                match opened {
+                    Option.Some { value: fd } => Result.Ok(fd),
+                    Option.None => Result.Err("failed to open ThinLTO cache directory"),
+                }
+            },
+        }
+    } else {
+        tc_ensure_real_dir_fd(parent, "ThinLTO cache directory")
+    }
+    let parent_fd = match parent_res {
+        Result.Ok(fd) => fd,
+        Result.Err(_) => return PerDbThinLtoAcquired.DisableCache,
+    }
+    defer std.os.DirFd.close_quiet(move parent_fd)
+    let parent_pst_opt: Option<std.sys.CStat> = (try parent_fd.borrow().fstat()).ok()
+    let Option.Some { value: pst } = parent_pst_opt else { return PerDbThinLtoAcquired.DisableCache }
+    let pmeta = std.sys.stat_meta(pst)
+    if !(pmeta.kind is std.sys.FileKind.Dir) || !link_thinlto_owned_by_euid(pst) {
+        return PerDbThinLtoAcquired.DisableCache
+    }
+    let Option.Some { value: parent_id } = pmeta.file_id() else { return PerDbThinLtoAcquired.DisableCache }
+    if !create_dir {
+        let leaf_st_opt: Option<std.sys.CStat> = (try parent_fd.borrow_dir().fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)).ok()
+        let Option.Some { value: leaf_st } = leaf_st_opt else { return PerDbThinLtoAcquired.DisableCache }
+        let leaf_meta = std.sys.stat_meta(leaf_st)
+        if !(leaf_meta.kind is std.sys.FileKind.Dir) || !link_thinlto_owned_by_euid(leaf_st) {
+            return PerDbThinLtoAcquired.DisableCache
+        }
+    }
+    let lock_name = "${name}.lock"
+    let lock_raw = std.bytes.of_str(lock_name)
+    let name_raw = std.bytes.of_str(name)
+    let flags: i32 = if create_dir {
+        std.os.O_RDWR | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    } else {
+        std.os.O_RDWR | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    }
+    let outcome: PerDbThinLtoAcquired = loop (attempt: u64 = 0u64) {
+        if attempt >= 4u64 { break PerDbThinLtoAcquired.DisableCache }
+        let open_res: Option<std.os.Fd> = (try parent_fd.open_at_bytes(lock_raw.view_of(), flags, 420u32)).ok()
+        let Option.Some { value: lock_fd } = open_res else { break PerDbThinLtoAcquired.DisableCache }
+        let lst_opt: Option<std.sys.CStat> = (try lock_fd.borrow().fstat()).ok()
+        let Option.Some { value: lst } = lst_opt else {
+            std.os.close_quiet(move lock_fd)
+            break PerDbThinLtoAcquired.DisableCache
+        }
+        let lmeta = std.sys.stat_meta(lst)
+        if !(lmeta.kind is std.sys.FileKind.File) || !link_thinlto_owned_by_euid(lst) {
+            std.os.close_quiet(move lock_fd)
+            break PerDbThinLtoAcquired.DisableCache
+        }
+        let Option.Some { value: lock_id } = lmeta.file_id() else {
+            std.os.close_quiet(move lock_fd)
+            break PerDbThinLtoAcquired.DisableCache
+        }
+        let tok = std.rt.enter_blocking(std.rt.BlockKind.Syscall)
+        let locked: bool = try { std.os.flock(lock_fd, mode)?; true } catch { std.os.Errno { .. } => false }
+        std.rt.exit_blocking(tok)
+        if !locked {
+            std.os.close_quiet(move lock_fd)
+            break PerDbThinLtoAcquired.DisableCache
+        }
+        after_lock(attempt)
+        let pst_opt: Option<std.sys.CStat> = (try parent_fd.borrow_dir().fstatat(lock_name, std.os.AT_SYMLINK_NOFOLLOW)).ok()
+        let Option.Some { value: lock_path_st } = pst_opt else {
+            link_drop_thinlto_lock(move lock_fd)
+            continue(attempt + 1u64)
+        }
+        let lpath_meta = std.sys.stat_meta(lock_path_st)
+        if !(lpath_meta.kind is std.sys.FileKind.File) || !link_thinlto_owned_by_euid(lock_path_st) {
+            link_drop_thinlto_lock(move lock_fd)
+            continue(attempt + 1u64)
+        }
+        let Option.Some { value: path_id } = lpath_meta.file_id() else {
+            link_drop_thinlto_lock(move lock_fd)
+            continue(attempt + 1u64)
+        }
+        if path_id != lock_id {
+            link_drop_thinlto_lock(move lock_fd)
+            continue(attempt + 1u64)
+        }
+        if create_dir {
+            let mk_err: Option<i32> = try {
+                parent_fd.borrow_dir().mkdir_at_bytes(name_raw.view_of(), 493u32)?
+                Option<i32>.None
+            } catch {
+                std.os.Errno { code } => Option<i32>.Some { value: code }
+            }
+            if mk_err is Option.Some { value: code } && code != std.os.EEXIST {
+                link_drop_thinlto_lock(move lock_fd)
+                break PerDbThinLtoAcquired.DisableCache
+            }
+        }
+        let leaf_opt: Option<std.os.DirFd> = (try parent_fd.open_dir_at_nofollow(name)).ok()
+        let Option.Some { value: leaf_fd } = leaf_opt else {
+            link_drop_thinlto_lock(move lock_fd)
+            break PerDbThinLtoAcquired.DisableCache
+        }
+        let leaf_st_opt: Option<std.sys.CStat> = (try leaf_fd.borrow().fstat()).ok()
+        let Option.Some { value: leaf_st } = leaf_st_opt else {
+            std.os.DirFd.close_quiet(move leaf_fd)
+            link_drop_thinlto_lock(move lock_fd)
+            break PerDbThinLtoAcquired.DisableCache
+        }
+        let leaf_meta = std.sys.stat_meta(leaf_st)
+        if !(leaf_meta.kind is std.sys.FileKind.Dir) || !link_thinlto_owned_by_euid(leaf_st) {
+            std.os.DirFd.close_quiet(move leaf_fd)
+            link_drop_thinlto_lock(move lock_fd)
+            break PerDbThinLtoAcquired.DisableCache
+        }
+        let Option.Some { value: leaf_id } = leaf_meta.file_id() else {
+            std.os.DirFd.close_quiet(move leaf_fd)
+            link_drop_thinlto_lock(move lock_fd)
+            break PerDbThinLtoAcquired.DisableCache
+        }
+        if !link_thinlto_dir_matches_path(parent_id, parent) || !link_thinlto_dir_matches_path(leaf_id, clean) {
+            std.os.DirFd.close_quiet(move leaf_fd)
+            link_drop_thinlto_lock(move lock_fd)
+            break PerDbThinLtoAcquired.DisableCache
+        }
+        break PerDbThinLtoAcquired.Locked { lock_fd: move lock_fd, leaf_fd: move leaf_fd }
+    }
+    outcome
+}
+
+/// Purges compiled ThinLTO entries from a per-DB partition under its exclusive non-blocking
+/// sibling lock, released before returning. An absent sibling lock on native hosts skips the
+/// purge (`DisableCache`); only Wasm (`Unlocked`) purges by path. Skips when another linker
+/// holds the sibling lock and never creates the partition or lock file.
+priv fn link_purge_per_db_thinlto_cache_with(cache_dir: str, after_acquire: || -> ()) needs { std.os.Libc } {
+    let acquired = link_acquire_per_db_thinlto_lock_with_mode(
+        cache_dir, std.os.FlockMode.ExclusiveNonBlocking, false, |_attempt: u64| { () },
+    )
+    match move acquired {
+        PerDbThinLtoAcquired.Locked { lock_fd, leaf_fd } => {
+            defer link_drop_thinlto_lock(move lock_fd)
+            after_acquire()
+            link_purge_thinlto_dir_fd(move leaf_fd)
+        }
+        PerDbThinLtoAcquired.Unlocked => link_purge_thinlto_cache_files(cache_dir),
+        PerDbThinLtoAcquired.DisableCache => (),
+    }
+}
+
+priv fn link_purge_per_db_thinlto_cache(cache_dir: str) needs { std.os.Libc } {
+    link_purge_per_db_thinlto_cache_with(cache_dir, || { () })
+}
+
+/// After a link fails with a stack-frame-size overflow diagnostic and the caller has already
+/// released its shared sibling lock on `cache_dir`, purges `llvmcache-*` / `ThinLTO-*` entries
+/// under a non-blocking exclusive sibling lock (skipping if contended, missing, or unverified).
+pub fn link_purge_thinlto_cache_on_overflow(cache_dir: str, stderr: str) needs { std.os.Libc } {
+    if cache_dir != "" && stderr_has_stack_frame_overflow(stderr) {
+        link_purge_per_db_thinlto_cache(cache_dir)
+    }
+}
+
+priv fn link_objects_staged(plan: LinkPlan, inputs: LinkInputs, raw_cc: str, resolved_cc: str, scratch: LinkScratch, started_ns: u64) -> LinkReceipt needs { std.os.Libc } fails { std.os.Errno, LinkFault } {
+    if link_is_archive(plan.kind) { return link_static_archive(plan, inputs, resolved_cc, scratch, started_ns)? }
+    let target = plan.target
+    let fmt = target.obj_format()
+    let wasm = fmt is compiler.ObjFormat.Wasm
+    let apple = fmt is compiler.ObjFormat.MachO
+    let elf = fmt is compiler.ObjFormat.Elf
+    let cc_prog = if wasm { link_wasm_ld_program() } else { link_cc_program(plan.kind, target, resolved_cc, plan.knobs.lto) }
+    let is_clang = link_cc_is_clang(cc_prog)
+    if apple {
+        if link_first_bad_framework_flag(inputs.ld_flags) is Option.Some(bad) {
+            fail LinkFault.Cc {
+                at: "link ${plan.out_path}",
+                exit: 1u32,
+                stderr: "unpinned macOS framework search path `$bad`: only /System/Library/Frameworks and /Library/Frameworks are allowed",
+            }
+        }
+    }
+    let musl: Vec<str> = if elf && target.env() is compiler.ParsedEnv.Musl {
+        musl_link_args(target, plan.kind)?
+    } else { [] }
+    let non_lld_override = ld_flags_linker_non_lld(inputs.ld_flags) is Option.Some(true)
+    let lto = plan.knobs.lto
+    if elf && is_clang && plan.purpose is EmitPurpose.Release && non_lld_override && !(lto is LtoMode.Off) && !(link_elf_lld_for_with_raw(target, raw_cc, cc_prog) is LinkLld.Absent) {
+        // The compile side emitted LTO bitcode because this host has `ld.lld`; a package that
+        // then asks for `-fuse-ld=bfd` would hand GNU ld an object it cannot read, so say why.
+        fail LinkFault.Cc {
+            at: "link ${plan.out_path}",
+            exit: 1u32,
+            stderr: "Release objects are LTO bitcode: GNU ld cannot link them. Drop the -fuse-ld/--ld-path override, or set BLOOD_NO_LTO=1 and rebuild.",
+        }
+    }
+    // Reuse caller-probed `lld` / `lld_tlsdesc` when supplied (e.g. `link_package` after taking a
+    // shared ThinLTO partition lock) so a re-probe across a blocking `flock` wait cannot diverge.
+    let lld: LinkLld = if !elf || !is_clang || non_lld_override {
+        LinkLld.Absent
+    } else {
+        match plan.knobs.probed_lld {
+            Option.Some(p) => p.clone()
+            Option.None => link_elf_lld_for_with_raw(target, raw_cc, cc_prog)
+        }
+    }
+    // Only a gnu2 LTO link asks the linker it runs for its version; every other link spawns nothing
+    // and keeps the default dialect. The cache dir, the direct recipe and the argv all read `linked`.
+    let gnu2_lto = elf && is_clang && plan.purpose is EmitPurpose.Release && !(lto is LtoMode.Off) && !(lld is LinkLld.Absent)
+        && plan.knobs.tls_gnu2 && link_tls_gnu2_needed(plan.kind, target)
+    let lld_tlsdesc = if !gnu2_lto {
+        false
+    } else {
+        match plan.knobs.probed_tlsdesc {
+            Option.Some(v) => v
+            Option.None => link_lld_tlsdesc_for(toolchain_cache_dir(), cc_prog, target, lld, inputs.ld_flags)
+        }
+    }
+    let linked = LinkPlan { knobs: LinkKnobs { lld_tlsdesc, ..plan.knobs.clone() }, ..plan.clone() }
+    let elf_can_direct = elf && is_clang && musl.len() == 0 && !target.is_android()
+        && direct_ld_enabled() && link_can_use_direct_ld(target, cc_prog, lld)
+    let want_mold = elf_can_direct && elf_mold_eligible(
+        elf_mold_mode(), std.os.linux(), target == physical_host_target(), target, linked.kind, linked.purpose, linked.knobs,
+        env_text("BLOOD_LD"), inputs.ld_flags.view_of(),
+    )
+    let mold_candidate_objs: Vec<str> = if want_mold { elf_direct_dedup_objects(plan, inputs) } else { [] }
+    let mold_prog: Option<str> = if want_mold && mold_candidate_objs.len() >= 1u64 && elf_direct_can_inline(mold_candidate_objs.view_of()) {
+        elf_mold_path()
+    } else { Option.None }
+    let base_need_deplibs = link_needs_elf_deplibs(target, lld, cc_prog, inputs.ld_flags)
+    let (eff_inputs, mold_inputs): (LinkInputs, Option<LinkInputs>) = if elf {
+        let disk = system_disk()
+        link_inputs_resolve_elf_pair(plan, inputs, mut disk, base_need_deplibs, mold_prog is Option.Some(_))?
+    } else {
+        (inputs.clone(), Option.None)
+    }
+    let mold_spec: Option<(str, LinkInputs)> = match mold_prog {
+        .Some(mp) => match move mold_inputs {
+            .Some(mi) => Option.Some((mp, mi)),
+            .None => Option.None,
+        },
+        .None => Option.None,
+    }
+    if plan.kind is LinkKind.CDylib {
+        if elf { write_rsp_exclusive(scratch.ver, cdylib_elf_version_script_prefixed(plan.export_symbols.clone(), plan.rt_prefix))? }
+        else if apple && plan.export_symbols is Option.Some(exports) { write_rsp_exclusive(scratch.ver, cdylib_apple_export_list_for(exports, plan.rt_prefix))? }
+    }
+    // Only ThinLTO (and wasm-ld's own) keeps a backend cache; a full-LTO link names none.
+    // Shared partitions are already created and verified under an exclusive flock by the caller.
+    let link_out = if scratch.pe_stage is Option.Some(st) {
+        st.pe_tmp.clone()
+    } else if apple {
+        link_apple_stage_out(scratch.tmp.clone(), plan.out_path)?
+    } else {
+        scratch.tmp.clone()
+    }
+    let thinlto_shared = linked.knobs.thinlto_cache_shared
+    // Per-DB partitions hold the shared sibling `<name>.lock` while creating and linking so
+    // cache pruning cannot retire a live partition, and the cache is disabled if the lock or
+    // directory cannot be secured. The lock scope ends before overflow-purge handling so the
+    // exclusive purge lock is never taken while this link still holds the shared sibling lock.
+    let (run_outcome, active_thinlto_cache): (LinkRunOutcome, Option<str>) = {
+        let thinlto_lock: Option<std.os.Fd> = if plan.purpose is EmitPurpose.Release
+            && !thinlto_shared && (wasm || lto is LtoMode.Thin)
+        {
+            match link_thinlto_cache_dir(linked, lld, linked.knobs) {
+                Option.Some { value: cache_dir } => {
+                    if cache_dir == "" {
+                        Option.None
+                    } else {
+                        let acquired = link_acquire_per_db_thinlto_lock(cache_dir)
+                        let lock_opt: Option<std.os.Fd> = match move acquired {
+                            PerDbThinLtoLock.Locked(fd) => Option.Some(move fd),
+                            PerDbThinLtoLock.Unlocked => {
+                                let _ = try { std.os.mkdir_all(cache_dir)?; true } catch { std.os.Errno { .. } => false }
+                                Option.None
+                            },
+                            PerDbThinLtoLock.DisableCache => {
+                                linked.thinlto_cache_dir = Option.None
+                                Option.None
+                            },
+                        }
+                        lock_opt
+                    }
+                },
+                Option.None => Option.None,
+            }
+        } else {
+            Option.None
+        }
+        defer link_close_opt_fd(move thinlto_lock)
+        let active_thinlto_cache: Option<str> = if plan.purpose is EmitPurpose.Release && (wasm || lto is LtoMode.Thin) {
+            link_thinlto_cache_dir(linked, lld, linked.knobs)
+        } else {
+            Option.None
+        }
+        let outcome: LinkRunOutcome = {
+            // The direct ELF recipe uses the host's dynamic PIE CRT, never musl's static CRT or Android NDK's.
+            let direct: Option<(std.sys.Command, bool)> = if !wasm && is_clang && musl.len() == 0 && !target.is_android() {
+                let paths = DirectLinkPaths { rsp: scratch.rsp.clone(), ver_path: scratch.ver.clone(), link_out: link_out.clone(), cc_prog: cc_prog.clone() }
+                direct_link_command(linked, eff_inputs, paths, lld, mold_spec)
+            } else { Option.None }
+            let (cmd, used_inline_objs) = match direct {
+                .Some((command, inlined)) => (command, inlined)
+                .None => {
+                    let android_sysroot: Option<str> = if musl.len() == 0u64 && elf && is_clang && target.is_android() && !cc_flags_have_sysroot(eff_inputs.ld_flags) {
+                        android_ndk_sysroot_for(cc_prog)
+                    } else { Option.None }
+                    let argv = if wasm { link_wasm_argv(linked, eff_inputs, scratch.rsp, link_out) }
+                        else { link_argv_with_android_sysroot(linked, eff_inputs, scratch.rsp, link_out, lld, linked.knobs, scratch.ver, android_sysroot) }
+                    if musl.len() > 0 {
+                        musl.append_move(move argv)
+                        argv = musl
+                    }
+                    (link_cc_command(cc_prog, argv, elf && !is_clang && target == host_target()), false)
+                }
+            }
+            try {
+                if !used_inline_objs {
+                    link_stage_response(plan, inputs, scratch)?
+                }
+                run_link_command(cmd, target, plan.out_path)?
+                LinkRunOutcome.Ok
+            } catch {
+                std.os.Errno { code } => LinkRunOutcome.Io { code }
+                fault => LinkRunOutcome.Fault { fault }
+            }
+        }
+        (outcome, active_thinlto_cache)
+    }
+    match run_outcome {
+        LinkRunOutcome.Ok => ()
+        LinkRunOutcome.Io { code } => fail std.os.Errno { code }
+        LinkRunOutcome.Fault { fault } => {
+            match fault {
+                LinkFault.Cc { at, exit, stderr } => {
+                    // Per-DB links released their own sibling lock before this match and purge here.
+                    // Shared-partition callers (e.g. `compiler/emit/cc.blood`) own the shared sibling
+                    // flock across `link_objects_with`; they must release it before calling
+                    // `link_purge_thinlto_cache_on_overflow`, never purge under a held shared lock.
+                    if active_thinlto_cache is Option.Some { value: cache_dir } && cache_dir != "" && !thinlto_shared {
+                        link_purge_thinlto_cache_on_overflow(cache_dir, stderr)
+                    }
+                    fail LinkFault.Cc { at, exit, stderr }
+                }
+                other => fail other
+            }
+        }
+    }
+    if link_is_image(plan.kind) && apple { link_sign_apple(plan, link_out)? }
+    let dsym_stage: Option<str> = Option<str>.None
+    if plan.generate_dsym && apple && std.os.target() is .MacOs && link_is_image(plan.kind) {
+        let (staged, warn) = link_stage_dsym_apple(link_out)
+        dsym_stage = staged
+        if warn is Option.Some(msg) {
+            std.os.eprint("$msg\n") ?? ()
+        }
+    }
+    link_publish(plan, LinkScratch {
+        rsp: scratch.rsp.clone(),
+        tmp: link_out,
+        state: scratch.state.clone(),
+        ver: scratch.ver.clone(),
+        pe_stage: scratch.pe_stage.clone(),
+        dsym_stage,
+    })?
+    let native_count = if plan.kind is LinkKind.Dylib { 0u64 } else { inputs.native_objs.len() }
+    LinkReceipt { bin_path: plan.out_path.clone(), objects: plan.objects.len() + native_count, link_ms: (std.rt.monotonic_ns() - started_ns) / 1000000 }
+}
+
+/// Build the `std.sys.Command` for spawning the linker/compiler. Leaves `cmd.env` as `Option.None`
+/// so `std.sys.SystemProcess` inherits the full parent environment, preserving `LIB`, `LIBPATH`,
+/// `VCINSTALLDIR`, `VCToolsInstallDir`, `WindowsSdkDir`, `WindowsSDKVersion`, `UniversalCRTSdkDir`,
+/// `UCRTVersion`, `SystemRoot`, `TEMP`, `TMP`, and `PATH` on Windows.
+priv fn link_cc_command(cc_prog: str, argv: Vec<str>, omit_native_target: bool) -> std.sys.Command {
+    let cmd = std.sys.command(cc_prog)
+    let skip_next: bool = false
+    for a in argv {
+        if skip_next {
+            skip_next = false
+            std.sys.arg(mut cmd, a)
+            continue
+        }
+        if omit_native_target {
+            if a.starts_with("--target=") { continue }
+            // A separate-arg driver flag owns the next token, so an operand spelled
+            // `--target=...` (for example after `-Xlinker` or `-o`) is forwarded untouched.
+            skip_next = cc_driver_flag_takes_next_arg(a)
+        }
+        std.sys.arg(mut cmd, a)
+    }
+    cmd
+}

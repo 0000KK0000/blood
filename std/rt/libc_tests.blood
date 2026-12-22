@@ -1,0 +1,178 @@
+/// Tests for `std/rt/libc.blood` heap-trim `dlsym` once-init caching, absent-symbol handling,
+/// and concurrent `ReadView` Treiber freelist slot reuse.
+namespace std.rt;
+
+priv fn rv_freelist_churn(rounds: u64) -> u64 {
+    let tbase: u64 = rv_ensure_table()
+    if tbase == 0u64 { return 0u64 }
+    let done: u64 = 0u64
+    for _ in 0u64..rounds {
+        let s1: u64 = rv_alloc_slot(tbase)
+        let s2: u64 = rv_alloc_slot(tbase)
+        if s1 == 0u64 || s2 == 0u64 || s1 == s2 { return 0u64 }
+        std.rt.atomic_store_at<u64>(tbase + (s1 << RV_SLOT_SHIFT) + 24u64, 0u64, std.sync.Ordering.Relaxed)
+        std.rt.atomic_store_at<u64>(tbase + (s2 << RV_SLOT_SHIFT) + 24u64, 0u64, std.sync.Ordering.Relaxed)
+        rv_recycle_slot(tbase, s1)
+        rv_recycle_slot(tbase, s2)
+        done = done + 2u64
+    }
+    done
+}
+
+test "malloc_trim_fp caches resolved symbol and missing-symbol zero in the runtime root" {
+    let state_at: u64 = root_at(ROOT_TRIM_STATE)
+    let first: u64 = malloc_trim_fp()
+    assert std.rt.atomic_load_at<u32>(state_at, std.sync.Ordering.Acquire) == 2u32
+    assert rt_atomic_load_u64(root_at(ROOT_TRIM_FP), 0u64) == first
+    assert malloc_trim_fp() == first
+
+    // Simulate a host lacking the symbol (e.g. musl): cached 0 must return 0 and false without dlsym.
+    let saved_fp: u64 = first
+    defer {
+        rt_atomic_store_u64(root_at(ROOT_TRIM_FP), 0u64, saved_fp)
+        std.rt.atomic_store_at<u32>(state_at, 2u32, std.sync.Ordering.Release)
+    }
+    rt_atomic_store_u64(root_at(ROOT_TRIM_FP), 0u64, 0u64)
+    std.rt.atomic_store_at<u32>(state_at, 2u32, std.sync.Ordering.Release)
+    assert malloc_trim_fp() == 0u64
+    if std.os.target_os() != 2u8 {
+        assert !std.rt.trim_heap()
+    }
+
+    // A sentinel cached address proves fast-path reads the atomic slot instead of calling dlsym.
+    let sentinel: u64 = 0x1234_5678u64
+    rt_atomic_store_u64(root_at(ROOT_TRIM_FP), 0u64, sentinel)
+    std.rt.atomic_store_at<u32>(state_at, 2u32, std.sync.Ordering.Release)
+    assert malloc_trim_fp() == sentinel
+}
+
+test "std.rt.trim_heap reuses cached function pointer across repeated calls" {
+    let first: u64 = malloc_trim_fp()
+    let slabs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(128u64)
+    for i in 0u64..128u64 {
+        let buf: Vec<u8> = Vec.with_capacity<u8>(16384u64)
+        for _ in 0u64..16384u64 { buf.push((i & 255u64).to_u8()) }
+        slabs.push(buf)
+    }
+    slabs = Vec.new<Vec<u8>>()
+    let trimmed_a: bool = std.rt.trim_heap()
+    let trimmed_b: bool = std.rt.trim_heap()
+    assert std.rt.atomic_load_at<u32>(root_at(ROOT_TRIM_STATE), std.sync.Ordering.Acquire) == 2u32
+    assert rt_atomic_load_u64(root_at(ROOT_TRIM_FP), 0u64) == first
+    if std.os.target_os() != 2u8 {
+        if first == 0u64 {
+            assert !trimmed_a && !trimmed_b
+        } else if std.os.linux() && !std.rt.rt_guard_active() {
+            assert trimmed_a
+        }
+    }
+}
+
+test "ReadView Treiber freelist allocates and recycles slots concurrently without corruption" {
+    let tbase: u64 = rv_ensure_table()
+    assert tbase != 0u64
+    let bump_before: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_RV_BUMP), std.sync.Ordering.Acquire)
+    let rounds: u64 = 512u64
+    let work: Vec<u64> = Vec.filled<u64>(8u64, rounds)
+    let outs: Vec<u64> = provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.tasks.par_map(work.view_of(), rv_freelist_churn)
+    }
+    assert outs.len() == 8u64
+    for got in outs { assert got == rounds * 2u64 }
+    let bump_after: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_RV_BUMP), std.sync.Ordering.Acquire)
+    // 8 workers holding at most 2 slots each should reuse recycled slots instead of leaking 8,192.
+    assert bump_after - bump_before <= 64u64
+}
+
+test "a refused shared view registration answers ENOMEM and unmaps instead of trapping" {
+    let tbase: u64 = rv_ensure_table()
+    assert tbase != 0u64
+    // No free slot answers the empty view.
+    assert rv_fill_slot(tbase, 0u64, 4096u64, 1u64).len() == 0u64
+    // An exhausted generation answers the empty view too; that slot stays retired.
+    let slot: u64 = rv_alloc_slot(tbase)
+    assert slot != 0u64
+    let entry: u64 = tbase + (slot << RV_SLOT_SHIFT)
+    std.rt.atomic_store_at<u64>(entry, 0xFFFF_FFFF_FFFFu64 << RV_GEN_SHIFT, std.sync.Ordering.Release)
+    assert rv_fill_slot(tbase, slot, 4096u64, 1u64).len() == 0u64
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
+    // The registration of a refused real mapping unmaps it and fails ENOMEM.
+    let addr: u64 = provide { std.rt.RtSys } {
+        std.rt.RtSys.mmap(0u64, 4096u64, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
+    }
+    assert addr != std.rt.MAP_FAILED
+    let code: i32 = try { let _ = shared_view_adopt(addr, 4096u64, std.rt.ReadView.empty())?; 0 } catch {
+        std.os.Errno { code } => code,
+    }
+    assert code == std.os.ENOMEM
+}
+
+test "rv_ensure_table and malloc_trim_fp park contenders until initializer wakes them" {
+    if pool_start() <= 1u64 { return }
+
+    // 1. rv_ensure_table parks past 64 spins when state == 1 and returns real_base (never 0).
+    let real_base: u64 = rv_ensure_table()
+    assert real_base != 0u64
+    let rv_state_at: u64 = root_at(ROOT_RV_STATE)
+    let rv_ready = std.sync.Atomic.new<u32>(0u32)
+    let rv_armed = std.sync.Atomic.new<u32>(0u32)
+    let got_base: u64 = 0u64
+    defer {
+        std.rt.atomic_store_at<u32>(rv_state_at, 2u32, std.sync.Ordering.Release)
+        std.rt.wake_all_u32(rv_state_at)
+    }
+    provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let waker = fork {
+                std.sync.Atomic.store(rv_ready, 1u32, std.sync.Ordering.Release)
+                while std.sync.Atomic.load(rv_armed, std.sync.Ordering.Acquire) == 0u32 { pool_yield() }
+                let t0: u64 = std.perf.now_ns()
+                while std.perf.now_ns() - t0 < 2_000_000u64 { pool_yield() }
+                std.rt.atomic_store_at<u32>(rv_state_at, 2u32, std.sync.Ordering.Release)
+                std.rt.wake_all_u32(rv_state_at)
+            }
+            while std.sync.Atomic.load(rv_ready, std.sync.Ordering.Acquire) == 0u32 { pool_yield() }
+            std.rt.atomic_store_at<u32>(rv_state_at, 1u32, std.sync.Ordering.Release)
+            std.sync.Atomic.store(rv_armed, 1u32, std.sync.Ordering.Release)
+            got_base = rv_ensure_table()
+            let _ = waker.join()
+        }
+    }
+    let _ = std.sync.Atomic.into_inner(move rv_ready)
+    let _ = std.sync.Atomic.into_inner(move rv_armed)
+    assert got_base == real_base
+
+    // 2. malloc_trim_fp parks past 64 spins when state == 1 and returns published sentinel (no uncached dlsym).
+    let real_fp: u64 = malloc_trim_fp()
+    let trim_state_at: u64 = root_at(ROOT_TRIM_STATE)
+    let sentinel: u64 = 0x55AA_1234u64
+    let trim_ready = std.sync.Atomic.new<u32>(0u32)
+    let trim_armed = std.sync.Atomic.new<u32>(0u32)
+    let got_fp: u64 = 0u64
+    defer {
+        rt_atomic_store_u64(root_at(ROOT_TRIM_FP), 0u64, real_fp)
+        std.rt.atomic_store_at<u32>(trim_state_at, 2u32, std.sync.Ordering.Release)
+        std.rt.wake_all_u32(trim_state_at)
+    }
+    provide { Arena, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let waker = fork {
+                std.sync.Atomic.store(trim_ready, 1u32, std.sync.Ordering.Release)
+                while std.sync.Atomic.load(trim_armed, std.sync.Ordering.Acquire) == 0u32 { pool_yield() }
+                let t0: u64 = std.perf.now_ns()
+                while std.perf.now_ns() - t0 < 2_000_000u64 { pool_yield() }
+                rt_atomic_store_u64(root_at(ROOT_TRIM_FP), 0u64, sentinel)
+                std.rt.atomic_store_at<u32>(trim_state_at, 2u32, std.sync.Ordering.Release)
+                std.rt.wake_all_u32(trim_state_at)
+            }
+            while std.sync.Atomic.load(trim_ready, std.sync.Ordering.Acquire) == 0u32 { pool_yield() }
+            std.rt.atomic_store_at<u32>(trim_state_at, 1u32, std.sync.Ordering.Release)
+            std.sync.Atomic.store(trim_armed, 1u32, std.sync.Ordering.Release)
+            got_fp = malloc_trim_fp()
+            let _ = waker.join()
+        }
+    }
+    let _ = std.sync.Atomic.into_inner(move trim_ready)
+    let _ = std.sync.Atomic.into_inner(move trim_armed)
+    assert got_fp == sentinel
+}

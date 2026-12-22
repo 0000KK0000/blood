@@ -1,0 +1,1123 @@
+/// Per-block write/exposure/hazard CSR, dominator-tree walk, two-pass element-span inference, and `walk_bir_cfg*` entries.
+namespace blood.prove;
+
+@inline priv fn vb_mark_exp(mut exposed: Vec<bool>, ns: u64, idx: u64) { if idx < ns { compiler.ensure_vec(mut exposed, ns, false); exposed[idx] = true } }
+@inline priv fn vb_mark_both_or_fail(ri: u64, ns: u64, mut exposed: Vec<bool>, mut addr_exposed: Vec<bool>, mut fail_closed: bool) {
+    if ri >= ns { fail_closed = true }
+    else { vb_mark_exp(mut exposed, ns, ri); vb_mark_exp(mut addr_exposed, ns, ri) }
+}
+priv fn vb_mark_exposed_args(args: Vec<compiler.BirCallArg>, ns: u64, mut exposed: Vec<bool>) {
+    for a in args { if a is compiler.BirCallArg.ByPlace { place, convention } && !(convention is compiler.ParamConvention.Read) { vb_mark_exp(mut exposed, ns, place.root.to_u64()) } }
+}
+/// Mark slots mutably exposed by `inst`. Total over `BirOp` places via `for_each_op_place` and
+/// exhaustive over `OwnershipOp` (no wildcard) so adding a new op that lends a mutable place fails
+/// to compile in `compiler.any_op_place` (and any non-`LendPlace` `.Lend` fails closed here). `vb_compute_slot_field_local` and
+/// `vb_compute_slot_elem_cand_with_cfg` guard raw-pointer runtime ops (`RtSlicePtr`, `RtCellAddr`,
+/// etc.) at function scope via `vb_op_bails_slot_isolation`; in `vb_build_write_info_with` it runs
+/// in the `_ =>` fallback arm inside `if !bir_no_write(inst.op)` alongside `vb_inst_opaque_write` /
+/// `op_haz` (which flag block-level hazards), while explicit `match inst.op` arms handle their own
+/// exposures and `inst.ownership` overlays are applied below. `vb_scan_blind_slots` calls it over
+/// every instruction to collect whole-function exposed slots when block info is not requested.
+priv fn vb_note_exposed(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, ns: u64, inst: compiler.BirInst, mut exposed: Vec<bool>) {
+    compiler.for_each_op_place(inst.op, |place, acc| {
+        match acc {
+            compiler.BirPlaceAccess.Lend => match inst.op {
+                compiler.BirOp.LendPlace { dst, .. } => if vb_lends_mut(types, f, dst) { vb_mark_exp(mut exposed, ns, place.root.to_u64()) }
+                _ => vb_mark_exp(mut exposed, ns, place.root.to_u64())
+            }
+            compiler.BirPlaceAccess.BufSliceWrite | compiler.BirPlaceAccess.AtomicAddr => vb_mark_exp(mut exposed, ns, place.root.to_u64())
+            compiler.BirPlaceAccess.Call { convention } | compiler.BirPlaceAccess.StackCapture { convention } =>
+                if !(convention is compiler.ParamConvention.Read) { vb_mark_exp(mut exposed, ns, place.root.to_u64()) }
+            compiler.BirPlaceAccess.Read | compiler.BirPlaceAccess.Write | compiler.BirPlaceAccess.AtomicWrite => ()
+        }
+    })
+    match inst.ownership {
+        .Some(compiler.OwnershipOp.Lend { access, kind: compiler.BirLoanKind.Mut, .. }) | .Some(compiler.OwnershipOp.BeginEdit { access, .. }) => vb_mark_exp(mut exposed, ns, vb_mem_root(access).to_u64())
+        .Some(compiler.OwnershipOp.Lend { kind: compiler.BirLoanKind.View, .. })
+        | .Some(compiler.OwnershipOp.Read) | .Some(compiler.OwnershipOp.Take)
+        | .Some(compiler.OwnershipOp.Copy) | .Some(compiler.OwnershipOp.CopyReg)
+        | .Some(compiler.OwnershipOp.LendValue) | .Some(compiler.OwnershipOp.End)
+        | .Some(compiler.OwnershipOp.Fill) | .Some(compiler.OwnershipOp.Replace)
+        | .Some(compiler.OwnershipOp.Drop) | .Some(compiler.OwnershipOp.DropValue)
+        | .Some(compiler.OwnershipOp.ScopeEnd) | .Some(compiler.OwnershipOp.CommitEdit)
+        | .None => ()
+    }
+}
+@inline priv fn vb_note_w(mut stamp: Vec<u64>, mut slots: Vec<u32>, ns: u64, mark: u64, w: u32) {
+    let wi = w.to_u64(); if wi < ns { compiler.ensure_vec(mut stamp, ns, 0u64); if stamp[wi] != mark { stamp[wi] = mark; slots.push(w) } }
+}
+/// Whether `ty` (peeling nested `View`/`Mut` up to depth 8) is an inline `Array` or `Str`
+/// (matching `compiler/llvm/home/solve.blood`'s `BufSlice`/`BufStrView` escape guard), so a
+/// read-only `BufSlice`/`BufStrView` may expose the owning slot's own storage rather than only a
+/// separate `buf` heap buffer. Fails closed (`true`) on out-of-range type indices or depth >= 8.
+@inline priv fn vb_ty_is_inline_slice_base(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    let cur = ty
+    for _: u64 in 0..8 {
+        let i = cur.to_u64()
+        if i >= types.len() { return true }
+        match types[i] {
+            compiler.BirTypeNode.View { elem } | compiler.BirTypeNode.Mut { elem } => cur = elem
+            compiler.BirTypeNode.Array | compiler.BirTypeNode.Str => return true
+            _ => return false
+        }
+    }
+    true
+}
+
+@inline priv fn vb_flag_hit(flags: Vec<bool>, n: u64, id: u32, mut fail_closed: bool) -> bool {
+    let i = id.to_u64()
+    if i >= n { fail_closed = true; return true }
+    i < flags.len() && flags[i]
+}
+
+@inline priv fn vb_mark_none_load_reg(reg: u32, nr: u64, ns: u64, none_load_slot: Vec<u32>, mut exposed: Vec<bool>, mut addr_exposed: Vec<bool>, mut fail_closed: bool) {
+    let ru = reg.to_u64()
+    if ru >= nr { fail_closed = true }
+    else if ru < none_load_slot.len() && none_load_slot[ru].to_u64() < ns {
+        let si = none_load_slot[ru].to_u64()
+        vb_mark_exp(mut exposed, ns, si)
+        vb_mark_exp(mut addr_exposed, ns, si)
+    }
+}
+
+@inline priv fn vb_set_flag(mut flags: Vec<bool>, n: u64, idx: u64) -> bool {
+    if idx >= n || (idx < flags.len() && flags[idx]) { return false }
+    compiler.ensure_vec(mut flags, n, false)
+    flags[idx] = true
+    true
+}
+
+@inline priv fn vb_mark_alias_reg(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, nr: u64, r: u32, mut reg_alias: Vec<bool>, mut changed: bool, mut fail_closed: bool) {
+    let ru = r.to_u64()
+    if ru >= nr { fail_closed = true }
+    else if vb_ty_may_use_reg_cell(types, f.reg_types[ru]) && vb_set_flag(mut reg_alias, nr, ru) { changed = true }
+}
+
+@inline priv fn vb_mark_alias_slot(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, ns: u64, s: u32, mut slot_alias: Vec<bool>, mut exposed: Vec<bool>, mut addr_exposed: Vec<bool>, mut changed: bool, mut fail_closed: bool) {
+    let su = s.to_u64()
+    if su >= ns { fail_closed = true }
+    else if vb_ty_may_use_reg_cell(types, f.slots[su].ty) && vb_set_flag(mut slot_alias, ns, su) {
+        vb_mark_exp(mut exposed, ns, su)
+        vb_mark_exp(mut addr_exposed, ns, su)
+        changed = true
+    }
+}
+
+/// Propagates `uses_reg_cell`-capable `sret` / `addr_exposed` aliases across LLVM homing edges:
+/// H2 `DestPlace` (`Call`/`CallFn`/`CCall` -> `StorePlace`/`Fill`/`Replace`/`CommitEdit`),
+/// H6 `DestField` (`MakeStruct`/`MakeTuple`/`MakeEnum`/`ConstructRec`/`MakeArrayRepeat`),
+/// `SlotHome.Join` (forward `slot -> LoadPlace/TakeSlot -> StorePlace`, plus reverse for bare
+/// `ownership: None` `LoadPlace` tracked in `none_load_slot`), `Copy`/`CopyReg`/`BlackBox`/
+/// `RtBindBorrow`, and `SwapPlaces`. Fails closed (marking all `uses_reg_cell`-capable slots) when
+/// `fail_init` is set, on any out-of-range register/slot index inspected along an active
+/// propagation edge (callers are expected to pass structurally verified BIR; propagation is skipped
+/// when no initial alias seed exists, and destinations of unaliased edges, projected `StorePlace`
+/// roots with an unaliased `src`, or trailing `Make*`/`ConstructRec` fields after an already-aliased field are not
+/// checked), or on failure to converge within 64 iterations.
+priv fn vb_propagate_homing_alias(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    ns: u64,
+    nr: u64,
+    mut reg_alias: Vec<bool>,
+    none_load_slot: Vec<u32>,
+    fail_init: bool,
+    mut exposed: Vec<bool>,
+    mut addr_exposed: Vec<bool>,
+) {
+    let fail_closed = fail_init
+    let slot_alias: Vec<bool> = []
+    if !fail_closed && addr_exposed.len() > 0 {
+        for si: u64 in 0..ns {
+            if addr_exposed[si] && vb_ty_may_use_reg_cell(types, f.slots[si].ty) {
+                vb_mark_exp(mut slot_alias, ns, si)
+            }
+        }
+    }
+    if !fail_closed && (reg_alias.len() > 0 || slot_alias.len() > 0) {
+        let converged = false
+        for _: u64 in 0..64 {
+            let changed = false
+            for b in f.blocks {
+                for inst in b.insts {
+                    match inst.op {
+                        compiler.BirOp.Copy { dst, src }
+                        | compiler.BirOp.BlackBox { dst, src, .. }
+                        | compiler.BirOp.RtBindBorrow { dst, src, .. } =>
+                            if vb_flag_hit(reg_alias, nr, src, mut fail_closed) { vb_mark_alias_reg(types, f, nr, dst, mut reg_alias, mut changed, mut fail_closed) }
+                        compiler.BirOp.MakeStruct { dst, fields, .. }
+                        | compiler.BirOp.MakeTuple { dst, elems: fields, .. }
+                        | compiler.BirOp.MakeEnum { dst, fields, .. }
+                        | compiler.BirOp.ConstructRec { dst, fields, .. } => {
+                            for fr in fields {
+                                if vb_flag_hit(reg_alias, nr, fr, mut fail_closed) { vb_mark_alias_reg(types, f, nr, dst, mut reg_alias, mut changed, mut fail_closed); break }
+                            }
+                        }
+                        compiler.BirOp.MakeArrayRepeat { dst, elem, .. } =>
+                            if vb_flag_hit(reg_alias, nr, elem, mut fail_closed) { vb_mark_alias_reg(types, f, nr, dst, mut reg_alias, mut changed, mut fail_closed) }
+                        compiler.BirOp.StorePlace { place, src } => {
+                            if vb_flag_hit(reg_alias, nr, src, mut fail_closed) { vb_mark_alias_slot(types, f, ns, place.root, mut slot_alias, mut exposed, mut addr_exposed, mut changed, mut fail_closed) }
+                            let su = src.to_u64()
+                            if place.projections.len() == 0 && vb_flag_hit(slot_alias, ns, place.root, mut fail_closed) && su < none_load_slot.len() && none_load_slot[su].to_u64() < ns {
+                                vb_mark_alias_slot(types, f, ns, none_load_slot[su], mut slot_alias, mut exposed, mut addr_exposed, mut changed, mut fail_closed)
+                            }
+                        }
+                        compiler.BirOp.SwapPlaces { a, b: bp } => {
+                            let ah = vb_flag_hit(slot_alias, ns, a.root, mut fail_closed)
+                            let bh = vb_flag_hit(slot_alias, ns, bp.root, mut fail_closed)
+                            if ah { vb_mark_alias_slot(types, f, ns, bp.root, mut slot_alias, mut exposed, mut addr_exposed, mut changed, mut fail_closed) }
+                            if bh { vb_mark_alias_slot(types, f, ns, a.root, mut slot_alias, mut exposed, mut addr_exposed, mut changed, mut fail_closed) }
+                        }
+                        compiler.BirOp.LoadPlace { dst, place } =>
+                            if vb_flag_hit(slot_alias, ns, place.root, mut fail_closed) { vb_mark_alias_reg(types, f, nr, dst, mut reg_alias, mut changed, mut fail_closed) }
+                        compiler.BirOp.TakeSlot { dst, slot } =>
+                            if vb_flag_hit(slot_alias, ns, slot, mut fail_closed) { vb_mark_alias_reg(types, f, nr, dst, mut reg_alias, mut changed, mut fail_closed) }
+                        _ => ()
+                    }
+                    match inst.ownership {
+                        .Some(compiler.OwnershipOp.CopyReg { dst, src }) =>
+                            if vb_flag_hit(reg_alias, nr, compiler.operand_reg(src), mut fail_closed) { vb_mark_alias_reg(types, f, nr, dst, mut reg_alias, mut changed, mut fail_closed) }
+                        .Some(compiler.OwnershipOp.Fill { access, src } | compiler.OwnershipOp.Replace { access, src } | compiler.OwnershipOp.CommitEdit { access, src, .. }) =>
+                            if vb_flag_hit(reg_alias, nr, compiler.operand_reg(src), mut fail_closed) { vb_mark_alias_slot(types, f, ns, vb_mem_root(access), mut slot_alias, mut exposed, mut addr_exposed, mut changed, mut fail_closed) }
+                        .Some(compiler.OwnershipOp.Read { dst, access, .. } | compiler.OwnershipOp.Copy { dst, access } | compiler.OwnershipOp.Take { dst, access }) =>
+                            if vb_flag_hit(slot_alias, ns, vb_mem_root(access), mut fail_closed) { vb_mark_alias_reg(types, f, nr, dst, mut reg_alias, mut changed, mut fail_closed) }
+                        .Some(compiler.OwnershipOp.Lend | compiler.OwnershipOp.LendValue | compiler.OwnershipOp.End
+                            | compiler.OwnershipOp.Drop | compiler.OwnershipOp.DropValue | compiler.OwnershipOp.ScopeEnd
+                            | compiler.OwnershipOp.BeginEdit)
+                        | .None => ()
+                    }
+                    if fail_closed { break }
+                }
+                if fail_closed { break }
+            }
+            if fail_closed || !changed { converged = !fail_closed; break }
+        }
+        if !converged { fail_closed = true }
+    }
+    if fail_closed {
+        for si: u64 in 0..ns {
+            if vb_ty_may_use_reg_cell(types, f.slots[si].ty) {
+                vb_mark_exp(mut exposed, ns, si)
+                vb_mark_exp(mut addr_exposed, ns, si)
+            }
+        }
+    }
+}
+
+/// Extra whole-function exposure pass run whenever a raw-alias/field-alias hazard is present
+/// (`field_alias_hazard` or any op matching `vb_op_field_alias_hazard`):
+/// - Expose caller-backed `ParamBorrow`/`ParamInout`/move-pointer `ParamSink` slots and borrowed
+///   dynamic-sequence slots (`vb_ty_is_dyn_seq_deep(..., true)`) so opaque writes drop them across
+///   joins and loops alongside `vb_len_root` epoch invalidation.
+/// - Expose any slot whose address can escape through an in-function/cross-call borrow or LLVM
+///   slot/register homing (`LendPlace`, `Call`/`StackCapture` including `Read`, `RtBindBorrow`,
+///   `RtSliceFromParts`, inline `Array`/`Str` `BufSlice`/`BufStrView`, `OwnershipOp.{Lend, BeginEdit}`,
+///   `OwnershipOp.{Read, Copy, Take}` on `uses_reg_cell`-capable types covering inline-`str` SSO
+///   rehoming, H1 `BorrowedPtr`, H4 `BorrowPtr`, and H5 `InlinePlace`, bare `ownership: None`
+///   `LoadPlace` passed `ByValue` to calls/captures or returned via `Return` for H3 `SlotHome.SretOut`,
+///   and H2 `DestPlace`/H6 `DestField`/`Join` `sret` forwarding from `Call`/`CallFn`/`CCall`), even
+///   when `AtomicAddr` occurs inside a callee. Out-of-range register or slot indices encountered
+///   while seeding any of the above (or scanning `none_load_slot` uses) set `fail_closed`, leaving
+///   `vb_propagate_homing_alias` to expose every `uses_reg_cell`-capable slot.
+priv fn vb_mark_lent_exposed(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, ns: u64, mut exposed: Vec<bool>, mut addr_exposed: Vec<bool>) {
+    if ns == 0 { return }
+    let nr = f.reg_types.len()
+    let reg_alias: Vec<bool> = []
+    let none_load_slot: Vec<u32> = []
+    let fail_closed = false
+    for si: u64 in 0..ns {
+        let sl = f.slots[si]
+        if vb_slot_is_param_ref(types, f, si.to_u32()) {
+            vb_mark_exp(mut exposed, ns, si)
+            vb_mark_exp(mut addr_exposed, ns, si)
+        } else if vb_ty_is_dyn_seq_deep(types, sl.ty, true) {
+            // Only the borrowed pointee may alias another slot; the slot's own stack address is not
+            // exposed unless one of the address-taking ops below names it.
+            vb_mark_exp(mut exposed, ns, si)
+        }
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            compiler.for_each_op_place(inst.op, |place, acc| {
+                match acc {
+                    compiler.BirPlaceAccess.Lend
+                    | compiler.BirPlaceAccess.Call { .. }
+                    | compiler.BirPlaceAccess.StackCapture { .. }
+                    | compiler.BirPlaceAccess.BufSliceWrite
+                    | compiler.BirPlaceAccess.AtomicAddr =>
+                        vb_mark_both_or_fail(place.root.to_u64(), ns, mut exposed, mut addr_exposed, mut fail_closed)
+                    compiler.BirPlaceAccess.Read | compiler.BirPlaceAccess.Write
+                    | compiler.BirPlaceAccess.AtomicWrite => ()
+                }
+            })
+            match inst.op {
+                compiler.BirOp.RtBindBorrow { place, .. } | compiler.BirOp.RtSliceFromParts { place, .. } =>
+                    vb_mark_both_or_fail(place.root.to_u64(), ns, mut exposed, mut addr_exposed, mut fail_closed)
+                compiler.BirOp.BufSlice { place, writable: false, .. } | compiler.BirOp.BufStrView { place, .. } => {
+                    let ri = place.root.to_u64()
+                    if ri >= ns { fail_closed = true }
+                    else if vb_ty_is_inline_slice_base(types, compiler.place_ty(f, place)) {
+                        vb_mark_exp(mut exposed, ns, ri)
+                        vb_mark_exp(mut addr_exposed, ns, ri)
+                    }
+                }
+                compiler.BirOp.Call { dst, .. } | compiler.BirOp.CallFn { dst, .. } | compiler.BirOp.CCall { dst, .. } => {
+                    let du = dst.to_u64()
+                    if du >= nr { fail_closed = true }
+                    else if vb_ty_may_use_reg_cell(types, f.reg_types[du]) { vb_mark_exp(mut reg_alias, nr, du) }
+                }
+                compiler.BirOp.LoadPlace { dst, place } if inst.ownership is Option.None && place.projections.len() == 0 => {
+                    let du = dst.to_u64()
+                    if du >= nr || place.root.to_u64() >= ns { fail_closed = true }
+                    else if vb_ty_may_use_reg_cell(types, f.reg_types[du]) {
+                        compiler.ensure_vec(mut none_load_slot, nr, std.u32.MAX)
+                        if none_load_slot[du] == std.u32.MAX { none_load_slot[du] = place.root }
+                        else { none_load_slot[du] = std.u32.MAX - 1u32 }
+                    }
+                }
+                _ => ()
+            }
+            match inst.ownership {
+                .Some(compiler.OwnershipOp.Lend { access, .. }) | .Some(compiler.OwnershipOp.BeginEdit { access, .. }) =>
+                    vb_mark_both_or_fail(vb_mem_root(access).to_u64(), ns, mut exposed, mut addr_exposed, mut fail_closed)
+                .Some(compiler.OwnershipOp.Read { dst, access, .. } | compiler.OwnershipOp.Copy { dst, access } | compiler.OwnershipOp.Take { dst, access }) => {
+                    let ri = vb_mem_root(access).to_u64()
+                    let du = dst.to_u64()
+                    if du >= nr || ri >= ns { fail_closed = true }
+                    if du >= nr || vb_ty_may_use_reg_cell(types, f.reg_types[du]) {
+                        vb_mark_exp(mut exposed, ns, ri)
+                        vb_mark_exp(mut addr_exposed, ns, ri)
+                    }
+                }
+                .Some(compiler.OwnershipOp.CopyReg | compiler.OwnershipOp.LendValue | compiler.OwnershipOp.End
+                    | compiler.OwnershipOp.Fill | compiler.OwnershipOp.Replace | compiler.OwnershipOp.Drop
+                    | compiler.OwnershipOp.DropValue | compiler.OwnershipOp.ScopeEnd | compiler.OwnershipOp.CommitEdit)
+                | .None => ()
+            }
+        }
+    }
+    if none_load_slot.len() > 0 && !fail_closed {
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst.op {
+                    compiler.BirOp.Call { args, .. } | compiler.BirOp.CallFn { args, .. }
+                    | compiler.BirOp.CCall { args, .. } | compiler.BirOp.MakeStackFn { captures: args, .. } => {
+                        for a in args {
+                            if a is compiler.BirCallArg.ByValue { reg, .. } {
+                                vb_mark_none_load_reg(reg, nr, ns, none_load_slot, mut exposed, mut addr_exposed, mut fail_closed)
+                                if fail_closed { break }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+                if fail_closed { break }
+            }
+            if fail_closed { break }
+            if b.term is compiler.BirTerminator.Return { value, .. } {
+                vb_mark_none_load_reg(value, nr, ns, none_load_slot, mut exposed, mut addr_exposed, mut fail_closed)
+                if fail_closed { break }
+            }
+        }
+    }
+    vb_propagate_homing_alias(types, f, ns, nr, mut reg_alias, none_load_slot, fail_closed, mut exposed, mut addr_exposed)
+}
+
+priv fn vb_scan_blind_slots(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, field_alias_hazard: bool) -> (Vec<u32>, Vec<u32>, Vec<bool>) {
+    let ns = f.slots.len(); let exposed: Vec<bool> = []; let addr_exposed: Vec<bool> = []; let has_raw_alias = field_alias_hazard
+    if ns > 0 {
+        for b in f.blocks {
+            for inst in b.insts {
+                vb_note_exposed(types, f, ns, inst, mut exposed)
+                if !has_raw_alias && vb_op_field_alias_hazard(inst.op) { has_raw_alias = true }
+            }
+        }
+        if has_raw_alias {
+            addr_exposed = exposed.clone()
+            vb_mark_lent_exposed(types, f, ns, mut exposed, mut addr_exposed)
+        }
+    }
+    let sc: Vec<u32> = []; let ex: Vec<u32> = []
+    if exposed.len() > 0 { for si: u64 in 0..ns { if exposed[si] { if vb_scalar_slot(types, f, si) { sc.push(si.to_u32()) } else { ex.push(si.to_u32()) } } } }
+    (sc, ex, addr_exposed)
+}
+priv fn vb_build_write_info_with(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, caps: VbCapMap, need_blocks: bool, field_alias_hazard: bool, read_clean: Vec<u32>) -> VbWriteInfo {
+    if !need_blocks {
+        let (sc, ex, ae) = vb_scan_blind_slots(types, f, field_alias_hazard)
+        return VbWriteInfo { off: [], slots: [], block_blind: [], block_hazard: [], blind_slots: [], scalar_slots: sc, exposed_slots: ex, addr_exposed: ae }
+    }
+    let ns = f.slots.len(); let nb = f.blocks.len()
+    let stamp: Vec<u64> = []; let exposed: Vec<bool> = []; let has_raw_alias = field_alias_hazard
+    let block_blind = Vec.filled(nb, false); let block_hazard = Vec.filled(nb, false)
+    let off: Vec<u64> = Vec.with_capacity(nb + 1); off.push(0); let slots: Vec<u32> = []; let wbuf: Vec<u32> = []
+    for bi: u64 in 0..nb {
+        let mark = bi + 1
+        for inst in f.blocks[bi].insts {
+            let op_haz = field_alias_hazard && vb_inst_writes_raw_seq(types, f, inst)
+            // Check outside `!bir_no_write` so non-writing alias ops (`RtCellAddr`, `RtSlicePtr`,
+            // `RtStrParts`, `RtSliceFromParts`, `AtomicLoad { Addr }`, ...) stay aligned with `cfg.blood`.
+            if !has_raw_alias && vb_op_field_alias_hazard(inst.op) { has_raw_alias = true }
+            if !bir_no_write(inst.op) {
+                match inst.op {
+                    compiler.BirOp.BufGet { source: compiler.BirBufRead.Place { place }, take: true, .. } => {
+                        if place.projections.len() > 0 && vb_place_deref_mut(place) { op_haz = true }
+                        if !vb_is_seq_elem_write(types, f, place) { vb_note_w(mut stamp, mut slots, ns, mark, place.root) }
+                    }
+                    compiler.BirOp.BufGet => ()
+                    compiler.BirOp.StorePlace { place, .. } => {
+                        if place.projections.len() > 0 && vb_place_deref_mut(place) { op_haz = true }
+                        if !vb_is_field_elem_write(types, f, place) { vb_note_w(mut stamp, mut slots, ns, mark, place.root) }
+                    }
+                    compiler.BirOp.BufSet { place, .. } | compiler.BirOp.StoreLe { place, .. }
+                    | compiler.BirOp.LaneOp { kind: compiler.LaneOpKind.Store | compiler.LaneOpKind.StoreSlice, place: Option.Some { value: place }, .. } => {
+                        if place.projections.len() > 0 && vb_place_deref_mut(place) { op_haz = true }
+                        if !vb_is_seq_elem_write(types, f, place) { vb_note_w(mut stamp, mut slots, ns, mark, place.root) }
+                    }
+                    compiler.BirOp.BufPush { place, .. } | compiler.BirOp.BufPushWithinCap { place, .. } | compiler.BirOp.BufPop { place, .. } | compiler.BirOp.BufTruncate { place, .. }
+                    | compiler.BirOp.BufDropFrom { place, .. } | compiler.BirOp.BufCopyBytes { place, .. } | compiler.BirOp.BufGrowU8 { place, .. }
+                    | compiler.BirOp.StrPush { place, .. } | compiler.BirOp.VolatileZero { place } => {
+                        if place.projections.len() > 0 && vb_place_deref_mut(place) { op_haz = true }
+                        vb_note_w(mut stamp, mut slots, ns, mark, place.root)
+                    }
+                    compiler.BirOp.CryptoSha256Blocks { state: place, .. } | compiler.BirOp.CryptoAesCtrXor { dst: place, .. } | compiler.BirOp.CryptoGhashBlocks { tag: place, .. } | compiler.BirOp.CryptoSha512Blocks { state: place, .. } | compiler.BirOp.CryptoSha1Blocks { state: place, .. } => {
+                        if place.projections.len() > 0 && vb_place_deref_mut(place) { op_haz = true }
+                        vb_note_w(mut stamp, mut slots, ns, mark, place.root)
+                    }
+                    compiler.BirOp.BufSlice { place, writable, .. } => {
+                        if writable {
+                            if place.projections.len() > 0 && vb_place_deref_mut(place) { op_haz = true }
+                            vb_mark_exp(mut exposed, ns, place.root.to_u64())
+                        }
+                    }
+                    compiler.BirOp.LendPlace { dst, place } => {
+                        if vb_lends_mut(types, f, dst) {
+                            block_blind[bi] = true
+                            vb_mark_exp(mut exposed, ns, place.root.to_u64())
+                        }
+                    }
+                    compiler.BirOp.MakeStackFn { captures, .. } => vb_mark_exposed_args(captures, ns, mut exposed)
+                    compiler.BirOp.SwapPlaces { a, b } => {
+                        if (a.projections.len() > 0 && vb_place_deref_mut(a)) || (b.projections.len() > 0 && vb_place_deref_mut(b)) { op_haz = true }
+                        if !vb_is_swap_elem_write(types, f, a) { vb_note_w(mut stamp, mut slots, ns, mark, a.root) }
+                        if !vb_is_swap_elem_write(types, f, b) { vb_note_w(mut stamp, mut slots, ns, mark, b.root) }
+                    }
+                    _ => {
+                        let bare = false
+                        let _ = compiler.any_op_bare_slot(inst.op, |slot| { bare = true; vb_note_w(mut stamp, mut slots, ns, mark, slot); false })
+                        // Bare-slot ops carry no `BirPlace` and are all writes (pinned in `local_operands_tests.blood`);
+                        // skip the generic scan unless `bir_opaque_write` flags them opaque.
+                        if !bare || bir_opaque_write(inst.op) {
+                            if vb_inst_opaque_write(inst) {
+                                block_blind[bi] = true
+                                if vb_inst_deref_mut_write(inst) || field_alias_hazard || !vb_call_read_only_with(types, f, inst.op, read_clean) { op_haz = true }
+                            }
+                            vb_note_exposed(types, f, ns, inst, mut exposed)
+                            if inst.op is compiler.BirOp.AtomicAddr { place, .. } { vb_note_w(mut stamp, mut slots, ns, mark, place.root) }
+                            wbuf.clear(); compiler.op_push_writes(inst.op, mut wbuf)
+                            for w in wbuf { vb_note_w(mut stamp, mut slots, ns, mark, w) }
+                        }
+                    }
+                }
+            }
+            if op_haz { block_hazard[bi] = true; block_blind[bi] = true }
+            if caps.has_mut { wbuf.clear(); vb_for_cap_havoc(caps, inst.op, mut wbuf); for w in wbuf { vb_note_w(mut stamp, mut slots, ns, mark, w) } }
+            if inst.ownership is .Some(own) {
+                match own {
+                    compiler.OwnershipOp.Fill { access, .. } | compiler.OwnershipOp.Replace { access, .. }
+                    | compiler.OwnershipOp.Drop { access, .. } | compiler.OwnershipOp.Take { access, .. }
+                    | compiler.OwnershipOp.CommitEdit { access, .. } => {
+                        if vb_mem_deref_mut(access) { block_hazard[bi] = true; block_blind[bi] = true }
+                        match access {
+                            compiler.BirMem.Root { at } | compiler.BirMem.Through { at, .. } =>
+                                if !vb_is_field_elem_write(types, f, at) { vb_note_w(mut stamp, mut slots, ns, mark, at.root) }
+                        }
+                    }
+                    compiler.OwnershipOp.BeginEdit { access, .. }
+                    | compiler.OwnershipOp.Lend { access, kind: compiler.BirLoanKind.Mut, .. } => {
+                        if vb_mem_deref_mut(access) { block_hazard[bi] = true; block_blind[bi] = true }
+                        vb_mark_exp(mut exposed, ns, vb_mem_root(access).to_u64())
+                    }
+                    compiler.OwnershipOp.Lend { kind: compiler.BirLoanKind.View, .. }
+                    | compiler.OwnershipOp.Read | compiler.OwnershipOp.Copy
+                    | compiler.OwnershipOp.CopyReg | compiler.OwnershipOp.LendValue
+                    | compiler.OwnershipOp.End | compiler.OwnershipOp.DropValue
+                    | compiler.OwnershipOp.ScopeEnd => ()
+                }
+            }
+        }
+        off.push(slots.len())
+    }
+    // Re-run once with `field_alias_hazard = true` if a direct caller passed `false` for a body
+    // containing a `vb_op_field_alias_hazard` op so earlier read-only calls and indirect-sequence
+    // writes mark `block_hazard`/`block_blind` consistently (zero cost when pre-scanned).
+    if has_raw_alias && !field_alias_hazard {
+        return vb_build_write_info_with(types, f, caps, true, true, read_clean)
+    }
+    let addr_exposed: Vec<bool> = []
+    if has_raw_alias {
+        addr_exposed = exposed.clone()
+        vb_mark_lent_exposed(types, f, ns, mut exposed, mut addr_exposed)
+        if addr_exposed.len() > 0 {
+            for bi: u64 in 0..nb {
+                if block_hazard[bi] && block_blind[bi] { continue }
+                for inst in f.blocks[bi].insts {
+                    if vb_inst_writes_addr_exposed(types, f, inst, addr_exposed) {
+                        block_hazard[bi] = true; block_blind[bi] = true; break
+                    }
+                }
+            }
+        }
+    }
+    let sc: Vec<u32> = []; let ex: Vec<u32> = []; let bl: Vec<u32> = []
+    if exposed.len() > 0 { for si: u64 in 0..ns { if exposed[si] {
+        let su = si.to_u32(); bl.push(su)
+        if vb_scalar_slot(types, f, si) { sc.push(su) } else { ex.push(su) }
+    } } }
+    VbWriteInfo { off, slots, block_blind, block_hazard, blind_slots: bl, scalar_slots: sc, exposed_slots: ex, addr_exposed }
+}
+priv fn vb_writes_in_with(ns: u64, wi: VbWriteInfo, mut sc: DiffScratch) -> (u32, bool) {
+    let wmark = sc.written_stamp.alloc(ns, 1, DENSE_DIFF_LIMIT)
+    sc.written_list.clear()
+    let any_blind = false; let any_haz = false
+    let nbb = wi.block_blind.len()
+    for ni: u64 in 0..sc.dom_nodes.len() {
+        let bi = sc.dom_nodes.items.get(ni)
+        if bi < nbb {
+            if wi.block_blind[bi] { any_blind = true }
+            if wi.block_hazard[bi] { any_haz = true }
+            for k: u64 in wi.off[bi]..wi.off[bi + 1] {
+                let s = wi.slots.items.get(k).to_u64()
+                if s < ns && sc.written_stamp.get(s) != wmark { sc.written_stamp.set(s, wmark); sc.written_list.push(s) }
+            }
+        }
+    }
+    if any_blind {
+        for s in wi.blind_slots {
+            let su = s.to_u64()
+            if su < ns && sc.written_stamp.get(su) != wmark { sc.written_stamp.set(su, wmark); sc.written_list.push(su) }
+        }
+    }
+    (wmark, any_haz)
+}
+
+// --- Guards & Bellman-Ford / BoolArena predecessor joins ---
+
+priv fn vb_finish_join(cfg: BirCfg, at: u64, mut st: BirWalkState) {
+    if at >= st.pending_join.len() || !st.pending_join[at] { return () }
+    st.pending_join[at] = false
+    for pi: u64 in cfg.pred_off.get(at).to_u64()..cfg.pred_off.get(at + 1).to_u64() {
+        let p = cfg.pred_from.get(pi).to_u64()
+        if p < st.pred_uses.len() { st.pred_uses[p] = st.pred_uses[p] - 1; if st.pred_uses[p] == 0 { st.pred_envs[p] = Option.None } }
+    }
+}
+
+priv fn vb_mark_subtree_dead(cfg: BirCfg, mode: Mode, at: u64, mut st: BirWalkState) {
+    let stack: Vec<u64> = [at]
+    let nb = cfg.nb.to_u64()
+    if mode is Mode.Infer { compiler.ensure_vec(mut st.dead_block, nb, false) } else { compiler.ensure_vec(mut st.infeasible_block, nb, false) }
+    while stack.len() > 0 {
+        let cur = stack[stack.len() - 1]; stack.truncate(stack.len() - 1)
+        if cur >= nb { continue }
+        if mode is Mode.Infer { if st.dead_block[cur] { continue }; st.dead_block[cur] = true; vb_finish_join(cfg, cur, mut st) }
+        else { if st.infeasible_block[cur] { continue }; st.infeasible_block[cur] = true }
+        for ki: u64 in cfg.kid_off.get(cur).to_u64()..cfg.kid_off.get(cur + 1).to_u64() { stack.push(cfg.kid_to.get(ki).to_u64()) }
+    }
+}
+
+/// Commit a `vb_mark` in place: when no enclosing mark owns the trail, drop the recorded undo
+/// entries, disable tracking, and clear `facts.settled` so later untracked edits cannot be skipped
+/// by incremental propagation. With an enclosing mark (`m.prev`), keep both tracking and entries so
+/// the outer `vb_rewind` still rolls these mutations back.
+priv fn vb_commit(mut env: BirEnv, m: BirMark) {
+    if !m.prev {
+        env.facts.span_undo.truncate(m.su)
+        env.facts.edge_undo.truncate(m.eu)
+        env.facts.scaled_undo.truncate(m.scu)
+        env.rv_undo.truncate(m.rv)
+        env.rb_undo.truncate(m.rb)
+        env.sv_undo.truncate(m.sv)
+        env.sb_undo.truncate(m.sb)
+        env.re_undo.truncate(m.re)
+        env.se_undo.truncate(m.se)
+        env.tracking = false
+        env.facts.tracking = false
+        env.facts.settled = false
+    }
+}
+
+priv fn vb_edge_guard(mut env: BirEnv, mut pool: BirPool, gid: u32) -> bool {
+    let mark = vb_mark(mut env)
+    if facts_apply_bool_with(mut env.facts, pool.bools, gid, true, 0, mut pool.sc) || (env.nz_bounds.len() > 0 && vb_discharge_nz(mut env.facts, env.nz_bounds, mut pool.sc)) { vb_rewind(mut env, mark); true }
+    else { vb_commit(mut env, mark); false }
+}
+
+priv fn vb_clone_sub_rels(rels: Vec<SubRel>, from: u64) -> Vec<SubRel> {
+    let n = rels.len()
+    let end = if n > MAX_SUBREL_SCAN { MAX_SUBREL_SCAN } else { n }
+    if from >= end { return [] }
+    let out: Vec<SubRel> = Vec.with_capacity(end - from)
+    for i: u64 in from..end { out.push(rels.items.get(i)) }
+    move out
+}
+
+priv fn vb_is_single_pred(cfg: BirCfg, child: u64, p: u64) -> bool {
+    let p0 = cfg.pred_off.get(child).to_u64()
+    cfg.pred_off.get(child + 1).to_u64() == p0 + 1 && cfg.pred_from.get(p0).to_u64() == p
+}
+
+priv fn vb_walk_block(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, caps: VbCapMap, wi: VbWriteInfo, mode: Mode, parent: Option<u64>, at: u64, mut env: BirEnv, mut st: BirWalkState) fails { ProofInvalid } {
+    vb_finish_join(cfg, at, mut st)
+    vb_sync_ranges(st.pool, mut env)
+    if parent is Option.Some { value: p } {
+        if vb_is_single_pred(cfg, at, p) {
+            if vb_term_edge_guard_from(types, f, mut st.pool, vb_term_bool(f, env, p), vb_term_discr(f, env, p), p, at) is Option.Some { value: gid } {
+                if at < st.block_guard.len() { st.block_guard[at] = Option.Some { value: gid } }
+                vb_sync_ranges(st.pool, mut env)
+                if vb_edge_guard(mut env, mut st.pool, gid) {
+                    vb_mark_subtree_dead(cfg, mode, at, mut st)
+                    if mode is Mode.Infer { return () }
+                }
+            }
+        }
+    } else if cfg.pred_off.get(at + 1) > cfg.pred_off.get(at) {
+        let _ = dom_between_with(f.blocks.len(), cfg.pred_off, cfg.pred_from, Option.None, at, mut st.pool.sc)
+        let (_, haz) = vb_writes_in_with(f.slots.len(), wi, mut st.pool.sc)
+        let nw = st.pool.sc.written_list.len()
+        for wi_i: u64 in 0..nw { vb_fresh_slot(types, f, mut st.pool, mut env, st.pool.sc.written_list.items.get(wi_i).to_u32()) }
+        if haz { vb_new_field_epoch(mut st.pool, mut env) }
+    }
+    let block = f.blocks[at]
+    for ii: u64 in 0..block.insts.len() {
+        let inst = block.insts[ii]
+        match vb_check_or_upgrade(types, f, mut st.pool, mut env, mode, inst, at.to_u32(), ii.to_u32())? {
+            Option.Some { value: next } => {
+                vb_transfer_inst_fast(types, f, caps, wi.scalar_slots, wi.exposed_slots, mut st.wbuf, mut st.pool, mut env, next)
+                if st.pool.elem_collect { vb_elem_note_inst(types, f, cfg, mut st.pool, mut env, next) }
+                if mode is Mode.Infer && !st.pool.suppress_fail { st.edits.push((at, ii, next)) }
+            }
+            Option.None => {
+                vb_transfer_inst_fast(types, f, caps, wi.scalar_slots, wi.exposed_slots, mut st.wbuf, mut st.pool, mut env, inst)
+                if st.pool.elem_collect { vb_elem_note_inst(types, f, cfg, mut st.pool, mut env, inst) }
+            }
+        }
+    }
+    if at < st.pred_envs.len() && st.pred_uses[at] > 0 {
+        let has_se = st.pool.slot_field_local.len() > 0 && env.slot_ep.len() > 0
+        st.pred_envs[at] = Option.Some { value: match block.term {
+            compiler.BirTerminator.Jump { target } => {
+                let tu = target.to_u64(); let nb_u = f.blocks.len()
+                let use_sparse = st.pred_uses[at] == 1 && tu < nb_u && st.pending_join[tu] && tu < st.join_w_off.len()
+                let has_len = st.pool.len_of.len() > 0
+                let (ss, sv, sb, se_v, sls) = if use_sparse {
+                    let wo0 = st.join_w_off[tu]; let wo1 = st.join_w_end[tu]; let nws = wo1 - wo0
+                    let ss0: Vec<Option<Span>> = Vec.with_capacity(nws)
+                    let sv0: Vec<Option<Aff>> = Vec.with_capacity(nws)
+                    let has_sb = env.slot_bool.len() > 0
+                    let sb0: Vec<Option<u32>> = if has_sb { Vec.with_capacity(nws) } else { [] }
+                    let se0: Vec<u32> = if has_se { Vec.with_capacity(nws) } else { [] }
+                    let sls0: Vec<Option<Span>> = []
+                    for wi_s: u64 in wo0..wo1 {
+                        let si = st.join_w_slots.items.get(wi_s).to_u64()
+                        let av = if si < env.slot_val.len() { env.slot_val.items.get(si) } else { Option<Aff>.None }
+                        sv0.push(av)
+                        ss0.push(match av { Option.Some { value: pa } => vb_aff_span_raw(env.facts.spans, pa), Option.None => Option<Span>.None })
+                        if has_sb { sb0.push(if si < env.slot_bool.len() { env.slot_bool.items.get(si) } else { Option<u32>.None }) }
+                        if has_se { se0.push(if si < env.slot_ep.len() { env.slot_ep.items.get(si) } else { 0u32 }) }
+                        if has_len && si < f.slots.len() && vb_is_dyn_seq_ty(types, f.slots[si].ty) && !st.pool.field_alias_hazard && vb_snap_len_span(st.pool.len_of, env.facts.spans, av) is Option.Some { value: lsp } {
+                            if sls0.len() == 0 { sls0 = Vec.filled(nws, Option<Span>.None) }
+                            sls0[wi_s - wo0] = Option.Some { value: lsp }
+                        }
+                    }
+                    (ss0, sv0, sb0, se0, sls0)
+                } else {
+                    let nsv = env.slot_val.len()
+                    let ss0: Vec<Option<Span>> = Vec.with_capacity(nsv)
+                    let sls0: Vec<Option<Span>> = []
+                    for si: u64 in 0..nsv {
+                        let av = env.slot_val.items.get(si)
+                        ss0.push(match av {
+                            Option.Some { value: pa } => vb_aff_span_raw(env.facts.spans, pa)
+                            Option.None => Option<Span>.None
+                        })
+                        if has_len && si < f.slots.len() && vb_is_dyn_seq_ty(types, f.slots[si].ty) && !st.pool.field_alias_hazard && vb_snap_len_span(st.pool.len_of, env.facts.spans, av) is Option.Some { value: lsp } {
+                            if sls0.len() == 0 { sls0 = Vec.filled(nsv, Option<Span>.None) }
+                            sls0[si] = Option.Some { value: lsp }
+                        }
+                    }
+                    (ss0, env.slot_val.clone(), env.slot_bool.clone(), if has_se { env.slot_ep.clone() } else { [] }, sls0)
+                }
+                let stop = if use_sparse { cfg.idom.get(tu).to_u64() } else { nb_u }
+                let use_delta = stop < nb_u && stop < st.dom_valid.len() && st.dom_valid[stop] && env.facts.tracking
+                    && st.dom_ne[stop] <= env.facts.edges.len() && st.dom_eu[stop] <= env.facts.edge_undo.len()
+                    && st.dom_nsr[stop] <= env.facts.sub_rels.len()
+                if use_delta {
+                    let bne = st.dom_ne[stop]; let beu = st.dom_eu[stop]; let bsr = st.dom_nsr[stop]
+                    let ne_now = env.facts.edges.len(); let eu_now = env.facts.edge_undo.len()
+                    let adds: Vec<DiffEdge> = if ne_now > bne { Vec.with_capacity(ne_now - bne) } else { [] }
+                    for ei: u64 in bne..ne_now { adds.push(env.facts.edges.items.get(ei)) }
+                    let mods: Vec<(u32, i64)> = []
+                    for ui: u64 in beu..eu_now {
+                        let (idx, _) = env.facts.edge_undo.items.get(ui)
+                        if idx.to_u64() < bne { mods.push((idx, env.facts.edges.items.get(idx.to_u64()).c)) }
+                    }
+                    PredSnap {
+                        compact: true, delta: true, sparse_slots: true, w_join: tu, base_ne: bne, base_nsr: bsr,
+                        span_len: env.facts.spans.len(), slot_spans: ss,
+                        spans: [], edges: adds, edge_mods: mods,
+                        scaled_edges: if env.facts.scaled_edges.len() > 0 { env.facts.scaled_edges.clone() } else { [] },
+                        sub_rels: vb_clone_sub_rels(env.facts.sub_rels, bsr),
+                        slot_val: sv, slot_bool: sb, term_bool: Option.None, term_discr: Option.None,
+                        field_epoch: env.field_epoch, slot_ep: se_v, slot_len_spans: sls,
+                    }
+                } else {
+                    PredSnap {
+                        compact: true, sparse_slots: use_sparse, w_join: tu,
+                        span_len: env.facts.spans.len(), slot_spans: ss,
+                        spans: [], edges: env.facts.edges.clone(),
+                        scaled_edges: if env.facts.scaled_edges.len() > 0 { env.facts.scaled_edges.clone() } else { [] },
+                        sub_rels: vb_clone_sub_rels(env.facts.sub_rels, 0),
+                        slot_val: sv, slot_bool: sb, term_bool: Option.None, term_discr: Option.None,
+                        field_epoch: env.field_epoch, slot_ep: se_v, slot_len_spans: sls,
+                    }
+                }
+            }
+            _ => PredSnap {
+                compact: false, span_len: env.facts.spans.len(), slot_spans: [],
+                spans: env.facts.spans.clone(), edges: env.facts.edges.clone(), scaled_edges: env.facts.scaled_edges.clone(), sub_rels: vb_clone_sub_rels(env.facts.sub_rels, 0),
+                slot_val: env.slot_val.clone(), slot_bool: env.slot_bool.clone(), term_bool: vb_term_bool(f, env, at), term_discr: vb_term_discr(f, env, at),
+                field_epoch: env.field_epoch, slot_ep: if has_se { env.slot_ep.clone() } else { [] },
+            }
+        } }
+    }
+    let k0 = cfg.kid_off.get(at).to_u64(); let k1 = cfg.kid_off.get(at + 1).to_u64()
+    if k0 == k1 { return () }
+    if k0 + 1 == k1 {
+        let child = cfg.kid_to.get(k0).to_u64()
+        if vb_is_single_pred(cfg, child, at) { vb_walk_block(types, f, cfg, caps, wi, mode, Option.Some { value: at }, child, mut env, mut st)? }
+        else { vb_walk_joined(types, f, cfg, caps, wi, mode, at, child, mut env, mut st)? }
+        return ()
+    }
+    let direct: Vec<u64> = []; let joined: Vec<u64> = []
+    for ki: u64 in k0..k1 { let c = cfg.kid_to.get(ki).to_u64(); if vb_is_single_pred(cfg, c, at) { direct.push(c) } else { joined.push(c) } }
+    let ordered = sort_rpo(joined, cfg.rank)
+    let nd = direct.len(); let no = ordered.len()
+    if no > 0 && at < st.dom_valid.len() {
+        env.tracking = true; env.facts.tracking = true
+        st.dom_ne[at] = env.facts.edges.len()
+        st.dom_eu[at] = env.facts.edge_undo.len()
+        st.dom_nsr[at] = env.facts.sub_rels.len()
+        st.dom_valid[at] = true
+    }
+    for di: u64 in 0..nd {
+        if di + 1 == nd && no == 0 { vb_walk_block(types, f, cfg, caps, wi, mode, Option.Some { value: at }, direct[di], mut env, mut st)? }
+        else { let m = vb_mark(mut env); vb_walk_block(types, f, cfg, caps, wi, mode, Option.Some { value: at }, direct[di], mut env, mut st)?; vb_rewind(mut env, m) }
+    }
+    for oi: u64 in 0..no {
+        if oi + 1 == no { vb_walk_joined(types, f, cfg, caps, wi, mode, at, ordered[oi], mut env, mut st)? }
+        else { let m = vb_mark(mut env); vb_walk_joined(types, f, cfg, caps, wi, mode, at, ordered[oi], mut env, mut st)?; vb_rewind(mut env, m) }
+    }
+}
+
+priv fn vb_walk_joined(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, caps: VbCapMap, wi: VbWriteInfo, mode: Mode, at: u64, child: u64, mut j_env: BirEnv, mut st: BirWalkState) fails { ProofInvalid } {
+    let nb = f.blocks.len(); let ns = f.slots.len()
+    let dmark = dom_between_with(nb, cfg.pred_off, cfg.pred_from, Option.Some { value: at }, child, mut st.pool.sc)
+    let is_cycle = child < nb && st.pool.sc.dom_stamp.get(child) == dmark
+    let (wmark, haz) = vb_writes_in_with(ns, wi, mut st.pool.sc)
+    vb_sync_ranges(st.pool, mut j_env)
+    let p0 = cfg.pred_off.get(child).to_u64(); let p1 = cfg.pred_off.get(child + 1).to_u64()
+    if is_cycle {
+        st.saw_cycle = true
+        let entry_direct = for pi: u64 in p0..p1 { let p = cfg.pred_from.get(pi).to_u64(); if p < nb && p != at && cfg.reachable.get(p) && !cfg_dominates(cfg, child, p) { break false } } else { true }
+        if entry_direct && vb_term_edge_guard_from(types, f, mut st.pool, vb_term_bool(f, j_env, at), vb_term_discr(f, j_env, at), at, child) is Option.Some { value: gid } {
+            vb_sync_ranges(st.pool, mut j_env)
+            if vb_edge_guard(mut j_env, mut st.pool, gid) {
+                vb_mark_subtree_dead(cfg, mode, child, mut st)
+                if mode is Mode.Infer { return () }
+            }
+        }
+        if st.pool.sc.written_list.len() == 0 {
+            if haz { vb_new_field_epoch(mut st.pool, mut j_env) }
+        } else {
+            let between = Vec.filled(nb, false)
+            for ni: u64 in 0..st.pool.sc.dom_nodes.len() { between[st.pool.sc.dom_nodes.items.get(ni)] = true }
+            let written = Vec.filled(ns, false)
+            for wi_i: u64 in 0..st.pool.sc.written_list.len() { written[st.pool.sc.written_list.items.get(wi_i)] = true }
+            let lw = vb_loop_scan(f, cfg, caps, wi, between, child)
+            let any_c = lw.stores.len() > 0 && (for si: u64 in 0..ns { if written[si] && si < lw.store_cnt.len() && lw.store_cnt[si] > 0 && !lw.bad_write[si] { break true } } else { false })
+            if any_c {
+                let init_vals = j_env.slot_val.clone()
+                let init_spans = [match a { Option.Some { value } => FlowFacts.aff_span(j_env.facts, value), Option.None => Option<Span>.None } for a in j_env.slot_val]
+                let init_facts = FlowFacts { spans: j_env.facts.spans.clone(), edges: j_env.facts.edges.clone(), scaled_edges: j_env.facts.scaled_edges.clone(), sub_rels: j_env.facts.sub_rels.clone() }
+                for si: u64 in 0..ns { if written[si] { vb_fresh_slot(types, f, mut st.pool, mut j_env, si.to_u32()) } }
+                if haz { vb_new_field_epoch(mut st.pool, mut j_env) }
+                vb_loop_refine(types, f, cfg, caps, wi, between, child, written, mut lw, init_vals, init_spans, init_facts, haz, mut st.pool, mut j_env)
+            } else {
+                for si: u64 in 0..ns { if written[si] { vb_fresh_slot(types, f, mut st.pool, mut j_env, si.to_u32()) } }
+                if haz { vb_new_field_epoch(mut st.pool, mut j_env) }
+            }
+        }
+    } else {
+        for wi_i: u64 in 0..st.pool.sc.written_list.len() {
+            vb_fresh_slot(types, f, mut st.pool, mut j_env, st.pool.sc.written_list.items.get(wi_i).to_u32())
+        }
+        if haz { vb_new_field_epoch(mut st.pool, mut j_env) }
+        if p1 - p0 >= 2 {
+            let no_dead = st.dead_block.len() == 0 && st.infeasible_block.len() == 0
+            let all_ready = for pi: u64 in p0..p1 { let p = cfg.pred_from.get(pi).to_u64(); if (p >= st.dead_block.len() || !st.dead_block[p]) && (p >= st.infeasible_block.len() || !st.infeasible_block[p]) && (p >= st.pred_envs.len() || st.pred_envs[p] is Option.None) { break false } } else { true }
+            if !no_dead || all_ready {
+                let live_p: Vec<u64> = Vec.with_capacity(p1 - p0)
+                for pi: u64 in p0..p1 { let p = cfg.pred_from.get(pi).to_u64(); if (p >= st.dead_block.len() || !st.dead_block[p]) && (p >= st.infeasible_block.len() || !st.infeasible_block[p]) { live_p.push(p) } }
+                if live_p.len() == 0 {
+                    // Mirror the single-pred and loop-entry paths: Mode.Check marks the subtree
+                    // infeasible so downstream joins drop it like Mode.Infer, while still walking
+                    // `child` to reject forged claims.
+                    vb_mark_subtree_dead(cfg, mode, child, mut st)
+                    if mode is Mode.Infer { return () }
+                }
+                if live_p.len() > 0 && all_ready {
+                    vb_join_preds(types, f, mut st.pool, cfg, st.block_guard, at, child, live_p, st.pred_envs, ns, wmark, haz, mut j_env)
+                }
+            }
+        }
+    }
+    vb_walk_block(types, f, cfg, caps, wi, mode, Option.Some { value: at }, child, mut j_env, mut st)?
+}
+
+/// Run the shared domain proof pass over a prebuilt `BirCfg`. Returns `Some(upgraded)` only in
+/// `Mode.Infer` when at least one site actually upgraded.
+priv fn walk_bir_cfg(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, mode: Mode) -> Option<compiler.BirFunction> fails { ProofInvalid } {
+    walk_bir_cfg_consts(types, f, cfg, mode, move [])?
+}
+
+priv fn walk_apply_edits(mut f: compiler.BirFunction, edits: Vec<(u64, u64, compiler.BirInst)>) {
+    for i: u64 in 0..edits.len() { let (bi, ii, inst) = edits[i]; f.blocks[bi].insts[ii] = inst.clone() }
+}
+
+priv fn walk_bir_cfg_edits(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, mode: Mode, move const_vals: Vec<(u32, compiler.BirLiteral)>) -> Vec<(u64, u64, compiler.BirInst)> fails { ProofInvalid } {
+    let empty_stats: Vec<ShadowStats> = []
+    walk_bir_cfg_inner(types, f, cfg, mode, move const_vals, false, false, false, mut empty_stats)?
+}
+
+priv fn walk_bir_cfg_consts(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, mode: Mode, move const_vals: Vec<(u32, compiler.BirLiteral)>) -> Option<compiler.BirFunction> fails { ProofInvalid } {
+    let edits = walk_bir_cfg_edits(types, f, cfg, mode, move const_vals)?
+    if edits.len() == 0 { return Option.None }
+    let out = f.clone(); walk_apply_edits(mut out, edits); Option.Some { value: out }
+}
+
+priv fn walk_bir_cfg_shadow(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, mode: Mode, shadow_verify: bool, shadow_trace: bool, record_stats: bool, mut stats_out: Vec<ShadowStats>) -> Option<compiler.BirFunction> fails { ProofInvalid } {
+    let edits = walk_bir_cfg_inner(types, f, cfg, mode, move [], shadow_verify, shadow_trace, record_stats, mut stats_out)?
+    if edits.len() == 0 { return Option.None }
+    let out = f.clone(); walk_apply_edits(mut out, edits); Option.Some { value: out }
+}
+
+priv fn vb_has_wrap_edit(f: compiler.BirFunction, edits: Vec<(u64, u64, compiler.BirInst)>) -> bool {
+    for i: u64 in 0..edits.len() {
+        let (bi, ii, next) = edits[i]
+        if bi >= f.blocks.len() || ii >= f.blocks[bi].insts.len() { continue }
+        match (f.blocks[bi].insts[ii].op, next.op) {
+            (compiler.BirOp.Binary { op: old_op, .. }, compiler.BirOp.Binary { op: new_op, .. }) if vb_is_wrap_binop(old_op) && vb_nowrap_claimed(new_op) => return true
+            (compiler.BirOp.LaneBinary { op: old_op, .. }, compiler.BirOp.LaneBinary { op: new_op, .. }) if vb_is_wrap_binop(old_op) && vb_nowrap_claimed(new_op) => return true
+            (compiler.BirOp.Unary { op: compiler.BirUnaryOp.IntNegWrap, .. }, compiler.BirOp.Unary { op: compiler.BirUnaryOp.IntNegNoWrap, .. }) => return true
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn vb_elem_acc_join(a: ElemAcc, b: ElemAcc) -> ElemAcc {
+    match (a, b) {
+        (ElemAcc.Bot, _) => b
+        (_, ElemAcc.Bot) => a
+        (ElemAcc.Top, _) | (_, ElemAcc.Top) => ElemAcc.Top
+        (ElemAcc.Range { span: sa }, ElemAcc.Range { span: sb }) => match (sa, sb) {
+            (Span.Unsigned { bits: ba, lo: la, hi: ha }, Span.Unsigned { bits: bb, lo: lb, hi: hb }) if ba == bb =>
+                ElemAcc.Range { span: Span.Unsigned { bits: ba, lo: if la < lb { la } else { lb }, hi: if ha > hb { ha } else { hb } } }
+            (Span.Signed { bits: ba, lo: la, hi: ha }, Span.Signed { bits: bb, lo: lb, hi: hb }) if ba == bb =>
+                ElemAcc.Range { span: Span.Signed { bits: ba, lo: if la < lb { la } else { lb }, hi: if ha > hb { ha } else { hb } } }
+            _ => ElemAcc.Top
+        }
+    }
+}
+
+priv fn vb_span_strictly_tighter(sc: compiler.BirScalar, sp: Span) -> bool {
+    let Option.Some { value: full } = vb_scalar_span(sc) else { return false }
+    match (full, sp) {
+        (Span.Unsigned { bits: fb, lo: flo, hi: fhi }, Span.Unsigned { bits: sb, lo, hi }) =>
+            fb == sb && lo <= hi && lo >= flo && hi <= fhi && (lo > flo || hi < fhi)
+        (Span.Signed { bits: fb, lo: flo, hi: fhi }, Span.Signed { bits: sb, lo, hi }) =>
+            fb == sb && lo <= hi && lo >= flo && hi <= fhi && (lo > flo || hi < fhi)
+        _ => false
+    }
+}
+
+priv fn vb_elem_join_aff(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, sc: compiler.BirScalar, acc: ElemAcc, env: BirEnv, reg: u32) -> ElemAcc {
+    if acc is ElemAcc.Top || !vb_reg_is_scalar(types, f, reg, sc) { return ElemAcc.Top }
+    let Option.Some { value: a } = vb_reg(env, reg) else { return ElemAcc.Top }
+    let Option.Some { value: sp } = FlowFacts.aff_span(env.facts, a) else { return ElemAcc.Top }
+    let signed = compiler.is_signed_int(sc)
+    let bits = compiler.bit_width(sc).to_u8()
+    let ok = match (signed, sp) {
+        (false, Span.Unsigned { bits: sb, lo, hi }) => sb == bits && lo <= hi
+        (true, Span.Signed { bits: sb, lo, hi }) => sb == bits && lo <= hi
+        _ => false
+    }
+    if !ok { return ElemAcc.Top }
+    vb_elem_acc_join(acc, ElemAcc.Range { span: sp })
+}
+
+priv fn vb_reg_is_const_zero(env: BirEnv, reg: u32) -> bool {
+    match vb_reg(env, reg) {
+        Option.Some { value: a } => FlowFacts.aff_span(env.facts, a) is Option.Some { value: Span.Unsigned { lo: 0u64, hi: 0u64, .. } }
+        Option.None => false
+    }
+}
+
+priv fn vb_reg_elem_acc(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, sc: compiler.BirScalar, env: BirEnv, reg: u32, expect: u8, depth: u32) -> ElemAcc {
+    if depth > ELEM_INIT_MAX_DEPTH || !cfg_single_def(cfg, reg) { return ElemAcc.Top }
+    let ru = reg.to_u64()
+    let bi = cfg.def_block.get(ru).to_u64()
+    let ii = cfg.def_inst.get(ru).to_u64()
+    if bi >= f.blocks.len() || ii >= f.blocks[bi].insts.len() { return ElemAcc.Top }
+    match vb_elem_init_step(f.reg_types, f.blocks[bi].insts[ii].op, reg, expect) {
+        ElemInitStep.Forward { src, next_expect } => vb_reg_elem_acc(types, f, cfg, sc, env, src, next_expect, depth + 1u32)
+        ElemInitStep.Opaque => ElemAcc.Top
+        ElemInitStep.Leaf => match f.blocks[bi].insts[ii].op {
+            compiler.BirOp.BufNew { elem_ty, .. } => {
+                if elem_ty.to_u64() < types.len() && compiler.node_has_scalar(types[elem_ty.to_u64()], sc) { ElemAcc.Bot } else { ElemAcc.Top }
+            }
+            compiler.BirOp.BufFilled { count, elem_ty, elem, .. } => {
+                if elem_ty.to_u64() >= types.len() || !compiler.node_has_scalar(types[elem_ty.to_u64()], sc) { return ElemAcc.Top }
+                if vb_reg_is_const_zero(env, count) { ElemAcc.Bot } else { vb_elem_join_aff(types, f, sc, ElemAcc.Bot, env, elem) }
+            }
+            compiler.BirOp.MakeArrayRepeat { elem_ty, len, elem, .. } => {
+                if elem_ty.to_u64() >= types.len() || !compiler.node_has_scalar(types[elem_ty.to_u64()], sc) { return ElemAcc.Top }
+                if len == 0u32 { ElemAcc.Bot } else { vb_elem_join_aff(types, f, sc, ElemAcc.Bot, env, elem) }
+            }
+            compiler.BirOp.MakeTuple { ty, elems, .. } => {
+                if ty.to_u64() >= types.len() { return ElemAcc.Top }
+                let compiler.BirTypeNode.Array { elem: aelem, len } = types[ty.to_u64()] else { return ElemAcc.Top }
+                if len.to_u64() != elems.len() || aelem.to_u64() >= types.len() || !compiler.node_has_scalar(types[aelem.to_u64()], sc) { return ElemAcc.Top }
+                let acc = ElemAcc.Bot
+                for e in elems {
+                    acc = vb_elem_join_aff(types, f, sc, acc, env, e)
+                    if acc is ElemAcc.Top { break }
+                }
+                acc
+            }
+            _ => ElemAcc.Top
+        }
+    }
+}
+
+@inline priv fn vb_elem_propagate_if_needed(mut pool: BirPool, mut env: BirEnv) {
+    if env.facts.edges.len() > 0u64 || env.facts.scaled_edges.len() > 0u64 || env.facts.sub_rels.len() > 0u64 {
+        let _ = FlowFacts.propagate_edges_with(mut env.facts, mut pool.sc)
+    }
+}
+
+priv fn vb_elem_note_val(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, sc: compiler.BirScalar, mut pool: BirPool, mut env: BirEnv, si: u64, reg: u32) {
+    if si >= pool.elem_acc.len() || pool.elem_acc[si] is ElemAcc.Top { return () }
+    vb_elem_propagate_if_needed(mut pool, mut env)
+    let cur = pool.elem_acc[si]
+    pool.elem_acc[si] = vb_elem_join_aff(types, f, sc, cur, env, reg)
+}
+
+priv fn vb_elem_note_init(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, sc: compiler.BirScalar, expect: u8, mut pool: BirPool, mut env: BirEnv, si: u64, src: u32) {
+    if si >= pool.elem_acc.len() || pool.elem_acc[si] is ElemAcc.Top { return () }
+    vb_elem_propagate_if_needed(mut pool, mut env)
+    let cur = pool.elem_acc[si]
+    let init = vb_reg_elem_acc(types, f, cfg, sc, env, src, expect, 0u32)
+    pool.elem_acc[si] = vb_elem_acc_join(cur, init)
+}
+
+priv fn vb_elem_note_inst(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, mut pool: BirPool, mut env: BirEnv, inst: compiler.BirInst) {
+    match inst.op {
+        compiler.BirOp.StorePlace { place, src } => {
+            let cand = vb_elem_cand_at(cfg.slot_elem_cand, place.root)
+            let Option.Some { value: sc } = vb_elem_cand_scalar(cand) else { return () }
+            let si = place.root.to_u64()
+            if vb_elem_is_whole_place(cand, place) {
+                let expect = vb_elem_place_expect(cand, place)
+                vb_elem_note_init(types, f, cfg, sc, expect, mut pool, mut env, si, src)
+            } else if vb_elem_is_index_place(cand, place) {
+                vb_elem_note_val(types, f, sc, mut pool, mut env, si, src)
+            }
+        }
+        compiler.BirOp.BufSet { place, elem, .. } | compiler.BirOp.BufPush { place, elem } | compiler.BirOp.BufPushWithinCap { place, elem, .. } => {
+            let cand = vb_elem_cand_at(cfg.slot_elem_cand, place.root)
+            let Option.Some { value: sc } = vb_elem_cand_scalar(cand) else { return () }
+            if vb_elem_is_buf_place(cand, place) { vb_elem_note_val(types, f, sc, mut pool, mut env, place.root.to_u64(), elem) }
+        }
+        _ => ()
+    }
+}
+
+@inline priv fn vb_flush_walk_stats(emit_trace: bool, emit_stats: bool, mut sc: DiffScratch, mut stats_out: Vec<ShadowStats>) {
+    if emit_trace && sc.shadow_trace { shadow_flush("walk", mut sc.shadow) }
+    if emit_stats { stats_out.push(shadow_stats(sc)) }
+}
+
+priv fn walk_bir_cfg_inner(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, mode: Mode, move const_vals: Vec<(u32, compiler.BirLiteral)>, shadow_verify: bool, shadow_trace: bool, record_stats: bool, mut stats_out: Vec<ShadowStats>) -> Vec<(u64, u64, compiler.BirInst)> fails { ProofInvalid } {
+    walk_bir_cfg_pass(types, f, cfg, mode, move const_vals, shadow_verify, shadow_trace, record_stats, mut stats_out, true, true, false)?
+}
+
+priv fn walk_bir_cfg_once(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, mode: Mode, move const_vals: Vec<(u32, compiler.BirLiteral)>, shadow_verify: bool, shadow_trace: bool, record_stats: bool, mut stats_out: Vec<ShadowStats>, allow_wrap_upgrade: bool, elem_collect: bool, suppress_fail: bool, suppress_trace: bool, move slot_elem_span: Vec<Option<Span>>) -> BirWalkState fails { ProofInvalid } {
+    let nb = f.blocks.len()
+    let pool = bir_pool_new()
+    let init_vars = f.slots.len() + f.reg_types.len()
+    if init_vars > 0 { pool.base_ranges = Vec.with_capacity(init_vars) }
+    pool.const_vals = const_vals
+    pool.field_alias_hazard = cfg.flags.has_field_alias_hazard
+    pool.allow_wrap_upgrade = allow_wrap_upgrade
+    pool.elem_collect = elem_collect
+    pool.suppress_fail = suppress_fail
+    if elem_collect && cfg.slot_elem_cand.len() > 0u64 {
+        pool.elem_acc = Vec.filled(cfg.slot_elem_cand.len(), ElemAcc.Bot)
+    } else if slot_elem_span.len() > 0u64 {
+        pool.slot_elem_cand = cfg.slot_elem_cand.clone()
+        pool.slot_elem_span = slot_elem_span
+    }
+    if cfg.read_clean_tys.len() > 0 { pool.read_clean_tys = cfg.read_clean_tys.clone() }
+    if cfg.slot_field_local.len() > 0 { pool.slot_field_local = cfg.slot_field_local.clone() }
+    if !elem_collect && shadow_verify { pool.sc.shadow_verify = true }
+    if elem_collect || suppress_trace {
+        pool.sc.shadow_trace = false
+        pool.sc.shadow_in_walk = false
+    } else if shadow_trace || pool.sc.shadow_trace {
+        pool.sc.shadow_trace = true
+        pool.sc.shadow_in_walk = true
+    }
+    let facts = FlowFacts.new()
+    if init_vars > 0 { facts.spans = Vec.with_capacity(init_vars) }
+    let env = BirEnv {
+        facts: move facts,
+        reg_val: Vec.filled(f.reg_types.len(), Option<Aff>.None),
+        reg_bool: [],
+        slot_val: Vec.filled(f.slots.len(), Option<Aff>.None),
+        slot_bool: [],
+    }
+    for si: u64 in 0..f.slots.len() { vb_fresh_slot(types, f, mut pool, mut env, si.to_u32()) }
+    let caps = if cfg.flags.has_stack_fn { vb_cap_map_with_defs(types, f, cfg) } else { VbCapMap { all: [], has_mut: false, regs: [], slots: [] } }
+    let has_join = cfg.pred_off.get(1) > cfg.pred_off.get(0)
+    if !has_join {
+        for bi: u64 in 0..nb {
+            if cfg.pred_off.get(bi + 1) - cfg.pred_off.get(bi) >= 2 { has_join = true; break }
+        }
+    }
+    let wi = vb_build_write_info_with(types, f, caps, has_join, cfg.flags.has_field_alias_hazard, cfg.read_clean_tys)
+    if cfg.flags.has_field_alias_hazard { pool.addr_exposed = wi.addr_exposed.clone() }
+    let pred_uses: Vec<u64> = []; let pending_join: Vec<bool> = []
+    let join_w_off: Vec<u64> = []; let join_w_end: Vec<u64> = []
+    let join_w_slots: Vec<u32> = []
+    if has_join {
+        let ns = f.slots.len()
+        for bi: u64 in 0..nb {
+            let p0 = cfg.pred_off.get(bi).to_u64(); let p1 = cfg.pred_off.get(bi + 1).to_u64()
+            if p1 - p0 >= 2 && cfg.reachable.get(bi) {
+                let cyc = for pi: u64 in p0..p1 { if cfg_dominates(cfg, bi, cfg.pred_from.get(pi).to_u64()) { break true } } else { false }
+                if !cyc {
+                    let dom_b = cfg.idom.get(bi).to_u64()
+                    let stop_opt = if dom_b < nb { Option<u64>.Some { value: dom_b } } else { Option<u64>.None }
+                    let _ = dom_between_with(nb, cfg.pred_off, cfg.pred_from, stop_opt, bi, mut pool.sc)
+                    let (_, _) = vb_writes_in_with(ns, wi, mut pool.sc)
+                    let wl = pool.sc.written_list.len()
+                    if wl > 0 {
+                        if pending_join.len() == 0 { pred_uses = Vec.filled(nb, 0u64); pending_join = Vec.filled(nb, false); join_w_off = Vec.filled(nb, 0u64); join_w_end = Vec.filled(nb, 0u64) }
+                        pending_join[bi] = true
+                        join_w_off[bi] = join_w_slots.len()
+                        for wi_i: u64 in 0..wl { join_w_slots.push(pool.sc.written_list.items.get(wi_i).to_u32()) }
+                        join_w_end[bi] = join_w_slots.len()
+                        for pi: u64 in p0..p1 { let p = cfg.pred_from.get(pi).to_u64(); if p < nb { pred_uses[p] = pred_uses[p] + 1 } }
+                    }
+                }
+            }
+        }
+    }
+    let any_pj = pending_join.len() > 0
+    let st = BirWalkState {
+        pool, pred_envs: if any_pj { Vec.filled(nb, Option<PredSnap>.None) } else { [] }, pred_uses, pending_join,
+        join_w_off, join_w_end, join_w_slots,
+        dom_ne: if any_pj { Vec.filled(nb, 0u64) } else { [] },
+        dom_eu: if any_pj { Vec.filled(nb, 0u64) } else { [] },
+        dom_nsr: if any_pj { Vec.filled(nb, 0u64) } else { [] },
+        dom_valid: if any_pj { Vec.filled(nb, false) } else { [] },
+        block_guard: if any_pj { Vec.filled(nb, Option<u32>.None) } else { [] }, dead_block: [], infeasible_block: [], edits: [],
+    }
+    let err_opt: Option<ProofInvalid> = try {
+        vb_walk_block(types, f, cfg, caps, wi, mode, Option.None, 0, mut env, mut st)?
+        Option<ProofInvalid>.None
+    } catch {
+        ProofInvalid { block, inst, kind, origin } => Option.Some { value: ProofInvalid { block, inst, kind, origin } }
+    }
+    if err_opt is Option.Some { value: e } {
+        let emit_trace = !elem_collect && st.pool.sc.shadow_trace
+        vb_flush_walk_stats(emit_trace, record_stats, mut st.pool.sc, mut stats_out)
+        fail ProofInvalid { block: e.block, inst: e.inst, kind: e.kind, origin: e.origin }
+    }
+    move st
+}
+
+/// Note: pass 1 runs under `Mode.Infer` with `suppress_fail = true` starting from `Top` (no
+/// element spans) and skips only `Infer`-dead subtrees. In `Mode.Check`, pass 1 may therefore
+/// observe unproved claims while collecting `elem_acc`; this stays sound by least-counterexample
+/// induction because pass 2 seeds only loads and `Mode.Check` still re-verifies every claim
+/// (including in dead subtrees). Do not skip claim checks in `Check`-dead blocks without removing
+/// `suppress_fail` here.
+priv fn walk_bir_cfg_pass(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg, mode: Mode, move const_vals: Vec<(u32, compiler.BirLiteral)>, shadow_verify: bool, shadow_trace: bool, record_stats: bool, mut stats_out: Vec<ShadowStats>, allow_wrap_upgrade: bool, use_elem_span: bool, suppress_trace: bool) -> Vec<(u64, u64, compiler.BirInst)> fails { ProofInvalid } {
+    if f.blocks.len() == 0u64 { return [] }
+    let elem_spans: Vec<Option<Span>> = []
+    let any_tight = false
+    if use_elem_span && cfg.slot_elem_cand.len() > 0u64 {
+        let empty_p1: Vec<ShadowStats> = []
+        let st1 = walk_bir_cfg_once(types, f, cfg, Mode.Infer, move const_vals, false, false, false, mut empty_p1, true, true, true, false, move [])?
+        const_vals = move st1.pool.const_vals
+        let nc = cfg.slot_elem_cand.len()
+        for si: u64 in 0..nc {
+            if si >= st1.pool.elem_acc.len() { continue }
+            let Option.Some { value: sc } = vb_elem_cand_scalar(cfg.slot_elem_cand[si]) else { continue }
+            let ElemAcc.Range { span } = st1.pool.elem_acc[si] else { continue }
+            if vb_span_strictly_tighter(sc, span) {
+                if !any_tight { elem_spans = Vec.filled(nc, Option<Span>.None); any_tight = true }
+                elem_spans[si] = Option.Some { value: span }
+            }
+        }
+    }
+    let st = walk_bir_cfg_once(types, f, cfg, mode, move const_vals, shadow_verify, shadow_trace, record_stats, mut stats_out, allow_wrap_upgrade, false, false, suppress_trace, move elem_spans)?
+    if !(mode is Mode.Infer) {
+        let emit_trace = st.pool.sc.shadow_trace; vb_flush_walk_stats(emit_trace, record_stats, mut st.pool.sc, mut stats_out)
+        return []
+    }
+    let has_wrap = st.edits.len() > 0u64 && vb_has_wrap_edit(f, st.edits)
+    // Upgrading a wrapping loop step to `NoWrap` or seeding tight element spans can make `Mode.Check`
+    // infer different invariants on the upgraded body (or mark a guarded body infeasible while still
+    // checking it). Replay `Mode.Check` on the candidate and step down wrap upgrades / element spans
+    // so every emitted claim checks cleanly.
+    let need_verify = st.edits.len() > 0u64 && (any_tight || !use_elem_span || (allow_wrap_upgrade && st.saw_cycle && has_wrap))
+    if need_verify {
+        let cand = f.clone()
+        walk_apply_edits(mut cand, st.edits)
+        let empty_stats: Vec<ShadowStats> = []
+        let ok = try {
+            let _ = walk_bir_cfg_pass(types, cand, cfg, Mode.Check, st.pool.const_vals.clone(), shadow_verify, false, false, mut empty_stats, true, true, true)?
+            true
+        } catch { ProofInvalid { .. } => false }
+        if !ok {
+            if use_elem_span {
+                if allow_wrap_upgrade && has_wrap {
+                    return walk_bir_cfg_pass(types, f, cfg, Mode.Infer, move st.pool.const_vals, shadow_verify, shadow_trace, record_stats, mut stats_out, false, true, suppress_trace)?
+                }
+                if any_tight {
+                    return walk_bir_cfg_pass(types, f, cfg, Mode.Infer, move st.pool.const_vals, shadow_verify, shadow_trace, record_stats, mut stats_out, true, false, suppress_trace)?
+                }
+            } else {
+                if allow_wrap_upgrade && has_wrap {
+                    return walk_bir_cfg_pass(types, f, cfg, Mode.Infer, move st.pool.const_vals, shadow_verify, shadow_trace, record_stats, mut stats_out, false, false, suppress_trace)?
+                }
+                let emit_trace = st.pool.sc.shadow_trace; vb_flush_walk_stats(emit_trace, record_stats, mut st.pool.sc, mut stats_out)
+                return []
+            }
+        }
+    }
+    let emit_trace = st.pool.sc.shadow_trace; vb_flush_walk_stats(emit_trace, record_stats, mut st.pool.sc, mut stats_out)
+    move st.edits
+}

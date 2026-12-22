@@ -1,0 +1,447 @@
+/// Toolchain discovery, version/target normalization, GNU2 TLS and native CPU probing,
+/// PATH resolution, and macOS deployment-target parsing for `cc.blood`.
+namespace blood.emit;
+
+/// `clang --version` without the lines that name a toolchain rather than a compiler: `InstalledDir:`
+/// (Xcode app vs Command Line Tools prefix) and `Target:` (the host's Darwin kernel version, which
+/// `CcIdentity.target` carries normalized). The Apple clang version line and thread model stay, so a
+/// different compiler still gets different object keys.
+priv fn cc_version_normalized(raw: str) -> str {
+    let out = ""
+    for line: str in std.text.split(std.text.trim(raw), "\n") {
+        let l = std.text.trim(line)
+        if l == "" || std.text.starts_with(l, "InstalledDir:") || std.text.starts_with(l, "Target:") { continue }
+        if out.len > 0 { out.push("\n") }
+        out.push(l)
+    }
+    out
+}
+
+/// The first byte index where `needle` occurs in `t`, without a raising text search.
+priv fn cc_find(t: str, needle: str) -> Option<u64> {
+    if needle.len == 0 || t.len < needle.len { return Option<u64>.None }
+    loop (i: u64 = 0) {
+        if i + needle.len > t.len { break Option<u64>.None }
+        let hit = true
+        for j: u64 in 0..needle.len {
+            if t.byte(i + j) != needle.byte(j) { hit = false }
+        }
+        if hit { break Option<u64>.Some { value: i } }
+        continue(i + 1)
+    }
+}
+
+/// `clang -dumpmachine` without the Darwin kernel version suffix (`arm64-apple-darwin27.0.0` becomes
+/// `arm64-apple-darwin`), keeping arch and vendor. Any other triple is returned trimmed, unchanged.
+priv fn cc_target_normalized(raw: str) -> str {
+    let t = std.text.trim(raw)
+    let marker = "-apple-darwin"
+    match cc_find(t, marker) {
+        Option.None => t
+        Option.Some { value: at } => {
+            let end = at + marker.len
+            for i: u64 in end..t.len {
+                let b = t.byte(i)
+                if (b < 48u8 || b > 57u8) && b != 46u8 { return t }
+            }
+            t[0..end].clone()
+        }
+    }
+}
+
+/// Purpose flags plus the target flag (Darwin's deployment pin on Apple targets, and
+/// `--target=<triple>` for every other non-empty target including ELF cross-targets and Windows).
+/// Derived from the normalized target, so a probe and the cached identity below rebuild exactly
+/// the same `CcIdentity`. Windows MSVC targets pin dynamic UCRT (`-fms-runtime-lib=dll`) and
+/// checkout-independent compilation directories (`-ffile-compilation-dir=.`,
+/// `-fdebug-compilation-dir=.`). ELF objects are PIC so the same cached shards can enter a dylib.
+/// A WebAssembly object is position-independent by construction, and `-fPIC` there only buys
+/// the module a GOT it never needs (18% more `.wasm`), so wasm32 takes none.
+/// Whether `kind`/`target` permits the GNU2 TLS dialect (`-mtls-dialect=gnu2`): the resolved
+/// `target`'s [[blood.drive_core.link_tls_gnu2_needed]] (only a Linux ELF `--cdylib` on x86_64),
+/// so the compile and the LTO link read one answer. A blank `target` resolves to the host
+/// (honoring `BLOOD_NATIVE_TARGET`); a non-blank unparseable target answers false.
+pub fn cc_tls_gnu2_needed(kind: blood.drive_core.LinkKind, target: str) -> bool {
+    let Option.Some { value: pt } = cc_target_resolved(target) else { return false }
+    blood.drive_core.link_tls_gnu2_needed(kind, pt)
+}
+
+/// Whether a Clang version string names a driver that accepts `-mtls-dialect=gnu2`: the option
+/// arrived in Clang 19 and earlier drivers reject it even on x86_64 Linux. A non-Clang driver or
+/// unknown version answers false so the build keeps default `-fPIC` TLS instead of failing.
+pub fn cc_tls_gnu2_supported_version(version: str) -> bool {
+    match blood.drive_core.clang_version_major(version) {
+        Option.Some { value: major } => major >= 19,
+        Option.None => false,
+    }
+}
+
+priv fn emit_cc_stdout(cc_path: str, flag: str) -> str needs { std.os.Libc } fails { EmitFault } {
+    let out: std.sys.Output = provide { std.sys.SystemProcess } {
+        try {
+            let cmd = std.sys.command(cc_path)
+            cmd.env = Option.Some(native_cc_env())
+            std.sys.arg(mut cmd, flag)
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { path, .. } => fail EmitFault.CcSpawn { at: flag.clone(), path }
+        }
+    }
+    let ec = blood.drive_core.exit_code(out.status)
+    if ec != 0 { fail EmitFault.CcFailed { at: flag.clone(), exit: ec, stderr: out.stderr } }
+    out.stdout
+}
+
+/// Whether `cpu_override` asks for the host's native CPU (`native`, `-march=native`, or
+/// `-mcpu=native`, ASCII case-insensitive).
+priv fn cc_is_native_cpu_override(cpu_override: str) -> bool {
+    let ov = std.text.trim(cpu_override)
+    std.text.eq_ignore_ascii_case(ov, "native") || std.text.eq_ignore_ascii_case(ov, "-march=native") || std.text.eq_ignore_ascii_case(ov, "-mcpu=native")
+}
+
+/// Whether `target` (trimmed, without defaulting blank to the host) names a WebAssembly triple.
+priv fn cc_target_is_wasm(target: str) -> bool {
+    blood.drive_core.target_spelling_is_wasm(target)
+}
+
+/// Whether `target` (blank meaning the host target) resolves to the exact same `Target` as `host`.
+priv fn cc_target_matches_host(target: str, host: blood.drive_core.Target) -> bool {
+    match cc_target_resolved(target) {
+        Option.Some { value: pt } => pt == host,
+        Option.None => false,
+    }
+}
+
+/// Whether `target` (blank meaning the host target) compiles for the same CPU architecture as
+/// `host`. Unrecognized triples (including `wasm64*`) return `false` so a host `BLOOD_CPU`
+/// never leaks into a cross-architecture compile.
+priv fn cc_target_matches_host_arch(target: str, host: blood.drive_core.Target) -> bool {
+    cc_target_resolved(target) is .Some(pt) && pt.arch() == host.arch()
+}
+
+/// Whether a trimmed `BLOOD_CPU` override applies when cross-compiling across CPU architectures:
+/// arch-neutral `"generic"` / `"none"`, or a known WebAssembly target-feature flag
+/// (`emit_wasm_feature_attr`, e.g. `no-simd128` / `-mno-simd128`) on a WebAssembly target.
+priv fn cc_cross_arch_cpu_override_ok(target: str, ov: str) -> bool {
+    if ov == "generic" || ov == "none" { return true }
+    if !cc_target_is_wasm(target) { return false }
+    emit_cc_cpu_flag_for(target, ov) is .Some(flag) && emit_wasm_feature_attr(flag) is .Some(_)
+}
+
+/// Whether every double-quoted token in one `clang -###` line is closed and bounded by
+/// whitespace, rejecting truncated quotes or partially quoted words instead of accepting them.
+priv fn cc_dry_run_line_quotes_ok(line: str) -> bool {
+    let n = line.len
+    let i: u64 = 0u64
+    while i < n {
+        let b = line.byte(i)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            i = i + 1u64
+            continue
+        }
+        if b == 34u8 {
+            i = i + 1u64
+            let closed = false
+            while i < n {
+                let c = line.byte(i)
+                if c == 92u8 {
+                    if i + 1u64 >= n { return false }
+                    i = i + 2u64
+                    continue
+                }
+                i = i + 1u64
+                if c == 34u8 {
+                    closed = true
+                    break
+                }
+            }
+            if !closed { return false }
+            if i < n {
+                let next = line.byte(i)
+                if next != 32u8 && next != 9u8 && next != 13u8 && next != 10u8 { return false }
+            }
+        } else {
+            while i < n {
+                let c = line.byte(i)
+                if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 { break }
+                if c == 34u8 { return false }
+                i = i + 1u64
+            }
+        }
+    }
+    true
+}
+
+/// Concrete LLVM CPU and ordered `-target-feature` list parsed from a `clang -###` `-cc1` line.
+@derive(Eq)
+priv struct NativeCpuSpec {
+    priv cpu: str
+    priv features: Vec<str>
+}
+
+/// Resolved CPU target for flag construction: either a plain override string (including empty for
+/// the target default, `"generic"`/`"none"`, or a raw `"-..."` flag) or a probed native
+/// `-target-cpu` plus ordered `-target-feature` tokens.
+@derive(Eq)
+priv enum ResolvedCpu {
+    Override { value: str }
+    Native { spec: NativeCpuSpec }
+}
+
+priv fn cc_is_ascii_alnum(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+}
+
+/// Whether `s` is a concrete LLVM CPU name (non-empty, not `"native"`, does not start with
+/// `'-'` or `'.'`, and contains only ASCII alphanumerics plus `'-'`, `'_'`, `'.'`).
+priv fn cc_target_cpu_name_valid(s: str) -> bool {
+    if s.len == 0u64 || std.text.eq_ignore_ascii_case(s, "native") { return false }
+    let first = s.byte(0u64)
+    if first == 45u8 || first == 46u8 { return false }
+    for i: u64 in 0u64..s.len {
+        let b = s.byte(i)
+        if !cc_is_ascii_alnum(b) && b != 45u8 && b != 95u8 && b != 46u8 { return false }
+    }
+    true
+}
+
+/// Whether `s` is a single LLVM `-target-feature` token (`[+-][A-Za-z0-9][A-Za-z0-9._-]*`).
+priv fn cc_target_feature_valid(s: str) -> bool {
+    compiler.is_valid_target_feature_token(s)
+}
+
+/// If `flags[i..i+4]` is a compiler-emitted `-Xclang -target-feature -Xclang <feat>` tuple with
+/// a valid LLVM feature token, return `Some(<feat>)`.
+priv fn cc_xclang_target_feature_at(flags: Vec<str>, i: u64) -> Option<str> {
+    if i + 3u64 >= flags.len() { return Option<str>.None }
+    if flags[i] == "-Xclang" && flags[i + 1u64] == "-target-feature" && flags[i + 2u64] == "-Xclang" {
+        let feat = flags[i + 3u64]
+        if cc_target_feature_valid(feat) { return Option<str>.Some { value: feat.clone() } }
+    }
+    Option<str>.None
+}
+
+/// Extract the concrete LLVM `-target-cpu` and ordered `-target-feature` tokens from a
+/// `clang -###` `-cc1` line. Non-`-cc1` lines are ignored; malformed quotes, `"native"`, missing
+/// arguments, or invalid CPU/feature tokens on a `-cc1` line fail closed (`None`).
+priv fn parse_clang_native_target(stderr: str) -> Option<NativeCpuSpec> {
+    for raw_line: str in std.text.split(stderr, "\n") {
+        if !cc_dry_run_line_quotes_ok(raw_line) { continue }
+        let tokens = blood.drive_core.tokenize_clang_dry_run_line(raw_line)
+        if tokens.len() < 2u64 || tokens[1u64] != "-cc1" { continue }
+        let cpu: Option<str> = Option<str>.None
+        let features: Vec<str> = []
+        let i: u64 = 2u64
+        while i < tokens.len() {
+            if tokens[i] == "-target-cpu" {
+                if i + 1u64 >= tokens.len() || !cc_target_cpu_name_valid(tokens[i + 1u64]) {
+                    return Option<NativeCpuSpec>.None
+                }
+                cpu = Option<str>.Some { value: tokens[i + 1u64].clone() }
+                i += 2u64
+            } else if tokens[i] == "-target-feature" {
+                if i + 1u64 >= tokens.len() || !cc_target_feature_valid(tokens[i + 1u64]) {
+                    return Option<NativeCpuSpec>.None
+                }
+                features.push(tokens[i + 1u64].clone())
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        }
+        match cpu {
+            Option.Some { value: c } => return Option<NativeCpuSpec>.Some { value: NativeCpuSpec { cpu: c, features } }
+            Option.None => return Option<NativeCpuSpec>.None
+        }
+    }
+    Option<NativeCpuSpec>.None
+}
+
+/// Ask `cc_path -###` what concrete LLVM `-target-cpu` and `-target-feature` list `"native"`
+/// expands to on `host`. Uses `-mcpu=native` on AArch64 (where `-march=native` leaves
+/// `-target-cpu` at the baseline) and `-march=native` on x86-64, pinning `--target=${host.triple()}`
+/// so a wrapper's default target cannot skew the probe. Only invoked when `BLOOD_CPU`
+/// requests `"native"`. Never persisted to disk: host CPU masks can change across reboots, live
+/// migration, or shared cache directories with identical compiler binaries.
+priv fn cc_probe_native_cpu(cc_path: str, host: blood.drive_core.Target) -> Option<NativeCpuSpec> needs { std.os.Libc } {
+    if std.text.trim(cc_path) == "" { return Option<NativeCpuSpec>.None }
+    let flag: str = match host.arch() {
+        compiler.TargetArch.Aarch64 => "-mcpu=native",
+        compiler.TargetArch.X86_64 => "-march=native",
+        compiler.TargetArch.Wasm32 => return Option<NativeCpuSpec>.None,
+    }
+    let out: Option<std.sys.Output> = provide { std.sys.SystemProcess } {
+        try {
+            let cmd = std.sys.command(cc_path)
+            cmd.env = Option.Some(native_cc_env())
+            std.sys.arg(mut cmd, flag)
+            std.sys.arg(mut cmd, "--target=${host.triple()}")
+            std.sys.arg(mut cmd, "-E")
+            std.sys.arg(mut cmd, "-x")
+            std.sys.arg(mut cmd, "c")
+            std.sys.arg(mut cmd, "-")
+            std.sys.arg(mut cmd, "-###")
+            Option<std.sys.Output>.Some { value: std.sys.Process.run_status(cmd)? }
+        } catch {
+            std.sys.IoError { .. } => Option<std.sys.Output>.None
+        }
+    }
+    match out {
+        Option.Some { value: o } if blood.drive_core.exit_code(o.status) == 0 => parse_clang_native_target("${o.stdout}\n${o.stderr}"),
+        _ => Option<NativeCpuSpec>.None,
+    }
+}
+
+/// Resolve `cpu_override` for `target` on `host`. Cross-architecture targets (including all
+/// `wasm32*`/`wasm64*` and unrecognized triples) ignore host `BLOOD_CPU` (returning `""` for the
+/// target default) except for arch-neutral `"generic"`/`"none"` and known WebAssembly feature
+/// overrides ([[cc_cross_arch_cpu_override_ok]]). Same-architecture non-native overrides pass
+/// through untouched (zero subprocesses); cross-targets drop `"native"` to the target default; a
+/// failed host `"native"` probe falls back conservatively to `"generic"` so Clang, `libLLVM`, IR,
+/// LTO, and `SimdIsa` stay on baseline without retaining literal `"native"`.
+priv fn cc_resolve_cpu_override_for_host(cc_path: str, target: str, cpu_override: str, host: blood.drive_core.Target) -> ResolvedCpu needs { std.os.Libc } {
+    let ov = std.text.trim(cpu_override)
+    if !cc_target_matches_host_arch(target, host) {
+        if cc_cross_arch_cpu_override_ok(target, ov) { return ResolvedCpu.Override { value: ov } }
+        return ResolvedCpu.Override { value: "" }
+    }
+    if !cc_is_native_cpu_override(cpu_override) { return ResolvedCpu.Override { value: cpu_override.clone() } }
+    if !cc_target_matches_host(target, host) { return ResolvedCpu.Override { value: "" } }
+    match cc_probe_native_cpu(cc_path, host) {
+        Option.Some { value: spec } => ResolvedCpu.Native { spec }
+        Option.None => ResolvedCpu.Override { value: "generic" }
+    }
+}
+
+priv fn cc_cpu_override_for(cc_path: str, target: str) -> ResolvedCpu needs { std.os.Libc } {
+    cc_resolve_cpu_override_for_host(cc_path, target, cc_cpu_override(), blood.drive_core.physical_host_target())
+}
+
+/// Probe `cc_path` once to build the `CcIdentity` folded into every object key.
+pub fn probe_cc(cc_path: str, purpose: blood.drive_core.EmitPurpose) -> CcIdentity needs { std.os.Libc } fails { EmitFault } {
+    probe_cc_cached(emit_toolchain_cache_dir(), cc_path, purpose)?
+}
+
+priv fn cc_resolve_darwin_shim(path: str) -> str needs { std.os.Libc } {
+    if std.os.target() != std.os.Os.MacOs || path != "/usr/bin/clang" { return path.clone() }
+    let out: Option<std.sys.Output> = provide { std.sys.SystemProcess } {
+        try {
+            let cmd = std.sys.command("/usr/bin/xcrun")
+            std.sys.arg(mut cmd, "--find")
+            std.sys.arg(mut cmd, "clang")
+            Option<std.sys.Output>.Some { value: std.sys.Process.run_status(cmd)? }
+        } catch { std.sys.IoError { .. } => Option<std.sys.Output>.None }
+    }
+    match out {
+        Option.Some { value: o } if blood.drive_core.exit_code(o.status) == 0 => {
+            let found = std.text.trim(o.stdout)
+            if found != "" { found } else { path.clone() }
+        }
+        _ => path.clone(),
+    }
+}
+
+/// Whether `cand` (following symlinks) is an executable regular file under `style`:
+/// on Windows, a regular file with a native `.exe`/`.com` extension (matching
+/// `winp_resolve_program`); on POSIX, a regular file with `0o111` mode bits and effective `X_OK`
+/// so directories and non-executable files are skipped just as `posix_spawnp` skips them.
+priv fn cc_candidate_executable(cand: str, style: blood.drive_core.PathStyle) -> bool needs { std.os.Libc } {
+    blood.drive_core.host_tool_candidate_executable(cand, style)
+}
+
+priv fn cc_has_byte(s: str, needle: u8) -> bool {
+    for i: u64 in 0u64..s.len {
+        if s.byte(i) == needle { return true }
+    }
+    false
+}
+
+/// Whether no directory entry exists at `path` (without following symlinks); unexpected errors
+/// return `false` so callers fail closed on dangling symlinks, directories, or permission errors.
+priv fn cc_entry_absent(path: str) -> bool needs { std.os.Libc } {
+    let exists: bool = try { std.os.exists(path)? } catch { std.os.Errno { .. } => true }
+    !exists
+}
+
+/// Test-visible alias of `blood.drive_core.host_tool_win_path_dirs`.
+priv fn cc_win_path_dirs(path_env: str) -> Vec<str> {
+    blood.drive_core.host_tool_win_path_dirs(path_env)
+}
+
+priv fn cc_find_path_in(cc_path: str, path_env: str, extra_dirs: Vec<str>, style: blood.drive_core.PathStyle) -> Option<str> needs { std.os.Libc } {
+    if cc_path == "" || cc_has_byte(cc_path, 0u8) { return Option<str>.None }
+    if style is blood.drive_core.PathStyle.Windows && std.sys.win_is_batch_extension(cc_path) { return Option<str>.None }
+    let pathext = if style is blood.drive_core.PathStyle.Windows { blood.drive_core.env_text("PATHEXT") } else { "" }
+    if blood.drive_core.host_tool_find_in_path_with(cc_path, path_env, pathext, extra_dirs, style) is Option.Some { value: found } {
+        return Option<str>.Some { value: found }
+    }
+    // Preserve the absent explicit native-binary Windows path contract (e.g.
+    // `C:\Program Files\LLVM\bin\clang.exe`) while rejecting existing directories,
+    // dangling symlinks, and non-native/extensionless paths (`probe_cc_meta` still
+    // fails closed when `tool_content` cannot open the path).
+    if style is blood.drive_core.PathStyle.Windows && blood.drive_core.path_has_sep_or_drive(cc_path) {
+        if std.sys.win_is_native_binary_extension(cc_path) && cc_entry_absent(cc_path) {
+            return Option<str>.Some { value: cc_path.clone() }
+        }
+    }
+    Option<str>.None
+}
+
+priv fn cc_resolve_path_in(cc_path: str, path_env: str, extra_dirs: Vec<str>, style: blood.drive_core.PathStyle) -> Option<str> needs { std.os.Libc } {
+    let file = cc_find_path_in(cc_path, path_env, extra_dirs, style) ?? return .None
+    .Some(cc_resolve_darwin_shim(file))
+}
+
+priv fn cc_resolve_path(cc_path: str) -> Option<str> needs { std.os.Libc } {
+    let style = blood.drive_core.host_path_style()
+    let extra = if style is blood.drive_core.PathStyle.Windows { blood.drive_core.windows_llvm_dirs() } else { [] }
+    cc_resolve_path_in(cc_path, blood.drive_core.env_text("PATH"), extra, style)
+}
+
+priv fn cc_parse_macos_version_part(part: str, max_val: u16) -> Option<u16> {
+    if part.len == 0u64 { return Option<u16>.None }
+    let acc: u16 = 0u16
+    for i: u64 in 0..part.len {
+        let b = part.byte(i)
+        if b < 48u8 || b > 57u8 { return Option<u16>.None }
+        let digit: u16 = (b - 48u8).to_u16()
+        if digit > max_val || acc > (max_val - digit) / 10u16 { return Option<u16>.None }
+        acc = acc * 10u16 + digit
+    }
+    Option.Some { value: acc }
+}
+
+/// Strictly parse `MACOSX_DEPLOYMENT_TARGET`. Trims surrounding whitespace; accepts `major`,
+/// `major.minor`, or `major.minor.patch` of non-empty ASCII digit segments within
+/// `[[MacOsVersion]]` bounds. Unset, empty, or malformed values return `None` so callers keep the
+/// default `15.0` pin (matching `cc_resolve_cpu_override_for_host`).
+priv fn cc_parse_macos_deployment_target(raw: str) -> Option<MacOsVersion> {
+    let t = std.text.trim(raw)
+    if t.len == 0u64 { return Option<MacOsVersion>.None }
+    let parts = std.text.split(t, ".")
+    if parts.len() == 0u64 || parts.len() > 3u64 { return Option<MacOsVersion>.None }
+    let Option.Some { value: major } = cc_parse_macos_version_part(parts[0], MACOS_VERSION_MAJOR_MAX) else {
+        return Option<MacOsVersion>.None
+    }
+    if major < MACOS_VERSION_MAJOR_MIN { return Option<MacOsVersion>.None }
+    let minor: u16 = if parts.len() >= 2u64 {
+        let Option.Some { value } = cc_parse_macos_version_part(parts[1], MACOS_VERSION_MINOR_MAX) else {
+            return Option<MacOsVersion>.None
+        }
+        value
+    } else { 0u16 }
+    let patch: u16 = if parts.len() == 3u64 {
+        let Option.Some { value } = cc_parse_macos_version_part(parts[2], MACOS_VERSION_PATCH_MAX) else {
+            return Option<MacOsVersion>.None
+        }
+        value
+    } else { 0u16 }
+    Option.Some { value: MacOsVersion { major, minor: minor.to_u8(), patch: patch.to_u8() } }
+}
+
+/// Canonical triple version suffix (`14` / `14.0.0` -> `14.0`, `14.2.1` -> `14.2.1`), so
+/// equivalent spellings share one `CcIdentity` and object cache key and `15.0` matches the
+/// default pin verbatim.
+priv fn cc_macos_deployment_target_text(v: MacOsVersion) -> str {
+    if v.patch == 0u8 { "${v.major}.${v.minor}" } else { "${v.major}.${v.minor}.${v.patch}" }
+}

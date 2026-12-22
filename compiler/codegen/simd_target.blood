@@ -1,0 +1,882 @@
+/// Portable SIMD ISA targeting: `TargetCpuAttrs`, `SimdIsa`, target CPU/feature attribute
+/// resolution and Clang flag parsing, and portable SIMD ISA/lane capability queries. Direct
+/// `<N x T>` `%areg_` emission and lane arithmetic live in `compiler/llvm/llvm_simd/`.
+namespace compiler;
+
+/// Target CPU and feature attributes appended to LLVM IR `attributes #0`, keeping emitted
+/// bitcode self-describing for ThinLTO backends across ELF `ld.lld`, Apple `ld64`, Windows
+/// `lld-link`, and `wasm-ld`. `"native"` is omitted because LLVM rejects `"target-cpu"="native"` in IR.
+@derive(Eq, bind.Pack)
+pub struct TargetCpuAttrs { cpu: str = "", features: str = "" }
+
+/// Target SIMD feature tier derived once from `LlvmTarget` and Clang CPU flags.
+/// Prevents SelectionDAG crashes on `-O0`/`BLOOD_CPU=generic` while enabling native `vpshufb`/`tbl1`/`sha256h`.
+@derive(Eq, bind.Pack, Copy)
+pub enum SimdIsa {
+    Generic,
+    Neon,
+    NeonCrypto,
+    X86Ssse3,
+    X86Avx2,
+    X86Avx512Bw,
+    WasmSimd128,
+}
+
+@derive(Eq, Copy)
+priv enum FeatureToggle { Enable, Disable }
+
+@derive(Eq, Copy)
+priv enum ArmBaseline { Apple, Generic }
+
+@derive(Eq, Copy)
+priv enum ArmCrypto { Enabled, Disabled }
+
+@derive(Eq, Copy)
+priv enum ArmFeatureSource { ArchSpec, TargetFeature }
+
+@derive(Eq, Copy)
+priv enum X86DriverOrder { Dedup, Raw }
+
+priv struct FeatureEntry { priv feat: str, priv toggle: FeatureToggle }
+
+/// One decoded entry from a Clang driver argv slice returned by [[step_cc_flag]].
+pub enum CcFlagStep {
+    FeatureList { raw: str, next: u64 }
+    Driver { flag: str, next: u64 }
+    Skip { next: u64 }
+}
+
+@derive(Copy)
+priv struct X86SimdState {
+    priv sse: bool = true
+    priv sse2: bool = true
+    priv sse3: bool = false
+    priv ssse3: bool = false
+    priv sse41: bool = false
+    priv sse42: bool = false
+    priv avx: bool = false
+    priv f16c: bool = false
+    priv fma: bool = false
+    priv avx2: bool = false
+    priv avx512f: bool = false
+    priv avx512bw: bool = false
+    priv avx512dq: bool = false
+    priv avx512cd: bool = false
+    priv avx512vl: bool = false
+    priv avx512vbmi2: bool = false
+    priv avx512vnni: bool = false
+    priv avx512bitalg: bool = false
+    priv pclmul_off: bool = false
+    priv evex512_off: bool = false
+}
+
+@derive(Copy)
+priv struct ArmSimdState {
+    priv fp: bool = true
+    priv neon: bool = true
+    priv aes: bool = false
+    priv sha2: bool = false
+    priv aes_off: bool = false
+    priv sha2_off: bool = false
+}
+
+/// Whether driver flag `f` consumes the following argv element as a non-SIMD operand.
+pub fn cc_flag_skips_next(f: str) -> bool {
+    f == "-mllvm" || f == "-Xlinker" || f == "-isystem" || f == "-include"
+        || f == "-I" || f == "-D" || f == "-U" || f == "-o" || f == "-target" || f == "--target"
+}
+
+priv fn parse_arch_modifier(tok: str) -> Option<FeatureEntry> {
+    if tok.len == 0u64 { return Option.None }
+    if tok.starts_with("no") && tok.len > 2u64 {
+        Option.Some(FeatureEntry { feat: tok[2..tok.len].clone(), toggle: FeatureToggle.Disable })
+    } else {
+        Option.Some(FeatureEntry { feat: tok.clone(), toggle: FeatureToggle.Enable })
+    }
+}
+
+priv fn parse_target_feature(tok: str) -> Option<FeatureEntry> {
+    if tok.starts_with("-") {
+        if tok.len > 1u64 { Option.Some(FeatureEntry { feat: tok[1..tok.len].clone(), toggle: FeatureToggle.Disable }) } else { Option.None }
+    } else if tok.starts_with("+") {
+        if tok.len > 1u64 { parse_arch_modifier(tok[1..tok.len].clone()) } else { Option.None }
+    } else {
+        Option.None
+    }
+}
+
+/// Whether `s` is a single valid LLVM `-target-feature` token (`[+-][A-Za-z0-9][A-Za-z0-9._-]*`).
+pub fn is_valid_target_feature_token(s: str) -> bool {
+    if s.len < 2u64 { return false }
+    let sign = s.byte(0u64)
+    if sign != 43u8 && sign != 45u8 { return false }
+    if !std.text.is_ascii_alnum(s.byte(1u64)) { return false }
+    for i: u64 in 2u64..s.len {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45u8 && b != 95u8 && b != 46u8 { return false }
+    }
+    true
+}
+
+/// Splits a comma-separated `-target-feature` payload, skipping empty and invalid segments (per
+/// [[is_valid_target_feature_token]]), and joins the remaining tokens with commas.
+pub fn normalize_target_feature_list(raw: str) -> str {
+    let out: str = ""
+    for part in raw.split(",") {
+        if !is_valid_target_feature_token(part) { continue }
+        if out != "" { out.push(",") }
+        out.push(part)
+    }
+    out
+}
+
+priv fn push_target_features(raw: str, mut out: Vec<FeatureEntry>) {
+    for part in raw.split(",") {
+        if !is_valid_target_feature_token(part) { continue }
+        match parse_target_feature(part) {
+            .Some(e) => out.push(e)
+            .None => ()
+        }
+    }
+}
+
+/// Decodes `flags[i]` into either a `-target-feature` payload (with or without `-Xclang`), a
+/// single driver flag, or a skipped flag-plus-operand pair.
+pub fn step_cc_flag(flags: [str], i: u64) -> CcFlagStep {
+    let n = flags.len()
+    let f = flags[i]
+    if f == "-Xclang" {
+        if i + 3u64 < n && flags[i + 1u64] == "-target-feature" && flags[i + 2u64] == "-Xclang" {
+            CcFlagStep.FeatureList { raw: flags[i + 3u64].clone(), next: i + 4u64 }
+        } else {
+            CcFlagStep.Skip { next: i + 2u64 }
+        }
+    } else if f == "-target-feature" && i + 1u64 < n {
+        CcFlagStep.FeatureList { raw: flags[i + 1u64].clone(), next: i + 2u64 }
+    } else if cc_flag_skips_next(f) {
+        CcFlagStep.Skip { next: i + 2u64 }
+    } else {
+        CcFlagStep.Driver { flag: f.clone(), next: i + 1u64 }
+    }
+}
+
+priv fn push_comma_feature(mut out: str, feat: str) {
+    if feat == "" { return }
+    if out != "" { out.push(",") }
+    out.push(feat)
+}
+
+priv struct ScannedCcFlags {
+    priv driver: Vec<str>
+    priv overrides: Vec<FeatureEntry>
+}
+
+/// Splits `cc_flags` into driver flags and parsed `-target-feature` overrides in flag order,
+/// skipping unrelated flags that consume the following operand.
+priv fn scan_cc_flags(cc_flags: [str]) -> ScannedCcFlags {
+    let driver: Vec<str> = Vec.new()
+    let overrides: Vec<FeatureEntry> = Vec.new()
+    let i: u64 = 0u64
+    let n = cc_flags.len()
+    while i < n {
+        match step_cc_flag(cc_flags, i) {
+            CcFlagStep.FeatureList { raw, next } => {
+                push_target_features(raw, mut overrides)
+                i = next
+            }
+            CcFlagStep.Driver { flag, next } => {
+                driver.push(flag)
+                i = next
+            }
+            CcFlagStep.Skip { next } => i = next
+        }
+    }
+    ScannedCcFlags { driver, overrides }
+}
+
+priv fn x86_cpu_tier(cpu: str) -> u8 {
+    match cpu {
+        "x86-64-v4" | "znver4" | "znver5" | "skylake-avx512"
+            | "icelake" | "icelake-client" | "icelake-server" | "tigerlake"
+            | "sapphirerapids" | "emeraldrapids" | "emerald-rapids"
+            | "graniterapids" | "graniterapids-d" => 3u8
+        "x86-64-v3" | "znver1" | "znver2" | "znver3" | "haswell" | "broadwell"
+            | "skylake" | "kabylake" | "coffeelake" | "alderlake" | "raptorlake" => 2u8
+        "x86-64-v2" | "core2" | "nehalem" | "westmere" | "sandybridge" | "ivybridge" => 1u8
+        _ => 0u8
+    }
+}
+
+priv fn x86_cpu_init_state(cpu: str) -> X86SimdState {
+    let tier = x86_cpu_tier(cpu)
+    let st = X86SimdState {
+        sse: true,
+        sse2: true,
+        sse3: tier >= 1u8,
+        ssse3: tier >= 1u8,
+        sse41: tier >= 1u8,
+        sse42: tier >= 1u8,
+        avx: tier >= 2u8,
+        f16c: tier >= 2u8,
+        fma: tier >= 2u8,
+        avx2: tier >= 2u8,
+        avx512f: tier >= 3u8,
+        avx512bw: tier >= 3u8,
+        avx512dq: tier >= 3u8,
+        avx512cd: tier >= 3u8,
+        avx512vl: tier >= 3u8,
+        pclmul_off: false,
+        evex512_off: false,
+    }
+    match cpu {
+        "znver4" | "znver5"
+            | "icelake-client" | "icelake-server" | "tigerlake"
+            | "sapphirerapids" | "emeraldrapids"
+            | "graniterapids" | "graniterapids-d" => {
+            st.avx512vbmi2 = true; st.avx512vnni = true; st.avx512bitalg = true
+        }
+        _ => ()
+    }
+    st
+}
+
+priv fn x86_enable_avx512f(mut st: X86SimdState) {
+    st.sse = true; st.sse2 = true; st.sse3 = true; st.ssse3 = true
+    st.sse41 = true; st.sse42 = true; st.avx = true; st.f16c = true
+    st.fma = true; st.avx2 = true; st.avx512f = true
+}
+
+priv fn x86_clear_avx512(mut st: X86SimdState) {
+    st.avx512f = false; st.avx512bw = false; st.avx512dq = false; st.avx512cd = false
+    st.avx512vl = false; st.avx512vbmi2 = false; st.avx512vnni = false; st.avx512bitalg = false
+}
+
+priv fn x86_clear_general_regs(mut st: X86SimdState) {
+    st.sse = false; st.sse2 = false; st.sse3 = false; st.ssse3 = false
+    st.sse41 = false; st.sse42 = false; st.avx = false; st.f16c = false
+    st.fma = false; st.avx2 = false
+    x86_clear_avx512(mut st)
+}
+
+priv fn x86_normalize_driver_feature(feat: str, toggle: FeatureToggle) -> str {
+    if feat == "sse4" {
+        match toggle { FeatureToggle.Enable => "sse4.2", FeatureToggle.Disable => "sse4.1" }
+    } else {
+        feat.clone()
+    }
+}
+
+priv fn x86_apply_feature(mut st: X86SimdState, feat: str, toggle: FeatureToggle) {
+    match toggle {
+        // Matches LLVM ApplyFeatureFlag: enabling a feature enables its downward prerequisites.
+        FeatureToggle.Enable => match feat {
+            "sse" => st.sse = true
+            "sse2" => { st.sse = true; st.sse2 = true }
+            "sse3" => { st.sse = true; st.sse2 = true; st.sse3 = true }
+            "ssse3" => { st.sse = true; st.sse2 = true; st.sse3 = true; st.ssse3 = true }
+            "sse4.1" => { st.sse = true; st.sse2 = true; st.sse3 = true; st.ssse3 = true; st.sse41 = true }
+            "sse4.2" => { st.sse = true; st.sse2 = true; st.sse3 = true; st.ssse3 = true; st.sse41 = true; st.sse42 = true }
+            "avx" => { st.sse = true; st.sse2 = true; st.sse3 = true; st.ssse3 = true; st.sse41 = true; st.sse42 = true; st.avx = true }
+            "f16c" => { st.sse = true; st.sse2 = true; st.sse3 = true; st.ssse3 = true; st.sse41 = true; st.sse42 = true; st.avx = true; st.f16c = true }
+            "fma" => { st.sse = true; st.sse2 = true; st.sse3 = true; st.ssse3 = true; st.sse41 = true; st.sse42 = true; st.avx = true; st.fma = true }
+            "avx2" => { st.sse = true; st.sse2 = true; st.sse3 = true; st.ssse3 = true; st.sse41 = true; st.sse42 = true; st.avx = true; st.avx2 = true }
+            "avx512f" => x86_enable_avx512f(mut st)
+            "avx512bw" => { x86_enable_avx512f(mut st); st.avx512bw = true }
+            "avx512dq" => { x86_enable_avx512f(mut st); st.avx512dq = true }
+            "avx512cd" => { x86_enable_avx512f(mut st); st.avx512cd = true }
+            "avx512vl" => { x86_enable_avx512f(mut st); st.avx512vl = true }
+            "avx512vnni" => { x86_enable_avx512f(mut st); st.avx512vnni = true }
+            "avx512vbmi2" => { x86_enable_avx512f(mut st); st.avx512bw = true; st.avx512vbmi2 = true }
+            "avx512bitalg" => { x86_enable_avx512f(mut st); st.avx512bw = true; st.avx512bitalg = true }
+            "pclmul" => st.pclmul_off = false
+            "evex512" => st.evex512_off = false
+            "general-regs-only" => x86_clear_general_regs(mut st)
+            _ => ()
+        }
+        // Matches LLVM ClearImpliedBits: disabling a prerequisite clears all upward dependents.
+        FeatureToggle.Disable => match feat {
+            "sse" | "general-regs-only" => x86_clear_general_regs(mut st)
+            "sse2" => { st.sse2 = false; st.sse3 = false; st.ssse3 = false; st.sse41 = false; st.sse42 = false; st.avx = false; st.f16c = false; st.fma = false; st.avx2 = false; x86_clear_avx512(mut st) }
+            "sse3" => { st.sse3 = false; st.ssse3 = false; st.sse41 = false; st.sse42 = false; st.avx = false; st.f16c = false; st.fma = false; st.avx2 = false; x86_clear_avx512(mut st) }
+            "ssse3" => { st.ssse3 = false; st.sse41 = false; st.sse42 = false; st.avx = false; st.f16c = false; st.fma = false; st.avx2 = false; x86_clear_avx512(mut st) }
+            "sse4.1" => { st.sse41 = false; st.sse42 = false; st.avx = false; st.f16c = false; st.fma = false; st.avx2 = false; x86_clear_avx512(mut st) }
+            "sse4.2" => { st.sse42 = false; st.avx = false; st.f16c = false; st.fma = false; st.avx2 = false; x86_clear_avx512(mut st) }
+            "avx" => { st.avx = false; st.f16c = false; st.fma = false; st.avx2 = false; x86_clear_avx512(mut st) }
+            "f16c" => { st.f16c = false; x86_clear_avx512(mut st) }
+            "fma" => { st.fma = false; x86_clear_avx512(mut st) }
+            "avx2" => { st.avx2 = false; x86_clear_avx512(mut st) }
+            "avx512f" => x86_clear_avx512(mut st)
+            "avx512bw" => { st.avx512bw = false; st.avx512vbmi2 = false; st.avx512bitalg = false }
+            "avx512dq" => st.avx512dq = false
+            "avx512cd" => st.avx512cd = false
+            "avx512vl" => st.avx512vl = false
+            "avx512vbmi2" => st.avx512vbmi2 = false
+            "avx512vnni" => st.avx512vnni = false
+            "avx512bitalg" => st.avx512bitalg = false
+            "pclmul" => st.pclmul_off = true
+            "evex512" => st.evex512_off = true
+            _ => ()
+        }
+    }
+}
+
+priv fn x86_has_later_same(entries: [FeatureEntry], idx: u64) -> bool {
+    let want = entries[idx].feat
+    for j in (idx + 1u64)..entries.len() {
+        if entries[j].feat == want { break true }
+    } else { false }
+}
+
+priv fn x86_eval_tier(base_cpu: str, driver: [FeatureEntry], overrides: [FeatureEntry], order: X86DriverOrder) -> u8 {
+    let st = x86_cpu_init_state(base_cpu)
+    for j in 0..driver.len() {
+        if order is X86DriverOrder.Dedup && x86_has_later_same(driver, j) { continue }
+        x86_apply_feature(mut st, driver[j].feat, driver[j].toggle)
+    }
+    for j in 0..overrides.len() {
+        x86_apply_feature(mut st, overrides[j].feat, overrides[j].toggle)
+    }
+    if st.avx512bw && !st.pclmul_off && !st.evex512_off { 3u8 }
+    else if st.avx2 && !st.pclmul_off { 2u8 }
+    else if st.ssse3 { 1u8 }
+    else { 0u8 }
+}
+
+priv fn x86_apply_attr_features(mut st: X86SimdState, features: str) {
+    let feats = features.trim()
+    if feats.len > 0u64 {
+        for raw in feats.split(",") {
+            match parse_target_feature(raw.trim()) {
+                .Some(e) => x86_apply_feature(mut st, e.feat, e.toggle)
+                .None => ()
+            }
+        }
+    }
+}
+
+priv fn x86_eval_attrs(attrs: TargetCpuAttrs) -> X86SimdState {
+    let st = x86_cpu_init_state(attrs.cpu.trim())
+    x86_apply_attr_features(mut st, attrs.features)
+    st
+}
+
+priv fn x86_is_known_feature(feat: str) -> bool {
+    match feat {
+        "sse" | "sse2" | "sse3" | "ssse3" | "sse4.1" | "sse4.2"
+            | "avx" | "f16c" | "fma" | "avx2" | "avx512f" | "avx512bw"
+            | "avx512dq" | "avx512cd" | "avx512vl" | "avx512vbmi2"
+            | "avx512vnni" | "avx512bitalg"
+            | "pclmul" | "evex512" => true
+        _ => false
+    }
+}
+
+priv fn x86_parse_driver_flag(flag: str) -> Option<FeatureEntry> {
+    if flag == "-mgeneral-regs-only" {
+        return Option.Some(FeatureEntry { feat: "general-regs-only", toggle: FeatureToggle.Disable })
+    }
+    if flag.starts_with("-mno-") && flag.len > 5u64 {
+        let feat = x86_normalize_driver_feature(flag[5..flag.len].clone(), FeatureToggle.Disable)
+        if x86_is_known_feature(feat) { return Option.Some(FeatureEntry { feat, toggle: FeatureToggle.Disable }) }
+    } else if flag.starts_with("-m") && flag.len > 2u64 {
+        let feat = x86_normalize_driver_feature(flag[2..flag.len].clone(), FeatureToggle.Enable)
+        if x86_is_known_feature(feat) { return Option.Some(FeatureEntry { feat, toggle: FeatureToggle.Enable }) }
+    }
+    Option.None
+}
+
+/// Deduplicated, comma-separated LLVM `target-features` string for the x86-64 driver `-m*`/`-mno-*`
+/// and `-mgeneral-regs-only` flags in `flags`, mirroring Clang's cc1 feature synthesis so emitted
+/// IR attributes match [[simd_isa_for]].
+pub fn x86_driver_feature_attrs(flags: [str]) -> str {
+    let entries: Vec<FeatureEntry> = Vec.new()
+    let i: u64 = 0u64
+    let n = flags.len()
+    while i < n {
+        match step_cc_flag(flags, i) {
+            CcFlagStep.FeatureList { next, .. } => i = next
+            CcFlagStep.Driver { flag, next } => {
+                if x86_parse_driver_flag(flag) is .Some(e) { entries.push(e) }
+                i = next
+            }
+            CcFlagStep.Skip { next } => i = next
+        }
+    }
+    let ev = entries.view_of()
+    let out: str = ""
+    for j in 0..ev.len() {
+        if x86_has_later_same(ev, j) { continue }
+        if out != "" { out.push(",") }
+        if ev[j].feat == "general-regs-only" {
+            out.push("-x87,-mmx,-sse")
+        } else if ev[j].toggle is FeatureToggle.Enable {
+            out.push("+${ev[j].feat}")
+        } else {
+            out.push("-${ev[j].feat}")
+        }
+    }
+    out
+}
+
+priv fn simd_isa_x86(cc_flags: [str]) -> SimdIsa {
+    let base_idx: u64 = 0u64
+    let base_off: u64 = 0u64
+    let driver: Vec<FeatureEntry> = Vec.new()
+    let scanned = scan_cc_flags(cc_flags)
+    for fi in 0..scanned.driver.len() {
+        let flag = scanned.driver[fi]
+        if flag.starts_with("-march=") {
+            base_idx = fi; base_off = 7u64
+        } else if flag.starts_with("-mcpu=") {
+            base_idx = fi; base_off = 6u64
+        } else if x86_parse_driver_flag(flag) is .Some(e) {
+            driver.push(e)
+        }
+    }
+    let base_cpu: str = if base_off > 0u64 {
+        let f = scanned.driver[base_idx]
+        f[base_off..f.len].clone()
+    } else { "" }
+    // Clang's driver deduplicates repeated `-m<feat>`/`-mno-<feat>` pairs before invoking cc1
+    // (so `-mavx2 -mno-avx2` drops `+avx2` and leaves no SSSE3), whereas raw LLVM `ApplyFeatureFlag`
+    // does not deduplicate (so `-avx,+avx` clears AVX2 via ClearImpliedBits). Taking the lower tier
+    // stays fail-closed across both driver and direct `target-features` evaluation.
+    let dv = driver.view_of()
+    let ov = scanned.overrides.view_of()
+    let dedup = x86_eval_tier(base_cpu, dv, ov, X86DriverOrder.Dedup)
+    let tier: u8 = if dv.len() > 1u64 {
+        let raw = x86_eval_tier(base_cpu, dv, ov, X86DriverOrder.Raw)
+        if raw < dedup { raw } else { dedup }
+    } else {
+        dedup
+    }
+    match tier {
+        3u8 => SimdIsa.X86Avx512Bw
+        2u8 => SimdIsa.X86Avx2
+        1u8 => SimdIsa.X86Ssse3
+        _ => SimdIsa.Generic
+    }
+}
+
+/// Whether `f` is an `-march=armv...` flag (ASCII case-insensitive after `=`).
+pub fn arm_is_armv_march(f: str) -> bool {
+    f.len() >= 11u64 && f.starts_with("-march=")
+        && std.text.ascii_lower(f.byte(7u64)) == 'a'
+        && std.text.ascii_lower(f.byte(8u64)) == 'r'
+        && std.text.ascii_lower(f.byte(9u64)) == 'm'
+        && std.text.ascii_lower(f.byte(10u64)) == 'v'
+}
+
+/// Lowercases an AArch64 `<base>[+<ext>...]` spec and splits off the text after the first `+`.
+/// Returns `Option.Some("")` for a trailing `+` so callers can distinguish `cpu+` from `cpu`.
+priv fn arm_split_spec(raw: str) -> (str, Option<str>) {
+    let spec = std.text.ascii_lower_str(raw)
+    let cut: u64 = try { spec.find("+")? } catch { NotFound {} => spec.len() }
+    let base = spec[0u64..cut].clone()
+    let mods: Option<str> = if cut < spec.len() {
+        let rest = if cut + 1u64 < spec.len() { spec[(cut + 1u64)..spec.len()].clone() } else { "" }
+        Option.Some(rest)
+    } else {
+        Option.None
+    }
+    (base, mods)
+}
+
+/// Maps a lowercase AArch64 `-march=`/`-mcpu=` extension alias to its LLVM target-feature name.
+priv fn arm_canonical_arch_ext(name: str) -> str {
+    match name {
+        "simd" => "neon"
+        "fp" => "fp-armv8"
+        "fp16" => "fullfp16"
+        _ => name.clone()
+    }
+}
+
+priv fn arm_arch_minor_feature(base: str, prefix: str, tag: str) -> str {
+    let pfx_len = prefix.len()
+    if !base.starts_with(prefix) || !base.ends_with("-a") || base.len() <= pfx_len + 2u64 { return "" }
+    let minor = base[pfx_len..(base.len() - 2u64)]
+    for i in 0..minor.len() {
+        let b = minor.byte(i)
+        if b < '0' || b > '9' { return "" }
+    }
+    if minor == "0" { "" } else { "+$tag.${minor}a" }
+}
+
+priv fn arm_arch_feature(base: str) -> str {
+    if base == "armv8-a" || base == "armv8.0-a" { return "" }
+    if base == "armv9-a" || base == "armv9.0-a" { return "+v9a" }
+    let v8 = arm_arch_minor_feature(base, "armv8.", "v8")
+    if v8 != "" { return v8 }
+    arm_arch_minor_feature(base, "armv9.", "v9")
+}
+
+priv fn arm_push_ext_list(mut out: str, rest: str) {
+    for raw in rest.split("+") {
+        let .Some(e) = parse_arch_modifier(raw.trim()) else { continue }
+        let token: str = match e.toggle {
+            FeatureToggle.Disable => if e.feat == "crypto" { "-crypto,-aes,-sha2" } else { "-${arm_canonical_arch_ext(e.feat)}" }
+            FeatureToggle.Enable => "+${arm_canonical_arch_ext(e.feat)}"
+        }
+        push_comma_feature(mut out, token)
+    }
+}
+
+/// Extracts LLVM `target-features` attributes (e.g. `+v8.2a,+lse,+crypto`, `+v9a`) from an
+/// `-march=armv...` flag so in-process libLLVM and `attributes #0` match Clang's AArch64 baseline.
+pub fn arm_march_feature_attrs(flag: str) -> Option<str> {
+    if !arm_is_armv_march(flag) { return Option.None }
+    let (base, mods) = arm_split_spec(flag[7u64..flag.len()].clone())
+    let out = arm_arch_feature(base)
+    if mods is .Some(rest) { arm_push_ext_list(mut out, rest) }
+    if out == "" { Option.None } else { Option.Some(out) }
+}
+
+priv fn arm_parse_mcpu_spec(raw: str, default_cpu: str) -> (str, Option<str>) {
+    let (base, mods) = arm_split_spec(raw.trim())
+    let cpu = if base == "" || base == "native" { default_cpu.clone() } else { base }
+    let feats: Option<str> = if mods is .Some(rest) {
+        let out: str = ""
+        arm_push_ext_list(mut out, rest)
+        if out == "" { Option.None } else { Option.Some(out) }
+    } else {
+        Option.None
+    }
+    (cpu, feats)
+}
+
+/// Parses an AArch64 `-mcpu=<cpu>[+<ext>...]` flag into its lowercase CPU name (falling back to
+/// `default_cpu` when empty or `native`) and optional LLVM `target-features` string.
+pub fn arm_parse_mcpu(raw_flag: str, default_cpu: str) -> (str, Option<str>) {
+    if !raw_flag.starts_with("-mcpu=") { return (default_cpu.clone(), Option.None) }
+    arm_parse_mcpu_spec(raw_flag[6u64..raw_flag.len()], default_cpu)
+}
+
+priv struct ArmDriverFlags {
+    priv last_march: Option<str>
+    priv last_armv_march: Option<str>
+    priv last_mcpu: Option<str>
+    priv general_regs_only: bool
+}
+
+priv fn arm_driver_flags_empty() -> ArmDriverFlags {
+    ArmDriverFlags { last_march: Option.None, last_armv_march: Option.None, last_mcpu: Option.None, general_regs_only: false }
+}
+
+priv fn arm_pick_driver_flag(mut picked: ArmDriverFlags, flag: str) {
+    if flag == "-mgeneral-regs-only" {
+        picked.general_regs_only = true
+    } else if flag.starts_with("-march=") {
+        picked.last_march = Option.Some(flag[7u64..flag.len()].clone())
+        picked.last_armv_march = if arm_is_armv_march(flag) { Option.Some(flag.clone()) } else { Option.None }
+    } else if flag.starts_with("-mcpu=") {
+        picked.last_mcpu = Option.Some(flag[6u64..flag.len()].clone())
+    }
+}
+
+/// Comma-separated LLVM `target-features` string for the AArch64 driver `-march=armv...`,
+/// `-mcpu=...+<ext>`, and `-mgeneral-regs-only` flags in `flags`, mirroring Clang's last-`-march=`
+/// precedence over `-mcpu=` so emitted IR attributes match [[simd_isa_for]].
+pub fn arm_driver_feature_attrs(flags: [str]) -> str {
+    let picked = arm_driver_flags_empty()
+    let i: u64 = 0u64
+    let n = flags.len()
+    while i < n {
+        match step_cc_flag(flags, i) {
+            CcFlagStep.Driver { flag, next } => {
+                arm_pick_driver_flag(mut picked, flag)
+                i = next
+            }
+            CcFlagStep.FeatureList { next, .. } | CcFlagStep.Skip { next } => i = next
+        }
+    }
+    let spec_feats: Option<str> = match picked.last_armv_march {
+        .Some(flag) => arm_march_feature_attrs(flag)
+        .None => match picked.last_mcpu {
+            .Some(spec) => arm_parse_mcpu_spec(spec, "").1
+            .None => Option.None
+        }
+    }
+    let out: str = ""
+    if spec_feats is .Some(feats) { push_comma_feature(mut out, feats) }
+    if picked.general_regs_only { push_comma_feature(mut out, "-fp-armv8,-neon") }
+    out
+}
+
+priv fn arm_cpu_crypto(cpu: str) -> ArmCrypto {
+    // Bare -march=armv9-a and Armv9 Neoverse CPUs (n2/v2/n3/v3/v3ae) leave crypto/PMULL
+    // optional in Clang; only Armv8 Neoverse defaults and Apple Silicon enable them by default.
+    if cpu.starts_with("apple-m") || cpu == "neoverse-e1" || cpu == "neoverse-n1"
+        || cpu == "neoverse-v1" || cpu == "neoverse-512tvb"
+    { ArmCrypto.Enabled } else { ArmCrypto.Disabled }
+}
+
+priv fn arm_init_state(crypto: ArmCrypto) -> ArmSimdState {
+    let on = crypto is ArmCrypto.Enabled
+    ArmSimdState { fp: true, neon: true, aes: on, sha2: on, aes_off: false, sha2_off: false }
+}
+
+priv fn arm_apply_feature(mut st: ArmSimdState, feat: str, toggle: FeatureToggle, source: ArmFeatureSource) {
+    match toggle {
+        FeatureToggle.Enable => match source {
+            ArmFeatureSource.ArchSpec => match feat {
+                "fp-armv8" => st.fp = true
+                "neon" => { st.fp = true; st.neon = true }
+                "aes" => { st.aes = true; st.aes_off = false }
+                "sha2" => { st.sha2 = true; st.sha2_off = false }
+                "crypto" => { st.fp = true; st.neon = true; st.aes = true; st.sha2 = true; st.aes_off = false; st.sha2_off = false }
+                _ => ()
+            }
+            // Clang's AArch64TargetInfo ignores `+fp`/`+simd` in `-target-feature`, does not clear
+            // `-fp-armv8` on `+neon`, and does not undo explicit `-fp-armv8`/`-neon`/`-aes`/`-sha2`
+            // on `+crypto`.
+            ArmFeatureSource.TargetFeature => match feat {
+                "fp-armv8" => st.fp = true
+                "neon" => st.neon = true
+                "aes" => { st.aes = true; st.aes_off = false }
+                "sha2" => { st.sha2 = true; st.sha2_off = false }
+                "crypto" => {
+                    if !st.aes_off { st.aes = true }
+                    if !st.sha2_off { st.sha2 = true }
+                }
+                _ => ()
+            }
+        }
+        FeatureToggle.Disable => match feat {
+            "fp" | "fp-armv8" => { st.fp = false; st.neon = false; st.aes = false; st.sha2 = false; st.aes_off = true; st.sha2_off = true }
+            "neon" | "simd" => { st.neon = false; st.aes = false; st.sha2 = false; st.aes_off = true; st.sha2_off = true }
+            "crypto" => { st.aes = false; st.sha2 = false; st.aes_off = true; st.sha2_off = true }
+            // In Clang's AArch64 driver, `+noaes` and `+nosha2` inside `-march=`/`-mcpu=` also
+            // clear `crypto` and its paired extension, whereas LLVM `-target-feature -aes`/`-sha2`
+            // clears only the named feature.
+            "aes" => match source {
+                ArmFeatureSource.ArchSpec => { st.aes = false; st.sha2 = false; st.aes_off = true; st.sha2_off = true }
+                ArmFeatureSource.TargetFeature => { st.aes = false; st.aes_off = true }
+            }
+            "sha2" => match source {
+                ArmFeatureSource.ArchSpec => { st.aes = false; st.sha2 = false; st.aes_off = true; st.sha2_off = true }
+                ArmFeatureSource.TargetFeature => { st.sha2 = false; st.sha2_off = true }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn arm_apply_arch_mods(mut st: ArmSimdState, rest: str) {
+    for part in rest.split("+") {
+        let .Some(e) = parse_arch_modifier(part) else { continue }
+        arm_apply_feature(mut st, arm_canonical_arch_ext(e.feat), e.toggle, ArmFeatureSource.ArchSpec)
+    }
+}
+
+priv fn arm_eval_spec(raw_spec: str) -> ArmSimdState {
+    // Clang lowercases AArch64 `-march=`/`-mcpu=` CPU, arch, and `+ext` modifier names.
+    let (base, mods) = arm_split_spec(raw_spec)
+    let st = arm_init_state(arm_cpu_crypto(base))
+    if mods is .Some(rest) { arm_apply_arch_mods(mut st, rest) }
+    st
+}
+
+priv fn simd_isa_arm(cc_flags: [str], baseline: ArmBaseline) -> SimdIsa {
+    let picked = arm_driver_flags_empty()
+    let scanned = scan_cc_flags(cc_flags)
+    for flag in scanned.driver { arm_pick_driver_flag(mut picked, flag) }
+    if picked.general_regs_only { return SimdIsa.Generic }
+    // Clang's AArch64 driver takes the last `-march=` (or, when absent, the last `-mcpu=`),
+    // discarding `+ext` modifiers from earlier specs, then applies `-Xclang -target-feature` entries.
+    let st = match picked.last_march {
+        .Some(spec) => arm_eval_spec(spec)
+        .None => match picked.last_mcpu {
+            .Some(spec) => arm_eval_spec(spec)
+            .None => arm_init_state(match baseline { ArmBaseline.Apple => ArmCrypto.Enabled, ArmBaseline.Generic => ArmCrypto.Disabled })
+        }
+    }
+    for override in mut scanned.overrides {
+        arm_apply_feature(mut st, override.feat, override.toggle, ArmFeatureSource.TargetFeature)
+    }
+    if !st.neon || !st.fp { SimdIsa.Generic }
+    else if st.aes && st.sha2 { SimdIsa.NeonCrypto }
+    else { SimdIsa.Neon }
+}
+
+priv fn simd_isa_wasm(cc_flags: [str]) -> SimdIsa {
+    let enabled = true
+    let scanned = scan_cc_flags(cc_flags)
+    for flag in scanned.driver {
+        if flag == "-msimd128" { enabled = true }
+        else if flag == "-mno-simd128" { enabled = false }
+    }
+    for override in mut scanned.overrides {
+        if override.feat == "simd128" {
+            enabled = override.toggle is FeatureToggle.Enable
+        }
+    }
+    if enabled { SimdIsa.WasmSimd128 } else { SimdIsa.Generic }
+}
+
+/// Derives the safest, highest vector ISA enabled by `target` and Clang `cc_flags`.
+/// Supported grammar: `-march=<spec>`, `-mcpu=<spec>` (ASCII case-insensitive with `+<ext>`/`+no<ext>`
+/// on AArch64), `-m<feat>`/`-mno-<feat>`, `-mgeneral-regs-only`, `-Xclang -target-feature -Xclang <list>`,
+/// and direct `-target-feature <list>` (separate operand holding one or more comma-separated
+/// `[+-]<feat>` tokens validated via [[is_valid_target_feature_token]]; empty/invalid segments are
+/// skipped). Single-operand unrelated flags (such as `-Xclang`, `-mllvm`, `-I`, `-D`, `-o`) have
+/// their payloads skipped. Driver flags apply before `-target-feature` overrides, matching Clang's
+/// cc1 ordering.
+pub fn simd_isa_for(target: LlvmTarget, cc_flags: [str]) -> SimdIsa {
+    // Every Apple arm64 destination (macOS, iOS, Mac Catalyst, tvOS, visionOS, watchOS) has
+    // NEON and the ARMv8 crypto extensions as its baseline unless explicitly masked off.
+    if target_is_apple_arm64(target) {
+        return simd_isa_arm(cc_flags, ArmBaseline.Apple)
+    }
+    match target {
+        LlvmTarget.Aarch64Linux | LlvmTarget.Aarch64Android | LlvmTarget.Aarch64Windows => simd_isa_arm(cc_flags, ArmBaseline.Generic)
+        LlvmTarget.X86_64Linux | LlvmTarget.X86_64MacOs | LlvmTarget.X86_64Windows => simd_isa_x86(cc_flags)
+        LlvmTarget.Wasm32Unknown | LlvmTarget.Wasm32Wasi => simd_isa_wasm(cc_flags)
+        _ => SimdIsa.Generic,
+    }
+}
+
+priv fn arm_cpu_has_dotprod(cpu: str) -> bool {
+    cpu.starts_with("apple-m") || cpu.starts_with("neoverse-")
+        || cpu.starts_with("cortex-a76") || cpu.starts_with("cortex-a77")
+        || cpu.starts_with("cortex-a78") || cpu.starts_with("cortex-a510")
+        || cpu.starts_with("cortex-a710") || cpu.starts_with("cortex-x1")
+        || cpu.starts_with("cortex-x2") || cpu.starts_with("cortex-x3")
+        || cpu.starts_with("cortex-x4")
+}
+
+priv fn arm_feature_is_v9_dotprod(feat: str) -> bool {
+    match feat {
+        "v9a" | "v9.1a" | "v9.2a" | "v9.3a" | "v9.4a" | "v9.5a" | "v9.6a" | "v9.7a" => true
+        _ => false
+    }
+}
+
+/// Whether the AArch64 target has FEAT_DotProd enabled for hardware `udot`/`sdot`. Walks effective
+/// target features in order and requires both FP and NEON to remain enabled so disabling either
+/// (e.g. `-neon`, `-fp-armv8`, `+nosimd`, `+nofp`, or `-mgeneral-regs-only`) disables dotprod.
+pub fn target_has_dotprod(target: LlvmTarget, attrs: TargetCpuAttrs) -> bool {
+    if !target_is_arm64(target) { return false }
+    let (cpu, mods) = arm_split_spec(attrs.cpu.trim())
+    let st = arm_init_state(ArmCrypto.Disabled)
+    let dotprod = mods is .None && arm_cpu_has_dotprod(cpu)
+    if mods is .Some(rest) { arm_apply_arch_mods(mut st, rest) }
+    let feats = attrs.features.trim()
+    // Preserve the existing standalone `+v9` shorthand contract (LLVM itself only accepts lowercase
+    // `v9a`/`v9.<N>a`, so `+v9` after `-dotprod` or unknown/mixed-case suffixes do not enable dotprod).
+    if feats == "+v9" { return st.fp && st.neon }
+    if feats.len > 0u64 {
+        for raw in feats.split(",") {
+            match parse_target_feature(raw.trim()) {
+                .Some(e) => {
+                    arm_apply_feature(mut st, e.feat, e.toggle, ArmFeatureSource.TargetFeature)
+                    match e.toggle {
+                        FeatureToggle.Enable => {
+                            if e.feat == "dotprod" || arm_feature_is_v9_dotprod(e.feat) { dotprod = true }
+                        }
+                        FeatureToggle.Disable => {
+                            // Disabling fp-armv8 or neon clears FeatureDotProd in LLVM ClearImpliedBits.
+                            if e.feat == "dotprod" || !st.neon || !st.fp { dotprod = false }
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    dotprod && st.fp && st.neon
+}
+
+priv fn x86_width_ok(st: X86SimdState, width_bytes: u64) -> bool {
+    if width_bytes == 64u64 { !st.evex512_off }
+    else if width_bytes == 16u64 || width_bytes == 32u64 { st.avx512vl }
+    else { false }
+}
+
+priv fn is_x86_64_target(target: LlvmTarget) -> bool {
+    target is LlvmTarget.X86_64Linux || target is LlvmTarget.X86_64MacOs || target is LlvmTarget.X86_64Windows
+}
+
+pub const TARGET_FEATURE_AVX512_V4: u16 = 1u16
+pub const TARGET_FEATURE_AVX512_VNNI: u16 = 2u16
+pub const TARGET_FEATURE_AVX512_VBMI2: u16 = 4u16
+pub const TARGET_FEATURE_AVX512_BITALG: u16 = 8u16
+pub const TARGET_FEATURE_ALL_MASK: u16 = 0x000Fu16
+
+pub struct TargetFeatureWord { bit: u16, name: str, llvm_features: str }
+
+/// `+evex512` stays on `avx512_v4` for LLVM 18-21 parity (512-bit EVEX lowering on `x86-64-v3`; accepted by LLVM 23).
+pub const TARGET_FEATURE_WORDS: [TargetFeatureWord; 4] = [
+    TargetFeatureWord { bit: TARGET_FEATURE_AVX512_V4, name: "avx512_v4", llvm_features: "+avx512f,+avx512bw,+avx512dq,+avx512cd,+avx512vl,+evex512" },
+    TargetFeatureWord { bit: TARGET_FEATURE_AVX512_VNNI, name: "avx512_vnni", llvm_features: "+avx512vnni" },
+    TargetFeatureWord { bit: TARGET_FEATURE_AVX512_VBMI2, name: "avx512_vbmi2", llvm_features: "+avx512vbmi2" },
+    TargetFeatureWord { bit: TARGET_FEATURE_AVX512_BITALG, name: "avx512_bitalg", llvm_features: "+avx512bitalg" },
+]
+
+/// Feature bits `cpu_has` may probe at runtime for `target`, `attrs`, and `simd_isa`.
+/// Starts from the `znver4` baseline so an `x86-64-v3` compile permits runtime probing (while `SimdIsa.Generic` and `X86Ssse3` return `0`)
+/// (the running CPU may be wider than the compile baseline). Only the three optional extension
+/// bits (`-avx512vnni`, `-avx512vbmi2`, `-avx512bitalg`) mask off individually. Disabling any v4
+/// baseline bit (`avx512f`, `avx512bw`, `avx512dq`, `avx512cd`, `avx512vl`), a prerequisite,
+/// `evex512`, or `general-regs-only` clears the whole mask (returns `0u16`). Later `+feat` tokens
+/// in attribute order only re-enable themselves and their downward prerequisites (per
+/// [[x86_apply_feature]]), never sibling or dependent features. `LlvmTarget.X86_64MacOs` returns
+/// `0u16` until a Darwin capability probe exists, because XNU enables AVX-512 lazily and the XCR0
+/// bits 5-7 probe (`x86_cpu_features_probe_ir`) would cache a persistent false negative on capable
+/// hardware.
+pub fn x86_cpu_has_mask_allowed(target: LlvmTarget, attrs: TargetCpuAttrs, simd_isa: SimdIsa) -> u16 {
+    if !(target is LlvmTarget.X86_64Linux || target is LlvmTarget.X86_64Windows) { return 0u16 }
+    if !(simd_isa is SimdIsa.X86Avx2 || simd_isa is SimdIsa.X86Avx512Bw) { return 0u16 }
+    let st = x86_cpu_init_state("znver4")
+    x86_apply_attr_features(mut st, attrs.features)
+    if !(st.avx512f && st.avx512bw && st.avx512dq && st.avx512cd && st.avx512vl && !st.evex512_off) {
+        return 0u16
+    }
+    let mask = TARGET_FEATURE_AVX512_V4
+    if st.avx512vnni { mask |= TARGET_FEATURE_AVX512_VNNI }
+    if st.avx512vbmi2 { mask |= TARGET_FEATURE_AVX512_VBMI2 }
+    if st.avx512bitalg { mask |= TARGET_FEATURE_AVX512_BITALG }
+    mask
+}
+
+/// The SIMD ISA a function with effective target features `eff_mask` compiles for: any enabled
+/// `@target_feature` bit implies the v4 base and therefore `X86Avx512Bw`.
+pub fn fn_simd_isa(base: SimdIsa, eff_mask: u16) -> SimdIsa {
+    if eff_mask != 0u16 { return SimdIsa.X86Avx512Bw }
+    base
+}
+
+/// Effective target feature mask for a function: `0` when `mask` is absent, names unknown bits,
+/// or exceeds what `x86_cpu_has_mask_allowed` permits; otherwise `mask` plus the v4 base bit.
+pub fn x86_target_feature_effective(target: LlvmTarget, attrs: TargetCpuAttrs, simd_isa: SimdIsa, mask: u16) -> u16 {
+    if mask == 0u16 || (mask & TARGET_FEATURE_ALL_MASK) != mask { return 0u16 }
+    let allowed = x86_cpu_has_mask_allowed(target, attrs, simd_isa)
+    if (mask & allowed) != mask { return 0u16 }
+    mask | TARGET_FEATURE_AVX512_V4
+}
+
+/// Comma-joined LLVM feature string for `mask`, in `TARGET_FEATURE_WORDS` order; empty when absent.
+pub fn x86_target_feature_llvm_str(mask: u16) -> str {
+    if mask == 0u16 { return "" }
+    let parts: Vec<str> = []
+    for row in TARGET_FEATURE_WORDS {
+        if (mask & row.bit) != 0u16 { parts.push(row.llvm_features.clone()) }
+    }
+    std.text.join(parts, ",")
+}
+
+/// Whether the x86-64 target has AVX-512 VNNI active for a `width_bytes`-byte (`16|32|64`)
+/// `vpdpbusd` intrinsic. Requires `avx512vl` for 16/32 bytes and forbids `-evex512` for 64 bytes.
+pub fn target_has_avx512_vnni(target: LlvmTarget, attrs: TargetCpuAttrs, width_bytes: u64) -> bool {
+    if !is_x86_64_target(target) { return false }
+    let st = x86_eval_attrs(attrs)
+    st.avx512f && st.avx512vnni && x86_width_ok(st, width_bytes)
+}
+
+/// Whether the x86-64 target has AVX-512 VBMI2 active for a `width_bytes`-byte (`16|32|64`)
+/// `vpcompressb` intrinsic. Requires `avx512vl` for 16/32 bytes and forbids `-evex512` for 64 bytes.
+pub fn target_has_avx512_vbmi2(target: LlvmTarget, attrs: TargetCpuAttrs, width_bytes: u64) -> bool {
+    if !is_x86_64_target(target) { return false }
+    let st = x86_eval_attrs(attrs)
+    st.avx512f && st.avx512bw && st.avx512vbmi2 && x86_width_ok(st, width_bytes)
+}

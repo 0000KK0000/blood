@@ -1,0 +1,846 @@
+/// `bwc`'s counting: one pass over 256 KiB streaming reads keeps the state `wc` needs across
+/// chunk boundaries (a word, a line, a UTF-8 scalar). The locale decides what a character is:
+/// under `LC_ALL=C`/`POSIX` a byte is a character and only printable ASCII has width, while every
+/// other locale decodes UTF-8. A word is the same in both: a run of bytes or scalars GNU `wc`
+/// does not call white space, so a control or a byte no character set decodes still words. A
+/// byte-only count of a regular file answers from
+/// `stat_fd` without reading, and every block-wide count loads paired 32-byte vectors
+/// (`std.simd.u8x32`) and reads its lanes as bitmasks (or four batched `u8x32` accumulators for newline counting), so a block costs a handful of instructions instead of a 64-step byte loop. Single-byte
+/// locales and ASCII-with-control blocks stay on SIMD via a branchless prefix-OR across neutral
+/// bytes; invalid UTF-8 blocks fall back to a local-register scalar walker.
+namespace bwc;
+
+/// The bytes one streaming read asks for: small enough to stay out of RSS, large enough that
+/// syscalls vanish under the scan.
+pub const READ_CHUNK: u64 = 262144
+
+/// Thresholds for parallel positioned-read (`read_at`, never `mmap`) striping on non-Windows
+/// regular files whose `fstat` size holds (see `count_stripe` and `count_stripes`):
+/// - `STRIPE_MIN`: minimum file size (8 MiB) to amortize worker startup.
+/// - `MAX_STRIPES`: upper bound on concurrent stripes (further clamped by `Tasks.width()`).
+/// - `STRIPE_CHUNK`: per-stripe `read_at` buffer size (512 KiB).
+/// - `NL_PROBE_MAX`: maximum forward scan (256 KiB) per newline stripe cut.
+const STRIPE_MIN: u64 = 8_388_608
+const MAX_STRIPES: u64 = 4
+const STRIPE_CHUNK: u64 = 524_288
+const NL_PROBE_MAX: u64 = 262_144
+
+/// How `wc` turns bytes into characters: `LC_ALL=C`/`POSIX` counts one byte a character, and
+/// every other locale decodes UTF-8.
+@derive(Copy)
+pub enum Encoding {
+    Single,
+    Utf8,
+}
+
+/// What the caller asked to count.
+@derive(Copy)
+pub struct Wants {
+    lines: bool,
+    words: bool,
+    bytes: bool,
+    chars: bool,
+    max_line: bool,
+}
+
+pub fn Wants.standard() -> Wants {
+    Wants { lines: true, words: true, bytes: true, chars: false, max_line: false }
+}
+
+/// Whether a count needs only the bytes of a regular file: bytes alone, or characters alone in
+/// the single-byte locale, where a character is a byte.
+pub fn stat_sized(w: Wants, enc: Encoding) -> bool {
+    !w.lines && !w.words && !w.max_line && (w.bytes || w.chars) && (enc is Encoding.Single || !w.chars)
+}
+
+/// Whether character counting can skip word and width state: `-m`, `-lm`, `-cm` or `-lcm`. Word and
+/// display-column state both need the decoded scalar, so they keep the streaming walk.
+pub fn chars_only(w: Wants) -> bool {
+    w.chars && !w.words && !w.max_line
+}
+
+/// Whether only lines (and optionally bytes) are wanted: boundary-free for striped counting.
+pub fn lines_only(w: Wants) -> bool {
+    w.lines && !w.words && !w.chars && !w.max_line
+}
+
+/// What GNU `wc` stats an input for: a regular file's size sets the print width and can answer a
+/// byte-only count without reading, a pipe or device raises the width to seven, and an input it
+/// could not stat (`statted == false`) counts for nothing.
+@derive(Copy)
+pub struct Sized {
+    statted: bool,
+    regular: bool,
+    len: u64,
+    rest: u64,
+}
+
+pub fn Sized.missing() -> Sized {
+    Sized { statted: false, regular: false, len: 0, rest: 0 }
+}
+
+/// The running counts, plus the state that survives a chunk boundary: whether a word is open,
+/// the display column of the current line, and the UTF-8 scalar being assembled.
+@derive(Copy)
+pub struct Counts {
+    lines: u64,
+    words: u64,
+    bytes: u64,
+    chars: u64,
+    max_line: u64,
+    in_word: bool,
+    linepos: u64,
+    need: u8,
+    cp: u32,
+    lo: u8,
+    hi: u8,
+    enc: Encoding,
+}
+
+pub fn Counts.new(enc: Encoding) -> Counts {
+    Counts { lines: 0, words: 0, bytes: 0, chars: 0, max_line: 0, in_word: false, linepos: 0, need: 0, cp: 0, lo: 128, hi: 191, enc }
+}
+
+/// Saturating `u64` addition so huge counts or multi-file totals never trap or wrap.
+@inline
+priv fn sat_add(a: u64, b: u64) -> u64 {
+    std.u64.saturating_add(a, b)
+}
+
+/// The encoding a locale name asks for: UTF-8 only when an explicit `.UTF-8` / `.utf8` codeset
+/// is present (case-insensitive, before any `@modifier`); unset, `C`, `POSIX`, `en_US`, or any
+/// unrecognized locale defaults to POSIX `C` single-byte mode like GNU `wc`.
+pub fn locale_encoding(name: str) -> Encoding {
+    let at: u64 = 0u64
+    let dot: u64 = name.len
+    let modifier: u64 = name.len
+    while at < name.len {
+        let b: u8 = name.byte(at)
+        if b == '.' { if dot == name.len { dot = at } }
+        else if b == '@' { modifier = at; break }
+        at = at + 1u64
+    }
+    if dot < modifier {
+        let codeset: str = name[dot + 1u64..modifier]
+        if std.text.eq_ignore_ascii_case(codeset, "UTF-8") || std.text.eq_ignore_ascii_case(codeset, "UTF8") { Encoding.Utf8 } else { Encoding.Single }
+    } else {
+        Encoding.Single
+    }
+}
+
+/// Resolves the active encoding for target OS `os` (`2` = Windows) given the first non-empty
+/// POSIX locale variable (`LC_ALL`, `LC_CTYPE`, `LANG`). When none are set, Windows defaults to
+/// UTF-8 while POSIX defaults to `C` single-byte mode; explicit `C`/`POSIX` wins on every OS.
+pub fn encoding_for_os(os: u8, name: str) -> Encoding {
+    if name.len == 0u64 && os == 2u8 { return Encoding.Utf8 }
+    locale_encoding(name)
+}
+
+/// The encoding `LC_ALL`, then `LC_CTYPE`, then `LANG` names; with none of them set, Windows
+/// defaults to UTF-8 and POSIX defaults to `C` single-byte mode.
+pub fn encoding() -> Encoding needs { std.sys.Env } {
+    let name: str = std.sys.Env.var("LC_ALL") ?? ""
+    if name.len == 0u64 { name = std.sys.Env.var("LC_CTYPE") ?? "" }
+    if name.len == 0u64 { name = std.sys.Env.var("LANG") ?? "" }
+    encoding_for_os(std.os.target_os(), name)
+}
+
+/// GNU `wc -w`'s white space: ASCII space and controls, glibc's `iswspace` scalars (which
+/// include the U+2028 and U+2029 separators), and the non-breaking spaces `c32isnbspace` adds
+/// (U+00A0, U+2007, U+202F, U+2060). Every other scalar or byte is a word character, so a C0
+/// control, DEL, U+0085 or a byte no UTF-8 sequence decodes still joins or opens a word, exactly
+/// as GNU `wc` 9.5 and later count it.
+@inline(always)
+@overflow(wrap)
+pub fn is_word_space(cp: u32) -> bool {
+    if cp < 5760u32 {
+        return cp == 32u32 || (cp - 9u32) <= 4u32 || cp == 160u32
+    }
+    if cp > 8288u32 { return cp == 12288u32 }
+    cp == 5760u32 || (cp - 8192u32) <= 10u32 || (cp - 8232u32) <= 1u32 || cp == 8239u32 || cp == 8287u32 || cp == 8288u32
+}
+
+@inline
+@overflow(wrap)
+pub fn in_range(x: u64, lo: u64, hi: u64) -> bool {
+    x >= lo && x <= hi
+}
+
+/// The display width of scalar `cp`: zero for controls, combining marks and the invisible format
+/// characters, two for East Asian wide and fullwidth forms and emoji presentation, one otherwise.
+/// The UTF-8 tables come from `std.text` (one pinned Unicode Character Database), and the
+/// single-byte locale keeps only printable ASCII one column wide.
+@inline
+@overflow(wrap)
+pub fn char_width(cp: u32, enc: Encoding) -> u64 {
+    if enc is Encoding.Single {
+        if cp >= 32u32 && cp < 127u32 { 1u64 } else { 0u64 }
+    } else if cp < 1114112u32 && (cp < 55296u32 || cp > 57343u32) {
+        let x: u64 = cp.to_u64()
+        if x >= 0x2630u64 {
+            if in_range(x, 0x2630, 0x2637) || in_range(x, 0x268A, 0x268F)
+                || in_range(x, 0x1D300, 0x1D356) || in_range(x, 0x1D360, 0x1D376)
+                || in_range(x, 0x1F1E6, 0x1F1FF)
+            {
+                // The trigrams, dominoes, monograms and regional indicators the newer database gives
+                // emoji presentation: glibc's `wcwidth`, which GNU `wc` calls, gives them one column
+                // (so a flag pair is two), and `bwc -L` must agree.
+                return 1u64
+            } else if in_range(x, 0x3248, 0x324F) {
+                return 2u64
+            } else if x == 0x1171Eu64 {
+                return 0u64
+            }
+        }
+        std.text.char_width(std.text.Char(cp))
+    } else {
+        0u64
+    }
+}
+
+/// Starts assembling a UTF-8 scalar if `b` is a valid lead byte (`0xC2..=0xF4`).
+@inline(always)
+priv fn start_utf8_lead(b: u8, mut need: u8, mut cp: u32, mut lo: u8, mut hi: u8) {
+    if b >= 194u8 && b <= 223u8 {
+        need = 1u8
+        lo = 128u8
+        hi = 191u8
+        cp = (b & 31u8).to_u32()
+    } else if b >= 224u8 && b <= 239u8 {
+        need = 2u8
+        lo = if b == 224u8 { 160u8 } else { 128u8 }
+        hi = if b == 237u8 { 159u8 } else { 191u8 }
+        cp = (b & 15u8).to_u32()
+    } else if b >= 240u8 && (b <= 244u8 || (std.os.linux() && b <= 247u8)) {
+        need = 3u8
+        lo = if b == 240u8 { 144u8 } else { 128u8 }
+        hi = if b == 244u8 && !std.os.linux() { 143u8 } else { 191u8 }
+        cp = (b & 7u8).to_u32()
+    } else if std.os.linux() && b >= 248 && b <= 253 {
+        // GNU wc on glibc uses mbrtowc, which also accepts minimally
+        // encoded values above U+10FFFF, through 31 bits (5 or 6 bytes).
+        need = if b < 252 { 4 } else { 5 }
+        lo = if b == 248 { 136 } else if b == 252 { 132 } else { 128 }
+        hi = 191
+        cp = if b < 252 { (b & 3u8).to_u32() } else { (b & 1u8).to_u32() }
+    }
+}
+
+/// One byte of the shared walk: newline, carriage return and form feed end `-L`'s line, tab
+/// advances to the next multiple of eight, a complete scalar is one `-m` character and adds its
+/// width, and a byte that cannot continue the scalar being assembled abandons that scalar and is
+/// read again from a clean state, so a truncated lead never swallows the byte after it. The
+/// abandoned lead is one encoding error, which `-w` words and `-m` passes over. In the
+/// single-byte locale every byte is a character and only printable ASCII has width; both locales
+/// word every byte or scalar but white space.
+pub fn step(mut c: Counts, b: u8, w: Wants) {
+    if b == '\n' || b == 12u8 || b == '\r' {
+        end_pending(mut c, w)
+        if w.chars { c.chars = sat_add(c.chars, 1u64) }
+        if w.max_line {
+            if c.linepos > c.max_line { c.max_line = c.linepos }
+            c.linepos = 0
+        }
+        if w.words { c.in_word = false }
+        return
+    }
+    if b == '\t' {
+        end_pending(mut c, w)
+        if w.chars { c.chars = sat_add(c.chars, 1u64) }
+        if w.max_line { c.linepos = sat_add(c.linepos, 8u64 - (c.linepos & 7u64)) }
+        if w.words { c.in_word = false }
+        return
+    }
+    if c.enc is Encoding.Single {
+        if w.chars { c.chars = sat_add(c.chars, 1u64) }
+        // White space is the ASCII set above plus VT and the non-breaking U+00A0 byte; everything
+        // else, high bytes and controls included, words. Only printable ASCII has width.
+        if b == ' ' || b == 11u8 || b == 160u8 {
+            if w.max_line && b == ' ' { c.linepos = sat_add(c.linepos, 1u64) }
+            if w.words { c.in_word = false }
+            return
+        }
+        if w.max_line && b >= '!' && b < 127u8 { c.linepos = sat_add(c.linepos, 1u64) }
+        if w.words && !c.in_word {
+            c.words = sat_add(c.words, 1u64)
+            c.in_word = true
+        }
+        return
+    }
+    if c.need > 0 {
+        if (b & 192u8) == 128u8 && b >= c.lo && b <= c.hi {
+            c.cp = (c.cp << 6) | (b & 63u8).to_u32()
+            c.need = c.need - 1
+            c.lo = 128u8
+            c.hi = 191u8
+            if c.need == 0 {
+                if w.chars { c.chars = sat_add(c.chars, 1u64) }
+                if w.max_line { c.linepos = sat_add(c.linepos, char_width(c.cp, c.enc)) }
+                word_char(mut c, c.cp, w)
+            }
+        } else {
+            // The lead being assembled cannot continue: it is one encoding error, still a word
+            // byte, and this byte is read again from a clean state.
+            c.need = 0
+            c.cp = 0
+            c.lo = 128u8
+            c.hi = 191u8
+            word_error(mut c, w)
+            fresh(mut c, b, w)
+        }
+        return
+    }
+    fresh(mut c, b, w)
+}
+
+/// `b` as the first byte of a scalar: an ASCII byte is one character, a valid lead opens a
+/// scalar, and a stray continuation or an impossible lead is one encoding error.
+pub fn fresh(mut c: Counts, b: u8, w: Wants) {
+    if b < 128u8 {
+        if w.chars { c.chars = sat_add(c.chars, 1u64) }
+        if w.max_line && b >= ' ' && b < 127u8 { c.linepos = sat_add(c.linepos, 1u64) }
+        word_char(mut c, b.to_u32(), w)
+        return
+    }
+    let need: u8 = 0u8
+    let cp: u32 = 0u32
+    let lo: u8 = 128u8
+    let hi: u8 = 191u8
+    start_utf8_lead(b, mut need, mut cp, mut lo, mut hi)
+    c.need = need
+    c.cp = cp
+    c.lo = lo
+    c.hi = hi
+    if need == 0u8 { word_error(mut c, w) }
+}
+
+/// One complete scalar seen by `-w`: white space closes a word and anything else opens one.
+pub fn word_char(mut c: Counts, cp: u32, w: Wants) {
+    if !w.words { return }
+    if is_word_space(cp) {
+        c.in_word = false
+    } else if !c.in_word {
+        c.words = sat_add(c.words, 1u64)
+        c.in_word = true
+    }
+}
+
+/// One byte GNU `wc` cannot decode (a stray continuation, an impossible lead, or a lead cut off
+/// by end of input): no character and no column, but not white space, so `-w` counts it as a
+/// word byte and it opens a word like any other.
+pub fn word_error(mut c: Counts, w: Wants) {
+    if w.words && !c.in_word {
+        c.words = sat_add(c.words, 1u64)
+        c.in_word = true
+    }
+}
+
+/// The scalar being assembled is cut off by the white-space byte `step` is about to read: every
+/// byte of it is one encoding error before that byte's own meaning, so it words first.
+@inline
+priv fn end_pending(mut c: Counts, w: Wants) {
+    if c.need > 0u8 {
+        c.need = 0
+        c.cp = 0
+        c.lo = 128u8
+        c.hi = 191u8
+        word_error(mut c, w)
+    }
+}
+
+/// Adds one chunk's counts. Lines-only, chars-only, words/default and `-L` each take a single-pass
+/// 64-byte vector path; malformed UTF-8 falls back cleanly to the exact scalar walker. In the
+/// single-byte locale a character is a byte, so `-m` never walks the bytes at all.
+pub fn scan(mut c: Counts, d: [u8], w: Wants) {
+    c.bytes = sat_add(c.bytes, d.len)
+    let counted: Wants = w
+    if c.enc is Encoding.Single && w.chars {
+        c.chars = sat_add(c.chars, d.len)
+        counted = Wants { lines: w.lines, words: w.words, bytes: w.bytes, chars: false, max_line: w.max_line }
+    }
+    if !counted.words && !counted.chars && !counted.max_line {
+        if counted.lines { c.lines = sat_add(c.lines, count_newlines(d)) }
+        return
+    }
+    if !counted.max_line {
+        if counted.words { scan_words_fast(mut c, d, counted) }
+        else { scan_chars_only(mut c, d, counted) }
+        return
+    }
+    scan_max_line(mut c, d, counted)
+}
+
+/// A stream's last line counts even without a trailing newline, and a UTF-8 scalar the input ends
+/// inside is one encoding error: `-w` words it, as GNU `wc` does, and `-m` never counted it.
+pub fn finish(mut c: Counts, w: Wants) -> Counts {
+    if c.linepos > c.max_line { c.max_line = c.linepos }
+    if c.need > 0u8 {
+        word_error(mut c, w)
+        c.need = 0
+        c.cp = 0
+        c.lo = 128u8
+        c.hi = 191u8
+    }
+    c
+}
+
+/// Adds `other`'s counts onto `c` with `u64` saturation, for a multi-file total.
+pub fn add(mut c: Counts, other: Counts) {
+    c.lines = sat_add(c.lines, other.lines)
+    c.words = sat_add(c.words, other.words)
+    c.bytes = sat_add(c.bytes, other.bytes)
+    c.chars = sat_add(c.chars, other.chars)
+    if other.max_line > c.max_line { c.max_line = other.max_line }
+}
+
+/// Where to count: standard input (`-`) or a lossless OS path.
+pub enum Source {
+    Stdin,
+    File { path: std.path.OsPath },
+}
+
+/// Stats `path` following symlinks (`fstatat(AT_FDCWD, path, 0)`), rejecting embedded NULs.
+pub fn stat_follow(path: [u8]) -> Option<std.sys.Stat> needs { std.os.Libc } {
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let res: Option<std.sys.Stat> = try {
+        let st: std.sys.CStat = cwd.fstatat_bytes(path, 0i32)?
+        Option.Some(std.sys.stat_meta(st))
+    } catch {
+        std.os.Errno { .. } => Option.None,
+    }
+    let _handed_back: i32 = std.os.DirFd.into_raw(move cwd)
+    res
+}
+
+/// Opens `path` read-only via `openat(AT_FDCWD, path, O_RDONLY)`.
+priv fn open_read_path(path: [u8]) -> std.os.Fd needs { std.os.Libc } fails { std.sys.IoError } {
+    let cwd: std.os.DirFd = std.os.DirFd.from_raw(std.os.AT_FDCWD)
+    let res: Result<std.os.Fd, i32> = try {
+        Result.Ok(cwd.open_at_bytes(path, std.os.O_RDONLY, 0u32)?)
+    } catch {
+        std.os.Errno { code } => Result.Err(code),
+    }
+    let _handed_back: i32 = std.os.DirFd.into_raw(move cwd)
+    match res {
+        Result.Ok(fd) => fd,
+        Result.Err(code) => fail std.sys.io_of(code, std.text.from_utf8_lossy(path)),
+    }
+}
+
+/// What `stat(2)` (following symlinks) reports for `path`, in the shape the print width and the
+/// byte-only fast path need: a missing or broken path answers `statted == false`.
+pub fn probe_path(path: [u8]) -> Sized needs { std.os.Libc } {
+    match stat_follow(path) {
+        Option.Some { value } => Sized { statted: true, regular: value.kind is std.sys.FileKind.File, len: value.len, rest: value.len },
+        Option.None => Sized.missing(),
+    }
+}
+
+/// What standard input reports: `fstat(0)`'s size for the print width, and the bytes left from
+/// its current offset for a byte-only count, so `bwc -c < huge` never reads a byte.
+pub fn probe_stdin() -> Sized needs { std.sys.Fs, std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(0)
+    let st: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    let _handed_back: i32 = std.os.into_raw(move fd)
+    match st {
+        Option.Some { value } => {
+            let regular: bool = value.kind is std.sys.FileKind.File
+            let pos: u64 = if regular { current_offset() } else { 0u64 }
+            Sized {
+                statted: true,
+                regular,
+                len: value.len,
+                rest: if regular && value.len > pos { value.len - pos } else { 0u64 },
+            }
+        },
+        Option.None => Sized.missing(),
+    }
+}
+
+/// The offset standard input sits at, read with `lseek(0, 0, SEEK_CUR)` so nothing moves, or zero
+/// when the descriptor does not seek.
+pub fn current_offset() -> u64 needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(0)
+    let pos: u64 = try { std.os.Fd.lseek(fd, 0i64, std.os.SEEK_CUR)? } catch { std.os.Errno { .. } => 0u64 }
+    let _handed_back: i32 = std.os.into_raw(move fd)
+    pos
+}
+
+/// Trusted `st_size` on open descriptor `raw`, or `None` when the descriptor must be read: a
+/// regular file with allocated blocks always holds, and a zero-block sparse regular file holds on
+/// non-kernfs filesystems. Linux pseudo-filesystems (`/sys/kernel/fscaps` reports 4096 bytes
+/// while reading `1\n`) are rejected via `fstatfs(2)` so they are counted by reading.
+priv fn raw_size_holds(raw: i32) -> Option<u64> needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let st_opt: Option<std.sys.CStat> = try {
+        Option.Some(fd.fstat()?)
+    } catch {
+        std.os.Errno { .. } => Option.None,
+    }
+    let _handed_back: i32 = std.os.into_raw(move fd)
+    let st: std.sys.CStat = match st_opt {
+        Option.Some { value } => value,
+        Option.None => return Option.None,
+    }
+    let meta: std.sys.Stat = std.sys.stat_meta(st)
+    if !(meta.kind is std.sys.FileKind.File) { return Option.None }
+    if std.sys.stat_blocks(st) > 0i64 { return Option.Some(meta.len) }
+    if !std.os.linux() { return Option.Some(meta.len) }
+    let d: std.os.DirFd = std.os.DirFd.from_raw(raw)
+    let trusts: bool = !d.is_linux_kernfs()
+    let _handed_back_dir: i32 = std.os.DirFd.into_raw(move d)
+    if trusts { Option.Some(meta.len) } else { Option.None }
+}
+
+/// The bytes left on `raw` by seeking it to its end (`lseek(raw, 0, SEEK_END)`), which also leaves
+/// it there: an `O(1)` count still consumes the stream for the command after it. `None` when the
+/// descriptor does not seek or its stat size is not what a read answers, and the count reads.
+priv fn rest_to_end(raw: i32) -> Option<u64> needs { std.os.Libc } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let rest: Option<u64> = try {
+        let cur: u64 = std.os.Fd.lseek(fd, 0i64, std.os.SEEK_CUR)?
+        if raw_size_holds(raw) is Option.None { Option.None } else {
+            let end: u64 = std.os.Fd.lseek(fd, 0i64, std.os.SEEK_END)?
+            Option.Some { value: if end > cur { end - cur } else { 0u64 } }
+        }
+    } catch { std.os.Errno { .. } => Option.None }
+    let _handed_back: i32 = std.os.into_raw(move fd)
+    rest
+}
+
+/// The bytes left on standard input, or `None` when it must be read.
+priv fn stdin_rest() -> Option<u64> needs { std.os.Libc } { rest_to_end(0) }
+
+/// The counts a regular file of `len` bytes answers without reading: bytes, and characters too
+/// under the single-byte locale, where a character is a byte.
+priv fn sized_counts(mut c: Counts, len: u64) -> Counts {
+    c.bytes = sat_add(c.bytes, len)
+    if c.enc is Encoding.Single { c.chars = sat_add(c.chars, len) }
+    c
+}
+
+/// Counts the half-open byte range `lo..hi` of a file of length `len` via positioned reads
+/// (`read_at` / `pread`, never `mmap`) into a private `STRIPE_CHUNK` (512 KiB) buffer, leaving the
+/// descriptor's file offset untouched.
+///
+/// Split UTF-8 ownership: a character belongs strictly to the stripe containing its lead byte. If
+/// a valid lead is still pending at `hi` (`c.need > 0`) and `hi < len`, read ahead at most
+/// `min(len - hi, c.need)` bytes (up to 3 for RFC 3629 UTF-8, or up to 5 on Linux for glibc's
+/// 5- and 6-byte extended sequences) and step only `0x80..=0xBF` continuation bytes, stopping at
+/// the first non-continuation byte. The following stripe starts fresh at `hi` and ignores those
+/// leading continuations as stray bytes. Neither byte nor newline counts include lookahead.
+/// Returns `.None` on any short read (e.g. concurrent truncation) or `Errno`.
+/// Counts `lo..hi` via positioned reads into caller-supplied `buf` (grown lazily to `STRIPE_CHUNK`
+/// when smaller), avoiding duplicate per-file allocations on single-stripe scans.
+fn count_stripe_into(raw: i32, lo: u64, hi: u64, len: u64, w: Wants, enc: Encoding, mut buf: std.bytes.Bytes) -> Option<Counts>
+    needs { std.os.Libc }
+{
+    if raw < 0i32 || lo > hi || hi > len || len > std.sys.MAX_FILE_LEN { return .None }
+    let c = Counts.new(enc)
+    if lo == hi { return .Some(finish(mut c, w)) }
+    if buf.cap() < STRIPE_CHUNK { buf = std.bytes.Bytes.with_capacity(STRIPE_CHUNK) }
+    let at = lo
+    while at < hi {
+        buf.clear()
+        let n = std.num.min(hi - at, STRIPE_CHUNK)
+        let got = try { buf.read_at(raw, at, n)? } catch { std.os.Errno { .. } => return .None }
+        if got != n { return .None }
+        scan(mut c, buf.view_of(), w)
+        at += n
+    }
+    if c.need > 0 && hi < len {
+        let n = std.num.min(len - hi, c.need.to_u64())
+        buf.clear()
+        let got = try { buf.read_at(raw, hi, n)? } catch { std.os.Errno { .. } => return .None }
+        if got != n { return .None }
+        for i in 0..n {
+            let b = buf.byte(i)
+            if (b & 192) != 128 { break }
+            step(mut c, b, w)
+        }
+    }
+    .Some(finish(mut c, w))
+}
+
+/// Count `0..len` from `raw` into caller-owned `buf` and recheck `raw_size_holds(raw) == len`
+/// before returning `.Some`, so a descriptor that grew or shrank during positioned reads falls
+/// back cleanly to `count_opened_fd`'s sequential streaming loop from byte zero.
+fn count_stripe_into_checked(raw: i32, len: u64, w: Wants, enc: Encoding, mut buf: std.bytes.Bytes) -> Option<Counts>
+    needs { std.os.Libc }
+{
+    let .Some(single) = count_stripe_into(raw, 0u64, len, len, w, enc, mut buf) else { return .None }
+    let .Some(cur_len) = raw_size_holds(raw) else { return .None }
+    if cur_len != len { return .None }
+    .Some(single)
+}
+
+fn count_stripe(raw: i32, lo: u64, hi: u64, len: u64, w: Wants, enc: Encoding) -> Option<Counts>
+    needs { std.os.Libc }
+{
+    let buf = std.bytes.Bytes.new()
+    count_stripe_into(raw, lo, hi, len, w, enc, mut buf)
+}
+
+/// Splits `0..end` (within a file of length `len`) into `width` balanced contiguous stripes
+/// (`cuts[k]..cuts[k + 1]`) and scans them concurrently with `std.tasks.par_map` over positioned
+/// `read_at` reads (no `mmap`; `width == 1` runs inline). Valid only for additive, boundary-free
+/// flag sets: UTF-8 `chars_only` (`-m`, `-lm`, `-cm`, `-lcm`) and `lines_only` (`-l`, `-lc`).
+///
+/// Positioned reads leave `raw`'s offset untouched on a short read, `Errno`, or trailing `fstat`
+/// via `raw_size_holds` failing or reporting a descriptor size different from `len`, so returning
+/// `.None` lets `count_opened_fd` fall back cleanly to the sequential streaming loop from byte zero
+/// and surface any real I/O error.
+fn count_stripes(raw: i32, len: u64, w: Wants, enc: Encoding, width: u64, end: u64) -> Option<Counts>
+    needs { std.os.Libc, std.tasks.Tasks }
+{
+    if width == 1 {
+        let .Some(single) = count_stripe(raw, 0, end, len, w, enc) else { return .None }
+        let .Some(cur_len) = raw_size_holds(raw) else { return .None }
+        if cur_len != len { return .None }
+        return .Some(single)
+    }
+    // Stripe `k` is `cuts[k]..cuts[k + 1]`; each cut splits its prefix as `hi / k * (k - 1)`.
+    let cuts = Vec.filled<u64>(width + 1, 0)
+    cuts[width] = end
+    for j in 0..width - 1 {
+        let k = width - j
+        cuts[k - 1] = cuts[k] / k * (k - 1)
+    }
+    let ks = Vec.with_capacity<u64>(width)
+    for k in 0..width { ks.push(k) }
+    let parts = std.tasks.par_map(ks.view_of(), |k: u64| -> Option<Counts> { count_stripe(raw, cuts[k], cuts[k + 1], len, w, enc) })
+    let .Some(total) = parts[0] else { return .None }
+    for k in 1..width {
+        let .Some(part) = parts[k] else { return .None }
+        add(mut total, part)
+    }
+    let .Some(cur_len) = raw_size_holds(raw) else { return .None }
+    if cur_len != len { return .None }
+    .Some(total)
+}
+
+/// Searches `[start, min(limit, start + NL_PROBE_MAX))` on `raw` for the first `'\n'` byte via
+/// positioned reads (`read_at`, starting at 4 KiB and growing to 64 KiB for long lines) and returns
+/// the offset immediately after it (`pos + 1`), or `.None` on invalid bounds, short read, `Errno`,
+/// or if no newline lies inside the window. Because `'\n'` terminates any pending UTF-8 sequence,
+/// closes any open word, and flushes `linepos` to `max_line`, every stripe ending on `'\n'` resets
+/// all `Counts` boundary state for all flag combinations (`-l`, `-w`, `-c`, `-m`, `-L`).
+fn find_newline_cut(raw: i32, start: u64, limit: u64) -> Option<u64> needs { std.os.Libc } {
+    if raw < 0i32 || start >= limit || start > std.sys.MAX_FILE_LEN { return .None }
+    let span: u64 = std.num.min(limit - start, NL_PROBE_MAX)
+    let stop: u64 = start + span
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    let at: u64 = start
+    let step_sz: u64 = 4096u64
+    while at < stop {
+        buf.clear()
+        let want: u64 = std.num.min(stop - at, step_sz)
+        let got: u64 = try { buf.read_at(raw, at, want)? } catch { std.os.Errno { .. } => return .None }
+        if got != want { return .None }
+        let view: [u8] = buf.view_of()
+        let pos: u64 = std.bytes.find_byte(view, 0u64, view.len(), 10u8)
+        if pos < view.len() { return .Some(at + pos + 1u64) }
+        at += got
+        if step_sz < 65_536u64 { step_sz = step_sz << 2u64 }
+    }
+    .None
+}
+
+/// Counts a newline-delimited half-open stripe `lo..hi` (`hi <= end`) via positioned `read_at`
+/// reads. For every non-final stripe (`hi < end`), verifies the actual final byte read is `'\n'`
+/// (catching a cut-boundary newline change between cut discovery and scanning); returns `.None` on
+/// any invalid range, short read, `Errno`, or missing delimiter so the caller falls back sequentially.
+fn count_stripe_nl(raw: i32, lo: u64, hi: u64, end: u64, w: Wants, enc: Encoding) -> Option<Counts>
+    needs { std.os.Libc }
+{
+    if raw < 0i32 || lo > hi || hi > end { return .None }
+    let c: Counts = Counts.new(enc)
+    if lo == hi { return .Some(finish(mut c, w)) }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(STRIPE_CHUNK)
+    let at: u64 = lo
+    while at < hi {
+        buf.clear()
+        let n: u64 = std.num.min(hi - at, STRIPE_CHUNK)
+        let got: u64 = try { buf.read_at(raw, at, n)? } catch { std.os.Errno { .. } => return .None }
+        if got != n { return .None }
+        let view: [u8] = buf.view_of()
+        if view.len() != n { return .None }
+        if at + n == hi && hi < end && view[n - 1u64] != 10u8 { return .None }
+        scan(mut c, view, w)
+        at += n
+    }
+    .Some(finish(mut c, w))
+}
+
+/// Computes `width + 1` monotonically non-decreasing stripe endpoints for `0..end` (`cuts[0] == 0`,
+/// `cuts[width] == end`, each interior cut `cuts[1..width]` strictly increasing and landing
+/// immediately after a `'\n'` found by `find_newline_cut`). Runs without `std.tasks.Tasks` so
+/// callers can reject newline-poor files before starting the worker pool.
+fn plan_newline_cuts(raw: i32, end: u64, width: u64) -> Option<Vec<u64>> needs { std.os.Libc } {
+    if raw < 0i32 || width <= 1u64 || width > MAX_STRIPES || end < width || end > std.sys.MAX_FILE_LEN { return .None }
+    let cuts: Vec<u64> = Vec.filled<u64>(width + 1u64, 0u64)
+    cuts[width] = end
+    let k: u64 = 1u64
+    while k < width {
+        let target: u64 = (end / width) * k
+        let start: u64 = if target > cuts[k - 1u64] { target } else { cuts[k - 1u64] }
+        let .Some(cut) = find_newline_cut(raw, start, end) else { return .None }
+        if cut <= cuts[k - 1u64] || cut > end { return .None }
+        cuts[k] = cut
+        k += 1u64
+    }
+    .Some(cuts)
+}
+
+/// Scans `0..end` concurrently across pre-validated `cuts` (`cuts[0] == 0`, `cuts[width] == end`,
+/// `cuts[1..width]` strictly increasing and `<= end`) via `std.tasks.par_map`. Each non-final
+/// stripe verifies its trailing byte is `'\n'`, totals merge with saturating `add()`, and a
+/// trailing `raw_size_holds(raw)` recheck rejects concurrent growth or truncation.
+fn count_stripes_nl_cuts(raw: i32, end: u64, w: Wants, enc: Encoding, cuts: [u64]) -> Option<Counts>
+    needs { std.os.Libc, std.tasks.Tasks }
+{
+    if raw < 0i32 || end > std.sys.MAX_FILE_LEN || cuts.len() < 3u64 || cuts.len() > MAX_STRIPES + 1u64 { return .None }
+    let width: u64 = cuts.len() - 1u64
+    if cuts[0u64] != 0u64 || cuts[width] != end { return .None }
+    for k in 1u64..width {
+        if cuts[k] <= cuts[k - 1u64] || cuts[k] > end { return .None }
+    }
+    let ks: Vec<u64> = Vec.with_capacity<u64>(width)
+    for idx in 0u64..width { ks.push(idx) }
+    let parts: Vec<Option<Counts>> = std.tasks.par_map(ks.view_of(), |idx: u64| -> Option<Counts> {
+        count_stripe_nl(raw, cuts[idx], cuts[idx + 1u64], end, w, enc)
+    })
+    if parts.len() != width { return .None }
+    let .Some(total) = parts[0u64] else { return .None }
+    for idx in 1u64..width {
+        let .Some(part) = parts[idx] else { return .None }
+        add(mut total, part)
+    }
+    let .Some(cur_len) = raw_size_holds(raw) else { return .None }
+    if cur_len != end { return .None }
+    .Some(total)
+}
+
+/// Splits `0..end` into up to `width` newline-aligned stripes and scans them concurrently via
+/// `std.tasks.par_map`. Safe for every flag combination (`-l`, `-w`, `-c`, `-m`, `-L`) because each
+/// interior cut lands immediately after a verified `'\n'`. Returns `.None` (leaving `raw`'s offset
+/// untouched) so the caller falls back sequentially if `width <= 1`, `width > MAX_STRIPES`,
+/// `end < width`, any cut lacks a newline inside its `NL_PROBE_MAX` search window, interior cuts
+/// are not strictly increasing (the final interior cut `cuts[width - 1]` may equal `end`, leaving
+/// a safe empty trailing stripe), any stripe encounters a short read, `Errno`, or cut-boundary
+/// newline change, or a trailing `fstat` via `raw_size_holds` fails or reports a descriptor size
+/// different from `end`. In-place same-size byte overwrites between stripes are not detected,
+/// matching standard `read_at` snapshotting.
+fn count_stripes_nl(raw: i32, end: u64, w: Wants, enc: Encoding, width: u64) -> Option<Counts>
+    needs { std.os.Libc, std.tasks.Tasks }
+{
+    let .Some(cuts) = plan_newline_cuts(raw, end, width) else { return .None }
+    count_stripes_nl_cuts(raw, end, w, enc, cuts.view_of())
+}
+
+/// Uses the `fstat` size shortcut when `stat_sized` holds. Otherwise, on non-Windows regular files
+/// of at least `STRIPE_MIN` (8 MiB) whose `raw_size_holds` succeeds, runs up to `MAX_STRIPES` (4)
+/// parallel positioned-read (`read_at`) stripes via `count_stripes` for UTF-8 `chars_only`
+/// (`-m`, `-lm`, `-cm`, `-lcm`) or `lines_only` (`-l`, `-lc`) (reusing `buf` via
+/// `count_stripe_into_checked` when `width <= 1`, including its trailing `raw_size_holds` size
+/// recheck), or via newline-aligned `count_stripes_nl_cuts` for all
+/// other flag combinations when `std.os.cpu_count() > 1` and `Tasks.width() > 1`. `raw_size_holds`,
+/// `std.os.cpu_count()`, and (for non-additive flags) `plan_newline_cuts` are all checked before
+/// `Tasks.width()` so tiny files, non-regular descriptors, single-CPU affinities, and files whose
+/// cuts lack a newline do not start the task pool. If striping is ineligible or returns `.None`,
+/// falls back to streaming sequentially from byte zero through `buf`.
+priv fn count_opened_fd(move opened: std.os.Fd, w: Wants, enc: Encoding, known: Sized, sized: bool, known_checked: bool, mut buf: std.bytes.Bytes) -> Counts needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let c: Counts = Counts.new(enc)
+    let raw: i32 = std.os.into_raw(move opened)
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    defer std.sys.close_quiet(move fd)
+    if sized && known.regular && known.rest > 0u64 {
+        if raw_size_holds(raw) is Option.Some(actual) && actual > 0u64 {
+            return sized_counts(mut c, actual)
+        }
+    }
+    let size_may_stripe: bool = !known_checked || (known.regular && known.len >= STRIPE_MIN)
+    if !std.os.windows() && size_may_stripe {
+        let additive_stripe: bool = (enc is Encoding.Utf8 && chars_only(w)) || lines_only(w)
+        let cpus: u64 = std.os.cpu_count()
+        if additive_stripe || cpus > 1u64 {
+            if raw_size_holds(raw) is .Some(bytes) && bytes >= STRIPE_MIN {
+                if additive_stripe {
+                    let pool_w: u64 = if cpus > 1u64 { std.tasks.Tasks.width() } else { 1u64 }
+                    let width: u64 = std.num.min(pool_w, MAX_STRIPES)
+                    let result: Option<Counts> = if width <= 1u64 {
+                        count_stripe_into_checked(raw, bytes, w, enc, mut buf)
+                    } else {
+                        count_stripes(raw, bytes, w, enc, width, bytes)
+                    }
+                    if result is .Some(done) { return done }
+                } else {
+                    let cand_w: u64 = std.num.min(cpus, MAX_STRIPES)
+                    if plan_newline_cuts(raw, bytes, cand_w) is .Some(cuts) {
+                        let pool_w: u64 = std.num.min(std.tasks.Tasks.width(), MAX_STRIPES)
+                        if pool_w > 1u64 {
+                            let result: Option<Counts> = if pool_w == cand_w {
+                                count_stripes_nl_cuts(raw, bytes, w, enc, cuts.view_of())
+                            } else {
+                                count_stripes_nl(raw, bytes, w, enc, pool_w)
+                            }
+                            if result is .Some(done) { return done }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if buf.cap() < READ_CHUNK { buf = std.bytes.Bytes.with_capacity(READ_CHUNK) }
+    loop {
+        buf.clear()
+        let got: u64 = std.sys.Fs.read_some(fd, mut buf)?
+        if got == 0 { break }
+        scan(mut c, buf.view_of(), w)
+    }
+    finish(mut c, w)
+}
+
+/// Counts the file at raw OS path `path`, reusing `buf` (allocated lazily to `READ_CHUNK` only
+/// when reading). When `known_checked` is true, `known` is trusted to skip the open-fd `fstat`
+/// before checking the striped fast path on small files.
+pub fn count_file_bytes(path: [u8], w: Wants, enc: Encoding, known: Sized, known_checked: bool, mut buf: std.bytes.Bytes) -> Counts needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let opened: std.os.Fd = open_read_path(path)?
+    count_opened_fd(move opened, w, enc, known, stat_sized(w, enc), known_checked, mut buf)?
+}
+
+/// Counts `src` through caller-owned `buf` (allocated lazily to `READ_CHUNK` only when reading);
+/// the descriptor closes on every path. When `known_checked` is true, `known` is trusted to skip
+/// the open-fd `fstat` before checking the striped fast path on small files.
+pub fn count_source_buf(src: Source, w: Wants, enc: Encoding, known: Sized, known_checked: bool, mut buf: std.bytes.Bytes) -> Counts needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    match src {
+        Source.File { path } => count_file_bytes(path.view_of(), w, enc, known, known_checked, mut buf)?,
+        Source.Stdin => {
+            let c: Counts = Counts.new(enc)
+            if stat_sized(w, enc) && known.regular && known.rest > 0u64 {
+                if stdin_rest() is Option.Some(rest) { return sized_counts(mut c, rest) }
+            }
+            if buf.cap() < READ_CHUNK { buf = std.bytes.Bytes.with_capacity(READ_CHUNK) }
+            loop {
+                buf.clear()
+                let got: u64 = std.sys.Stdio.read_in(mut buf)?
+                if got == 0 { break }
+                scan(mut c, buf.view_of(), w)
+            }
+            finish(mut c, w)
+        },
+    }
+}
+
+/// Counts `src` with a 256 KiB buffer budget; the descriptor closes on every path. `known` is the
+/// stat the caller took (GNU `wc` stats an input before it reads), so a byte-only count of a
+/// non-empty regular file answers from its size and reads nothing, and standard input is seeked
+/// to its end so the size answer still consumes it.
+pub fn count_source(src: Source, w: Wants, enc: Encoding, known: Sized) -> Counts needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    count_source_buf(src, w, enc, known, false, mut buf)?
+}

@@ -1,0 +1,596 @@
+/// Fault-path tests for incremental rollback, partial-page hashing and
+/// zero-reserve skipping, snapshot fallback, identity drift, packet framing,
+/// worker spawn env, and `.Tail` thunk relocations.
+namespace blood.dev_arm64;
+
+priv fn ft_provider(dir: str) -> Provisioned {
+    Provisioned { dir: dir.clone(), exports: ["blood_dev_run"] }
+}
+
+priv fn ft_sym_eq(a: Symbol, b: Symbol) -> bool {
+    a.entry == b.entry && a.body == b.body && a.capacity == b.capacity
+}
+
+priv fn ft_space_eq(a: Space, b: Space) -> bool {
+    a.entries == b.entries && a.entries_end == b.entries_end && a.tail == b.tail && a.names == b.names
+}
+
+priv fn ft_tmp_count(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with(".tmp") { n += 1 }
+    }
+    n
+}
+
+priv fn ft_tail_maker(name: str, target: str) -> compiler.ObjImage {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u32_le(0x1000_0049u32) // adr x9, #8
+    b.push_u32_le(0x1400_0002u32) // b #8
+    b.push_u32_le(0x1400_0000u32) // b <target>
+    b.push_u32_le(0xd65f_03c0u32) // ret
+    compiler.ObjImage {
+        target: .Aarch64,
+        text: b.into_vec(),
+        rodata: [],
+        symbols: [compiler.ObjSymDef { name: name.clone(), kind: .Global, section: .Text, at: 0 }],
+        relocs: [compiler.RelocSite { section: .Text, at: 8, symbol: target.clone(), kind: .Jump26, addend: 0 }],
+    }
+}
+
+priv fn ft_call_obj(name: str, target: str) -> compiler.ObjImage {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u32_le(0x9400_0000u32) // bl <target>
+    b.push_u32_le(0xd65f_03c0u32) // ret
+    compiler.ObjImage {
+        target: .Aarch64,
+        text: b.into_vec(),
+        rodata: [],
+        symbols: [compiler.ObjSymDef { name: name.clone(), kind: .Global, section: .Text, at: 0 }],
+        relocs: [compiler.RelocSite { section: .Text, at: 0, symbol: target.clone(), kind: .Branch26, addend: 0 }],
+    }
+}
+
+priv fn ft_bytes_of(xs: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(xs.len)
+    b.push_bytes(xs)
+    b
+}
+
+test "incremental patch rolls back staged functions and layout on stage or io failure" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+        let dir = std.os.temp_dir(root, "blood-arm64-rb")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = "$dir/img"
+        let lock_path = image_lock_path(path)?
+        defer { if std.os.target_os() != 1u8 { std.sys.Fs.remove(lock_path) ?? () } }
+
+        let img = publish_objects([nop_object("_a", 2)], ft_provider(dir), path)?
+        let orig_a = img.functions.get("_a") ?? return assert false
+        let orig_space = img.space
+        let orig_ino = img.inode
+        let orig_mod = img.modified
+        let orig_bytes = std.sys.Fs.read(path)?
+
+        // Invalid second object in the batch rolls back newly inserted `_b`.
+        let empty_obj = compiler.ObjImage {
+            target: .Aarch64,
+            text: [],
+            rodata: [],
+            symbols: [compiler.ObjSymDef { name: "_bad", kind: .Global, section: .Text, at: 0 }],
+            relocs: [],
+        }
+        assert (try patch_objects(mut img, [nop_object("_b", 1), empty_obj])) is .Err(.InvalidIr(_))
+        assert !img.functions.contains("_b") && !img.functions.contains("_bad")
+        assert ft_sym_eq(img.functions.get("_a") ?? return assert false, orig_a)
+        assert ft_space_eq(img.space, orig_space) && img.inode == orig_ino && img.modified == orig_mod
+
+        // Relocation failure on a later object rolls back every earlier staged addition.
+        assert (try patch_objects(mut img, [nop_object("_b", 1), ft_call_obj("_c", "_blood$$missing")])) is .Err(.InvalidIr(_))
+        assert !img.functions.contains("_b") && !img.functions.contains("_c")
+        assert ft_space_eq(img.space, orig_space)
+
+        // Duplicate edit in the same batch rolls back cleanly.
+        assert (try patch_objects(mut img, [nop_object("_b", 1), nop_object("_a", 3), nop_object("_a", 4)])) is .Err(.InvalidIr(_))
+        assert !img.functions.contains("_b")
+        assert ft_sym_eq(img.functions.get("_a") ?? return assert false, orig_a)
+
+        // Code-reserve exhaustion rolls back cleanly without writing disk.
+        let too_big_words = (img.mach.got - img.space.tail) / 4 + 16
+        assert (try patch_objects(mut img, [nop_object("_huge", too_big_words)])) is .Err(.LayoutOverflow(_))
+        assert !img.functions.contains("_huge") && ft_space_eq(img.space, orig_space)
+
+        // Failure inside clone_and_swap (stale modified timestamp) rolls back staged additions.
+        img.modified = orig_mod + 1i64
+        assert (try patch_objects(mut img, [nop_object("_b", 1), nop_object("_a", 3)])) is .Err(.Io(_))
+        assert !img.functions.contains("_b")
+        assert ft_sym_eq(img.functions.get("_a") ?? return assert false, orig_a)
+        assert ft_space_eq(img.space, orig_space) && img.inode == orig_ino && img.modified == orig_mod + 1i64
+        img.modified = orig_mod
+
+        // Mutually recursive additions stage together; exhausted entry reserve fails closed.
+        let staged = img.clone()
+        let tx = transaction(staged)
+        stage_batch(mut tx, mut staged, [ft_call_obj("_even", "_odd"), ft_call_obj("_odd", "_even")])?
+        assert tx.functions.len() == 2 && tx.stats.functions_compiled == 2
+        let full = img.clone()
+        full.space.entries = full.space.entries_end
+        assert (try patch_objects(mut full, [nop_object("_overflow_entry", 1)])) is .Err(.LayoutOverflow(_))
+        assert !full.functions.contains("_overflow_entry")
+
+        assert std.sys.Fs.read(path)? == orig_bytes
+        assert ft_tmp_count(dir)? == 0
+    }
+}
+
+test "page_edits and patch_clone handle partial pages, no-op edits and zero-reserve skip" {
+    let empty_pages = page_edits(HASH_PAGE, [Edit { at: 64, bytes: std.bytes.Bytes.zeroed(0) }])?
+    assert !empty_pages.contains(0)
+    assert (try page_edits(HASH_PAGE, [Edit { at: HASH_PAGE, bytes: std.bytes.Bytes.zeroed(1) }])) is .Err(.LayoutOverflow(_))
+    assert (try page_edits(HASH_PAGE, [Edit { at: HASH_PAGE - 2, bytes: std.bytes.Bytes.zeroed(3) }])) is .Err(.LayoutOverflow(_))
+    assert (try page_edits(HASH_PAGE, [Edit { at: HASH_PAGE + 100, bytes: std.bytes.Bytes.zeroed(1) }])) is .Err(.LayoutOverflow(_))
+    let cross = page_edits(2 * HASH_PAGE, [Edit { at: HASH_PAGE - 2, bytes: std.bytes.Bytes.zeroed(4) }])?
+    assert cross.contains(0) && cross.contains(1) && !cross.contains(2)
+
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+        let dir = std.os.temp_dir(root, "blood-arm64-pg")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let (img, raw) = materialize([nop_object("_a_partial", 4)], ft_provider(dir), "$dir/base")?
+        let sym_name = "_a_partial"
+        if img.mach.limit % HASH_PAGE == 0 {
+            let alt = "_a_partial_extra_name_bytes"
+            let pair = materialize([nop_object(alt, 4)], ft_provider(dir), "$dir/base")?
+            img = pair.0
+            raw = pair.1
+            sym_name = alt
+        }
+        assert img.mach.limit % HASH_PAGE != 0
+        let _ = sign_image(mut raw, img.mach.limit, img.mach.got, untouched_reserve(img))
+        let sym_a = img.functions.get(sym_name) ?? return assert false
+
+        let clone_path = "$dir/clone"
+        std.sys.Fs.write_atomic(clone_path, raw.view_of())?
+        let clone_st = std.sys.Fs.stat(clone_path)?
+
+        // Reject cloning onto the same inode or a truncated file.
+        img.inode = clone_st.inode
+        let s_err = blank_stats()
+        let t_err = PatchTimes {}
+        assert (try patch_clone(clone_path, img, [], mut s_err, mut t_err)) is .Err(.Io(_))
+        img.inode = clone_st.inode + 1u64
+        let short_path = "$dir/short"
+        std.sys.Fs.write_atomic(short_path, raw.view_range(0, img.mach.size - 1))?
+        assert (try patch_clone(short_path, img, [], mut s_err, mut t_err)) is .Err(.Io(_))
+
+        // Identical overlay bytes skip both disk write and SHA-256 rehash.
+        let same = ft_bytes_of(raw.view_range(sym_a.body, sym_a.body + 4))
+        let s_noop = blank_stats()
+        let t_noop = PatchTimes {}
+        let _ = patch_clone(clone_path, img, [Edit { at: sym_a.body, bytes: same }], mut s_noop, mut t_noop)?
+        assert s_noop.pages_rehashed == 0 && t_noop.write_runs == 0
+
+        // Editing inside the untouched zero reserve skips reading the page in.
+        let marker = ft_bytes_of(b"\xde\xad\xbe\xef")
+        let s_res = blank_stats()
+        let t_res = PatchTimes {}
+        let _ = patch_clone(clone_path, img, [Edit { at: img.space.tail, bytes: marker.clone() }], mut s_res, mut t_res)?
+        assert s_res.pages_rehashed == 1 && t_res.read_runs == 0 && t_res.write_runs == 1
+        let expected = raw.clone()
+        expected.copy_from_slice(img.space.tail, marker.view_of(), 0, 4)
+        let want_res = naive_signed(expected, img.mach.limit, img.mach.got)
+        let disk_res = std.sys.Fs.read(clone_path)?
+        assert std.bytes.eq(disk_res.view_of(), want_res.view_of())
+
+        // Editing the short final page hashes only the remaining partial bytes.
+        let tail = ft_bytes_of(b"\x11\x22\x33")
+        let s_tail = blank_stats()
+        let t_tail = PatchTimes {}
+        let _ = patch_clone(clone_path, img, [Edit { at: img.mach.limit - 3, bytes: tail.clone() }], mut s_tail, mut t_tail)?
+        assert s_tail.pages_rehashed == 1 && t_tail.read_runs == 1 && t_tail.write_runs == 1
+        expected.copy_from_slice(img.mach.limit - 3, tail.view_of(), 0, 3)
+        let want_tail = naive_signed(expected, img.mach.limit, img.mach.got)
+        let disk_tail = std.sys.Fs.read(clone_path)?
+        assert std.bytes.eq(disk_tail.view_of(), want_tail.view_of())
+    }
+}
+
+test "patch_clone rejects symlink, same-inode and wrong-size targets without mutating them" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+        let dir = std.os.temp_dir(root, "blood-arm64-pcguard")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let (img, raw) = materialize([nop_object("_a_pcguard", 4)], ft_provider(dir), "$dir/base")?
+        let sym_a = img.functions.get("_a_pcguard") ?? return assert false
+        let root_dir: std.os.DirFd = std.os.DirFd.open_dir(dir)?
+        defer std.os.DirFd.close_quiet(move root_dir)
+
+        let target = "$dir/target"
+        std.sys.Fs.write_atomic(target, raw.view_of())?
+        let target_before = std.sys.Fs.read(target)?
+        std.os.symlinkat(target, root_dir, "link")?
+        let s_err = blank_stats()
+        let t_err = PatchTimes {}
+        assert (try patch_clone("$dir/link", img, [Edit { at: sym_a.body, bytes: ft_bytes_of(b"\xde\xad\xbe\xef") }], mut s_err, mut t_err)) is .Err(.Io(_))
+        assert std.sys.Fs.read(target)? == target_before
+
+        let target_st = std.sys.Fs.stat(target)?
+        let same = img.clone()
+        same.inode = target_st.inode
+        let s_same = blank_stats()
+        let t_same = PatchTimes {}
+        assert (try patch_clone(target, same, [Edit { at: sym_a.body, bytes: ft_bytes_of(b"\xde\xad\xbe\xef") }], mut s_same, mut t_same)) is .Err(.Io(_))
+        assert std.sys.Fs.read(target)? == target_before
+
+        let short = "$dir/short"
+        std.sys.Fs.write_atomic(short, raw.view_range(0, img.mach.size - 1u64))?
+        let short_before = std.sys.Fs.read(short)?
+        let s_short = blank_stats()
+        let t_short = PatchTimes {}
+        assert (try patch_clone(short, img, [Edit { at: sym_a.body, bytes: ft_bytes_of(b"\xde\xad\xbe\xef") }], mut s_short, mut t_short)) is .Err(.Io(_))
+        assert std.sys.Fs.read(short)? == short_before
+    }
+}
+
+test "snapshot falls back to copy-and-rename and rejects stale or changed images" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+        let dir = std.os.temp_dir(root, "blood-arm64-snap")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let src = "$dir/src"
+        let lock_path = image_lock_path(src)?
+        defer { if std.os.target_os() != 1u8 { std.sys.Fs.remove(lock_path) ?? () } }
+
+        let img = publish_objects([nop_object("_a", 2)], ft_provider(dir), src)?
+        let src_bytes = std.sys.Fs.read(src)?
+
+        // Fresh destination (copy fallback on Linux, clone on APFS).
+        let dst1 = "$dir/snap1"
+        let s1 = snapshot(img, dst1)?
+        assert s1.path == dst1 && s1.inode != img.inode
+        assert std.sys.Fs.read(dst1)? == src_bytes
+        assert (std.sys.stat_mode(std.os.lstat(dst1)?).to_u32() & 511u32) == 493u32
+
+        // Pre-existing destination forces the copy + save_executable fallback on every POSIX host.
+        let dst2 = "$dir/snap2"
+        std.sys.Fs.write(dst2, [7u8])?
+        let old_ino2 = std.sys.Fs.stat(dst2)?.inode
+        let s2 = snapshot(img, dst2)?
+        assert s2.path == dst2 && s2.inode != img.inode && s2.inode != old_ino2
+        assert std.sys.Fs.read(dst2)? == src_bytes
+        assert (std.sys.stat_mode(std.os.lstat(dst2)?).to_u32() & 511u32) == 493u32
+
+        let bad_ino = img.clone()
+        bad_ino.inode += 1u64
+        assert (try snapshot(bad_ino, "$dir/no1")) is .Err(.Io(_))
+        assert !(std.sys.Fs.exists("$dir/no1")?)
+
+        let bad_mod = img.clone()
+        bad_mod.modified += 1i64
+        assert (try snapshot(bad_mod, "$dir/no2")) is .Err(.Io(_))
+        assert !(std.sys.Fs.exists("$dir/no2")?)
+
+        let bad_sz = img.clone()
+        bad_sz.mach.size += 16u64
+        assert (try snapshot(bad_sz, "$dir/no3")) is .Err(.Io(_))
+        assert !(std.sys.Fs.exists("$dir/no3")?)
+
+        // A symlink pointing at the valid image must not pass identity or snapshot checks.
+        let root_dir: std.os.DirFd = std.os.DirFd.open_dir(dir)?
+        defer std.os.DirFd.close_quiet(move root_dir)
+        std.os.symlinkat("src", root_dir, "sym-src")?
+        let sym_img = img.clone()
+        sym_img.path = "$dir/sym-src"
+        assert (try check_identity(sym_img)) is .Err(.Io(_))
+        let sym_out = "$dir/sym-out"
+        assert (try snapshot(sym_img, sym_out)) is .Err(.Io(_))
+        assert !(std.sys.Fs.exists(sym_out)?)
+
+        let img2 = publish_objects([nop_object("_a", 3)], ft_provider(dir), src)?
+        assert img2.inode != img.inode
+        assert (try snapshot(img, "$dir/no4")) is .Err(.Io(_))
+        assert !(std.sys.Fs.exists("$dir/no4")?)
+        assert ft_tmp_count(dir)? == 0
+    }
+}
+
+test "check_identity, publish_checked and publish reject drift and unlink temp files" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+        let dir = std.os.temp_dir(root, "blood-arm64-pub")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = "$dir/img"
+        let lock_path = image_lock_path(path)?
+        defer { if std.os.target_os() != 1u8 { std.sys.Fs.remove(lock_path) ?? () } }
+
+        let img = publish_objects([nop_object("_a", 1)], ft_provider(dir), path)?
+        let before = std.sys.Fs.read(path)?
+        check_identity(img)?
+
+        let wrong_mod = img.clone()
+        wrong_mod.modified -= 1i64
+        assert (try check_identity(wrong_mod)) is .Err(.Io(_))
+        let wrong_sz = img.clone()
+        wrong_sz.mach.size -= 1u64
+        assert (try check_identity(wrong_sz)) is .Err(.Io(_))
+        let missing = img.clone()
+        missing.path = "$dir/absent"
+        assert (try check_identity(missing)) is .Err(.Io(_))
+
+        let t1 = "$dir/m.tmp"
+        std.sys.Fs.write(t1, [5u8])?
+        assert (try publish_checked(t1, wrong_mod)) is .Err(.Io(_))
+        assert !(std.sys.Fs.exists(t1)?) && std.sys.Fs.read(path)? == before
+
+        let t2 = "$dir/a.tmp"
+        std.sys.Fs.write(t2, [6u8])?
+        assert (try publish_checked(t2, missing)) is .Err(.Io(_))
+        assert !(std.sys.Fs.exists(t2)?) && !(std.sys.Fs.exists(missing.path)?)
+
+        let blocker = "$dir/blocker"
+        std.sys.Fs.make_dir_all(blocker)?
+        std.sys.Fs.write("$blocker/keep", [9u8])?
+        let t3 = "$dir/b.tmp"
+        std.sys.Fs.write(t3, [7u8])?
+        assert (try publish(t3, blocker)) is .Err(.Io(_))
+        assert !(std.sys.Fs.exists(t3)?)
+    }
+}
+
+test "dev_arm64 packet send, receive and read_packet map framing and io faults" {
+    provide { std.os.Libc, std.sys.Host } {
+        {
+            let big = std.bytes.Bytes.zeroed(blood.dev.MAX_PACKET_BYTES + 1u64)
+            let big_str = std.bytes.to_str(big.view_of())?
+            assert (try send(-1i32, big_str)) is .Err(.LayoutOverflow(_))
+            assert (try decode_packet<u8>(big.view_of())) is .Err(.InvalidIr(_))
+        }
+        let dir = std.os.temp_dir("/tmp", "blood-arm64-pktf")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        assert (try read_packet<u64>("$dir/missing.pkt")) is .Err(.Io(_))
+        let bad = "$dir/bad.pkt"
+        std.sys.Fs.write(bad, [2u8])?
+        assert (try read_packet<bool>(bad)) is .Err(.InvalidIr(_))
+        if std.os.target_os() <= 1u8 {
+            let ok = "$dir/ok.pkt"
+            write_packet<u64>(ok, 7u64)?
+            assert read_packet<u64>(ok)? == 7u64
+            let link = "$dir/link.pkt"
+            std.os.symlink(ok, link)?
+            assert (try read_packet<u64>(link)) is .Err(.Io(_))
+        }
+
+        if std.os.target_os() > 1u8 { return }
+        let sock = "$dir/sock"
+        let listener = std.os.unix_listen(sock, 1)?
+        defer std.os.close_quiet(move listener)
+        let timed_out = false
+        let server: std.os.Fd = {
+            let client: std.os.Fd = std.os.unix_connect(sock)?
+            defer std.os.close_quiet(move client)
+            let accepted: std.os.Fd = std.os.unix_accept(listener)?
+            timed_out = (try receive<u64>(accepted.borrow().raw_fd(), 0)) is .Err(.Io(_))
+            move accepted
+        }
+        defer std.os.close_quiet(move server)
+        assert timed_out
+        assert (try receive<u64>(server.borrow().raw_fd(), 1000)) is .Err(.Io(_))
+    }
+}
+
+priv fn ft_run_spawn_probe(script: str, dir: str, quiet: bool) -> (str, i32) needs { std.os.Libc, std.sys.ProcSys } fails { blood.dev.BackendFault, blood.dev.Fallback, std.Malformed, std.Overflow } {
+    let pipe = blood.dev.open_cloexec_pipe()?
+    let rfd = pipe.read
+    let wfd = pipe.write
+    defer {
+        if rfd >= 0i32 { std.sys.close_raw(rfd) }
+        if wfd >= 0i32 { std.sys.close_raw(wfd) }
+    }
+    spawn_worker_with_ino(wfd, script, dir, "/tmp/blood-ft-sock", quiet, 4321i32, .None)?
+    std.sys.close_raw(wfd)
+    wfd = -1i32
+    let out = std.bytes.Bytes.with_capacity(256)
+    let buf = std.bytes.Bytes.zeroed(256)
+    loop {
+        if !blood.dev.readable(rfd, 5000) { break }
+        let n: u64 = {
+            let part = buf.slice_mut(0u64, 256u64)
+            std.sys.read_raw(rfd, mut part) ?? 0u64
+        }
+        if n == 0u64 { break }
+        out.push_bytes(buf.view_range(0u64, n))
+    }
+    let text = std.bytes.to_str(out.view_of())?
+    let pair = std.text.split_once(text, "\n") ?? fail invalid("missing spawn probe output")
+    let pid = std.text.parse_u64(pair.after.trim())?.to_i32()
+    (pair.before.clone(), pid)
+}
+
+test "spawn_worker_with_ino and channel lifecycle reject bad args and configure quiet env" {
+    assert worker_main([]) == 2u8
+    assert worker_main(["prog", "/root"]) == 2u8
+    assert worker_main(["prog", "/root", "/sock", "extra"]) == 2u8
+    let imports = import_plan(fixture_imports().names, "/tmp")?
+    let mach = mach_layout(imports, 4096, 8192, 16, 0)?
+    let jit_img = JitImage { path: "/tmp/x", mach, imports, digest: "" }
+
+    provide { std.os.Libc, std.sys.Host, std.sys.ProcSys } {
+        if !std.os.macos() {
+            assert (try worker_dir()) is .Err(.Unsupported(_))
+            assert (try spawn_worker_with_ino(-1i32, "/bin/true", "/tmp", "/tmp/s", false, 1000, .None)) is .Err(.Unsupported(_))
+            assert (try dial("/tmp/s")) is .Err(.Unsupported(_))
+            assert (try start_worker_socket_with_idle("/bin/true", "/tmp", "/tmp/s", false, 0)) is .Err(.Unsupported(_))
+            assert (try dial_or_start_with_idle("/bin/true", "/tmp", "/tmp/s", false, false, 0)) is .Err(.Unsupported(_))
+            assert (try serve("/bin/true", "/tmp", "/tmp/s")) is .Err(.Unsupported(_))
+            assert !worker_peer(-1i32)
+            assert (run_worker(jit_img, [], 1)?) is .None
+            return
+        }
+        let no_env = std.sys.command("/tmp/x")
+        no_env.cwd = "/"
+        no_env.env = .None
+        assert (run_worker(jit_img, [no_env], 1)?) is .None
+        let rel_cwd = std.sys.command("/tmp/x")
+        rel_cwd.cwd = "relative"
+        rel_cwd.env = .Some([])
+        assert (run_worker(jit_img, [rel_cwd], 1)?) is .None
+
+        let long_path: str = "/"
+        for _ in 0..std.os.UNIX_PATH_MAX { long_path.push("a") }
+        assert (try dial_or_start_with_idle("/bin/true", "/tmp", "", false, true, 1000i32)) is .Err(.Io(_))
+        assert (try dial_or_start_with_idle("/bin/true", "/tmp", "/tmp/bad\0sock", false, true, 1000i32)) is .Err(.Io(_))
+        assert (try dial_or_start_with_idle("/bin/true", "/tmp", long_path, false, true, 1000i32)) is .Err(.Io(_))
+
+        let dir = std.os.temp_dir("/tmp", "blood-arm64-sp")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        assert (try spawn_worker_with_ino(-1i32, "$dir/missing-exe", dir, "/tmp/s", false, 1000, .None)) is .Err(.Io(_))
+        let script = "$dir/probe.sh"
+        let body = "#!/bin/sh\nprintf '%s|%s|%s|%s|%s\\n%s\\n' \"$$1\" \"$$2\" \"$$3\" \"$$BLOOD_BACKTRACE\" \"$$BLOOD_WORKER_IDLE_MS\" \"$$$$\" >&3\n"
+        let body_bytes = std.bytes.of_str(body)
+        save_executable(script, body_bytes.view_of())?
+
+        let (loud_line, loud_pid) = ft_run_spawn_probe(script, dir, false)?
+        let _ = blood.dev.reap_pid(loud_pid)
+        assert loud_line == "$WORKER_FLAG|$dir|/tmp/blood-ft-sock||4321"
+
+        let (quiet_line, quiet_pid) = ft_run_spawn_probe(script, dir, true)?
+        let _ = blood.dev.reap_pid(quiet_pid)
+        assert quiet_line == "$WORKER_FLAG|$dir|/tmp/blood-ft-sock|0|4321"
+    }
+}
+
+test "Tail thunk relocation targets immutable entry across overflow and rejects malformed objects" {
+    let provider = ft_provider("/tmp/provider")
+    let (img, raw) = materialize([ft_tail_maker("_maker", "_target"), nop_object("_target", 1)], provider, "unused")?
+    let maker = img.functions.get("_maker") ?? return assert false
+    let target = img.functions.get("_target") ?? return assert false
+    let want_b = compiler.arm64_branch26(.Jump26, maker.body + 8, target.entry) ?? return assert false
+    assert std.bytes.load_u32_le(raw.view_of(), maker.body) == 0x1000_0049u32
+    assert std.bytes.load_u32_le(raw.view_of(), maker.body + 4) == 0x1400_0002u32
+    assert std.bytes.load_u32_le(raw.view_of(), maker.body + 8) == want_b
+
+    // Overflowing `_target` moves its body while keeping its immutable entry intact.
+    let tx = transaction(img)
+    stage_batch(mut tx, mut img, [nop_object("_target", 200)])?
+    let updated = tx.updates.get("_target") ?? return assert false
+    assert tx.stats.overflowed_slot && updated.entry == target.entry && updated.body != target.body
+    assert !tx.updates.contains("_maker")
+
+    // Tail thunk targeting a runtime import patches to its import stub.
+    let (img_rt, raw_rt) = materialize([ft_tail_maker("_rt_maker", "_blood_dev_run")], provider, "unused")?
+    let rt_maker = img_rt.functions.get("_rt_maker") ?? return assert false
+    let stub = import_stub(img_rt.imports, .Runtime, "blood_dev_run")?
+    let want_rt = compiler.arm64_branch26(.Jump26, rt_maker.body + 8, stub) ?? return assert false
+    assert std.bytes.load_u32_le(raw_rt.view_of(), rt_maker.body + 8) == want_rt
+
+    let base_maker = ft_tail_maker("_maker", "_target")
+    let bad_addend = base_maker.clone()
+    bad_addend.relocs[0].addend = 4
+    assert (try relocate(bad_addend, img.functions, img.imports, maker.body)) is .Err(.InvalidIr(_))
+    let bad_align = base_maker.clone()
+    bad_align.relocs[0].at = 2
+    assert (try relocate(bad_align, img.functions, img.imports, maker.body)) is .Err(.InvalidIr(_))
+    let bad_oob = base_maker.clone()
+    bad_oob.relocs[0].at = 16
+    assert (try relocate(bad_oob, img.functions, img.imports, maker.body)) is .Err(.InvalidIr(_))
+    let bad_sec = base_maker.clone()
+    bad_sec.relocs[0].section = .Rodata
+    assert (try relocate(bad_sec, img.functions, img.imports, maker.body)) is .Err(.InvalidIr(_))
+    let bad_kind = base_maker.clone()
+    bad_kind.relocs[0].kind = .Page21
+    assert (try relocate(bad_kind, img.functions, img.imports, maker.body)) is .Err(.LayoutOverflow(_))
+    let bad_int = ft_tail_maker("_m", "_blood$$nope")
+    assert (try relocate(bad_int, img.functions, img.imports, maker.body)) is .Err(.InvalidIr(_))
+    let bad_sym = ft_tail_maker("_m", "noscore")
+    assert (try relocate(bad_sym, img.functions, img.imports, maker.body)) is .Err(.InvalidIr(_))
+
+    let good = nop_object("_ok", 1)
+    let x64 = good.clone()
+    x64.target = .X86_64
+    assert (try definition(x64)) is .Err(.InvalidIr(_))
+    let ro = good.clone()
+    ro.rodata = [1u8]
+    assert (try definition(ro)) is .Err(.InvalidIr(_))
+    let unaligned = good.clone()
+    unaligned.text = [0u8, 0u8]
+    assert (try definition(unaligned)) is .Err(.InvalidIr(_))
+    let nosym = good.clone()
+    nosym.symbols = []
+    assert (try definition(nosym)) is .Err(.InvalidIr(_))
+    let loc = good.clone()
+    loc.symbols[0].kind = .Local
+    assert (try definition(loc)) is .Err(.InvalidIr(_))
+    let two = good.clone()
+    two.symbols.push(compiler.ObjSymDef { name: "_second", kind: .Global, section: .Text, at: 0 })
+    assert (try definition(two)) is .Err(.InvalidIr(_))
+    assert (try materialize([], provider, "unused")) is .Err(.LayoutOverflow(_))
+    assert (try materialize([nop_object("_dup", 1), nop_object("_dup", 1)], provider, "unused")) is .Err(.InvalidIr(_))
+}
+
+test "object_imports and relocate route non-blood_dev_ provider exports to Runtime" {
+    let prov = Provisioned { dir: "/tmp", exports: ["blood_dev_alloc", "blood_restore_abnormal_exit"] }
+    let obj = nop_object("_f", 1)
+    obj.relocs.push(compiler.RelocSite { section: .Text, at: 0, symbol: "_blood_restore_abnormal_exit", kind: .Branch26, addend: 0 })
+    let fns = Map.new<str, Symbol>()
+    fns.insert("_f", Symbol { entry: 0, body: 0 })
+    let imps = object_imports([obj.clone()], fns.clone(), prov)?
+    for imp in imps.names {
+        assert !(imp.name == "blood_restore_abnormal_exit" && imp.provider is .System)
+    }
+    let _ = import_stub(imps.clone(), .Runtime, "blood_restore_abnormal_exit")?
+    let _ = relocate(obj, fns, imps, 0)?
+}
+
+test "reply timeout budget and bounded exclusive locks enforce timeouts" {
+    assert reply_send_ms() > 2u64 * blood.dev.REPLY_STREAM_MS.to_u64()
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let root = provide { std.sys.SystemEnv } { std.sys.Env.var("TMPDIR") } ?? "/tmp"
+        let dir = std.os.temp_dir(root, "blood-arm64-locks")?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let lock_path = "$dir/lock"
+        let first = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?
+        defer { std.sys.Fs.close_quiet(move first) }
+        let second = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow)?
+        defer { std.sys.Fs.close_quiet(move second) }
+        std.sys.Fs.lock(first, .Exclusive)?
+        let started = std.rt.monotonic_ns()
+        assert lock_exclusive_bounded(second, 40u64) is .TimedOut
+        let elapsed = std.rt.monotonic_ns() - started
+        assert elapsed >= 30_000_000u64 && elapsed < 2_000_000_000u64
+        let zero_start = std.rt.monotonic_ns()
+        assert lock_exclusive_bounded(second, 0u64) is .TimedOut
+        assert std.rt.monotonic_ns() - zero_start < 200_000_000u64
+        let bad: std.os.Fd = std.os.from_raw(-1i32)
+        defer { let _ = std.os.into_raw(move bad) }
+        let bad_start = std.rt.monotonic_ns()
+        assert lock_exclusive_bounded(bad, 1_000u64) is .Failed(_)
+        assert std.rt.monotonic_ns() - bad_start < 200_000_000u64
+        std.sys.Fs.lock(first, .Unlock)?
+        assert lock_exclusive_bounded(second, 100u64) is .Acquired
+
+        let image_lock = "$dir/image.lock"
+        let held = std.sys.Fs.open(image_lock, .ReadWriteCreateNoFollow)?
+        defer { std.sys.Fs.close_quiet(move held) }
+        std.sys.Fs.lock(held, .Exclusive)?
+        let blocked = try {
+            let fd = acquire_image_lock_bounded(image_lock, 40u64)?
+            std.sys.close_quiet(move fd)
+            false
+        } catch {
+            e => e is .Io(reason) && reason.contains("timed out")
+        }
+        assert blocked
+        std.sys.Fs.lock(held, .Unlock)?
+        let fresh = acquire_image_lock_bounded(image_lock, 1_000u64)?
+        std.sys.close_quiet(move fresh)
+    }
+}

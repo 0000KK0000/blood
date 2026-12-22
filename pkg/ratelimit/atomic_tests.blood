@@ -1,0 +1,226 @@
+/// Unit, precision, pacing, overflow, concurrency, and zero-alloc tests for `AtomicLimiter`.
+namespace ratelimit
+
+priv fn atomic_must_every(interval_ns: u64) -> Rate {
+    match (try Rate.every(interval_ns)) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; Rate.zero() },
+    }
+}
+
+priv fn atomic_assert_portable_shareable<T: std.Portable + std.Shareable>() {}
+
+test "AtomicLimiter is Portable + Shareable and matches Limiter for exact and scaled rates" {
+    atomic_assert_portable_shareable<AtomicLimiter>()
+
+    let lim: AtomicLimiter = AtomicLimiter.with_origin(
+        Config { rate: atomic_must_every(100), burst: 3 },
+        0,
+    )
+    assert lim.available_tokens(0) == 3
+    assert lim.allow(0)
+    assert lim.allow(0)
+    assert lim.allow(0)
+    assert lim.check(0) == .Denied { retry_after_ns: 100 }
+    assert lim.check(99) == .Denied { retry_after_ns: 1 }
+    assert lim.check(100) == .Allowed
+
+    // Scaled exact rational rate: 3 tokens per second.
+    let s3: AtomicLimiter = AtomicLimiter.with_origin(Config.per_second(3, 2), 0)
+    assert s3.allow(0)
+    assert s3.allow(0)
+    assert s3.check(0) == .Denied { retry_after_ns: 333_333_334 }
+    assert s3.check(333_333_333) == .Denied { retry_after_ns: 1 }
+    assert s3.check(333_333_334) == .Allowed
+
+    // > 1 token/ns: 2 tokens per 1 ns.
+    let fast: AtomicLimiter = AtomicLimiter.with_origin(Config.per_second(2_000_000_000, 4), 0)
+    assert fast.allow_n(0, 4)
+    assert fast.check(0) == .Denied { retry_after_ns: 1 }
+    assert fast.allow(1)
+    assert fast.allow(1)
+    assert fast.check(1) == .Denied { retry_after_ns: 1 }
+
+    // Conservative ceiling fallback for large coprime numerator (> 1024).
+    let prime: AtomicLimiter = AtomicLimiter.with_origin(Config.per_second(999_983, 2), 0)
+    assert prime.allow(0)
+    assert prime.allow(0)
+    // ceil(1e9 / 999_983) = 1001 ns (strictly conservative, never over-admits).
+    assert prime.check(0) == .Denied { retry_after_ns: 1001 }
+    assert prime.check(1001) == .Allowed
+}
+
+test "AtomicLimiter supports lock-free pacing reservations, zero rate, and unlimited rate" {
+    let lim: AtomicLimiter = AtomicLimiter.with_origin(
+        Config { rate: atomic_must_every(50), burst: 2 },
+        0,
+    )
+    assert lim.reserve(0, 0).is_reserved()
+    assert lim.reserve(0, 0).is_reserved()
+    assert lim.reserve(0, 49) == .Denied { retry_after_ns: 50 }
+    match lim.reserve(0, 50) {
+        .Reserved(r) => {
+            assert r.wait_ns == 50 && r.ready_at_ns == 50 && r.weight == 1
+        },
+        _ => assert false,
+    }
+    match lim.reserve(0, 100) {
+        .Reserved(r) => {
+            assert r.wait_ns == 100 && r.ready_at_ns == 100
+        },
+        _ => assert false,
+    }
+    assert lim.reserve(0, 100) == .Denied { retry_after_ns: 150 }
+
+    lim.reset()
+    assert lim.available_tokens(0) == 2
+
+    let z: AtomicLimiter = AtomicLimiter.new(Config { rate: Rate.zero(), burst: 2 })
+    assert z.allow(0) && z.allow(0)
+    assert z.check(1_000_000) == .ExceedsBurst
+
+    let u: AtomicLimiter = AtomicLimiter.new(Config.unlimited())
+    assert u.allow_n(0, std.u64.MAX)
+    assert u.available_tokens(0) == std.u64.MAX
+}
+
+test "AtomicLimiter handles lazy u64.MAX origin, backwards clocks, and horizon overflow" {
+    // Lazy origin latches std.u64.MAX on first call so extreme starting timestamps work cleanly.
+    let hi: AtomicLimiter = AtomicLimiter.new(Config { rate: atomic_must_every(100), burst: 2 })
+    assert hi.allow(std.u64.MAX)
+    assert hi.allow(std.u64.MAX)
+    assert hi.check(std.u64.MAX) == .Denied { retry_after_ns: 100 }
+    // Backwards timestamp before latched origin clamps to origin without underflow.
+    assert hi.check(std.u64.MAX - 500) == .Denied { retry_after_ns: 100 }
+
+    // Horizon overflow from origin 0 to u64.MAX fails closed cleanly (never traps or over-admits).
+    let hz: AtomicLimiter = AtomicLimiter.with_origin(
+        Config { rate: atomic_must_every(100), burst: 2 },
+        0,
+    )
+    assert hz.allow(0)
+    assert !hz.allow(std.u64.MAX)
+    assert hz.check(std.u64.MAX) == .ExceedsBurst
+    assert hz.reserve(std.u64.MAX, 1000) == .ExceedsBurst
+}
+
+priv fn atomic_contend_worker(lim: std.sync.Shared<AtomicLimiter>, attempts: u64) -> u64 {
+    let won: u64 = 0
+    for i: u64 in 0..attempts {
+        // Fixed timestamp t = 1000: across ALL threads, at most `burst` tokens may be admitted.
+        let ok: bool = std.sync.Shared.with<AtomicLimiter, bool>(
+            lim,
+            |l: AtomicLimiter| -> bool { l.allow(1000 + (i % 1)) },
+        )
+        if ok {
+            won += 1
+        }
+    }
+    won
+}
+
+test "AtomicLimiter enforces exact burst ceiling under 4-thread contention" {
+    let burst: u64 = 250
+    let sh: std.sync.Shared<AtomicLimiter> = std.sync.Shared.new<AtomicLimiter>(
+        AtomicLimiter.with_origin(Config { rate: atomic_must_every(1_000_000), burst }, 0),
+    )
+
+    let total_won: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f1 = fork { atomic_contend_worker(sh, 200) }
+            let f2 = fork { atomic_contend_worker(sh, 200) }
+            let f3 = fork { atomic_contend_worker(sh, 200) }
+            let f4 = fork { atomic_contend_worker(sh, 200) }
+            let r1: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f1).ok() ?? 0
+            let r2: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f2).ok() ?? 0
+            let r3: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f3).ok() ?? 0
+            let r4: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f4).ok() ?? 0
+            r1 + r2 + r3 + r4
+        }
+    }
+
+    assert total_won == burst
+    let rem: u64 = std.sync.Shared.with<AtomicLimiter, u64>(
+        sh,
+        |l: AtomicLimiter| -> u64 { l.available_tokens(1000) },
+    )
+    assert rem == 0
+    std.sync.Shared.release<AtomicLimiter>(move sh)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_atomic_zero_alloc(lim: AtomicLimiter) -> u64 {
+    let allowed: u64 = 0
+    for i: u64 in 0..1000 {
+        if lim.allow(i * 10) {
+            allowed += 1
+        }
+    }
+    allowed
+}
+
+test "AtomicLimiter hot path performs zero heap allocations" {
+    let lim: AtomicLimiter = AtomicLimiter.with_origin(
+        Config { rate: atomic_must_every(20), burst: 4 },
+        0,
+    )
+    let n: u64 = run_atomic_zero_alloc(lim)
+    assert n > 0
+}
+
+test "AtomicLimiter handles u64.MAX interval and burst overflow without trapping" {
+    // Rate.every(u64.MAX) with burst = 1: exact 1-token burst, then denied with retry_after_ns = u64.MAX.
+    let slow: AtomicLimiter = AtomicLimiter.with_origin(
+        Config { rate: atomic_must_every(std.u64.MAX), burst: 1 },
+        0,
+    )
+    assert slow.allow(0)
+    assert slow.check(0) == .Denied { retry_after_ns: std.u64.MAX }
+    assert slow.check(std.u64.MAX) == .ExceedsBurst
+
+    // burst * tau > u64.MAX (ATOMIC_MODE_CEIL_NS): saturates burst_ticks cleanly, fails closed on huge weights.
+    let wide: AtomicLimiter = AtomicLimiter.with_origin(
+        Config { rate: atomic_must_every(100), burst: std.u64.MAX },
+        0,
+    )
+    assert wide.allow(0)
+    assert wide.allow_n(0, 1000)
+    assert wide.check_n(0, std.u64.MAX) == .ExceedsBurst
+    assert wide.available_tokens(0) > 0
+}
+
+priv fn atomic_lazy_origin_worker(sh: std.sync.Shared<AtomicLimiter>, offset: u64) -> u64 {
+    let won: u64 = 0
+    let base_t: u64 = std.u64.MAX - 10_000
+    for i: u64 in 0..100 {
+        let t: u64 = base_t + offset + (i % 4)
+        let ok: bool = std.sync.Shared.with<AtomicLimiter, bool>(
+            sh,
+            |l: AtomicLimiter| -> bool { l.allow(t) },
+        )
+        if ok { won += 1 }
+    }
+    won
+}
+
+test "AtomicLimiter lazy origin near u64.MAX is race-safe across 4 threads" {
+    let burst: u64 = 80
+    let sh: std.sync.Shared<AtomicLimiter> = std.sync.Shared.new<AtomicLimiter>(
+        AtomicLimiter.new(Config { rate: atomic_must_every(1_000_000), burst }),
+    )
+    let total_won: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let f1 = fork { atomic_lazy_origin_worker(sh, 0) }
+            let f2 = fork { atomic_lazy_origin_worker(sh, 10) }
+            let f3 = fork { atomic_lazy_origin_worker(sh, 20) }
+            let f4 = fork { atomic_lazy_origin_worker(sh, 30) }
+            let r1: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f1).ok() ?? 0
+            let r2: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f2).ok() ?? 0
+            let r3: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f3).ok() ?? 0
+            let r4: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f4).ok() ?? 0
+            r1 + r2 + r3 + r4
+        }
+    }
+    assert total_won == burst
+    std.sync.Shared.release<AtomicLimiter>(move sh)
+}

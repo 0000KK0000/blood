@@ -1,6 +1,6 @@
 ---
 name: CLI Bug / Compatibility Report
-about: Report a bug, crash, or compatibility difference in bgrep, bfd, bdu, bjq, or bawk
+about: Report a bug, crash, or compatibility difference in any command-line tool in apps/
 title: "[tool] "
 labels: bug
 ---

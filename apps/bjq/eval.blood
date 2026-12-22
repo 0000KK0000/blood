@@ -1,0 +1,710 @@
+/// Core borrowed and owned push-sink evaluator for jq AST nodes, pipes, objects,
+/// and binary operators.
+namespace bjq;
+
+/// Maximum recursive depth for zero-copy borrowed pipe steps before switching to the iterative
+/// owned loop so arbitrarily long flat chains (`.a.b.c...`) always use O(1) call stack.
+priv const MAX_BORROW_PIPE_DEPTH: u64 = 64u64;
+
+/// Flattens a nested `Node.Pipe` tree into reverse execution order (`steps[len - 1]` runs first,
+/// `steps[0]` runs last) iteratively in O(1) call stack.
+priv fn flatten_pipe(ast: Ast, start: NodeId) -> Vec<NodeId> {
+    let steps: Vec<NodeId> = Vec.new();
+    let stack: Vec<NodeId> = Vec.new();
+    stack.push(start);
+    while stack.len() > 0u64 {
+        let last: u64 = stack.len() - 1u64;
+        let cur: NodeId = stack[last];
+        stack.truncate(last);
+        match ast.nodes[cur.raw] {
+            Node.Pipe { left, right } => {
+                stack.push(left);
+                stack.push(right)
+            },
+            Node.Identity => (),
+            _ => steps.push(cur),
+        }
+    }
+    steps
+}
+
+priv fn drain_step(mut ast: Ast, step: NodeId, move src: buf<Value>, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let cur: buf<Value> = src;
+    if cur.len() == 0u64 { return }
+    if cur.len() == 1u64 { eval_owned_into(mut ast, step, cur.pop(), mut out)?; return }
+    reverse_buf(mut cur);
+    while cur.len() > 0u64 { eval_owned_into(mut ast, step, cur.pop(), mut out)? }
+}
+
+/// Runs the remaining pipe steps `steps[start_at]` down to `steps[0]` against an owned intermediate
+/// buffer, moving each value forward without cloning.
+priv fn eval_pipe_tail(
+    mut ast: Ast,
+    steps: [NodeId],
+    start_at: u64,
+    move init: buf<Value>,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    let current: buf<Value> = init;
+    let at: u64 = start_at;
+    loop {
+        // Every value the previous stage made still runs through the rest of the pipe; the loop
+        // ends only when there is nothing left to drain.
+        if current.len() == 0u64 { return }
+        if ast.bind_memo.len() > 0u64 && at >= 1u64 && ast.nodes[steps[at].raw] is Node.EnvVar { levels, slot } {
+            let fr = frame_at(ast, levels);
+            if slot >= ast.frames[fr].vars.len() { fail runtime("internal: unbound variable") }
+            if bind_memo_hit(ast, fr, steps[at - 1u64]) is .Some(val) {
+                let count = current.len();
+                drain_buf_iter(mut current);
+                let next: buf<Value> = std.buf.new<Value>();
+                next.reserve(count);
+                for _ in 1u64..count { next.push(clone_value(val)) }
+                next.push(move val);
+                if at == 1u64 { move_buf_into(move next, mut out); return }
+                current = move next; at -= 2u64; continue
+            }
+        }
+        // Fuse `map(f) | length` and `[body] | length` inside the tail loop too.
+        if !ast.effects && at >= 1u64 && is_length_call(ast, steps[at - 1u64]) {
+            let fused: bool = match ast.nodes[steps[at].raw] {
+                Node.Call { op: .Map, arg: .Some(_) } => true,
+                Node.Array { .. } => true,
+                _ => false,
+            };
+            if fused {
+                let next: buf<Value> = std.buf.new<Value>();
+                next.reserve(current.len());
+                for j in 0..current.len() {
+                    let n: u64 = match ast.nodes[steps[at].raw] {
+                        Node.Call { arg: Option.Some(f), .. } => count_map(mut ast, f, current.get(j))?,
+                        Node.Array { body: Option.Some(b) } => eval_count(mut ast, b, current.get(j))?,
+                        _ => 0u64,
+                    };
+                    next.push(Value.Number { value: std.json.Number { text: u64_text(n) } })
+                }
+                if at == 1u64 {
+                    move_buf_into(move next, mut out);
+                    return
+                }
+                current = next;
+                at = at - 2u64;
+                continue
+            }
+        }
+        let step: NodeId = steps[at];
+        if at == 0u64 {
+            drain_step(mut ast, step, move current, mut out)?;
+            return
+        }
+        let next: buf<Value> = std.buf.new<Value>();
+        drain_step(mut ast, step, move current, mut next)?;
+        current = next;
+        at = at - 1u64
+    }
+}
+
+@inline
+priv fn pipe_last(steps: [NodeId], pair_end: NodeId) -> NodeId {
+    if steps.len > 0u64 { steps[0u64] } else { pair_end }
+}
+
+@inline
+priv fn eval_pipe_next(mut ast: Ast, steps: [NodeId], pair_end: NodeId, cur_at: u64, depth: u64, item: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    if cur_at == 1u64 { eval_into(mut ast, pipe_last(steps, pair_end), item, mut out)? }
+    else { eval_pipe_slice_inner(mut ast, steps, pair_end, pair_end, cur_at - 1u64, depth + 1u64, item, mut out)? }
+}
+
+/// Evaluates `steps[at]` down to `steps[0]` against borrowed `input`, pushing outputs to `out`.
+/// Streams borrowed fan-out steps (`.[]`, `.k`, `.[i]`, `select(p)`) without cloning parent values.
+priv fn eval_pipe_slice(mut ast: Ast, steps: [NodeId], at: u64, depth: u64, input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let z: NodeId = NodeId { raw: 0u64 };
+    eval_pipe_slice_inner(mut ast, steps, z, z, at, depth, input, mut out)?
+}
+
+priv fn eval_pipe_tail_or_last(mut ast: Ast, steps: [NodeId], pair_end: NodeId, start_at: u64, move init: buf<Value>, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    if start_at == 0u64 { drain_step(mut ast, pipe_last(steps, pair_end), move init, mut out)? }
+    else { eval_pipe_tail(mut ast, steps, start_at, move init, mut out)? }
+}
+
+/// Evaluates a 2-step `left | right` pipe with zero `Vec<NodeId>` heap allocation.
+priv fn eval_pipe_pair(mut ast: Ast, left: NodeId, right: NodeId, input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let empty: Vec<NodeId> = [];
+    eval_pipe_slice_inner(mut ast, empty, left, right, 1, 0, input, mut out)?
+}
+
+@inline
+priv fn emit_fused_count(mut ast: Ast, steps: [NodeId], cur_at: u64, total: u64, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let v: Value = Value.Number { value: std.json.Number { text: u64_text(total) } };
+    if cur_at == 1 {
+        out.push(move v);
+    } else {
+        eval_pipe_tail(mut ast, steps, cur_at - 2, std.buf.one(move v), mut out)?;
+    }
+}
+
+priv enum PureVal { Emit { value: Value }, Empty, Unhandled }
+
+/// Evaluates a pure, read-only, zero-argument builtin against a borrowed `Value` without `mut ast`.
+priv fn pure_var_builtin(op: Builtin, v: Value) -> PureVal fails { Fault } {
+    match op {
+        .Length => PureVal.Emit { value: length_value(v)? },
+        .Utf8bytelength => match v {
+            Value.Str { value } => PureVal.Emit { value: Value.Number { value: std.json.Number { text: u64_text(value.len) } } },
+            other => fail runtime("${describe(other)} only strings have UTF-8 byte length"),
+        },
+        .Type => PureVal.Emit { value: Value.Str { value: type_name(v) } },
+        .Empty => PureVal.Empty,
+        .Not => PureVal.Emit { value: Value.Bool { value: !truthy(v) } },
+        .Keys | .KeysUnsorted | .Tonumber | .Tostring | .Toboolean | .AsciiUpcase | .AsciiDowncase => {
+            let tmp: buf<Value> = std.buf.new<Value>();
+            match op {
+                .Keys => keys_into(v, true, mut tmp)?,
+                .KeysUnsorted => keys_into(v, false, mut tmp)?,
+                .Tonumber => tonumber_into(v, mut tmp)?,
+                .Tostring => tostring_into(v, mut tmp),
+                .Toboolean => toboolean_into(v, mut tmp)?,
+                .AsciiUpcase => ascii_case_into(v, false, mut tmp)?,
+                .AsciiDowncase => ascii_case_into(v, true, mut tmp)?,
+                _ => (),
+            }
+            PureVal.Emit { value: tmp.pop() }
+        },
+        _ => PureVal.Unhandled,
+    }
+}
+
+priv fn pure_memo_bit(op: Builtin) -> u64 { match op { .Length => 1u64, .Utf8bytelength => 2u64, .Type => 4u64, _ => 0u64 } }
+
+priv fn bind_memo_hit(ast: Ast, fr: u64, next_id: NodeId) -> Option<Value> {
+    if ast.bind_memo.len() == 0u64 { return .None }
+    let Node.Call { op, arg: .None } = ast.nodes[next_id.raw] else { return .None };
+    let i: u64 = ast.bind_memo.len();
+    while i > 0u64 {
+        i -= 1u64;
+        let m = ast.bind_memo[i];
+        if m.frame == fr && m.op == op { return .Some(clone_value(m.value)) }
+    }
+    .None
+}
+
+priv fn scan_var_ops(ast: Ast, id: NodeId, depth: u64, slot: u64, rec: u64, mut mask: u64) -> bool {
+    if rec >= 32u64 { return false }
+    let r = rec + 1u64;
+    match ast.nodes[id.raw] {
+        .FreshLabel | .Identity | .Recurse | .Field | .Index | .Slice | .Iterate | .Literal | .Var => true,
+        .EnvVar { levels, slot: s } => levels != depth || s != slot,
+        .Pipe { left, right } if is_env_var_at(ast, left, depth, slot) => match ast.nodes[right.raw] {
+            .Call { op, arg: .None } if pure_memo_bit(op) != 0u64 => { mask |= pure_memo_bit(op); true },
+            _ => false,
+        },
+        .Pipe { left, right } | .Comma { left, right } | .Binary { left, right, .. } | .DynIndex { target: left, key: right, .. } =>
+            scan_var_ops(ast, left, depth, slot, r, mut mask) && scan_var_ops(ast, right, depth, slot, r, mut mask),
+        .Negate { operand } => scan_var_ops(ast, operand, depth, slot, r, mut mask),
+        .Array { body } => match body { .Some(b) => scan_var_ops(ast, b, depth, slot, r, mut mask), .None => true },
+        .Object { entries } => {
+            for e in entries {
+                if e.key is .Expr { node } && !scan_var_ops(ast, node, depth, slot, r, mut mask) { return false }
+                if !scan_var_ops(ast, e.value, depth, slot, r, mut mask) { return false }
+            }
+            true
+        },
+        .If { cond, then, els } => scan_var_ops(ast, cond, depth, slot, r, mut mask)
+            && scan_var_ops(ast, then, depth, slot, r, mut mask) && scan_var_ops(ast, els, depth, slot, r, mut mask),
+        .Try { body, handler } => scan_var_ops(ast, body, depth, slot, r, mut mask)
+            && match handler { .Some(h) => scan_var_ops(ast, h, depth, slot, r, mut mask), .None => true },
+        .Call { op, arg } if !(op is .Path | .Pick) =>
+            match arg { .Some(a) => scan_var_ops(ast, a, depth, slot, r, mut mask), .None => true },
+        .Call2 { a, b, .. } => scan_var_ops(ast, a, depth, slot, r, mut mask) && scan_var_ops(ast, b, depth, slot, r, mut mask),
+        .CallUser { holder, args, .. } => holder > depth && args.len() == 0u64,
+        .Bind { expr, pattern: .Var, body } =>
+            scan_var_ops(ast, expr, depth, slot, r, mut mask) && scan_var_ops(ast, body, depth + 1u64, slot, r, mut mask),
+        .Reduce { expr, pattern: .Var, init, update } => scan_var_ops(ast, expr, depth, slot, r, mut mask)
+            && scan_var_ops(ast, init, depth, slot, r, mut mask) && scan_var_ops(ast, update, depth + 1u64, slot, r, mut mask),
+        .Foreach { expr, pattern: .Var, init, update, extract } => scan_var_ops(ast, expr, depth, slot, r, mut mask)
+            && scan_var_ops(ast, init, depth, slot, r, mut mask) && scan_var_ops(ast, update, depth + 1u64, slot, r, mut mask)
+            && match extract { .Some(ex) => scan_var_ops(ast, ex, depth + 1u64, slot, r, mut mask), .None => true },
+        _ => false,
+    }
+}
+
+/// Builds a `. as $r | body` frame without cloning `v` when `$r` is unused or only read via pure scalar builtins.
+priv fn bind_id_vars(mut ast: Ast, slot: u64, body: NodeId, v: Value) -> Vec<Value> {
+    let mask: u64 = 0u64;
+    if scan_var_ops(ast, body, 0u64, slot, 0u64, mut mask) {
+        let mark: u64 = ast.bind_memo.len();
+        let fr: u64 = ast.frames.len();
+        let ok: bool = mask == 0u64 || try {
+            if (mask & 1u64) != 0u64 && pure_var_builtin(.Length, v)? is .Emit { value } { ast.bind_memo.push(BindMemo { frame: fr, op: .Length, value }) }
+            if (mask & 2u64) != 0u64 && pure_var_builtin(.Utf8bytelength, v)? is .Emit { value } { ast.bind_memo.push(BindMemo { frame: fr, op: .Utf8bytelength, value }) }
+            if (mask & 4u64) != 0u64 && pure_var_builtin(.Type, v)? is .Emit { value } { ast.bind_memo.push(BindMemo { frame: fr, op: .Type, value }) }
+            true
+        } catch { Fault { .. } => false };
+        if ok { return single_var_frame_owned(slot, .Null) }
+        ast.bind_memo.truncate(mark)
+    }
+    single_var_frame_owned(slot, clone_value(v))
+}
+
+/// Walks borrowed `.` / `.k` / `.[i]` projections (and one trailing pure zero-arg builtin)
+/// over reverse-order pipe `steps` (`pair_end` when empty) or forward `conts` (when `use_conts`).
+priv fn walk_var_chain(
+    ast: Ast, steps: [NodeId], pair_end: NodeId, conts: [Cont], use_conts: bool, pos: u64, depth: u64, v: Value,
+) -> (u64, Option<Value>) fails { Fault } {
+    let has_next: bool = if use_conts { pos < conts.len && conts[pos].kind is .Step } else { pos > 0u64 };
+    if !has_next || depth >= MAX_BORROW_PIPE_DEPTH { return (pos, .Some(clone_value(v))) }
+    let next_id: NodeId = if use_conts { conts[pos].id } else if steps.len > 0u64 { steps[pos - 1u64] } else { pair_end };
+    let next_pos: u64 = if use_conts { pos + 1u64 } else { pos - 1u64 };
+    match ast.nodes[next_id.raw] {
+        Node.Identity => walk_var_chain(ast, steps, pair_end, conts, use_conts, next_pos, depth + 1u64, v)?,
+        Node.Field { name, optional } => match v {
+            Value.Object(obj) => match json_obj_find_idx(obj, name) {
+                .Some(i) => walk_var_chain(ast, steps, pair_end, conts, use_conts, next_pos, depth + 1u64, obj.values.get(i))?,
+                .None => walk_var_chain(ast, steps, pair_end, conts, use_conts, next_pos, depth + 1u64, .Null)?,
+            },
+            Value.Null => walk_var_chain(ast, steps, pair_end, conts, use_conts, next_pos, depth + 1u64, .Null)?,
+            _ => { if !optional { fail_field(v, name)? }; (pos, .None) },
+        },
+        Node.Index { index, optional } => match v {
+            Value.List { items } => match resolve_index(items.len(), index) {
+                .Some(i) => walk_var_chain(ast, steps, pair_end, conts, use_conts, next_pos, depth + 1u64, items.get(i))?,
+                .None => walk_var_chain(ast, steps, pair_end, conts, use_conts, next_pos, depth + 1u64, .Null)?,
+            },
+            Value.Null => walk_var_chain(ast, steps, pair_end, conts, use_conts, next_pos, depth + 1u64, .Null)?,
+            _ => { if !optional { fail_index_i64(v, index)? }; (pos, .None) },
+        },
+        Node.Call { op, arg: .None } => match pure_var_builtin(op, v)? {
+            .Emit { value } => (next_pos, .Some(value)),
+            .Empty => (pos, .None),
+            .Unhandled => (pos, .Some(clone_value(v))),
+        },
+        _ => (pos, .Some(clone_value(v))),
+    }
+}
+
+priv fn eval_var_chain(
+    ast: Ast, id: NodeId, steps: [NodeId], pair_end: NodeId, conts: [Cont], use_conts: bool, pos: u64, depth: u64,
+) -> (u64, Option<Value>) fails { Fault } {
+    match ast.nodes[id.raw] {
+        Node.Var { index } => walk_var_chain(ast, steps, pair_end, conts, use_conts, pos, depth, ast.vars[index].value)?,
+        Node.EnvVar { levels, slot } => {
+            let fr = frame_at(ast, levels);
+            if slot >= ast.frames[fr].vars.len() { fail runtime("internal: unbound variable") }
+            if ast.bind_memo.len() > 0u64 && (if use_conts { pos < conts.len && conts[pos].kind is .Step } else { pos > 0u64 }) {
+                let next_id: NodeId = if use_conts { conts[pos].id } else if steps.len > 0u64 { steps[pos - 1u64] } else { pair_end };
+                if bind_memo_hit(ast, fr, next_id) is .Some(val) {
+                    return (if use_conts { pos + 1u64 } else { pos - 1u64 }, .Some(val))
+                }
+            }
+            walk_var_chain(ast, steps, pair_end, conts, use_conts, pos, depth, ast.frames[fr].vars[slot])?
+        },
+        _ => fail runtime("internal: expected variable node"),
+    }
+}
+
+priv fn eval_var_pipe(ast: Ast, id: NodeId, steps: [NodeId], pair_end: NodeId, rem: u64, depth: u64) -> (u64, Option<Value>) fails { Fault } {
+    eval_var_chain(ast, id, steps, pair_end, no_conts(), false, rem, depth)?
+}
+priv fn eval_var_conts(ast: Ast, id: NodeId, conts: [Cont], at: u64, depth: u64) -> (u64, Option<Value>) fails { Fault } {
+    let empty: Vec<NodeId> = [];
+    eval_var_chain(ast, id, empty, NodeId { raw: 0u64 }, conts, true, at, depth)?
+}
+
+priv fn single_var_frame_owned(slot: u64, move v: Value) -> Vec<Value> {
+    let vars: Vec<Value> = Vec.with_capacity(slot + 1u64);
+    while vars.len() < slot { vars.push(.Null) }
+    vars.push(move v);
+    vars
+}
+
+priv fn single_var_frame(slot: u64, v: Value) -> Vec<Value> { single_var_frame_owned(slot, clone_value(v)) }
+
+priv fn eval_pipe_slice_inner(mut ast: Ast, steps: [NodeId], pair_first: NodeId, pair_end: NodeId, at: u64, depth: u64, input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let cur_at: u64 = at;
+    loop {
+        if cur_at == 0u64 {
+            eval_into(mut ast, pipe_last(steps, pair_end), input, mut out)?;
+            return
+        }
+        let step: NodeId = if steps.len > 0u64 { steps[cur_at] } else { pair_first };
+        let next_step: NodeId = if steps.len > 0u64 { steps[cur_at - 1u64] } else { pair_end };
+        match ast.nodes[step.raw] {
+            Node.Identity => { cur_at = cur_at - 1u64 },
+            Node.Call { op, arg } => match arg {
+                .None => match op {
+                    .Empty => return,
+                    .Values => {
+                        if input is Value.Null { return }
+                        cur_at -= 1
+                    },
+                    _ => {
+                        let current: buf<Value> = std.buf.new<Value>();
+                        run_plain(mut ast, op, input, mut current)?;
+                        eval_pipe_tail_or_last(mut ast, steps, pair_end, cur_at - 1, move current, mut out)?;
+                        return
+                    },
+                },
+                .Some(arg_id) => if op is .Select {
+                    let hits: u64 = eval_truthy_count(mut ast, arg_id, input)?;
+                    if hits == 0 { return }
+                    if hits == 1 {
+                        cur_at -= 1
+                    } else {
+                        for _ in 0..hits {
+                            eval_pipe_next(mut ast, steps, pair_end, cur_at, depth, input, mut out)?
+                        }
+                        return
+                    }
+                } else if !ast.effects && op is .Map && is_length_call(ast, next_step) {
+                    let total: u64 = count_map(mut ast, arg_id, input)?;
+                    emit_fused_count(mut ast, steps, cur_at, total, mut out)?;
+                    return
+                } else {
+                    let current: buf<Value> = std.buf.new<Value>();
+                    eval_into(mut ast, step, input, mut current)?;
+                    eval_pipe_tail_or_last(mut ast, steps, pair_end, cur_at - 1, move current, mut out)?;
+                    return
+                },
+            },
+            Node.Array { body } => {
+                if !ast.effects && is_length_call(ast, next_step) {
+                    let total: u64 = match body {
+                        .Some(b) => eval_count(mut ast, b, input)?,
+                        .None => 0,
+                    };
+                    emit_fused_count(mut ast, steps, cur_at, total, mut out)?;
+                    return
+                }
+                let current: buf<Value> = std.buf.new<Value>();
+                eval_array_into(mut ast, body, input, mut current)?;
+                eval_pipe_tail_or_last(mut ast, steps, pair_end, cur_at - 1, move current, mut out)?;
+                return
+            },
+            Node.Iterate { optional } => {
+                if depth < MAX_BORROW_PIPE_DEPTH {
+                    match input {
+                        Value.List { items } => {
+                            for i in 0..items.len() {
+                                eval_pipe_next(mut ast, steps, pair_end, cur_at, depth, items.get(i), mut out)?
+                            }
+                        },
+                        Value.Object(JsonObj { values, .. }) => {
+                            for i in 0..values.len() {
+                                eval_pipe_next(mut ast, steps, pair_end, cur_at, depth, values.get(i), mut out)?
+                            }
+                        },
+                        _ => if !optional { fail_iterate(input)? },
+                    }
+                    return
+                }
+                let current: buf<Value> = std.buf.new<Value>();
+                iterate_into(input, optional, 0u64, mut current)?;
+                eval_pipe_tail_or_last(mut ast, steps, pair_end, cur_at - 1u64, move current, mut out)?;
+                return
+            },
+            Node.Field { name, optional } => {
+                if depth < MAX_BORROW_PIPE_DEPTH {
+                    match input {
+                        Value.Object(obj) => match json_obj_find_idx(obj, name) {
+                            Option.Some(i) => {
+                                eval_pipe_next(mut ast, steps, pair_end, cur_at, depth, obj.values.get(i), mut out)?
+                            },
+                            Option.None => {
+                                eval_pipe_next(mut ast, steps, pair_end, cur_at, depth, Value.Null, mut out)?
+                            },
+                        },
+                        Value.Null => {
+                            eval_pipe_next(mut ast, steps, pair_end, cur_at, depth, Value.Null, mut out)?
+                        },
+                        _ => if !optional { fail_field(input, name)? },
+                    }
+                    return
+                }
+                let current: buf<Value> = std.buf.new<Value>();
+                field_into(input, name, optional, mut current)?;
+                eval_pipe_tail_or_last(mut ast, steps, pair_end, cur_at - 1u64, move current, mut out)?;
+                return
+            },
+            Node.Index { index, optional } => {
+                if depth < MAX_BORROW_PIPE_DEPTH {
+                    match input {
+                        Value.List { items } => match resolve_index(items.len(), index) {
+                            Option.Some(i) => {
+                                eval_pipe_next(mut ast, steps, pair_end, cur_at, depth, items.get(i), mut out)?
+                            },
+                            Option.None => {
+                                eval_pipe_next(mut ast, steps, pair_end, cur_at, depth, Value.Null, mut out)?
+                            },
+                        },
+                        Value.Null => {
+                            eval_pipe_next(mut ast, steps, pair_end, cur_at, depth, Value.Null, mut out)?
+                        },
+                        _ => if !optional { fail_index_i64(input, index)? },
+                    }
+                    return
+                }
+                let current: buf<Value> = std.buf.new<Value>();
+                index_into(input, index, optional, mut current)?;
+                eval_pipe_tail_or_last(mut ast, steps, pair_end, cur_at - 1u64, move current, mut out)?;
+                return
+            },
+            Node.Var { .. } | Node.EnvVar { .. } => {
+                let (rem, got) = eval_var_pipe(ast, step, steps, pair_end, cur_at, depth)?;
+                let Option.Some(val) = move got else { return };
+                if rem == 0u64 { out.push(move val) }
+                else if rem == 1u64 { eval_owned_into(mut ast, pipe_last(steps, pair_end), move val, mut out)? }
+                else { eval_pipe_tail(mut ast, steps, rem - 1u64, std.buf.one(move val), mut out)? }
+                return
+            },
+            _ => {
+                let current: buf<Value> = std.buf.new<Value>();
+                eval_into(mut ast, step, input, mut current)?;
+                eval_pipe_tail_or_last(mut ast, steps, pair_end, cur_at - 1u64, move current, mut out)?;
+                return
+            },
+        }
+    }
+}
+
+priv fn eval_array_into(
+    mut ast: Ast,
+    body: Option<NodeId>,
+    input: Value,
+    mut out: buf<Value>,
+) needs { QueryHost } fails { Fault } {
+    match body {
+        Option.Some { value } => {
+            let items: buf<Value> = std.buf.new<Value>();
+            eval_into(mut ast, value, input, mut items)?;
+            out.push(guard_container_depth(mut ast, Value.List { items }, 1)?)
+        },
+        Option.None => out.push(Value.List { items: std.buf.new<Value>() }),
+    }
+}
+
+/// Iterative preorder recursive descent (`..`), matching jq 1.7 without stack recursion.
+priv fn eval_recurse_into(input: Value, mut out: buf<Value>) {
+    let stack: buf<Value> = std.buf.one(clone_value(input));
+    while stack.len() > 0 {
+        let cur: Value = stack.pop();
+        match cur {
+            Value.List { items } => {
+                let i: u64 = items.len();
+                while i > 0 { i -= 1; stack.push(clone_value(items.get(i))) }
+            },
+            Value.Object(JsonObj { values, .. }) => {
+                let i: u64 = values.len();
+                while i > 0 { i -= 1; stack.push(clone_value(values.get(i))) }
+            },
+            _ => (),
+        }
+        out.push(move cur)
+    }
+}
+
+/// Evaluates a left-nested comma chain iteratively in O(1) call stack without cloning `input`.
+priv fn comma_parts(ast: Ast, start: NodeId) -> Vec<NodeId> {
+    let parts: Vec<NodeId> = Vec.new();
+    let cur: NodeId = start;
+    loop {
+        match ast.nodes[cur.raw] {
+            Node.Comma { left, right } => {
+                parts.push(right);
+                cur = left
+            },
+            _ => {
+                parts.push(cur);
+                break
+            },
+        }
+    }
+    parts
+}
+
+priv fn eval_comma_into(mut ast: Ast, start: NodeId, input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let parts = comma_parts(ast, start);
+    let i: u64 = parts.len();
+    while i > 0u64 {
+        i = i - 1u64;
+        eval_into(mut ast, parts[i], input, mut out)?
+    }
+}
+
+/// Evaluates `if`/`elif`/`else` chains iteratively in O(1) call stack without cloning `input`.
+priv fn eval_if_into(mut ast: Ast, start: NodeId, input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    let stack: Vec<NodeId> = Vec.new();
+    stack.push(start);
+    while stack.len() > 0u64 {
+        let last: u64 = stack.len() - 1u64;
+        let cur: NodeId = stack[last];
+        stack.truncate(last);
+        match ast.nodes[cur.raw] {
+            Node.If { cond, then, els } => {
+                let conds: buf<Value> = std.buf.new<Value>();
+                eval_into(mut ast, cond, input, mut conds)?;
+                let i: u64 = conds.len();
+                while i > 0u64 {
+                    i = i - 1u64;
+                    stack.push(if truthy(conds.get(i)) { then } else { els })
+                }
+            },
+            _ => eval_into(mut ast, cur, input, mut out)?,
+        }
+    }
+}
+
+/// Evaluates `id` against a borrowed `input`, pushing every produced value onto `out` in order.
+/// This is the plain evaluator: it has no stopping rule and no shared state, so every buffer it
+/// fills (`[...]`, `{...}`, `reduce`, call arguments) is always complete. Early stopping lives
+/// only in [[eval_limited]], which asks for at most as many values as its own sink still wants.
+priv fn eval_into(mut ast: Ast, id: NodeId, input: Value, mut out: buf<Value>) needs { QueryHost } fails { Fault } {
+    if ast.flow[id.raw] is .Product {
+        eval_limited_buf(mut ast, id, input, .None, mut out)?;
+        return
+    }
+    match ast.nodes[id.raw] {
+        Node.Identity => out.push(clone_value(input)),
+        Node.Recurse => eval_recurse_into(input, mut out),
+        Node.Field { name, optional } => field_into(input, name, optional, mut out)?,
+        Node.Index { index, optional } => index_into(input, index, optional, mut out)?,
+        Node.Slice { from, to, optional } => slice_into(input, from, to, optional, mut out)?,
+        Node.DynIndex { target, key, optional } if ast.nodes[target.raw] is Node.Identity => {
+            if ast.nodes[key.raw] is Node.EnvVar { levels, slot } {
+                let fr = frame_at(ast, levels)
+                if slot >= ast.frames[fr].vars.len() { fail runtime("internal: unbound variable") }
+                try { out.push(subscript(input, ast.frames[fr].vars[slot])?) } catch {
+                    err => if !optional { fail err },
+                }
+            } else {
+                let keys = std.buf.new<Value>()
+                eval_into(mut ast, key, input, mut keys)?
+                for ki in 0..keys.len() {
+                    try { out.push(subscript(input, keys.get(ki))?) } catch {
+                        err => if !optional { fail err },
+                    }
+                }
+            }
+        },
+        Node.DynIndex { target, key, optional } if ast.nodes[target.raw] is Node.EnvVar => {
+            let Node.EnvVar { levels: tl, slot: ts } = ast.nodes[target.raw] else {
+                fail runtime("internal: unreachable non-EnvVar")
+            }
+            let tfr = frame_at(ast, tl)
+            if ast.nodes[key.raw] is Node.EnvVar { levels: kl, slot: ks } {
+                let kfr = frame_at(ast, kl)
+                if ks >= ast.frames[kfr].vars.len() || ts >= ast.frames[tfr].vars.len() {
+                    fail runtime("internal: unbound variable")
+                }
+                try { out.push(subscript(ast.frames[tfr].vars[ts], ast.frames[kfr].vars[ks])?) } catch {
+                    err => if !optional { fail err },
+                }
+            } else {
+                let keys = std.buf.new<Value>()
+                eval_into(mut ast, key, input, mut keys)?
+                if keys.len() == 0u64 { return }
+                if ts >= ast.frames[tfr].vars.len() { fail runtime("internal: unbound variable") }
+                for ki in 0..keys.len() {
+                    try { out.push(subscript(ast.frames[tfr].vars[ts], keys.get(ki))?) } catch {
+                        err => if !optional { fail err },
+                    }
+                }
+            }
+        },
+        Node.DynIndex { .. } | Node.DynSlice { .. } => dynamic_into(mut ast, id, input, mut out)?,
+        Node.Iterate { optional } => iterate_into(input, optional, 0u64, mut out)?,
+        Node.Pipe { left, right } => {
+            if ast.effects || multiple(ast.flow, id) {
+                eval_limited_buf(mut ast, id, input, .None, mut out)?;
+                return
+            }
+            if !(ast.nodes[left.raw] is Node.Pipe) && !(ast.nodes[right.raw] is Node.Pipe) {
+                eval_pipe_pair(mut ast, left, right, input, mut out)?;
+                return
+            }
+            let steps: Vec<NodeId> = flatten_pipe(ast, id);
+            if steps.len() == 0u64 { out.push(clone_value(input)); return }
+            eval_pipe_slice(mut ast, steps.view_of(), steps.len() - 1u64, 0u64, input, mut out)?
+        },
+        Node.Comma { left, right } => {
+            if ast.nodes[left.raw] is Node.Comma {
+                eval_comma_into(mut ast, id, input, mut out)?;
+                return
+            }
+            eval_into(mut ast, left, input, mut out)?;
+            eval_into(mut ast, right, input, mut out)?
+        },
+        Node.Literal { value } => out.push(clone_value(value)),
+        Node.FreshLabel => {
+            let label = object_of(std.buf.one("__jq"), std.buf.one(number_of(ast.label_seq.to_f64())));
+            ast.label_seq += 1;
+            out.push(move label)
+        },
+        Node.Var { index } => out.push(clone_value(ast.vars[index].value)),
+        Node.EnvVar { levels, slot } => {
+            let fr = frame_at(ast, levels);
+            if slot >= ast.frames[fr].vars.len() { fail runtime("internal: unbound variable") }
+            out.push(clone_value(ast.frames[fr].vars[slot]))
+        },
+        Node.CallUser { func, holder, args } => eval_user_call(mut ast, id, func, holder, args, input, mut out)?,
+        Node.CallParam { holder, slot, .. } => eval_call_param(mut ast, holder, slot, input, mut out)?,
+        Node.Bind { .. } => eval_limited_buf(mut ast, id, input, .None, mut out)?,
+        Node.Reduce { .. } => eval_reduce_into(mut ast, id, input, mut out)?,
+        Node.Foreach { .. } => eval_limited_buf(mut ast, id, input, .None, mut out)?,
+        Node.Assign { path, op, rhs } => eval_assign_into(mut ast, path, op, rhs, input, mut out)?,
+        Node.Del { path } => eval_del_into(mut ast, path, input, mut out)?,
+        Node.Try { body, handler } => {
+            let caught: Option<str> = try {
+                eval_into(mut ast, body, input, mut out)?;
+                .None
+            } catch {
+                Fault { kind: FaultKind.Runtime, msg, .. } => .Some(msg.clone()),
+                other => fail other,
+            };
+            if caught is .Some(err_msg) {
+                // A raised `error(v)` left its payload on the stack; an internal fault left
+                // none, and `catch` then sees jq's message string.
+                let payload: Option<Value> = take_error_value(mut ast);
+                if handler is .Some(h) {
+                    let arg: Value = match payload {
+                        Option.Some(v) => v,
+                        Option.None => Value.Str { value: err_msg },
+                    };
+                    eval_into(mut ast, h, arg, mut out)?
+                }
+            }
+        },
+        Node.Array { body } => eval_array_into(mut ast, body, input, mut out)?,
+        Node.Object { entries } => object_into(mut ast, entries, input, mut out)?,
+        Node.Regex => eval_limited_buf(mut ast, id, input, .None, mut out)?,
+        Node.Call { op, arg } => builtin_into(mut ast, op, arg, input, mut out)?,
+        Node.Call2 { op, a, b } => builtin2_into(mut ast, op, a, b, input, mut out)?,
+        Node.Call3 { op, a, b, c } => builtin3_into(mut ast, op, a, b, c, input, mut out)?,
+        Node.Call4 { op, a, b, c, d } => builtin4_into(mut ast, op, a, b, c, d, input, mut out)?,
+        Node.Binary { op, left, right } => {
+            if ast.nodes[left.raw] is Node.Binary { left: ll, .. } && ast.nodes[ll.raw] is Node.Binary {
+                eval_binary_into(mut ast, id, input, mut out)?;
+                return
+            }
+            eval_binary_node_into(mut ast, id, op, left, right, input, mut out)?
+        },
+        Node.Negate { operand } => {
+            let values: buf<Value> = std.buf.new<Value>();
+            eval_into(mut ast, operand, input, mut values)?;
+            for i in 0..values.len() {
+                out.push(negate(values.get(i))?)
+            }
+        },
+        Node.If { cond, then, els } => {
+            if ast.nodes[els.raw] is Node.If {
+                eval_if_into(mut ast, id, input, mut out)?;
+                return
+            }
+            let conds: buf<Value> = std.buf.new<Value>();
+            eval_into(mut ast, cond, input, mut conds)?;
+            for i in 0..conds.len() {
+                let branch: NodeId = if truthy(conds.get(i)) { then } else { els };
+                eval_into(mut ast, branch, input, mut out)?
+            }
+        },
+    }
+}

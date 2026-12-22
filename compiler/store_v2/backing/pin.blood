@@ -1,0 +1,209 @@
+/// Shared backing-pack cache reuse, verification, pinning, session arming, and overlay packing.
+namespace blood.store_v2;
+
+/// Canonical filename shared by `pin_backing` and `StdGenesis` inside a `k2-std/<seal>` directory.
+fn backing_pack_path(dir: str) -> str {
+    "$dir/backing.pack"
+}
+
+/// Flush an already-verified regular backing pack at `path` with `SyncMode.Stable`
+/// without following symlinks, creating, or truncating it. Returns `false` if
+/// `expected` is non-regular, the entry changed concurrently, or the host refuses
+/// a writable handle or flush (for example a read-only file or a Windows
+/// `FlushFileBuffers` restriction), so the caller falls back to `write_durable`.
+fn try_sync_existing_pack(path: str, expected: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    if !(expected.kind is .File) { return false }
+    try {
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        let matched = false
+        {
+            errdefer std.sys.close_quiet(move fd)
+            if same_stat_stamp(std.sys.Fs.stat_fd(fd)?, expected) {
+                std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+                matched = true
+            }
+        }
+        std.sys.Fs.close(move fd)?
+        matched && same_stat_stamp(std.sys.Fs.lstat(path)?, expected)
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Reuse an identical regular backing pack already at `path`, flushing both it
+/// and its parent directory at `SyncMode.Stable`; otherwise replace it durably
+/// through an exclusive sibling temp (`CreateNew`, `Stable` sync, close, rename,
+/// dir sync).
+///
+/// `k2-std/<seal>/backing.pack` is shared between `pin_backing` and
+/// `Session.save_genesis` and written at most once per seal, so every write and
+/// reuse uses `SyncMode.Stable`. An in-flight `pin_backing` during an `Ordered`
+/// publish cannot leave a volatile pack for `Session.save_genesis` or rename an
+/// `Ordered` temp over a `Stable` pack.
+fn ensure_backing_pack(path: str, raw: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        if identical_pack_stat(path, raw)? is .Some(st) && try_sync_existing_pack(path, st) {
+            let dir = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+            return
+        }
+    }
+    std.sys.Fs.write_durable(path, raw, std.os.SyncMode.Stable)?
+}
+
+/// Whether `path` is a regular file holding exactly `expected`. This is a
+/// warm-cache question, never a proof of durability: a short, wrong-content or
+/// non-regular pack answers `false` so the caller can rewrite it (missing or
+/// unreadable fails with `IoError`, falling back to the local WAL), because a
+/// `DiskFault` here would abort a publish over a cache file it can simply
+/// repair. A link this store just published is judged by the same bytes, and a
+/// mismatch there is the caller's cue to fail closed.
+///
+/// `lstat` must find a regular file at `path` itself (so a symlink there, or a
+/// hard link to one, since `linkat` does not follow, answers `false`), and the
+/// descriptor opened via [[open_regular_read]] (`.ReadNonBlockNoFollow`, never
+/// following symlinks or blocking on FIFOs) must be that same inode with the same
+/// metadata before and after reading. A swap between the calls answers `false`;
+/// the bytes are read only through that checked descriptor.
+fn identical_pack_stat(path: str, expected: [u8]) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if expected.len > MAX_OBJECT { return .None }
+    let st = std.sys.Fs.lstat(path)?
+    if !(st.kind is .File) || st.len != expected.len { return .None }
+    let fd = try {
+        open_regular_read(path)?
+    } catch {
+        DiskFault.Corrupt | DiskFault.Superseded | DiskFault.Interrupted | DiskFault.Limit | DiskFault.Unavailable => return .None
+        err => fail err
+    }
+    defer std.sys.close_quiet(move fd)
+    if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, st) { return .None }
+    let data = std.bytes.Bytes.with_capacity(expected.len)
+    if std.sys.Fs.read_at(fd, 0, expected.len, mut data)? != expected.len { return .None }
+    if !same_stat_stamp(std.sys.Fs.stat_fd(fd)?, st) { return .None }
+    if std.bytes.eq(data.view_of(), expected) { .Some(st) } else { .None }
+}
+
+fn identical_pack(path: str, expected: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    identical_pack_stat(path, expected)?.is_some()
+}
+
+/// A pack at genesis belongs to no accepted revision: the first publish
+/// advances the generation. Drop it so nothing mounts pages this HEAD never
+/// named, and a crashed or failed pin cannot poison a later audit.
+fn discard_backing(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pin = "$dir/backing"
+    if std.sys.Fs.exists(pin)? { std.sys.Fs.remove(pin)? }
+    let idx = backing_index_path(dir)
+    if (try std.sys.Fs.lstat(idx)).ok() is .Some(_) {
+        std.sys.Fs.remove(idx) ?? ()
+    }
+}
+
+/// Resolve `<cache>/blood` from `std.sys.Env`, or `.None` when the environment
+/// names no user cache directory.
+pub fn default_backing_share() -> Option<str> needs { std.sys.Env } {
+    let .Some(cache) = std.sys.cache_dir() else { return .None }
+    .Some("$cache/blood")
+}
+
+/// Pin the immutable inode under the owner's lock, before the HEAD swap.
+/// Cache eviction can then never strand an accepted snapshot. `share` names the
+/// shared pack root (the parent of the driver's `k2-std`); `.None` or `""`
+/// declines pinning without consulting ambient environment.
+///
+/// The shared `backing.pack` under `k2-std/<seal>/` is always flushed at
+/// `SyncMode.Stable` inside [[ensure_backing_pack]] so an `Ordered` publish
+/// cannot leave a volatile pack for `Session.save_genesis` or rename over a
+/// `Stable` one; `pin_pack`'s `$dir` dir-sync and `pin_genesis` stay unchanged.
+///
+/// An absent share root, a cross-device pack root, a filesystem without hard
+/// links and a read-only cache all mean the same thing: this store has no usable
+/// shared pack, so the caller keeps the normal local WAL (which `install`
+/// sweeps with [[discard_backing]]). A page over the shared format's page limit
+/// is the same answer: the pin declines and the edit still publishes through the
+/// local WAL, which holds far larger objects. A pack this store built and cannot
+/// verify is not an offer to decline; it is damage, so the pin fails closed
+/// after removing any `$dir/backing` rather than letting a torn pack claim to be
+/// published.
+priv fn pin_backing_bytes(share: Option<str>, dir: str, f: Forest, count: u64, seal: blood_core.ContentDigest) -> Option<Vec<u8>> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let .Some(base) = share else { return .None }
+    try {
+        .Some(pin_pack_bytes(base, dir, f, count, seal)?)
+    } catch {
+        DiskFault.Unavailable | DiskFault.Limit => .None
+        std.sys.IoError { .. } => .None
+        // A pack this store built that does not read back is damage: fail closed.
+        err => fail err
+    }
+}
+
+priv fn pin_backing(share: Option<str>, dir: str, f: Forest, count: u64, seal: blood_core.ContentDigest) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    pin_backing_bytes(share, dir, f, count, seal)?.is_some()
+}
+
+priv fn pin_pack_bytes(base: str, dir: str, f: Forest, count: u64, seal: blood_core.ContentDigest) -> Vec<u8> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    // `base` is already the pack root (the parent of `k2-std`).
+    if base == "" { fail DiskFault.Unavailable }
+    let raw = backing_bytes(f, count, seal)?
+    let root = "$base/k2-std/${std.text.to_hex(blood_core.packed(seal))}"
+    let path = backing_pack_path(root)
+    std.sys.Fs.make_dir_all(root)?
+    ensure_backing_pack(path, raw.view_of())?
+    let pin = "$dir/backing"
+    if std.sys.Fs.exists(pin)? { std.sys.Fs.remove(pin)? }
+    errdefer { let _ = try discard_backing(dir) }
+    std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(pin))?
+    if !identical_pack(pin, raw.view_of())? { fail DiskFault.Corrupt }
+    // The pack's bytes are flushed already; only the link's entry is new.
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    if backing_index_from_staged(f, count, seal, raw.view_of()) is .Some(idx_bytes) {
+        try_write_backing_index(dir, idx_bytes.view_of())
+    }
+    move raw
+}
+
+priv fn pin_pack(base: str, dir: str, f: Forest, count: u64, seal: blood_core.ContentDigest) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let _ = pin_pack_bytes(base, dir, f, count, seal)?
+}
+
+/// True when this session holds an unpublished staged library prefix eligible
+/// for [[Session.seal_backing_in]] (`prefix != 0` at generation 0).
+pub fn Session.has_backing_prefix(s: Session) -> bool {
+    s.prefix != 0 && s.anchor.fence.generation.value == 0
+}
+
+/// Arm the staged library prefix for optional pinning under `share` (the parent
+/// of `k2-std`; `.None` skips pinning and keeps the full local WAL).
+pub fn Session.seal_backing_in(mut s: Session, seal: blood_core.ContentDigest, share: Option<str>) {
+    if s.has_backing_prefix() {
+        s.seal = .Some(seal)
+        s.share = share.clone()
+    }
+}
+
+/// Keep the small top-level directory pages needed by recover_tip local.
+/// No definition payload is repeated. Leave the staged list intact so a
+/// lost acknowledgment or failed install can retry the very same intent.
+/// Records any non-root prefix addresses omitted from the local overlay in
+/// `excluded` so the publisher can move them out of local `objects` after HEAD commits.
+fn pack_overlay(store: Store, prefix: u64, extent: u64, mut excluded: Vec<blood_core.ContentDigest>) -> Staging fails { DiskFault } {
+    let head = store.head()
+    let ix = store.pages.indexes(head) ?? fail DiskFault.Corrupt
+    let roots: Vec<blood_core.ContentDigest> = [head.image.definitions, head.image.bindings, head.image.assets, head.indexes,
+        ix.names, ix.candidates, ix.references, ix.retired, ix.asset_paths, ix.members]
+    let keys = store.pages.staged()
+    let local = keys[prefix..keys.len].to_vec()
+    if store.pages.std_prefix is .Some(g) {
+        for h in roots {
+            let held = g.range(store.pages.std_raw.view_of(), h) ?? fail DiskFault.Corrupt
+            if held is .Some(_) && !local.contains(h) { local.push(h) }
+        }
+    } else {
+        for h in keys[0..prefix] {
+            if roots.contains(h) { local.push(h) } else { excluded.push(h) }
+        }
+    }
+    let data = std.bytes.Bytes.new()
+    let directory = pack_sorted(mut data, store.pages, extent, ordered_addresses(local.view_of()))?
+    Staging { directory, data: data.into_vec() }
+}

@@ -1,0 +1,299 @@
+/// Stage-level AST dispatch for the limited evaluator in `eval.blood`.
+namespace bjq;
+
+/// Evaluates `id` against `v` and forwards everything it makes into the pipe position `at` of
+/// `conts` (straight onto `sink` when `at` is past the end). Generators stream one value at a
+/// time; every other node is evaluated once, unbounded, into a buffer of its own.
+priv fn eval_stage_borrow_next(
+    mut ast: Ast,
+    conts: Vec<Cont>,
+    at: u64,
+    borrow_depth: u64,
+    v: Value,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    let next = conts[at]
+    let prev = ast.cur
+    ast.cur = next.env
+    defer { ast.cur = prev }
+    eval_stage_limited_at(mut ast, next.id, conts, at + 1, borrow_depth + 1, v, stop, mut sink)?
+}
+
+priv fn eval_stage_limited(
+    mut ast: Ast,
+    id: NodeId,
+    conts: Vec<Cont>,
+    at: u64,
+    v: Value,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    eval_stage_limited_at(mut ast, id, conts, at, 0, v, stop, mut sink)?
+}
+
+priv fn eval_stage_limited_at(
+    mut ast: Ast,
+    id: NodeId,
+    conts: Vec<Cont>,
+    at: u64,
+    borrow_depth: u64,
+    v: Value,
+    stop: Option<u64>,
+    mut sink: EvalSink,
+) needs { std.sys.Stdio, QueryHost } fails { Fault } {
+    if sink_reached(sink, stop) { return }
+    if at < conts.len() && conts[at].kind is .Step && (borrow_depth < MAX_BORROW_PIPE_DEPTH || (ast.bind_memo.len() > 0u64 && ast.nodes[id.raw] is Node.EnvVar)) {
+        match ast.nodes[id.raw] {
+            Node.Identity => {
+                eval_stage_borrow_next(mut ast, conts, at, borrow_depth, v, stop, mut sink)?
+                return
+            },
+            Node.Field { name, optional } => {
+                match v {
+                    Value.Object(obj) => match json_obj_find_idx(obj, name) {
+                        Option.Some(i) => eval_stage_borrow_next(mut ast, conts, at, borrow_depth, obj.values.get(i), stop, mut sink)?,
+                        Option.None => eval_stage_borrow_next(mut ast, conts, at, borrow_depth, Value.Null, stop, mut sink)?,
+                    },
+                    Value.Null => eval_stage_borrow_next(mut ast, conts, at, borrow_depth, Value.Null, stop, mut sink)?,
+                    _ => if !optional { fail_field(v, name)? },
+                }
+                return
+            },
+            Node.Index { index, optional } => {
+                match v {
+                    Value.List { items } => match resolve_index(items.len(), index) {
+                        Option.Some(i) => eval_stage_borrow_next(mut ast, conts, at, borrow_depth, items.get(i), stop, mut sink)?,
+                        Option.None => eval_stage_borrow_next(mut ast, conts, at, borrow_depth, Value.Null, stop, mut sink)?,
+                    },
+                    Value.Null => eval_stage_borrow_next(mut ast, conts, at, borrow_depth, Value.Null, stop, mut sink)?,
+                    _ => if !optional { fail_index_i64(v, index)? },
+                }
+                return
+            },
+            Node.Var { .. } | Node.EnvVar { .. } => {
+                let (next_at, got) = eval_var_conts(ast, id, conts.view_of(), at, borrow_depth)?
+                if move got is Option.Some(val) {
+                    if next_at >= conts.len() { sink_push(mut sink, move val)? }
+                    else { eval_pipe_owned_limited(mut ast, conts, next_at, move val, stop, mut sink)? }
+                }
+                return
+            },
+            _ => (),
+        }
+    }
+    if ast.flow[id.raw] is .Product {
+        product_stage(mut ast, id, v, conts, at, stop, mut sink)?
+        return
+    }
+    match ast.nodes[id.raw] {
+        Node.Recurse => recurse_limited(mut ast, .None, .None, v, conts, at, stop, mut sink)?,
+        Node.Regex => product_stage(mut ast, id, v, conts, at, stop, mut sink)?,
+        Node.Pipe { .. } => eval_pipe_node_limited(mut ast, id, conts, at, v, stop, mut sink)?,
+        Node.Comma { .. } => {
+            let parts = comma_parts(ast, id)
+            let i = parts.len()
+            while i > 0 && !sink_reached(sink, stop) {
+                i -= 1
+                eval_stage_limited(mut ast, parts[i], conts, at, v, stop, mut sink)?
+            }
+        },
+        Node.Assign { path, op, rhs } => {
+            if op is .Update {
+                forward_whole(mut ast, id, conts, at, v, stop, mut sink)?
+            } else {
+                let slot = ast.binds.len()
+                ast.binds.push(clone_value(v))
+                defer { truncate_vec_values_iter(mut ast.binds, slot) }
+                let next = conts_prefix(Cont { id, env: ast.cur, kind: .Assign { path, op, slot } }, conts, at)
+                eval_stage_limited(mut ast, rhs, next, 0, v, stop, mut sink)?
+            }
+        },
+        Node.Bind { expr, pattern, body } => {
+            if ast.nodes[expr.raw] is Node.Identity && pattern is Pattern.Var { slot } {
+                let prev = ast.cur
+                let memo_mark: u64 = ast.bind_memo.len()
+                defer { ast.bind_memo.truncate(memo_mark) }
+                let vars = bind_id_vars(mut ast, slot, body, v)
+                let frame = push_frame(mut ast, prev, move vars, [])
+                defer { pop_frame(mut ast, frame, prev) }
+                eval_stage_limited(mut ast, body, conts, at, v, stop, mut sink)?
+                return
+            }
+            bind_stream_limited(mut ast, id, expr, conts, at, v, stop, mut sink)?
+        },
+        Node.Try { body, handler } => {
+            // Only catch runtime faults thrown inside `body`; faults from downstream pipe stages
+            // `conts[at..]` pass through `ContKind.TryExit` and re-fail immediately.
+            let has_tail: bool = at < conts.len()
+            let tok: u64 = if has_tail {
+                ast.try_seq = ast.try_seq + 1u64
+                ast.try_seq
+            } else {
+                0u64
+            }
+            let body_conts: Vec<Cont> = if has_tail {
+                conts_prefix(Cont { id: body, env: ast.cur, kind: ContKind.TryExit { token: tok } }, conts, at)
+            } else {
+                conts
+            }
+            let body_at: u64 = if has_tail { 0u64 } else { at }
+            let caught: Option<str> = try {
+                eval_stage_limited(mut ast, body, body_conts, body_at, v, stop, mut sink)?
+                Option.None
+            } catch {
+                Fault { kind: FaultKind.Runtime, msg, path } => {
+                    if has_tail {
+                        if ast.try_escape is Option.Some(esc) && esc <= tok {
+                            if esc == tok { ast.try_escape = Option.None }
+                            fail Fault { kind: FaultKind.Runtime, msg: msg.clone(), path: path.clone() }
+                        }
+                    }
+                    Option.Some(msg.clone())
+                },
+                other => {
+                    if has_tail {
+                        if ast.try_escape is Option.Some(esc) {
+                            if esc == tok { ast.try_escape = Option.None }
+                        }
+                    }
+                    fail other
+                },
+            }
+            if caught is Option.Some(err_msg) {
+                let payload: Option<Value> = take_error_value(mut ast)
+                if handler is Option.Some(h) {
+                    let arg: Value = match payload {
+                        Option.Some(got) => got,
+                        Option.None => Value.Str { value: err_msg },
+                    }
+                    eval_stage_limited(mut ast, h, conts, at, arg, stop, mut sink)?
+                }
+            }
+        },
+        Node.Binary { op: BinOp.Alt, left, right } => {
+            let slot: u64 = ast.alt_seen.len()
+            ast.alt_seen.push(false)
+            let alt_conts: Vec<Cont> = conts_prefix(Cont { id: left, env: ast.cur, kind: ContKind.Alt { flag: slot } }, conts, at)
+            let failed: Option<Fault> = try {
+                eval_stage_limited(mut ast, left, alt_conts, 0u64, v, stop, mut sink)?
+                Option.None
+            } catch {
+                Fault { kind, msg, path } => Option.Some { value: Fault { kind, msg: msg.clone(), path: path.clone() } },
+            }
+            let seen: bool = ast.alt_seen[slot]
+            ast.alt_seen.truncate(slot)
+            if failed is Option.Some(err) { fail err }
+            if !seen && !sink_reached(sink, stop) {
+                eval_stage_limited(mut ast, right, conts, at, v, stop, mut sink)?
+            }
+        },
+        Node.CallUser { func, holder, args } => {
+            let caller = ast.cur
+            let frame = open_call(mut ast, holder, args)?
+            defer { close_call(mut ast, frame, caller) }
+            call_arguments(mut ast, func, frame, 0, v, conts, at, stop, mut sink)?
+        },
+        Node.CallParam { holder, slot, .. } => eval_call_param_limited(mut ast, holder, slot, conts, at, v, stop, mut sink)?,
+        Node.Iterate { optional } => iterate_limited(mut ast, v, optional, conts, at, borrow_depth, stop, mut sink)?,
+        Node.Foreach { .. } => foreach_stream_limited(mut ast, id, conts, at, v, stop, mut sink)?,
+        Node.If { cond, then, els } => {
+            let conds: buf<Value> = std.buf.new<Value>()
+            eval_into(mut ast, cond, v, mut conds)?
+            for i in 0..conds.len() {
+                if sink_reached(sink, stop) { return }
+                let branch: NodeId = if truthy(conds.get(i)) { then } else { els }
+                eval_stage_limited(mut ast, branch, conts, at, v, stop, mut sink)?
+            }
+        },
+        Node.Call { op, arg } => match arg {
+            Option.Some(a) => match op {
+                Builtin.TruncateStream | Builtin.Fromstream =>
+                    events_limited(mut ast, op, a, v, conts, at, stop, mut sink)?,
+                Builtin.Path => named_paths_limited(mut ast, a, v, conts, at, stop, mut sink)?,
+                Builtin.Paths => paths_limited(mut ast, .Some(a), false, v, conts, at, stop, mut sink)?,
+                Builtin.Select => select_limited(mut ast, a, v, conts, at, borrow_depth, stop, mut sink)?,
+                Builtin.First => first_limited(mut ast, a, v, conts, at, stop, mut sink)?,
+                Builtin.Isempty => isempty_limited(mut ast, a, v, conts, at, stop, mut sink)?,
+                Builtin.Repeat => repeat_limited(mut ast, a, v, conts, at, stop, mut sink)?,
+                Builtin.Combinations => combinations_by_limited(mut ast, a, v, conts, at, stop, mut sink)?,
+                Builtin.Recurse => recurse_limited(mut ast, Option.Some(a), Option.None, v, conts, at, stop, mut sink)?,
+                Builtin.Any | Builtin.All => {
+                    let all_items: bool = op is Builtin.All
+                    let mode: ProbeMode = if all_items { ProbeMode.Falsey } else { ProbeMode.Truthy }
+                    let found: bool = quantifier_answer(
+                        mut ast, Option.None, Option.Some(a), mode, 0u64, v,
+                    )?
+                    let answer: bool = if all_items { !found } else { found }
+                    if !sink_reached(sink, stop) {
+                        { let out_v: Value = Value.Bool { value: answer }; eval_pipe_owned_limited(mut ast, conts, at, move out_v, stop, mut sink)? }
+                    }
+                },
+                Builtin.InStream => {
+                    let found: bool = in_one_answer(mut ast, a, v)?
+                    if !sink_reached(sink, stop) {
+                        { let out_v: Value = Value.Bool { value: found }; eval_pipe_owned_limited(mut ast, conts, at, move out_v, stop, mut sink)? }
+                    }
+                },
+                _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
+            },
+            Option.None => match op {
+                Builtin.Tostream => tostream_limited(mut ast, v, conts, at, stop, mut sink)?,
+                Builtin.Inputs => inputs_limited(mut ast, conts, at, stop, mut sink)?,
+                Builtin.Empty => (),
+                Builtin.Values => if !(v is Value.Null) { eval_pipe_limited(mut ast, conts, at, v, stop, mut sink)? },
+                Builtin.Paths | Builtin.LeafPaths =>
+                    paths_limited(mut ast, .None, op is Builtin.LeafPaths, v, conts, at, stop, mut sink)?,
+                Builtin.Combinations => combinations_limited(mut ast, v, Option.None, conts, at, stop, mut sink)?,
+                Builtin.Recurse => recurse_limited(mut ast, Option.None, Option.None, v, conts, at, stop, mut sink)?,
+                Builtin.RecurseDown => recurse_limited(mut ast, Option.None, Option.None, v, conts, at, stop, mut sink)?,
+                Builtin.Any | Builtin.All => {
+                    let all_items: bool = op is Builtin.All
+                    let mode: ProbeMode = if all_items { ProbeMode.Falsey } else { ProbeMode.Truthy }
+                    let found: bool = quantifier_answer(
+                        mut ast, Option.None, Option.None, mode, 0u64, v,
+                    )?
+                    let answer: bool = if all_items { !found } else { found }
+                    if !sink_reached(sink, stop) {
+                        { let out_v: Value = Value.Bool { value: answer }; eval_pipe_owned_limited(mut ast, conts, at, move out_v, stop, mut sink)? }
+                    }
+                },
+                _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
+            },
+        },
+        Node.Call2 { op, a, b } => match op {
+            Builtin.Limit => limit_limited(mut ast, a, b, v, conts, at, stop, mut sink)?,
+            Builtin.While => while_limited(mut ast, a, b, v, conts, at, stop, mut sink)?,
+            Builtin.Until => until_limited(mut ast, a, b, v, conts, at, stop, mut sink)?,
+            Builtin.Recurse => recurse_limited(mut ast, Option.Some(a), Option.Some(b), v, conts, at, stop, mut sink)?,
+            Builtin.Skip => skip_by_limited(mut ast, a, b, v, conts, at, stop, mut sink)?,
+            Builtin.Any | Builtin.All => {
+                let all_items: bool = op is Builtin.All
+                let mode: ProbeMode = if all_items { ProbeMode.Falsey } else { ProbeMode.Truthy }
+                let found: bool = quantifier_answer(
+                    mut ast, Option.Some(a), Option.Some(b), mode, 0u64, v,
+                )?
+                let answer: bool = if all_items { !found } else { found }
+                if !sink_reached(sink, stop) {
+                    { let out_v: Value = Value.Bool { value: answer }; eval_pipe_owned_limited(mut ast, conts, at, move out_v, stop, mut sink)? }
+                }
+            },
+            Builtin.InStream => {
+                let found: bool = in_two_answer(mut ast, a, b, v)?
+                if !sink_reached(sink, stop) {
+                    { let out_v: Value = Value.Bool { value: found }; eval_pipe_owned_limited(mut ast, conts, at, move out_v, stop, mut sink)? }
+                }
+            },
+            _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
+        },
+        Node.Call3 { op, a, b, c } => match op {
+            Builtin.JoinIndex => join_stream_limited(mut ast, a, b, c, Option.None, v, conts, at, stop, mut sink)?,
+            _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
+        },
+        Node.Call4 { op, a, b, c, d } => match op {
+            Builtin.JoinIndex => join_stream_limited(mut ast, a, b, c, Option.Some(d), v, conts, at, stop, mut sink)?,
+            _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
+        },
+        _ => forward_whole(mut ast, id, conts, at, v, stop, mut sink)?,
+    }
+}

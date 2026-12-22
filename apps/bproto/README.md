@@ -1,0 +1,78 @@
+# bproto
+
+Protobuf v3 schema binding generator for Blood: emits deterministic message codecs (`.pb.blood`),
+optional typed gRPC service sidecars (`.grpc.blood`), and a sorted `bproto.manifest`; `check`
+verifies a generated tree byte for byte against the schemas and manifest.
+
+## CLI
+
+    bproto generate --out DIR [--proto-path DIR] [--grpc] [--prune] <files...>
+    bproto check    --out DIR [--proto-path DIR] [--grpc] <files...>
+    bproto generate --out DIR [--grpc] [--prune] --descriptor-set FILE
+    bproto check    --out DIR [--grpc] --descriptor-set FILE
+    bproto export   --out DIR [--proto-path DIR] [--edition proto3|2024] [--descriptor-out FILE] [--check] (<files...> | --descriptor-set FILE)
+    bproto lock     (--init|--update) [--lock FILE] [--proto-path DIR] [--grpc] [--edition proto3|2024] (<files...> | --descriptor-set FILE)
+    bproto check    --against FILE [--rules WIRE_JSON|WIRE|PACKAGE|FILE] [--proto-path DIR] [--grpc] [--edition proto3|2024] (<files...> | --descriptor-set FILE)
+    bproto --help
+
+- `--out DIR` is required for `generate` and for `check` without `--against`. `--proto-path DIR` defaults to `.`.
+- `<files...>` are schema paths relative to `--proto-path` (a leading `./` or the full
+  `--proto-path/...` prefix is accepted). Imports load transitively from `--proto-path`.
+- `--grpc` adds `<stem>.grpc.blood` for schema files that declare services; generated sidecars
+  need the `grpc` package dependency. Message-only files get no sidecar.
+- `--descriptor-set FILE` reads a binary `FileDescriptorSet` instead of `.proto` operands and
+  cannot be combined with `<files...>`.
+- `--prune` on `generate` allows replacing a manifest-owned schema set: stale generated
+  outputs listed in the old `bproto.manifest` are deleted only when they still carry the generated
+  header matching the manifest's recorded source SHA-256 and match byte-exact regeneration from
+  the old schema. Verification fails closed: every old manifest source and loaded import must be
+  present, unchanged, and tracked by the manifest, the old schema must rebuild, and every orphan
+  must be produced by that rebuild; any missing, modified, or untracked source/import, rebuild
+  failure, or unverifiable orphan refuses the whole prune with an error and deletes nothing.
+  Hand-edited files are refused, case-only aliases of the same existing file on case-insensitive
+  filesystems are never treated as orphans, and untracked files are never deleted.
+- `export` emits canonical, sorted `.proto` text for the requested operands (or all files in a
+  `--descriptor-set`) under `--out`; `--edition` selects `proto3` or `2024` syntax.
+  `--descriptor-out FILE` also writes a deterministic binary `FileDescriptorSet`, and
+  `--check` compares expected bytes against disk without writing.
+
+## Output and exit codes
+
+`generate` writes all expected outputs plus `bproto.manifest` under `--out`, creating missing
+parent directories. One command owns an output tree: list every schema file for that tree in the
+same invocation, or pass `--prune` to safely replace the manifest's schema set and remove its
+verified stale outputs. `check` reports missing outputs, outdated bytes, a missing or outdated
+manifest, and stale `.pb.blood` / `.grpc.blood` files. `export --check` reports missing or
+outdated exported `.proto` files and `--descriptor-out` without writing.
+
+- exit `0`: generated, or `check` clean
+- exit `1`: `check` found missing, outdated, or stale generated files
+- exit `2`: usage, I/O, schema diagnostics, or refused unsafe output
+
+## Safety
+
+Paths and generated names are validated before writes. Traversal, absolute/`.`/`..`/empty
+components, control bytes, and backslashes in relative schema, import, and manifest paths are
+refused; the CLI rejects NUL/control bytes in path arguments and non-UTF-8 arguments. Inputs,
+descriptor files, `--out`, output parents/targets, and `--out/bproto.manifest` must not be
+symbolic links, and symlinks anywhere under the output tree are refused. `--out` must be an
+existing directory or absent, never a file. `generate` refuses a malformed manifest, a manifest
+whose source/output row set differs from the generated set without `--prune`, stale generated
+files, output/input collisions (including descriptor inputs and prefix collisions between output
+paths), and untracked files whose bytes differ. `--prune` deletes verified manifest-owned orphans
+only after the new outputs and manifest are written, and fails closed (refusing the prune and
+deleting nothing) if old sources or imports are missing, modified, untracked, or the old schema
+cannot be rebuilt; it also refuses hand-edited, unverifiable, or untracked files and never treats
+a case-only alias of the same existing file on a case-insensitive filesystem as an orphan.
+Identical untracked files are accepted only before a manifest exists. `export` refuses unsafe
+descriptor paths and equal, nested, or aliased collisions between `--descriptor-out`, the output
+directory, inputs, outputs, and the manifest.
+Writes are atomic per file; preflight checks run before writes, but a failed multi-file
+invocation can leave earlier outputs without an updated manifest, and checks are not atomic
+against concurrent filesystem mutation.
+
+## Layout
+
+`testdata/` holds schemas; `generated/` holds checked-in outputs and the manifest;
+`bproto_tests.blood` exercises the checked-in tree. Build the executable with
+`blood build bproto.main -o <output>`.

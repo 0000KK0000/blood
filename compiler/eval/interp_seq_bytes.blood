@@ -1,0 +1,206 @@
+/// Byte-range and persistent-buffer helpers used by the BIR sequence family.
+namespace blood.eval;
+
+priv const SEQ_MAX_ITEMS: u64 = 1048576
+priv const SEQ_MAX_BYTES: u64 = 16777216
+priv fn seq_byte(v: Val) -> u8 fails { Gap } { let b = eval_bits(v)?; if b > 255 { fail Gap { what: "non-byte scalar in byte sequence" } }; b.to_u8() }
+priv fn seq_byte_at(h: Heap, v: Val, i: u64) -> u8 fails { Gap } { seq_byte(heap_buf_at(h, v, i)?)? }
+priv fn seq_check_span(f: EvalFrame, at: u64, count: u64, extent: u64, b: compiler.Bounds) fails { Trap, Gap } {
+    seq_bounds(f, b, at <= extent && count <= extent - at)?
+}
+
+priv fn seq_load_le(f: EvalFrame, h: Heap, v: Val, at: u64, width: u64, b: compiler.Bounds) -> u64 fails { Trap, Gap } {
+    seq_check_span(f, at, width, heap_live_len(h, v)?, b)?
+    heap_load_le(h, v, at, width)?
+}
+
+priv fn seq_store_le(f: EvalFrame, mut h: Heap, move v: Val, at: u64, bits: u64, width: u64, b: compiler.Bounds, mode: WriteMode, mut clk: EvalClock) -> Val fails { Trap, Gap } {
+    seq_check_span(f, at, width, heap_live_len(h, v)?, b)?
+    let bs: Vec<u8> = [((bits >> (k * 8)) & 0xff).to_u8() for k in 0..width]
+    heap_buf_set_bytes(mut h, v, at, bs, mode, mut clk, f)?
+}
+
+priv fn seq_utf8(f: EvalFrame, h: Heap, v: Val, start: u64, end: u64, b: compiler.Bounds) -> Val fails { Trap, Gap } {
+    seq_bounds(f, b, start <= end && end <= heap_live_len(h, v)?)?
+    let bs = heap_read_bytes(h, v, start, end)?
+    Val.Str { s: try { std.bytes.to_str(bs.view_of())? } catch { Malformed { .. } => fail eval_trap(f, compiler.BirTrapKind.Utf8Boundary) } }
+}
+
+priv fn seq_place_buf_elem(m: compiler.BirModule, f: EvalFrame, p: compiler.BirPlace) -> Option<u32> {
+    if f.func.to_u64() >= m.functions.len() + m.consts.len() { return Option<u32>.None }
+    let ty = eval_unwrap_view_ty(m, eval_place_ty(m, f.func, p))
+    if ty.to_u64() >= m.types.len() { return Option<u32>.None }
+    match m.types[ty.to_u64()] {
+        compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.Slice { elem } | compiler.BirTypeNode.Array { elem, .. } => if elem.to_u64() < m.types.len() { Option<u32>.Some(elem) } else { Option<u32>.None }
+        _ => Option<u32>.None
+    }
+}
+
+priv fn seq_ty_is_u8(m: compiler.BirModule, ty: u32) -> bool {
+    ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 }
+}
+
+priv fn seq_place_is_u8(m: compiler.BirModule, f: EvalFrame, p: compiler.BirPlace) -> bool {
+    match seq_place_buf_elem(m, f, p) { .Some(elem) => seq_ty_is_u8(m, elem), .None => false }
+}
+
+/// Whether `ty` owns memory (`str`, `buf`, `fn`, `RuntimeCell`, or a record holding one).
+priv fn seq_elem_owns(m: compiler.BirModule, ty: u32, depth: u64) -> bool {
+    if depth > 8 { return true }
+    if ty.to_u64() >= m.types.len() { return true }
+    match m.types[ty.to_u64()] {
+        compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf { .. } | compiler.BirTypeNode.Fn { .. } | compiler.BirTypeNode.RuntimeCell { .. } => true
+        compiler.BirTypeNode.Struct { .. } | compiler.BirTypeNode.Enum { .. }
+        | compiler.BirTypeNode.Array { .. } | compiler.BirTypeNode.Tuple { .. } => {
+            for kid in compiler.owned_children(m, ty) { if seq_elem_owns(m, kid, depth + 1) { break true } } else { false }
+        }
+        _ => false
+    }
+}
+
+priv fn seq_store_plan(h: Heap, p: compiler.BirPlace, f: EvalFrame, dst_id: CellId) -> (ReplacePlan, Vec<Val>, Vec<u64>, Option<u64>) fails { Trap, Gap } {
+    let zero = ReplacePlan { host_bytes: 0u64, native_allocs: 0u64, copies: 0u64 }
+    let parents: Vec<Val> = []
+    let indices: Vec<u64> = []
+    if p.projections.len() == 0u64 { return (zero, parents, indices, Option<u64>.None) }
+    let dbank = heap_buf_bank_of(h, dst_id)
+    let cur = place_slot(f, p.root)?
+    for proj in p.projections {
+        let at = place_proj_index(proj, f)?
+        let child = place_child(cur, proj, f, h)?
+        heap_check_writable(h, cur)?
+        let pk_id = heap_check_id(h, heap_id(cur)?)?
+        if pk_id.raw == dst_id.raw { fail Gap { what: "cyclic parent in place replace chain" } }
+        let pbank = heap_buf_bank_of(h, pk_id)
+        if pbank is Option.Some(pb) {
+            if dbank is Option.Some(db) && pb == db { fail Gap { what: "cyclic parent in place replace chain" } }
+        }
+        match h.cells[pk_id.raw.to_u64()] {
+            HeapEntry.Bytes { .. } | HeapEntry.Plain { cell: Cell.Bytes { .. } } => fail Gap { what: "expected scalar" },
+            _ => (),
+        }
+        for j in 0..parents.len() {
+            if heap_id(parents[j])?.raw == pk_id.raw { fail Gap { what: "cyclic parent in place replace chain" } }
+        }
+        parents.push(cur); indices.push(at); cur = child
+    }
+    let (compacted, compact_hb) = place_compact_plan(h, parents, p)
+    let chain = heap_replace_chain_plan(h, parents, indices, compacted)?
+    let plan = ReplacePlan { host_bytes: seq_cap_add(compact_hb, chain.host_bytes), native_allocs: chain.native_allocs, copies: chain.copies }
+    (plan, parents, indices, compacted)
+}
+
+priv fn seq_copy_bytes(m: compiler.BirModule, p: compiler.BirPlace, src: Option<u32>, at: u64, from: u64, count: u64, b: compiler.Bounds, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let dst = eval_load(p, f, h)?; let n = heap_buf_len(h, dst)?
+    let source = if src is .Some(value) { eval_reg(f, value)? } else { dst.clone() }
+    heap_observe_val(mut h, source)
+    let byte_elem = match seq_place_buf_elem(m, f, p) {
+        .Some(elem) => {
+            if seq_elem_owns(m, elem, 0) { fail Gap { what: "buf_copy_bytes over an element that owns memory (str, buf, Vec): the move would duplicate the owner, so the element-wise path must run" } }
+            m.types[elem.to_u64()] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 }
+        }
+        // Untyped `empty_module()` test frames have no slot type; `heap_buf_copy_bytes` still
+        // validates every copied element via `heap_read_byte_span` and refuses non-byte values.
+        .None => true
+    }
+    if !byte_elem && source is Val.Str { fail Gap { what: "buf_copy_bytes over a str source needs a u8 element: the source length is bytes, the offsets are items" } }
+    seq_bounds(f, b, at <= n)?
+    let extent = match heap_cap(h, dst)? { .Some(cap) if cap > 0 => cap, _ => n }
+    seq_check_span(f, at, count, extent, b)?
+    if byte_elem {
+        seq_bounds(f, b, count <= SEQ_MAX_BYTES && at <= SEQ_MAX_BYTES - count)?
+    }
+    seq_check_span(f, from, count, heap_live_len(h, source)?, b)?
+    if count == 0 { return }
+    if !byte_elem && (count > SEQ_MAX_ITEMS || at > SEQ_MAX_ITEMS - count) {
+        fail Gap { what: "buf_copy_bytes element materialization limit" }
+    }
+    let wm = if seq_place_is_stack_array(m, f, p) { WriteMode.NoAlloc } else { WriteMode.Native }
+    if wm is WriteMode.NoAlloc && (at > n || count > n - at) {
+        fail Gap { what: "buf_copy_bytes cannot grow a stack array under WriteMode.NoAlloc" }
+    }
+    if byte_elem {
+        if heap_buf_copy_bytes(mut h, dst, source, at, from, count, wm, mut clk, f)? is .Some(next) {
+            eval_store(p, next, mut f, mut h, mut clk)?
+        }
+    } else {
+        let dst_id = heap_check_id(h, heap_id(dst)?)?
+        let (store_plan, parents, indices, compacted) = seq_store_plan(h, p, f, dst_id)?
+        let plan = heap_buf_copy_items_plan(h, dst, at, count, wm)?
+        let total_hb = seq_cap_add(plan.host_bytes, store_plan.host_bytes)
+        let total_na = seq_cap_add(plan.native_allocs, store_plan.native_allocs)
+        let total_cp = seq_cap_add(plan.copies, store_plan.copies)
+        let chunk_bytes = seq_cap_mul(8u64, count)
+        let need_bytes = if total_hb > chunk_bytes { total_hb } else { chunk_bytes }
+        bank_check_copy(h, total_cp)?
+        heap_check_reserve(clk, f, Spend { host_bytes: need_bytes, native_allocs: total_na })?
+        let (dst_is_bytes, dst_bank) = if h.cells[dst_id.raw.to_u64()] is HeapEntry.Diff { .. } {
+            let (dtip, ib) = heap_diff_replay_check(h, dst_id)?
+            (ib, heap_buf_bank_resolved(h, dtip))
+        } else {
+            if plan.copies > 0 { heap_copy_readable(h, dst_id)? }
+            let ib = match h.cells[dst_id.raw.to_u64()] {
+                HeapEntry.Bytes { .. } | HeapEntry.Plain { cell: Cell.Bytes { .. } } => true,
+                _ => false,
+            }
+            (ib, heap_buf_bank_resolved(h, dst_id))
+        }
+        if p.projections.len() > 0u64 {
+            for k in 0..parents.len() {
+                let skipped = match compacted {
+                    Option.Some(bi) => bi == k
+                    Option.None => false
+                }
+                if !skipped {
+                    let pk_id = heap_check_id(h, heap_id(parents[k])?)?
+                    let (ptip, _) = heap_newest_checked(h, pk_id)?
+                    match h.cells[ptip.raw.to_u64()] {
+                        HeapEntry.Bytes { .. } | HeapEntry.Plain { cell: Cell.Bytes { .. } } => fail Gap { what: "expected scalar" },
+                        _ => (),
+                    }
+                    let pbank_res = heap_buf_bank_resolved(h, ptip)
+                    if pbank_res is Option.Some(pb) {
+                        if dst_bank is Option.Some(db) && pb == db { fail Gap { what: "cyclic parent in place replace chain" } }
+                    }
+                    let pplan = heap_replace_plan(h, parents[k], indices[k])?
+                    if pplan.copies > 0 { heap_copy_readable(h, pk_id)? }
+                }
+            }
+        }
+        let chunk_str = heap_buf_span_str_bytes(h, source, from, count)?
+        if dst_is_bytes {
+            if chunk_str > 0u64 { let _ = seq_byte(Val.Str { s: "" })? }
+        } else if chunk_str > 0u64 {
+            heap_check_reserve(clk, f, Spend { host_bytes: seq_cap_add(need_bytes, chunk_str), native_allocs: total_na })?
+        }
+        let chunk: Vec<Val> = [heap_buf_at(h, source, from + i)? for i in 0..count]
+        if dst_is_bytes {
+            for i in 0..count { let _ = seq_byte(chunk[i])? }
+        }
+        let next = dst
+        for i in 0..count {
+            let idx = at + i
+            next = if idx < heap_buf_len(h, next)? { heap_buf_set(mut h, next, idx, chunk[i].clone(), wm, mut clk, f)? }
+                else { heap_buf_push(mut h, next, chunk[i].clone(), mut clk, f)? }
+        }
+        eval_store(p, next, mut f, mut h, mut clk)?
+    }
+}
+
+/// Byte growth exposes capacity as length; generic reserve keeps the live prefix and stores spare capacity.
+priv fn seq_grow(m: compiler.BirModule, p: compiler.BirPlace, used: u64, cap: u64, b: compiler.Bounds, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let buf = eval_load(p, f, h)?; let n = heap_buf_len(h, buf)?
+    seq_bounds(f, b, used <= n)?
+    let target = if n > cap { n } else { cap }
+    let elem = match eval_type_at(m, eval_place_ty(m, f.func, p), "grow")? {
+        compiler.BirTypeNode.Buf { elem } => elem
+        _ => fail Gap { what: "grow expects buffer" }
+    }
+    if target == 0 { return }
+    let next_opt = if eval_type_at(m, elem, "grow element")? is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 } {
+        heap_grow_bytes(mut h, buf, used, target, mut clk, f)?
+    } else {
+        heap_reserve_items(mut h, buf, target, mut clk, f)?
+    }
+    if next_opt is .Some(next) { eval_store(p, next, mut f, mut h, mut clk)? }
+}

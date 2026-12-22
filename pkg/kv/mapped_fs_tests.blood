@@ -1,0 +1,311 @@
+/// Descriptor-backed mapped table reads, KvDb mapped open/remap, and corrupt mapping length
+/// validation across MemFs, SimFs, and a forwarding Fs layer.
+namespace kv
+
+/// Test-only Fs layer that answers every mmap request with an empty map when `delta == 0`, a
+/// map one byte short when `delta < 0`, or a map one byte long when `delta > 0`.
+priv layer MismatchMapFs(delta: i64): std.sys.Fs needs { std.sys.Fs } {
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        let n: u64 = std.sys.Fs.size(fd)?
+        if delta == 0i64 { return std.ReadMap.from_vec(Vec.new<u8>()) }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        if n > 0u64 { let _ = std.sys.Fs.read_at(fd, 0u64, n, mut buf)? }
+        let v: Vec<u8> = buf.view_of().to_vec()
+        if delta < 0i64 && n > 0u64 {
+            v.truncate(n - 1u64)
+        } else {
+            v.push(0u8)
+        }
+        std.ReadMap.from_vec(v)
+    }
+    ..
+}
+
+priv fn mf_opts() -> Config {
+    Config { auto_compact: false, verify_on_open: VerifyMode.Full }
+}
+
+priv fn mf_holds(mut db: KvDb, key: [u8], want: [u8]) -> bool needs { std.sys.Fs } fails { Error } {
+    match db.get(key)? {
+        Option.Some { value } => std.bytes.eq(value.view_of(), want)
+        Option.None => false
+    }
+}
+
+priv fn mf_sst_is_mapped(r: SstReader) -> bool {
+    r.backing.kind is TableBackingKind.Mapped
+}
+
+priv fn mf_kinds_are(mut db: KvDb, mapped: bool) -> bool {
+    let n: u64 = db.tables.len_linear()
+    if n == 0u64 { return false }
+    let ts: [OpenTable] = db.tables.view_linear()
+    for i: u64 in 0u64..n {
+        if mapped {
+            if !(ts[i].backing.kind is TableBackingKind.Mapped) { return false }
+        } else {
+            if !(ts[i].backing.kind is TableBackingKind.Pread) { return false }
+        }
+    }
+    true
+}
+
+priv fn mf_close_sst(move r: SstReader, fault: Option<Error>) needs { std.sys.Fs } fails { Error } {
+    SstReader.close(move r)?
+    if fault is Option.Some { value: e } { fail e }
+}
+
+priv fn mf_close_db(move db: KvDb, fault: Option<Error>) needs { std.sys.Fs } fails { Error } {
+    db.close()?
+    if fault is Option.Some { value: e } { fail e }
+}
+
+priv fn mf_open_mapped_sst_error(path: str) -> Option<Error> needs { std.sys.Fs } {
+    let opened: std.Result<SstReader, Error> = try {
+        std.Result<SstReader, Error>.Ok { value: SstReader.open_mapped(path, VerifyMode.Full)? }
+    } catch { e => std.Result<SstReader, Error>.Err { error: e } }
+    match opened {
+        std.Result.Err { error } => Option.Some { value: error }
+        std.Result.Ok { value: r } => {
+            let _ = (try SstReader.close(move r)).ok()
+            Option.None
+        }
+    }
+}
+
+priv fn mf_open_mapped_db_error(dir: str, opts: Config) -> Option<Error> needs { std.sys.Fs } {
+    let opened: std.Result<KvDb, Error> = try {
+        std.Result<KvDb, Error>.Ok { value: KvDb.open_mapped(dir, opts)? }
+    } catch { e => std.Result<KvDb, Error>.Err { error: e } }
+    match opened {
+        std.Result.Err { error } => Option.Some { value: error }
+        std.Result.Ok { value: db } => {
+            db.close_quiet()
+            Option.None
+        }
+    }
+}
+
+/// Exercises mapped SST reads, KvDb.open_mapped, and Pread -> Mapped remapping without naming
+/// any host OS capability in its signature.
+priv fn run_mapped_suite(dir: str) needs { std.sys.Fs } fails { Error } {
+    let sst_path: str = "${dir}/one.sst"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { _ => fail Error.Io }
+    let b: SstBuilder = SstBuilder.new(SstOptions { block_size: 256u64 })?
+    b.add(b"a", 1u64, ValueKind.Put, b"one")?
+    b.add(b"b", 2u64, ValueKind.Put, b"two")?
+    b.add(b"c", 3u64, ValueKind.Put, b"three")?
+    let sst_bytes: Vec<u8> = SstBuilder.finish_vec(move b)
+    try { std.sys.Fs.write(sst_path, sst_bytes)? } catch { _ => fail Error.Io }
+
+    let opened_sst: std.Result<SstReader, Error> = try {
+        std.Result<SstReader, Error>.Ok { value: SstReader.open_mapped(sst_path, VerifyMode.Full)? }
+    } catch { e => std.Result<SstReader, Error>.Err { error: e } }
+    let r: SstReader = match opened_sst {
+        std.Result.Err { error } => fail error,
+        std.Result.Ok { value: r } => r,
+    }
+    let sst_res: std.Result<bool, Error> = try {
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let mapped_ok: bool = mf_sst_is_mapped(r)
+        let a_ok: bool = r.get_into(b"a", 100u64, mut scratch, mut out)? == LookupHit.Put { seq: 1u64 } && std.bytes.eq(out.view_of(), b"one")
+        let b_ok: bool = r.get_into(b"b", 100u64, mut scratch, mut out)? == LookupHit.Put { seq: 2u64 } && std.bytes.eq(out.view_of(), b"two")
+        let c_ok: bool = r.get_into(b"c", 100u64, mut scratch, mut out)? == LookupHit.Put { seq: 3u64 } && std.bytes.eq(out.view_of(), b"three")
+        let missing_ok: bool = r.get_into(b"missing", 100u64, mut scratch, mut out)? is LookupHit.Missing
+        let ok: bool = mapped_ok && a_ok && b_ok && c_ok && missing_ok
+        std.Result<bool, Error>.Ok { value: ok }
+    } catch { e => std.Result<bool, Error>.Err { error: e } }
+    let sst_fault: Option<Error> = match sst_res {
+        std.Result.Err { error } => Option<Error>.Some { value: error }
+        std.Result.Ok { .. } => Option<Error>.None
+    }
+    let sst_ok: bool = match sst_res {
+        std.Result.Ok { value } => value
+        std.Result.Err { .. } => false
+    }
+    mf_close_sst(move r, sst_fault)?
+    assert sst_ok
+
+    let db_dir: str = "${dir}/db"
+    let opts: Config = mf_opts()
+    let opened_db: std.Result<KvDb, Error> = try {
+        std.Result<KvDb, Error>.Ok { value: KvDb.open_with(db_dir, opts)? }
+    } catch { e => std.Result<KvDb, Error>.Err { error: e } }
+    let write_db: KvDb = match opened_db {
+        std.Result.Err { error } => fail error,
+        std.Result.Ok { value: db } => db,
+    }
+    let write_fault: Option<Error> = try {
+        write_db.put(b"k1", b"v1")?
+        write_db.put(b"k2", b"v2")?
+        write_db.put(b"k3", b"v3")?
+        write_db.flush()?
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    mf_close_db(move write_db, write_fault)?
+
+    let mapped_db: std.Result<KvDb, Error> = try {
+        std.Result<KvDb, Error>.Ok { value: KvDb.open_mapped(db_dir, opts)? }
+    } catch { e => std.Result<KvDb, Error>.Err { error: e } }
+    let mapped_db_handle: KvDb = match mapped_db {
+        std.Result.Err { error } => fail error,
+        std.Result.Ok { value: db } => db,
+    }
+    let mapped_res: std.Result<bool, Error> = try {
+        let kinds_ok: bool = mf_kinds_are(mut mapped_db_handle, true)
+        let k1_ok: bool = mf_holds(mut mapped_db_handle, b"k1", b"v1")?
+        let k2_ok: bool = mf_holds(mut mapped_db_handle, b"k2", b"v2")?
+        let k3_ok: bool = mf_holds(mut mapped_db_handle, b"k3", b"v3")?
+        let absent_ok: bool = mapped_db_handle.get(b"absent")? is Option.None
+        let ok: bool = kinds_ok && k1_ok && k2_ok && k3_ok && absent_ok
+        std.Result<bool, Error>.Ok { value: ok }
+    } catch { e => std.Result<bool, Error>.Err { error: e } }
+    let mapped_fault: Option<Error> = match mapped_res {
+        std.Result.Err { error } => Option<Error>.Some { value: error }
+        std.Result.Ok { .. } => Option<Error>.None
+    }
+    let mapped_ok: bool = match mapped_res {
+        std.Result.Ok { value } => value
+        std.Result.Err { .. } => false
+    }
+    mf_close_db(move mapped_db_handle, mapped_fault)?
+    assert mapped_ok
+
+    let pread_db: std.Result<KvDb, Error> = try {
+        std.Result<KvDb, Error>.Ok { value: KvDb.open_with(db_dir, opts)? }
+    } catch { e => std.Result<KvDb, Error>.Err { error: e } }
+    let pread_handle: KvDb = match pread_db {
+        std.Result.Err { error } => fail error,
+        std.Result.Ok { value: db } => db,
+    }
+    let remap_res: std.Result<bool, Error> = try {
+        let pread_ok: bool = mf_kinds_are(mut pread_handle, false)
+        let not_mapped_ok: bool = !mf_kinds_are(mut pread_handle, true)
+        pread_handle.remap_tables()?
+        let mapped_first: bool = mf_kinds_are(mut pread_handle, true)
+        let k1_ok: bool = mf_holds(mut pread_handle, b"k1", b"v1")?
+        let k2_ok: bool = mf_holds(mut pread_handle, b"k2", b"v2")?
+        let k3_ok: bool = mf_holds(mut pread_handle, b"k3", b"v3")?
+        let absent_ok: bool = pread_handle.get(b"absent")? is Option.None
+        pread_handle.remap_tables()?
+        let mapped_again: bool = mf_kinds_are(mut pread_handle, true)
+        let k1_again_ok: bool = mf_holds(mut pread_handle, b"k1", b"v1")?
+        let first: bool = mapped_first && k1_ok && k2_ok && k3_ok && absent_ok
+        let second: bool = mapped_again && k1_again_ok
+        std.Result<bool, Error>.Ok { value: pread_ok && not_mapped_ok && first && second }
+    } catch { e => std.Result<bool, Error>.Err { error: e } }
+    let remap_fault: Option<Error> = match remap_res {
+        std.Result.Err { error } => Option<Error>.Some { value: error }
+        std.Result.Ok { .. } => Option<Error>.None
+    }
+    let remap_ok: bool = match remap_res {
+        std.Result.Ok { value } => value
+        std.Result.Err { .. } => false
+    }
+    mf_close_db(move pread_handle, remap_fault)?
+    assert remap_ok
+}
+
+priv fn mf_remap_mismatch(dir: str, opts: Config) needs { std.sys.Fs } fails { Error } {
+    let opened: std.Result<KvDb, Error> = try {
+        std.Result<KvDb, Error>.Ok { value: KvDb.open_with(dir, opts)? }
+    } catch { e => std.Result<KvDb, Error>.Err { error: e } }
+    let db: KvDb = match opened {
+        std.Result.Err { error } => fail error,
+        std.Result.Ok { value: db } => db,
+    }
+    let remap_fault: Option<Error> = try {
+        db.remap_tables()?
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    let read_res: std.Result<bool, Error> = try {
+        let kinds_ok: bool = mf_kinds_are(mut db, false)
+        let k1_ok: bool = mf_holds(mut db, b"k1", b"v1")?
+        let k2_ok: bool = mf_holds(mut db, b"k2", b"v2")?
+        let k3_ok: bool = mf_holds(mut db, b"k3", b"v3")?
+        let absent_ok: bool = db.get(b"absent")? is Option.None
+        let ok: bool = kinds_ok && k1_ok && k2_ok && k3_ok && absent_ok
+        std.Result<bool, Error>.Ok { value: ok }
+    } catch { e => std.Result<bool, Error>.Err { error: e } }
+    let read_fault: Option<Error> = match read_res {
+        std.Result.Err { error } => Option<Error>.Some { value: error }
+        std.Result.Ok { .. } => Option<Error>.None
+    }
+    let read_ok: bool = match read_res {
+        std.Result.Ok { value } => value
+        std.Result.Err { .. } => false
+    }
+    let close_fault: Option<Error> = try {
+        db.close()?
+        Option<Error>.None
+    } catch { e => Option<Error>.Some { value: e } }
+    assert remap_fault is Option.Some { value: Error.Corrupt }
+    if read_fault is Option.Some { value: e } { fail e }
+    if close_fault is Option.Some { value: e } { fail e }
+    assert read_ok
+}
+
+priv fn mf_mismatch_case(dir: str, opts: Config) needs { std.sys.Fs } fails { Error } {
+    let sst_err: Option<Error> = mf_open_mapped_sst_error("${dir}/one.sst")
+    assert sst_err is Option.Some { value: Error.Corrupt }
+    let db_dir: str = "${dir}/db"
+    let db_err: Option<Error> = mf_open_mapped_db_error(db_dir, opts)
+    assert db_err is Option.Some { value: Error.Corrupt }
+    mf_remap_mismatch(db_dir, opts)?
+}
+
+priv fn mf_reopen_mapped_ok(dir: str, opts: Config) needs { std.sys.Fs } fails { Error } {
+    let db_dir: str = "${dir}/db"
+    let opened: std.Result<KvDb, Error> = try {
+        std.Result<KvDb, Error>.Ok { value: KvDb.open_mapped(db_dir, opts)? }
+    } catch { e => std.Result<KvDb, Error>.Err { error: e } }
+    let db: KvDb = match opened {
+        std.Result.Err { error } => fail error,
+        std.Result.Ok { value: db } => db,
+    }
+    let check_res: std.Result<bool, Error> = try {
+        let kinds_ok: bool = mf_kinds_are(mut db, true)
+        let k1_ok: bool = mf_holds(mut db, b"k1", b"v1")?
+        let k2_ok: bool = mf_holds(mut db, b"k2", b"v2")?
+        let k3_ok: bool = mf_holds(mut db, b"k3", b"v3")?
+        let absent_ok: bool = db.get(b"absent")? is Option.None
+        let ok: bool = kinds_ok && k1_ok && k2_ok && k3_ok && absent_ok
+        std.Result<bool, Error>.Ok { value: ok }
+    } catch { e => std.Result<bool, Error>.Err { error: e } }
+    let fault: Option<Error> = match check_res {
+        std.Result.Err { error } => Option<Error>.Some { value: error }
+        std.Result.Ok { .. } => Option<Error>.None
+    }
+    let check_ok: bool = match check_res {
+        std.Result.Ok { value } => value
+        std.Result.Err { .. } => false
+    }
+    mf_close_db(move db, fault)?
+    assert check_ok
+}
+
+test "mapped SST reads, KvDb.open_mapped, and remap_tables succeed on MemFs and SimFs" {
+    provide { std.sys.MemFs } {
+        run_mapped_suite("/mf")?
+    }
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        run_mapped_suite("/sim_mf")?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+    }
+}
+
+test "empty, short, and overlong maps fail Corrupt on SST open, KvDb.open_mapped, and remap_tables without wedging the database" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/mf_bad"
+        run_mapped_suite(dir)?
+        let opts: Config = mf_opts()
+        provide { MismatchMapFs(0i64) } { mf_mismatch_case(dir, opts)? }
+        mf_reopen_mapped_ok(dir, opts)?
+        provide { MismatchMapFs(-1i64) } { mf_mismatch_case(dir, opts)? }
+        mf_reopen_mapped_ok(dir, opts)?
+        provide { MismatchMapFs(1i64) } { mf_mismatch_case(dir, opts)? }
+        mf_reopen_mapped_ok(dir, opts)?
+    }
+}

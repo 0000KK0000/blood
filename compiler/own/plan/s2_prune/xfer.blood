@@ -1,0 +1,617 @@
+/// S2 summary-less op loan-transfer and `inout` call-argument propagation helpers
+/// (`s2_xfer_op`, `s2_xfer_call`, `s2_xfer_intrinsic`) for `plan/s2_prune.blood`.
+namespace blood.own;
+
+priv fn s2_xfer_read_site(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, slot_to_bit: Vec<u32>, site: blood.cfg.UseId, borrows_cell: bool, dst_carries: bool, dst_id: u32, mut rloans: S2LoanTab, sloans: S2LoanTab) {
+    let u = g.use_site(site)
+    let pl = g.place_view(u.place)
+    if pl.root is blood.cfg.Root.Temp { temp } && blood.cfg.cfg_defines(env, temp) {
+        if borrows_cell || pl.steps.len() == 0 || dst_carries {
+            s2_tab_copy_self(mut rloans, dst_id, blood.Ordinal.index(temp).to_u32())
+        }
+        return
+    }
+    let .Some(s) = plan_root_slot_fast(env, pl.root) else { return }
+    if borrows_cell && s < slot_to_bit.len() && slot_to_bit[s] != std.u32.MAX { s2_tab_set_bit(mut rloans, dst_id, slot_to_bit[s]) }
+    if borrows_cell || dst_carries { s2_tab_copy_from(mut rloans, dst_id, sloans, s.to_u32()) }
+}
+
+@derive(Copy)
+priv struct S2InoutTarget { priv slot: u32, priv ty: u32, priv keep_plain: bool }
+
+@derive(Copy)
+priv struct S2InoutReg { priv reg: u32, priv ty: u32 }
+
+priv struct S2InoutSnap { priv slot: u32, priv ty: u32, priv bits: Vec<u64> }
+
+@inline
+priv fn s2_is_plain_slice(m: compiler.BirModule, tb: Vec<bool>, ty: u32) -> bool {
+    let tu = ty.to_u64()
+    tu < m.types.len() && m.types[tu] is compiler.BirTypeNode.Slice { elem } && !blood.prove.own_ty_borrows(tb, elem)
+}
+
+/// Whether a `reads_by_value` call argument loaded via `LoadPlace` carries loans in
+/// `verify_bir_own`'s `own_reg_carries`: `Bool` (untracked, non-value-nominal) or a
+/// `Copy` handle in `has_handle` (e.g. `std.os.BorrowedFd`, marked in `bt`).
+@inline
+priv fn s2_loaded_val_carries(m: compiler.BirModule, has_handle: Vec<bool>, ty: u32) -> bool {
+    (ty.to_u64() < m.types.len() && (m.types[ty.to_u64()] is compiler.BirTypeNode.Bool))
+        || blood.prove.own_ty_borrows(has_handle, ty)
+}
+
+/// Whether a temp's register row can carry loans under `verify_bir_own`'s `own_reg_carries`: its
+/// type borrows, it is a borrowed temp, or it is untracked.
+@inline
+priv fn temp_reg_carries(tb: Vec<bool>, p: blood.cfg.Plan, ty: u32, t: blood.cfg.TempId) -> bool {
+    blood.prove.own_ty_borrows(tb, ty) || s2_temp_borrowed(p, t) || !s2_temp_tracked(p, t)
+}
+
+@inline
+priv fn s2_tab_has_bits(t: S2LoanTab, id: u32) -> bool {
+    let r = id.to_u64()
+    if r >= t.in_act.len() || !t.in_act[r] { return false }
+    let base = r * t.words
+    for w in 0..t.words { if t.bits[base + w] != 0u64 { return true } }
+    false
+}
+
+@inline
+priv fn s2_tab_adds_bits(dst_t: S2LoanTab, dst_id: u32, src_t: S2LoanTab, src_id: u32) -> bool {
+    let su = src_id.to_u64()
+    if su >= src_t.in_act.len() || !src_t.in_act[su] { return false }
+    let sbase = su * src_t.words
+    s2_saved_adds_bits(dst_t, dst_id, src_t.bits.view_of()[sbase..sbase + src_t.words])
+}
+
+@inline
+priv fn s2_saved_adds_bits(dst_t: S2LoanTab, dst_id: u32, bits: [u64]) -> bool {
+    let du = dst_id.to_u64()
+    let dst_act = du < dst_t.in_act.len() && dst_t.in_act[du]
+    let dbase = du * dst_t.words
+    for w in 0..bits.len() {
+        let sb = bits[w]
+        let db = if dst_act && w < dst_t.words { dst_t.bits[dbase + w] } else { 0u64 }
+        if (sb | db) != db { return true }
+    }
+    false
+}
+
+@inline
+priv fn s2_arg_is_staged(oe: blood.cfg.OpEmit, j: u64) -> bool {
+    for sa in oe.staged { if sa.index == j { return true } }
+    false
+}
+
+/// Resolves a mutated call place (an explicit `Binder.Mut` argument or a `Use.Mut` stack-closure
+/// capture) to its root-slot target for `own_call_inout_loans` parity, returning `.None` for
+/// non-borrowing places, unslotted places, and bare unprojected plain slices (matching
+/// `own_push_inout_target`).
+priv fn s2_place_inout_target(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, tb: Vec<bool>, pid: blood.cfg.PlaceId) -> Option<S2InoutTarget> {
+    let pl = g.place_view(pid)
+    let .Some(s) = plan_root_slot_fast(env, pl.root) else { return .None }
+    let pty = s2_place_bir_ty(g, env, pid)
+    if !blood.prove.own_ty_borrows(tb, pty) { return .None }
+    let plain = s2_is_plain_slice(env.module, tb, pty)
+    if pl.steps.len() == 0 && plain { return .None }
+    let sty = if s < env.header.slots.len() { env.header.slots[s].ty } else { pty }
+    .Some(S2InoutTarget { slot: s.to_u32(), ty: sty, keep_plain: plain })
+}
+
+priv fn s2_call_inout_target(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, tb: Vec<bool>, arg: blood.cfg.Arg, binder: blood.Binder) -> Option<S2InoutTarget> {
+    if !(binder is blood.Binder.Mut) { return .None }
+    let blood.cfg.Arg.Site { site } = arg else { return .None }
+    s2_place_inout_target(g, env, tb, g.use_site(site).place)
+}
+
+priv fn s2_push_inout_target(mut targets: Vec<S2InoutTarget>, t: S2InoutTarget) {
+    for target in mut targets {
+        if target.slot == t.slot {
+            if t.keep_plain && !target.keep_plain {
+                target = S2InoutTarget { slot: t.slot, ty: target.ty, keep_plain: true }
+            }
+            return
+        }
+    }
+    targets.push(t)
+}
+
+priv fn s2_call_has_inout_target(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, tb: Vec<bool>, args: Vec<blood.cfg.Arg>, conventions: Vec<blood.Binder>) -> bool {
+    let n = if args.len() < conventions.len() { args.len() } else { conventions.len() }
+    for j in 0..n {
+        if s2_call_inout_target(g, env, tb, args[j], conventions[j]) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn s2_push_inout_reg(rloans: S2LoanTab, reg: u32, ty: u32, mut rsrcs: Vec<S2InoutReg>) {
+    if !s2_tab_has_bits(rloans, reg) { return }
+    for rs in rsrcs { if rs.reg == reg && rs.ty == ty { return } }
+    rsrcs.push(S2InoutReg { reg, ty })
+}
+
+priv fn s2_push_inout_snap(sloans: S2LoanTab, slot: u32, ty: u32, mut snaps: Vec<S2InoutSnap>) {
+    if !s2_tab_has_bits(sloans, slot) { return }
+    for si in 0..snaps.len() { if snaps[si].slot == slot && snaps[si].ty == ty { return } }
+    let base = slot.to_u64() * sloans.words
+    snaps.push(S2InoutSnap { slot, ty, bits: [sloans.bits[base + w] for w in 0..sloans.words] })
+}
+
+@inline
+priv fn s2_inout_can_copy(m: compiler.BirModule, memo: compiler.AbiMemo, tb: Vec<bool>, has_handle: Vec<bool>, typed: bool, keep_plain: bool, src_ty: u32, dst_ty: u32) -> bool {
+    if !typed { return true }
+    if !keep_plain && s2_is_plain_slice(m, tb, src_ty) { return false }
+    src_ty == dst_ty || blood.prove.own_ty_borrows(has_handle, dst_ty) || blood.prove.own_arg_can_lend(m, memo, src_ty, dst_ty, true)
+}
+
+/// Per-call emission metadata, callee, arguments, and binder conventions shared by
+/// `s2_xfer_call` and `s2_xfer_call_inout`.
+@derive(Copy)
+priv struct S2CallArgs {
+    priv oe: view blood.cfg.OpEmit
+    priv callee: view blood.Callee
+    priv args: view Vec<blood.cfg.Arg>
+    priv conventions: view Vec<blood.Binder>
+}
+
+@inline
+priv fn call_arg_reads_value(env: blood.cfg.WriteEnv, pl: blood.cfg.Place, oe: blood.cfg.OpEmit, binder: blood.Binder, j: u64) -> bool {
+    oe.regs.len() > 0 && blood.cfg.call_site_needs_value(env, oe.extern_call, pl.ty, binder, j)
+}
+
+@inline
+priv fn call_arg_loaded(env: blood.cfg.WriteEnv, pl: blood.cfg.Place, oe: blood.cfg.OpEmit, binder: blood.Binder, j: u64) -> bool {
+    pl.steps.len() > 0 && call_arg_reads_value(env, pl, oe, binder, j)
+}
+
+@inline
+priv fn call_arg_lends_dst(ctx: S2XferCtx, binder: blood.Binder, typed: bool, rt_handle: bool, arg_ty: u32, rt: u32) -> bool {
+    binder is blood.Binder.Move || !typed || rt_handle
+        || blood.prove.own_arg_can_lend(ctx.env.module, ctx.memo, arg_ty, rt, false)
+        || blood.prove.own_arg_can_lend(ctx.env.module, ctx.memo, arg_ty, rt, true)
+}
+
+/// Mirrors `verify_bir_own`'s `own_call_inout_loans`, which runs on every `Call`, `CallFn`, and
+/// `CCall` regardless of return type. Copies stored loans (never direct `ByPlace` place loans)
+/// from the indirect callee, call arguments, and reachable stack-closure captures (`u.run`) into
+/// `sloans` of borrow-bearing `Binder.Mut` argument and mutated stack-closure capture root-slot
+/// targets, snapshotting source slot rows before mutating `sloans` so multiple `mut` targets do
+/// not chain transitively within one call.
+priv fn s2_xfer_call_inout(
+    ctx: S2XferCtx, call: S2CallArgs, typed: bool,
+    cap_lo: u64, cap_hi: u64,
+    rloans: S2LoanTab, mut sloans: S2LoanTab,
+) {
+    let targets: Vec<S2InoutTarget> = []
+    let nconv = if call.args.len() < call.conventions.len() { call.args.len() } else { call.conventions.len() }
+    for j in 0..nconv {
+        if call.conventions[j] is blood.Binder.Mut && !s2_arg_is_staged(call.oe, j) && s2_call_inout_target(ctx.g, ctx.env, ctx.tb, call.args[j], call.conventions[j]) is .Some(t) {
+            s2_push_inout_target(mut targets, t)
+        }
+    }
+    for ci in cap_lo..cap_hi {
+        let ct = ctx.cap_touches[ci]
+        if ct.is_target && ct.slot.to_u64() < ctx.env.header.slots.len() {
+            let su = ct.slot.to_u64()
+            s2_push_inout_target(mut targets, S2InoutTarget { slot: ct.slot, ty: ctx.env.header.slots[su].ty, keep_plain: ct.keep_plain })
+        }
+    }
+    if targets.len() == 0 { return }
+    let rsrcs: Vec<S2InoutReg> = []
+    let snaps: Vec<S2InoutSnap> = []
+    if call.callee is blood.Callee.Local { local } {
+        let lu = local.to_u64()
+        let cty = if lu < ctx.env.header.slots.len() { ctx.env.header.slots[lu].ty } else { ctx.env.module.types.len().to_u32() }
+        s2_push_inout_snap(sloans, local, cty, mut snaps)
+    }
+    for j in 0..call.args.len() {
+        let binder = if j < call.conventions.len() { call.conventions[j] } else { blood.Binder.View }
+        if s2_arg_is_staged(call.oe, j) {
+            match call.args[j] {
+                blood.cfg.Arg.Temp { temp } => {
+                    let ty = s2_temp_bir_ty(ctx.g, ctx.env, ctx.p, temp)
+                    if temp_reg_carries(ctx.tb, ctx.p, ty, temp) { s2_push_inout_reg(rloans, blood.Ordinal.index(temp).to_u32(), ty, mut rsrcs) }
+                }
+                blood.cfg.Arg.Site { site } => {
+                    let pid = ctx.g.use_site(site).place
+                    let pl = ctx.g.place_view(pid)
+                    if pl.root is blood.cfg.Root.Temp { temp } && blood.cfg.cfg_defines(ctx.env, temp) {
+                        let temp_ty = s2_temp_bir_ty(ctx.g, ctx.env, ctx.p, temp)
+                        if temp_reg_carries(ctx.tb, ctx.p, temp_ty, temp) {
+                            let arg_ty = s2_place_bir_ty(ctx.g, ctx.env, pid)
+                            let reg = blood.Ordinal.index(temp).to_u32()
+                            if call_arg_loaded(ctx.env, pl, call.oe, binder, j) {
+                                if s2_loaded_val_carries(ctx.env.module, ctx.has_handle, arg_ty) { s2_push_inout_reg(rloans, reg, arg_ty, mut rsrcs) }
+                            } else { s2_push_inout_reg(rloans, reg, temp_ty, mut rsrcs) }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        match call.args[j] {
+            blood.cfg.Arg.Temp { temp } => s2_push_inout_reg(rloans, blood.Ordinal.index(temp).to_u32(), s2_temp_bir_ty(ctx.g, ctx.env, ctx.p, temp), mut rsrcs)
+            blood.cfg.Arg.Site { site } => {
+                let pid = ctx.g.use_site(site).place
+                let pl = ctx.g.place_view(pid)
+                let arg_ty = s2_place_bir_ty(ctx.g, ctx.env, pid)
+                if !(binder is blood.Binder.Mut) && pl.steps.len() == 0 && pl.root is blood.cfg.Root.Temp { temp } && blood.cfg.cfg_defines(ctx.env, temp)
+                    && compiler.reads_by_value(ctx.env.module, arg_ty) {
+                    s2_push_inout_reg(rloans, blood.Ordinal.index(temp).to_u32(), arg_ty, mut rsrcs)
+                } else if call_arg_reads_value(ctx.env, pl, call.oe, binder, j) {
+                    if s2_loaded_val_carries(ctx.env.module, ctx.has_handle, arg_ty) && plan_root_slot_fast(ctx.env, pl.root) is .Some(s) {
+                        s2_push_inout_snap(sloans, s.to_u32(), arg_ty, mut snaps)
+                    }
+                } else if plan_root_slot_fast(ctx.env, pl.root) is .Some(s) {
+                    let sty = if s < ctx.env.header.slots.len() { ctx.env.header.slots[s].ty } else { arg_ty }
+                    s2_push_inout_snap(sloans, s.to_u32(), sty, mut snaps)
+                }
+            }
+        }
+    }
+    for ci in cap_lo..cap_hi {
+        let s = ctx.cap_touches[ci].slot
+        let su = s.to_u64()
+        if su < ctx.env.header.slots.len() { s2_push_inout_snap(sloans, s, ctx.env.header.slots[su].ty, mut snaps) }
+    }
+    if rsrcs.len() == 0 && snaps.len() == 0 { return }
+    for t in targets {
+        for rs in rsrcs {
+            if s2_tab_adds_bits(sloans, t.slot, rloans, rs.reg)
+                && s2_inout_can_copy(ctx.env.module, ctx.memo, ctx.tb, ctx.has_handle, typed, t.keep_plain, rs.ty, t.ty) {
+                s2_tab_copy_from(mut sloans, t.slot, rloans, rs.reg)
+            }
+        }
+        for si in 0..snaps.len() {
+            if snaps[si].slot == t.slot { continue }
+            if s2_saved_adds_bits(sloans, t.slot, snaps[si].bits.view_of())
+                && s2_inout_can_copy(ctx.env.module, ctx.memo, ctx.tb, ctx.has_handle, typed, t.keep_plain, snaps[si].ty, t.ty) {
+                s2_tab_or_saved(mut sloans, t.slot, snaps[si].bits)
+            }
+        }
+    }
+}
+
+@inline
+priv fn s2_assign_arg0(
+    g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, slot_to_bit: Vec<u32>, arg: blood.cfg.Arg,
+    borrows_cell: bool, allow_temp: bool, d32: u32, mut rloans: S2LoanTab, sloans: S2LoanTab,
+) -> bool {
+    match arg {
+        blood.cfg.Arg.Site { site } => {
+            s2_tab_clear_row(mut rloans, d32)
+            s2_xfer_read_site(g, env, slot_to_bit, site, borrows_cell, true, d32, mut rloans, sloans)
+            true
+        }
+        blood.cfg.Arg.Temp { temp } => if allow_temp {
+            s2_tab_assign_self(mut rloans, d32, blood.Ordinal.index(temp).to_u32())
+            true
+        } else { false }
+    }
+}
+
+priv fn s2_or_bind_arg(
+    g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, slot_to_bit: Vec<u32>, arg: blood.cfg.Arg,
+    borrows_cell: bool, d32: u32, saved: Vec<u64>, mut rloans: S2LoanTab, sloans: S2LoanTab,
+) {
+    match arg {
+        blood.cfg.Arg.Site { site } => {
+            let pl = g.place_view(g.use_site(site).place)
+            if pl.root is blood.cfg.Root.Temp { temp } && blood.cfg.cfg_defines(env, temp) && blood.Ordinal.index(temp).to_u32() == d32 {
+                s2_tab_or_saved(mut rloans, d32, saved)
+            } else { s2_xfer_read_site(g, env, slot_to_bit, site, borrows_cell, true, d32, mut rloans, sloans) }
+        }
+        blood.cfg.Arg.Temp { temp } => loan_row_copy_or_saved(mut rloans, d32, blood.Ordinal.index(temp).to_u32(), saved)
+    }
+}
+
+@inline
+priv fn loan_row_copy_or_saved(mut rloans: S2LoanTab, dst_id: u32, src_id: u32, saved: Vec<u64>) {
+    if src_id == dst_id { s2_tab_or_saved(mut rloans, dst_id, saved) } else { s2_tab_copy_self(mut rloans, dst_id, src_id) }
+}
+
+priv fn s2_tab_assign_self(mut t: S2LoanTab, dst_id: u32, src_id: u32) {
+    if src_id != dst_id { s2_tab_clear_row(mut t, dst_id); s2_tab_copy_self(mut t, dst_id, src_id) }
+}
+
+/// Copies `args[0]`'s loan row into `d32` when `args[0]` is a temp, returning whether `d32` was assigned.
+@inline
+priv fn s2_assign_temp_arg0(args: Vec<blood.cfg.Arg>, d32: u32, mut rloans: S2LoanTab) -> bool {
+    if args.len() == 0 { return false }
+    match args[0] {
+        blood.cfg.Arg.Temp { temp } => { s2_tab_assign_self(mut rloans, d32, blood.Ordinal.index(temp).to_u32()); true }
+        blood.cfg.Arg.Site => false
+    }
+}
+
+@inline
+priv fn s2_args_alias_temp(g: blood.cfg.Cfg, args: Vec<blood.cfg.Arg>, d32: u32) -> bool {
+    args.any(|a| match a {
+        blood.cfg.Arg.Temp { temp } => blood.Ordinal.index(temp).to_u32() == d32
+        blood.cfg.Arg.Site { site } => g.place_view(g.use_site(site).place).root is blood.cfg.Root.Temp { temp }
+            && blood.Ordinal.index(temp).to_u32() == d32
+    })
+}
+
+priv fn s2_xfer_make(
+    g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, p: blood.cfg.Plan,
+    tb: Vec<bool>, vn: Vec<bool>,
+    dst: blood.cfg.TempId, shape: blood.cfg.Shape, parts: Vec<blood.cfg.TempId>,
+    mut rloans: S2LoanTab,
+) {
+    let d32 = blood.Ordinal.index(dst).to_u32()
+    let dst_bor = s2_temp_borrowed(p, dst)
+    if shape is blood.cfg.Shape.Repeat {
+        if parts.len() > 0 && (dst_bor || blood.prove.own_ty_borrows(tb, s2_temp_bir_ty(g, env, p, parts[0]))) {
+            s2_tab_assign_self(mut rloans, d32, blood.Ordinal.index(parts[0]).to_u32())
+        } else { s2_tab_clear_row(mut rloans, d32) }
+        return
+    }
+    let du = d32.to_u64()
+    if du < rloans.in_act.len() && rloans.in_act[du] {
+        let keep_self = parts.any(|pt| blood.Ordinal.index(pt).to_u32() == d32 && (dst_bor || s2_temp_carries(g, env, p, tb, vn, pt)))
+        if !keep_self { s2_tab_clear_row(mut rloans, d32) }
+    }
+    for pt in parts {
+        let p32 = blood.Ordinal.index(pt).to_u32()
+        if p32 != d32 && (dst_bor || s2_temp_carries(g, env, p, tb, vn, pt)) { s2_tab_copy_self(mut rloans, d32, p32) }
+    }
+}
+
+/// How one `Op.Intrinsic` row transfers loans into `dst` under `verify_bir_own`.
+@derive(Copy)
+priv enum IntrinsicXfer {
+    Clear, Lend, CopyArg0, CopyArg0IfBorrowDst, BindBorrow, CopyTempArg0, CopyTempArg0IfBorrowDst,
+    CopyTempArg0IfCarryDst, CopyBorrowArg1, BufGet, BufPop, BufStore { value_at: u64 }, BufStoreOrReturn
+}
+
+/// Exhaustive over `blood.intrinsics.IntrinsicId` so a new intrinsic forces an explicit choice
+/// between propagating loans and clearing `dst`'s row.
+priv fn intrinsic_xfer(id: blood.intrinsics.IntrinsicId) -> IntrinsicXfer {
+    match id {
+        .Lend => IntrinsicXfer.Lend
+        .BufSlice | .BufSliceMut | .RtSliceFromParts | .SliceSplitAtMut => IntrinsicXfer.CopyArg0
+        .RtBindBorrow => IntrinsicXfer.BindBorrow
+        .BufStrView => IntrinsicXfer.CopyArg0IfBorrowDst
+        .SliceSub | .BlackBox | .SimdFromArray | .SimdToArray => IntrinsicXfer.CopyTempArg0
+        .StrSlice | .StrSliceCopy => IntrinsicXfer.CopyTempArg0IfBorrowDst
+        .AtomicIntoInner => IntrinsicXfer.CopyTempArg0IfCarryDst
+        .BufFilled | .RegionSliceNew => IntrinsicXfer.CopyBorrowArg1
+        .BufGet => IntrinsicXfer.BufGet
+        .BufTake | .BufPop => IntrinsicXfer.BufPop
+        .BufPush => IntrinsicXfer.BufStore { value_at: 1 }
+        .BufPushWithinCap => IntrinsicXfer.BufStoreOrReturn
+        .BufSet => IntrinsicXfer.BufStore { value_at: 2 }
+        // Meta, layout, scalar casts, identity words, runtime singletons, and unwinds produce scalars, sites, or raw addresses.
+        .SizeOf | .AlignOf | .Bitcast | .Cast | .SiteHere | .RtRootAddr | .RtTlsAddr | .TypeIdLo | .TypeIdHi | .StateAbiLo | .StateAbiHi | .TargetLinux
+        | .TargetOs | .TargetOsEnum | .CurrentTid | .CpuHas | .UnwindBegin | .UnwindEnd | .InterruptTake => IntrinsicXfer.Clear
+        // Scalar math, bit-ops, endian loads/stores, clocks, counters, and test/zeroing helpers carry no loans.
+        .F32Abs | .F32Sqrt | .F32Floor | .F32Ceil | .F32Trunc | .F64Abs | .F64Sqrt | .F64Floor | .F64Ceil | .F64Trunc | .LeadingZeros | .TrailingZeros
+        | .Popcount | .RotateLeft | .RotateRight | .SwapBytes | .MulHi | .ClmulU64 | .WrappingAdd | .WrappingMul | .WrappingSub | .CarryingAdd
+        | .BorrowingSub | .LoadU32Le | .LoadU64Le | .StoreU16Le | .StoreU32Le | .StoreU64Le | .MonotonicNs | .NowNs | .WallNs | .HeapAllocs | .HeapBytes
+        | .BufferCopies | .Steps | .TestCheck | .VolatileZeroBytes | .VolatileZeroSlice => IntrinsicXfer.Clear
+        // SIMD lane, memory, and arithmetic ops produce raw vectors or scalars (unlike SimdFromArray/SimdToArray copies).
+        .SimdLane | .SimdSplat | .SimdLoad | .SimdLoadSlice | .SimdStore | .SimdStoreSlice | .SimdMovemask | .SimdSelect | .SimdSwizzle | .SimdAlignr
+        | .SimdFma | .SimdSatAdd | .SimdSatSub | .SimdReduceAdd | .SimdPopcount | .SimdUdot | .SimdSdot | .SimdMadd | .SimdWidenU8 | .SimdWidenI8
+        | .SimdUsdot | .SimdCompress => IntrinsicXfer.Clear
+        // Atomics and park/wake return raw addresses, scalars, or unit; none propagate tracked loans.
+        .AtomicAddr | .AtomicFence | .AtomicCompareExchange | .AtomicCompareExchangeAt | .AtomicFetchAdd | .AtomicFetchAddAt | .AtomicFetchAnd
+        | .AtomicFetchAndAt | .AtomicFetchOr | .AtomicFetchOrAt | .AtomicFetchSub | .AtomicFetchSubAt | .AtomicLoad | .AtomicLoadAt | .AtomicStore
+        | .AtomicStoreAt | .AtomicSwap | .AtomicSwapAt | .ParkU32 | .WakeAllU32 | .WakeOneU32 => IntrinsicXfer.Clear
+        // Buffer/slice/string/crypto ops returning owned values, lengths, bytes, bools, or unit (in-place swaps stay in-slot).
+        .BufCopyBytes | .BufDropFrom | .BufGrowU8 | .BufIntoStrUnchecked | .BufLen | .BufNew | .BufSwap | .BufTruncate | .SliceLen | .SliceSwap
+        | .StrByte | .StrConcat | .StrFromChar | .StrFromUtf8Unchecked | .StrLen | .StrPush | .CryptoSha256Blocks | .Crc32IeeeUpdate | .TryCryptoAesCtrXor
+        | .TryCryptoGhashBlocks | .TryCryptoSha512Blocks | .TryCryptoSha1Blocks => IntrinsicXfer.Clear
+        // Raw runtime memory, cell, state, and trap ops; CellLoadAt and RtSliceMutAt lower to raw CellLoad without slot loans.
+        .CellDropAt | .CellLoadAt | .CellStoreAt | .RtAlloc | .RtFree | .RtFreeGuarded | .RtAtomicAddI64 | .RtAtomicLoadU64 | .RtAtomicStoreU64
+        | .RtLoadU64 | .RtLoadU8 | .RtStoreU64 | .RtStoreU8 | .RtMemcmp | .RtMemcpy | .RtMemmove | .RtStateGet | .RtStateSet | .RtStrFromParts
+        | .RtStrParts | .RtBufFromParts | .RtJobParts | .RtSlicePtr | .RtSliceMutAt | .RtTrap => IntrinsicXfer.Clear
+    }
+}
+
+/// Transfers S2 loans for `Op.Intrinsic`, matching `verify_bir_own`.
+priv fn s2_xfer_intrinsic(
+    ctx: S2XferCtx, dst: blood.cfg.TempId, row: blood.intrinsics.IntrinsicId,
+    args: Vec<blood.cfg.Arg>, mut rloans: S2LoanTab, mut sloans: S2LoanTab,
+) {
+    let d32 = blood.Ordinal.index(dst).to_u32()
+    let dty = s2_temp_bir_ty(ctx.g, ctx.env, ctx.p, dst)
+    let dst_bor = s2_temp_borrowed(ctx.p, dst) || blood.prove.own_ty_borrows(ctx.tb, dty)
+    let assigned = match intrinsic_xfer(row) {
+        IntrinsicXfer.Clear => false
+        IntrinsicXfer.Lend => args.len() > 0
+            && s2_assign_arg0(ctx.g, ctx.env, ctx.slot_to_bit, args[0], true, dst_bor, d32, mut rloans, sloans)
+        IntrinsicXfer.CopyArg0 => args.len() > 0
+            && s2_assign_arg0(ctx.g, ctx.env, ctx.slot_to_bit, args[0], true, true, d32, mut rloans, sloans)
+        IntrinsicXfer.CopyArg0IfBorrowDst => args.len() > 0 && dst_bor
+            && s2_assign_arg0(ctx.g, ctx.env, ctx.slot_to_bit, args[0], true, true, d32, mut rloans, sloans)
+        IntrinsicXfer.CopyTempArg0 => s2_assign_temp_arg0(args, d32, mut rloans)
+        IntrinsicXfer.CopyTempArg0IfBorrowDst => dst_bor && s2_assign_temp_arg0(args, d32, mut rloans)
+        IntrinsicXfer.CopyTempArg0IfCarryDst => args.len() > 0 && s2_temp_carries(ctx.g, ctx.env, ctx.p, ctx.tb, ctx.vn, dst)
+            && s2_assign_temp_arg0(args, d32, mut rloans)
+        // An unstaged `buf_get` into a view lowers to `LendPlace`, and into a borrowed temp
+        // to a `LoadPlace` `Read` (`write_buf_str_intrinsic`): both borrow the element's cell,
+        // so the buffer's slot lends for as long as `dst` lives.
+        IntrinsicXfer.BufGet => args.len() > 0 && s2_temp_carries(ctx.g, ctx.env, ctx.p, ctx.tb, ctx.vn, dst)
+            && s2_assign_arg0(ctx.g, ctx.env, ctx.slot_to_bit, args[0],
+                s2_temp_borrowed(ctx.p, dst) || (dty.to_u64() < ctx.env.module.types.len() && ctx.env.module.types[dty.to_u64()] is compiler.BirTypeNode.View),
+                true, d32, mut rloans, sloans)
+        IntrinsicXfer.BufPop => args.len() > 0 && s2_temp_carries(ctx.g, ctx.env, ctx.p, ctx.tb, ctx.vn, dst)
+            && s2_assign_arg0(ctx.g, ctx.env, ctx.slot_to_bit, args[0], false, true, d32, mut rloans, sloans)
+        IntrinsicXfer.CopyBorrowArg1 => if args.len() > 1 && args[1] is blood.cfg.Arg.Temp { temp }
+            && (s2_temp_borrowed(ctx.p, dst) || blood.prove.own_ty_borrows(ctx.tb, s2_temp_bir_ty(ctx.g, ctx.env, ctx.p, temp))) {
+            s2_tab_assign_self(mut rloans, d32, blood.Ordinal.index(temp).to_u32())
+            true
+        } else { false }
+        IntrinsicXfer.BindBorrow => if args.len() > 0 {
+            let du = d32.to_u64()
+            let saved: Vec<u64> = if du < rloans.in_act.len() && rloans.in_act[du] && s2_args_alias_temp(ctx.g, args, d32) {
+                [rloans.bits[du * rloans.words + w] for w in 0..rloans.words]
+            } else { [] }
+            s2_tab_clear_row(mut rloans, d32)
+            s2_or_bind_arg(ctx.g, ctx.env, ctx.slot_to_bit, args[0], true, d32, saved, mut rloans, sloans)
+            if args.len() > 1 { s2_or_bind_arg(ctx.g, ctx.env, ctx.slot_to_bit, args[1], false, d32, saved, mut rloans, sloans) }
+            true
+        } else { false }
+        IntrinsicXfer.BufStore { value_at } => {
+            if args.len() > value_at && args[0] is blood.cfg.Arg.Site { site } && args[value_at] is blood.cfg.Arg.Temp { temp }
+                && temp_reg_carries(ctx.tb, ctx.p, s2_temp_bir_ty(ctx.g, ctx.env, ctx.p, temp), temp)
+                && plan_place_slot(ctx.g, ctx.env, ctx.g.use_site(site).place) is .Some(s) {
+                s2_tab_copy_from(mut sloans, s.to_u32(), rloans, blood.Ordinal.index(temp).to_u32())
+            }
+            false
+        }
+        IntrinsicXfer.BufStoreOrReturn => if args.len() > 1 && args[1] is blood.cfg.Arg.Temp { temp } {
+            let t32 = blood.Ordinal.index(temp).to_u32()
+            let carries = temp_reg_carries(ctx.tb, ctx.p, s2_temp_bir_ty(ctx.g, ctx.env, ctx.p, temp), temp)
+            if carries && args[0] is blood.cfg.Arg.Site { site }
+                && plan_place_slot(ctx.g, ctx.env, ctx.g.use_site(site).place) is .Some(s) {
+                s2_tab_copy_from(mut sloans, s.to_u32(), rloans, t32)
+            }
+            if s2_temp_borrowed(ctx.p, dst) || carries {
+                s2_tab_assign_self(mut rloans, d32, t32)
+                true
+            } else { false }
+        } else { false }
+    }
+    if !assigned { s2_tab_clear_row(mut rloans, d32) }
+}
+
+priv fn s2_xfer_call(
+    ctx: S2XferCtx, call: S2CallArgs, idx: u64, dst: blood.cfg.TempId,
+    mut rloans: S2LoanTab, mut sloans: S2LoanTab,
+) {
+    let d32 = blood.Ordinal.index(dst).to_u32()
+    let typed = call.oe.extern_call is .None
+    let (cap_lo, cap_hi) = if idx + 1 < ctx.cap_off.len() { (ctx.cap_off[idx].to_u64(), ctx.cap_off[idx + 1].to_u64()) } else { (0u64, 0u64) }
+    if ctx.tb.len() > 0 && (call.conventions.len() > 0 || cap_lo < cap_hi) && (rloans.active.len() > 0 || sloans.active.len() > 0) {
+        s2_xfer_call_inout(ctx, call, typed, cap_lo, cap_hi, rloans, mut sloans)
+    }
+    let rt = s2_temp_bir_ty(ctx.g, ctx.env, ctx.p, dst)
+    if !blood.prove.own_ty_borrows(ctx.tb, rt) { s2_tab_clear_row(mut rloans, d32); return }
+    let rt_handle = blood.prove.own_ty_borrows(ctx.has_handle, rt)
+    let du = d32.to_u64()
+    let saved: Vec<u64> = if du < rloans.in_act.len() && rloans.in_act[du] && s2_args_alias_temp(ctx.g, call.args, d32) {
+        [rloans.bits[du * rloans.words + w] for w in 0..rloans.words]
+    } else { [] }
+    s2_tab_clear_row(mut rloans, d32)
+    if call.callee is blood.Callee.Local { local } { s2_tab_copy_from(mut rloans, d32, sloans, local) }
+    for j in 0..call.args.len() {
+        let binder = if j < call.conventions.len() { call.conventions[j] } else { blood.Binder.View }
+        if s2_arg_is_staged(call.oe, j) {
+            match call.args[j] {
+                blood.cfg.Arg.Temp { temp } => {
+                    let arg_ty = s2_temp_bir_ty(ctx.g, ctx.env, ctx.p, temp)
+                    if call_arg_lends_dst(ctx, binder, typed, rt_handle, arg_ty, rt) { loan_row_copy_or_saved(mut rloans, d32, blood.Ordinal.index(temp).to_u32(), saved) }
+                }
+                blood.cfg.Arg.Site { site } => {
+                    let pid = ctx.g.use_site(site).place
+                    let pl = ctx.g.place_view(pid)
+                    if pl.root is blood.cfg.Root.Temp { temp } && blood.cfg.cfg_defines(ctx.env, temp) {
+                        let arg_ty = s2_place_bir_ty(ctx.g, ctx.env, pid)
+                        let reg = blood.Ordinal.index(temp).to_u32()
+                        // A projection of the staged slot the call needs by value is loaded into
+                        // a register and passed `ByValue` (`write_call_shared`'s `loaded_idx`),
+                        // whose loans reach `dst` as the unstaged value load's do below.
+                        if call_arg_loaded(ctx.env, pl, call.oe, binder, j) {
+                            if s2_loaded_val_carries(ctx.env.module, ctx.has_handle, arg_ty) { loan_row_copy_or_saved(mut rloans, d32, reg, saved) }
+                        } else if call_arg_lends_dst(ctx, binder, typed, rt_handle, arg_ty, rt) {
+                            loan_row_copy_or_saved(mut rloans, d32, reg, saved)
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        match call.args[j] {
+            blood.cfg.Arg.Temp { temp } => loan_row_copy_or_saved(mut rloans, d32, blood.Ordinal.index(temp).to_u32(), saved)
+            blood.cfg.Arg.Site { site } => {
+                let pid = ctx.g.use_site(site).place
+                let pl = ctx.g.place_view(pid)
+                let arg_ty = s2_place_bir_ty(ctx.g, ctx.env, pid)
+                if !(binder is blood.Binder.Mut) && pl.steps.len() == 0 && pl.root is blood.cfg.Root.Temp { temp } && blood.cfg.cfg_defines(ctx.env, temp)
+                    && compiler.reads_by_value(ctx.env.module, arg_ty) {
+                    loan_row_copy_or_saved(mut rloans, d32, blood.Ordinal.index(temp).to_u32(), saved)
+                } else if call_arg_reads_value(ctx.env, pl, call.oe, binder, j) {
+                    if s2_loaded_val_carries(ctx.env.module, ctx.has_handle, arg_ty) && plan_root_slot_fast(ctx.env, pl.root) is .Some(s) {
+                        s2_tab_copy_from(mut rloans, d32, sloans, s.to_u32())
+                    }
+                } else if plan_root_slot_fast(ctx.env, pl.root) is .Some(s) {
+                    if !(binder is blood.Binder.Move) {
+                        let direct = !typed || blood.prove.own_arg_can_lend(ctx.env.module, ctx.memo, arg_ty, rt, false)
+                        if direct && s < ctx.slot_to_bit.len() && ctx.slot_to_bit[s] != std.u32.MAX { s2_tab_set_bit(mut rloans, d32, ctx.slot_to_bit[s]) }
+                        if direct || rt_handle || blood.prove.own_arg_can_lend(ctx.env.module, ctx.memo, arg_ty, rt, true) {
+                            s2_tab_copy_from(mut rloans, d32, sloans, s.to_u32())
+                        }
+                    } else { s2_tab_copy_from(mut rloans, d32, sloans, s.to_u32()) }
+                }
+            }
+        }
+    }
+}
+
+priv fn s2_xfer_op(ctx: S2XferCtx, oi: blood.cfg.OpId, mut rloans: S2LoanTab, mut sloans: S2LoanTab) {
+    if ctx.env.op_elide_read(oi) { return }
+    let idx = blood.Ordinal.index(oi)
+    match ctx.g.ops.rows[idx] {
+        blood.cfg.Op.Pure { dst } => s2_tab_clear_row(mut rloans, blood.Ordinal.index(dst).to_u32())
+        blood.cfg.Op.Read { dst, site } => {
+            let d32 = blood.Ordinal.index(dst).to_u32()
+            let pl = ctx.g.place_view(ctx.g.use_site(site).place)
+            let carries = s2_temp_carries(ctx.g, ctx.env, ctx.p, ctx.tb, ctx.vn, dst)
+            let def_temp: Option<u32> = if pl.root is blood.cfg.Root.Temp { temp } && blood.cfg.cfg_defines(ctx.env, temp) { .Some(blood.Ordinal.index(temp).to_u32()) } else { .None }
+            if def_temp is .Some(t32) && t32 == d32 {
+                if pl.steps.len() != 0 && !carries { s2_tab_clear_row(mut rloans, d32) }
+            } else {
+                s2_tab_clear_row(mut rloans, d32)
+                let borrows_cell = def_temp is .None
+                    && (blood.at(ctx.p.release, site) is blood.Release.Read) && s2_temp_borrowed(ctx.p, dst)
+                s2_xfer_read_site(ctx.g, ctx.env, ctx.slot_to_bit, site, borrows_cell, carries, d32, mut rloans, sloans)
+            }
+        }
+        blood.cfg.Op.Bind { local, site } => {
+            let s32 = blood.Ordinal.index(local).to_u32()
+            let .Some(breg) = ctx.env.op_bind_reg(oi) else { s2_tab_clear_row(mut sloans, s32); return }
+            let r32 = blood.Ordinal.index(breg).to_u32()
+            s2_tab_clear_row(mut rloans, r32)
+            let pl = ctx.g.place_view(ctx.g.use_site(site).place)
+            let borrows_cell = !(pl.root is blood.cfg.Root.Temp { temp } && blood.cfg.cfg_defines(ctx.env, temp))
+                && s2_temp_borrowed(ctx.p, breg)
+            let carries = s2_temp_carries(ctx.g, ctx.env, ctx.p, ctx.tb, ctx.vn, breg)
+            s2_xfer_read_site(ctx.g, ctx.env, ctx.slot_to_bit, site, borrows_cell, carries, r32, mut rloans, sloans)
+            s2_tab_clear_row(mut sloans, s32)
+            if temp_reg_carries(ctx.tb, ctx.p, s2_temp_bir_ty(ctx.g, ctx.env, ctx.p, breg), breg) {
+                s2_tab_copy_from(mut sloans, s32, rloans, r32)
+            }
+            s2_tab_clear_row(mut rloans, r32)
+        }
+        blood.cfg.Op.Fill { dst, src } => {
+            let .Some(s) = plan_place_slot(ctx.g, ctx.env, dst) else { return }
+            let s32 = s.to_u32()
+            if ctx.g.place_view(dst).steps.len() == 0 { s2_tab_clear_row(mut sloans, s32) }
+            if temp_reg_carries(ctx.tb, ctx.p, s2_temp_bir_ty(ctx.g, ctx.env, ctx.p, src), src) {
+                s2_tab_copy_from(mut sloans, s32, rloans, blood.Ordinal.index(src).to_u32())
+            }
+        }
+        blood.cfg.Op.Make { dst, shape, parts } => s2_xfer_make(ctx.g, ctx.env, ctx.p, ctx.tb, ctx.vn, dst, shape, parts, mut rloans)
+        blood.cfg.Op.Closure { dst, captures } => {
+            let d32 = blood.Ordinal.index(dst).to_u32()
+            s2_tab_clear_row(mut rloans, d32)
+            let dty = s2_temp_bir_ty(ctx.g, ctx.env, ctx.p, dst)
+            if dty.to_u64() < ctx.env.module.types.len() && (ctx.env.module.types[dty.to_u64()] is compiler.BirTypeNode.Closure) {
+                for cs in captures {
+                    let u = ctx.g.use_site(cs)
+                    if plan_place_slot(ctx.g, ctx.env, u.place) is .Some(s) {
+                        if !(u.how is blood.cfg.Use.Move) && s < ctx.slot_to_bit.len() && ctx.slot_to_bit[s] != std.u32.MAX { s2_tab_set_bit(mut rloans, d32, ctx.slot_to_bit[s]) }
+                        s2_tab_copy_from(mut rloans, d32, sloans, s.to_u32())
+                    }
+                }
+            }
+        }
+        blood.cfg.Op.Intrinsic { dst, row, args } => s2_xfer_intrinsic(ctx, dst, row, args, mut rloans, mut sloans)
+        blood.cfg.Op.Call { dst, callee, args, conventions } => {
+            let oe = ctx.env.op_at(oi)
+            s2_xfer_call(ctx, S2CallArgs { oe, callee, args, conventions }, idx, dst, mut rloans, mut sloans)
+        }
+        blood.cfg.Op.Assert | blood.cfg.Op.Enter | blood.cfg.Op.Leave | blood.cfg.Op.ScopeEnd | blood.cfg.Op.SpliceMut => ()
+    }
+}

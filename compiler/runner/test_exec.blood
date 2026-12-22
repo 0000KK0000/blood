@@ -1,0 +1,1094 @@
+/// Shared execution primitives backing K2's `selected_test_exec.blood`: timeout configuration,
+/// sanitizer/store env wiring, isolated native command setup, worker/process window dispatch,
+/// child exit decoding (`TestOutcome`), and in-memory BIR VM module linking and gap-reachability.
+/// Tested in `test_exec_tests.blood`.
+namespace blood.runner;
+
+priv const TEST_TIMEOUT_DEFAULT_MS: u64 = 30000
+/// A sanitizer run's per-test default: scrubbed allocation and no cache reuse cost enough that a
+/// test which fits 30 s by a second misses under `BLOOD_RT_SCRUB=1`, so the default doubles.
+priv const TEST_TIMEOUT_SANITIZER_MS: u64 = 60000
+priv const TEST_TIMEOUT_ENV: str = "BLOOD_TEST_TIMEOUT_MS"
+
+/// Every test's wall-clock budget: the run default, and the per-test overrides
+/// the CLI and a test's own `@budget` hand in.
+pub struct TimeoutConfig { policy: TimeoutPolicy, per_test_ms: Map<str, u64> = Map.new<str, u64>() }
+
+/// Only the implicit default gets extra execution time under a sanitizer. A flag,
+/// environment value or per-test budget is explicit even when it equals that deadline.
+@derive(Copy)
+pub enum TimeoutPolicy { Implicit, SanitizerDefault, Default { ms: u64 }, Budget { ms: u64 } }
+
+pub fn TimeoutConfig.defaults() -> TimeoutConfig { TimeoutConfig { policy: TimeoutPolicy.Implicit } }
+
+pub fn TimeoutConfig.default_ms(cfg: TimeoutConfig) -> u64 { cfg.policy.ms() }
+
+/// The env's whole-run default (`BLOOD_TEST_TIMEOUT_MS`) when it parses to a
+/// positive number of milliseconds; the built-in default otherwise, doubled on a sanitizer run.
+pub fn TimeoutConfig.from_env() -> TimeoutConfig needs { std.os.Libc } {
+    TimeoutConfig.with_env_raw(TimeoutConfig.defaults(), blood.drive_core.env_text(TEST_TIMEOUT_ENV), sanitizer_run())
+}
+
+/// Exact `name == "1"` lookup via `std.sys.Env.var`, matching `std/rt_buf.blood` and
+/// `std/rt_guard.blood`, which inspect only the verbatim `BLOOD_RT_*` names.
+priv fn env_exact_is_one(name: str) -> bool needs { std.os.Libc } {
+    (provide { std.sys.SystemEnv } { std.sys.Env.var(name) } ?? "") == "1"
+}
+
+/// `BLOOD_RT_SCRUB=1`, `BLOOD_RT_NOCACHE=1`, or `BLOOD_RT_GUARD=1`: a sanitizer run, whose flags
+/// only the native binary's own allocator honours (`BLOOD_RT_GUARD_UNDERFLOW=1` only takes effect
+/// when `BLOOD_RT_GUARD=1` is also set).
+priv fn sanitizer_run() -> bool needs { std.os.Libc } {
+    env_exact_is_one("BLOOD_RT_SCRUB") || env_exact_is_one("BLOOD_RT_NOCACHE")
+        || env_exact_is_one("BLOOD_RT_GUARD")
+}
+
+/// A sanitizer flag spelled without its `BLOOD_RT_` prefix (`NOCACHE=1`, `SCRUB=1`, `GUARD=1`,
+/// `GUARD_UNDERFLOW=1`): the runtime reads only the verbatim `BLOOD_RT_*` twin (and enables the
+/// guarded vault only when `BLOOD_RT_GUARD=1` is also set), so a bare spelling would run unchecked.
+/// Returns the first bare name missing its required `BLOOD_RT_*` pair, else None.
+pub fn bare_sanitizer_env() -> Option<str> needs { std.os.Libc } {
+    if blood.drive_core.env_is_one("NOCACHE") && !env_exact_is_one("BLOOD_RT_NOCACHE") { return Option.Some { value: "NOCACHE" } }
+    if blood.drive_core.env_is_one("SCRUB") && !env_exact_is_one("BLOOD_RT_SCRUB") { return Option.Some { value: "SCRUB" } }
+    if blood.drive_core.env_is_one("GUARD") && !env_exact_is_one("BLOOD_RT_GUARD") { return Option.Some { value: "GUARD" } }
+    if blood.drive_core.env_is_one("GUARD_UNDERFLOW") && !(env_exact_is_one("BLOOD_RT_GUARD") && env_exact_is_one("BLOOD_RT_GUARD_UNDERFLOW")) {
+        return Option.Some { value: "GUARD_UNDERFLOW" }
+    }
+    Option<str>.None
+}
+
+/// What `blood test` refuses a bare sanitizer flag with: the name it read and how to enable it.
+pub fn bare_sanitizer_notice(name: str) -> str {
+    match name {
+        "GUARD_UNDERFLOW" => "blood: GUARD_UNDERFLOW=1 does nothing: page guards only enable when BLOOD_RT_GUARD=1 is also set, so this run would be unchecked. Pass --guard=underflow or set BLOOD_RT_GUARD=1 BLOOD_RT_GUARD_UNDERFLOW=1."
+        "GUARD" => "blood: GUARD=1 does nothing: only BLOOD_RT_GUARD=1 enables guarded/scrubbed allocations, so this run would be unchecked. Pass --guard or set BLOOD_RT_GUARD=1."
+        _ => "blood: $name=1 does nothing: only BLOOD_RT_$name=1 enables guarded/scrubbed allocations, so this run would be unchecked. Set BLOOD_RT_$name=1."
+    }
+}
+
+/// A test child's store, branch and running compiler, so fixtures and CLI proofs use the same
+/// program without re-loading `std/` from disk (see `cli_rewrite_tests`).
+priv const WS_TEST_DB_ENV: str = "BLOOD_WS_TEST_DB"
+priv const WS_TEST_BRANCH_ENV: str = "BLOOD_WS_TEST_BRANCH"
+pub const WS_TEST_COMPILER_ENV: str = "BLOOD_WS_TEST_COMPILER"
+
+pub fn abs_against(path: str, cwd: str) -> str {
+    if blood.drive_core.path_is_abs(path) || path == "" || cwd == "" { path.clone() }
+    else if path == "." { cwd.clone() }
+    else {
+        let rel = if path.starts_with("./") || path.starts_with(".\\") { path[2u64..path.len] } else { path }
+        if cwd == "/" { "/$rel" } else { "$cwd/$rel" }
+    }
+}
+
+/// Store, branch, and compiler image defaults merged lazily into uncached (`HostEffectful`)
+/// child environments without mutating the runner's own `environ`. Non-empty values already
+/// present in the inherited environment win; relative path values are absolutized against `cwd`.
+@derive(std.Eq)
+pub struct TestStoreEnv {
+    db: str = ""
+    branch: str = ""
+    compiler: str = ""
+}
+
+/// Whether a `TestStoreEnv` slot carries a filesystem path (skipped when both `cur` and
+/// `fallback` are empty, absolutized against `cwd`) or a branch name (when both are empty,
+/// emitted as `NAME=` on POSIX and removed on Windows, matching `host_setenv`).
+@derive(Copy, Eq)
+priv enum StoreEnvKind { Path, Branch }
+
+/// Returns the byte index of `=` when `entry`'s key matches `name` under `os`, else `None`.
+priv fn env_entry_match_eq(entry: str, name: str, os: ChildEnvOs) -> Option<u64> {
+    let eq = std.text.find_byte_in(entry, 0u64, entry.len, 61u8)
+    if eq >= entry.len { return .None }
+    let key = entry[0u64..eq]
+    let matched = match os {
+        ChildEnvOs.Posix => key == name
+        ChildEnvOs.Windows => std.text.eq_ignore_ascii_case(key, name)
+    }
+    if matched { .Some(eq) } else { .None }
+}
+
+/// Whether `env` contains exactly one entry matching `name` (under `os`) with value `want`.
+priv fn env_has_exact_single(env: Vec<str>, name: str, want: str, os: ChildEnvOs) -> bool {
+    let matched = false
+    for e in env {
+        let .Some(eq) = env_entry_match_eq(e, name, os) else { continue }
+        if matched || e[eq + 1u64..e.len] != want { return false }
+        matched = true
+    }
+    matched
+}
+
+/// Merge one `TestStoreEnv` slot into `env` using `cur` (strict UTF-8 value from the parent,
+/// `""` when unset, empty, or non-UTF-8). Non-empty `cur` wins over `fallback`; path values
+/// are absolutized against `cwd`. Leaves `env` untouched when `name` already appears once
+/// with the exact target value (preserving Windows key casing and entry order).
+priv fn apply_env_default(
+    mut env: Vec<str>,
+    name: str,
+    cur: str,
+    fallback: str,
+    kind: StoreEnvKind,
+    cwd: str,
+    os: ChildEnvOs,
+) {
+    let want = if cur != "" {
+        match kind {
+            StoreEnvKind.Path => abs_against(cur, cwd)
+            StoreEnvKind.Branch => cur.clone()
+        }
+    } else if fallback != "" {
+        match kind {
+            StoreEnvKind.Path => abs_against(fallback, cwd)
+            StoreEnvKind.Branch => fallback.clone()
+        }
+    } else {
+        match kind {
+            StoreEnvKind.Path => return
+            StoreEnvKind.Branch => if os is .Windows {
+                env.retain(|e: str| -> bool { env_entry_match_eq(e, name, os) is .None })
+                return
+            } else { "" }
+        }
+    }
+    if env_has_exact_single(env, name, want, os) { return }
+    env.retain(|e: str| -> bool { env_entry_match_eq(e, name, os) is .None })
+    env.push("$name=$want")
+}
+
+priv fn apply_test_store_env_entries(
+    move env: Vec<str>,
+    current: TestStoreEnv,
+    fallback: TestStoreEnv,
+    cwd: str,
+    os: ChildEnvOs,
+) -> Vec<str> {
+    apply_env_default(mut env, WS_TEST_DB_ENV, current.db, fallback.db, .Path, cwd, os)
+    apply_env_default(mut env, WS_TEST_BRANCH_ENV, current.branch, fallback.branch, .Branch, cwd, os)
+    apply_env_default(mut env, WS_TEST_COMPILER_ENV, current.compiler, fallback.compiler, .Path, cwd, os)
+    env
+}
+
+/// A raw env value's whole-run default when it parses to a positive number of
+/// milliseconds; the built-in default otherwise, doubled when `sanitizer` is set.
+pub fn TimeoutConfig.with_env_raw(move cfg: TimeoutConfig, raw: str, sanitizer: bool) -> TimeoutConfig {
+    match TimeoutConfig.parse_ms(raw) {
+        Option.Some { value: ms } => if ms > 0 { TimeoutConfig.with_default_ms(cfg, ms) } else { TimeoutConfig.sanitizer_default(cfg, sanitizer) }
+        Option.None => TimeoutConfig.sanitizer_default(cfg, sanitizer)
+    }
+}
+
+/// The plain default scaled for a sanitizer run, never an explicitly chosen one.
+priv fn TimeoutConfig.sanitizer_default(move cfg: TimeoutConfig, sanitizer: bool) -> TimeoutConfig {
+    if !sanitizer || !(cfg.policy is TimeoutPolicy.Implicit) { return cfg }
+    TimeoutConfig { policy: TimeoutPolicy.SanitizerDefault, per_test_ms: cfg.per_test_ms }
+}
+
+/// A CLI flag's whole-run default.
+pub fn TimeoutConfig.with_default_ms(move cfg: TimeoutConfig, ms: u64) -> TimeoutConfig {
+    TimeoutConfig { policy: TimeoutPolicy.Default { ms }, per_test_ms: cfg.per_test_ms }
+}
+
+/// One test's own budget, as a per-test `@budget` or a CLI pair names it.
+pub fn TimeoutConfig.with_budget_ms(move cfg: TimeoutConfig, name: str, ms: u64) -> TimeoutConfig {
+    let policy = cfg.policy
+    let per_test: Map<str, u64> = cfg.per_test_ms
+    per_test.insert(name.clone(), ms)
+    TimeoutConfig { policy, per_test_ms: per_test }
+}
+
+/// `blood test --timeout`: the run's default wall-clock budget when a bare `SEC` is given, and one
+/// budget per test when `TEST=SEC` is. Both in milliseconds, so a test's own budget outranks the
+/// default through `TimeoutConfig.limit_for` and no verdict reads either spelling again.
+pub struct TestTimeouts { default_ms: Option<u64> = Option.None, per_test: Vec<(str, u64)> = [] }
+
+/// `blood test --timeout` on the config the env built: a bare `SEC` replaces the run default — an
+/// explicit flag, so a sanitizer run never doubles it — and each `TEST=SEC` is that test's own
+/// `TimeoutPolicy.Budget`, which `limit_for` lets outrank the default.
+pub fn TimeoutConfig.with_cli(move cfg: TimeoutConfig, timeout: TestTimeouts) -> TimeoutConfig {
+    let out = match timeout.default_ms {
+        Option.Some { value: ms } => TimeoutConfig.with_default_ms(cfg, ms)
+        Option.None => cfg
+    }
+    for pair in timeout.per_test { let (name, ms) = pair; out = TimeoutConfig.with_budget_ms(out, name, ms) }
+    out
+}
+
+pub fn TimeoutConfig.parse_ms(raw: str) -> Option<u64> {
+    try std.num.parse_u64(raw)
+}
+
+pub fn TimeoutConfig.limit_for(cfg: TimeoutConfig, name: str) -> TimeoutPolicy {
+    match cfg.per_test_ms.lookup(name) {
+        Option.Some { value: ms } => TimeoutPolicy.Budget { ms }
+        Option.None => cfg.policy
+    }
+}
+
+pub fn TimeoutPolicy.ms(p: TimeoutPolicy) -> u64 {
+    match p {
+        TimeoutPolicy.Implicit => TEST_TIMEOUT_DEFAULT_MS
+        TimeoutPolicy.SanitizerDefault => TEST_TIMEOUT_SANITIZER_MS
+        TimeoutPolicy.Default { ms } | TimeoutPolicy.Budget { ms } => ms
+    }
+}
+
+/// The requested budget, without the extra time allowed for sanitizer overhead.
+pub fn TimeoutPolicy.input_ms(p: TimeoutPolicy) -> u64 {
+    if p is TimeoutPolicy.SanitizerDefault { TEST_TIMEOUT_DEFAULT_MS } else { p.ms() }
+}
+
+priv fn next_timeout_ms(limit_ms: u64) -> u64 {
+    if limit_ms == 0u64 { 1u64 }
+    else if limit_ms > std.u64.MAX / 2u64 { std.u64.MAX }
+    else { limit_ms * 2u64 }
+}
+
+/// A doubled timeout in whole seconds, rounded up and clamped to `u64::MAX / 1000`.
+pub fn next_timeout_secs(limit_ms: u64) -> u64 {
+    let next_ms = next_timeout_ms(limit_ms)
+    let max_secs = std.u64.MAX / 1000u64
+    let raw_secs = (next_ms - 1u64) / 1000u64 + 1u64
+    if raw_secs > max_secs { max_secs } else { raw_secs }
+}
+
+/// Append a doubled `--timeout TEST=SEC` (rounded up, clamped to `u64::MAX / 1000`) when
+/// `test_name` is non-empty so declared `@timeout` budgets still double, or a bare `--timeout SEC`
+/// when the name is empty. `=` attaches the value so names starting with `-` stay one operand.
+pub fn format_timeout_rerun_flag(cmd: str, test_name: str, limit_ms: u64) -> str {
+    let secs = next_timeout_secs(limit_ms)
+    if test_name.len() > 0u64 { return "$cmd --timeout=${sim_shell_arg("${test_name}=$secs")}" }
+    "$cmd --timeout $secs"
+}
+
+/// Prefix `cmd` with a doubled `BLOOD_TEST_TIMEOUT_MS=MS`: the empty-name fallback for rerun modes
+/// (`--seed`, `--seeds`, `--fuzz`, `--replay`, `--trace`) where bare `--timeout SEC` is rejected.
+fn format_timeout_rerun_env(cmd: str, limit_ms: u64) -> str {
+    "$TEST_TIMEOUT_ENV=${next_timeout_ms(limit_ms)} $cmd"
+}
+
+/// Timeout rerun hint for modes where bare `--timeout SEC` is rejected but per-test
+/// `--timeout TEST=SEC` is accepted: a named test doubles through the flag, otherwise through env.
+pub fn format_timeout_rerun_scoped(cmd: str, test_name: str, limit_ms: u64) -> str {
+    if test_name.len() > 0u64 { format_timeout_rerun_flag(cmd, test_name, limit_ms) } else { format_timeout_rerun_env(cmd, limit_ms) }
+}
+
+priv fn parse_site_u32(text: str, from: u64, to: u64) -> Option<u32> {
+    let n: u64 = 0
+    for i: u64 in from..to {
+        if n >= std.u32.MAX.to_u64() { return Option<u32>.None }
+        n = n * 10u64 + (text.byte(i) - 48u8).to_u64()
+    }
+    if n < std.u32.MAX.to_u64() { Option<u32>.Some { value: n.to_u32() } } else { Option<u32>.None }
+}
+
+/// The first numeric assert site (expression id) a native child's trap printed in its unlocated
+/// header (`blood failure: assert failed in t (site 753)`), or None when the header already carries
+/// a source `file:line` location (`(path/file.blood:42)`) or names no site.
+pub fn native_trap_site(text: str) -> Option<u32> {
+    let hdr_key = "blood failure: assert failed in "
+    let key = "(site "
+    if text.find_sub_in(0, text.len, hdr_key) is Option.Some(at) {
+        let start = at + hdr_key.len
+        let end = text.find_byte_in(start, text.len, '\n')
+        if end > start && text.byte(end - 1) == 13u8 { end = end - 1 }
+        if end <= start + key.len || text.byte(end - 1) != 41u8 { return Option<u32>.None }
+        let i = end - 1
+        while i > start && text.byte(i - 1) >= 48u8 && text.byte(i - 1) <= 57u8 { i = i - 1 }
+        if i == end - 1 || i < start + key.len { return Option<u32>.None }
+        let kstart = i - key.len
+        let hit = for k: u64 in 0..key.len { if text.byte(kstart + k) != key.byte(k) { break false } } else { true }
+        if !hit || (kstart > start && text.byte(kstart - 1) != ' ') { return Option<u32>.None }
+        return parse_site_u32(text, i, end - 1)
+    }
+    if text.len <= key.len { return Option<u32>.None }
+    for at: u64 in 0..(text.len - key.len) {
+        let hit = for k: u64 in 0..key.len { if text.byte(at + k) != key.byte(k) { break false } } else { true }
+        if !hit { continue }
+        let i = at + key.len
+        while i < text.len && text.byte(i) >= 48u8 && text.byte(i) <= 57u8 { i = i + 1 }
+        if i > at + key.len && i < text.len && text.byte(i) == 41u8 {
+            if parse_site_u32(text, at + key.len, i) is Option.Some(v) { return Option<u32>.Some { value: v } }
+        }
+    }
+    Option<u32>.None
+}
+
+priv const TEST_JOBS_MAX: u64 = 64
+
+/// One test-worker count clamped to `1..=TEST_JOBS_MAX`.
+priv fn clamp_test_jobs(n: u64) -> u64 {
+    if n < 1u64 { 1u64 } else if n > TEST_JOBS_MAX { TEST_JOBS_MAX } else { n }
+}
+
+/// Parse `BLOOD_JOBS` (or similar): positive integers clamped to `TEST_JOBS_MAX`, fallback otherwise.
+priv fn parse_test_jobs(raw: str, default_jobs: u64) -> u64 {
+    let fallback = clamp_test_jobs(default_jobs)
+    let parsed: u64 = try { std.num.parse_u64(raw)? } catch { std.Overflow => TEST_JOBS_MAX, std.Malformed { .. } => return fallback }
+    if parsed < 1u64 { fallback } else { clamp_test_jobs(parsed) }
+}
+
+/// A native test child's arguments: its dispatch index, then the case words the run hands it — the
+/// seed and its tape draws — the report entry zero-fills every word it is not given, so a plain
+/// test needs only the index. `blood sim --engine native` builds every seed's argv here.
+priv fn native_test_argv(dispatch: u32, words: Vec<u64>) -> Vec<str> {
+    let argv: Vec<str> = ["${dispatch}"]
+    for w in words { argv.push("${w}") }
+    argv
+}
+
+/// Active test worker count from `BLOOD_JOBS` (default 8).
+priv fn test_jobs_from_env() -> u64 needs { std.os.Libc } {
+    parse_test_jobs(blood.drive_core.env_jobs_raw(), 8u64)
+}
+
+/// Target OS family for `test_child_env_for`.
+@derive(Eq, Copy)
+priv enum ChildEnvOs { Posix, Windows }
+
+priv fn host_child_env_os() -> ChildEnvOs {
+    if std.os.target() is .Windows { ChildEnvOs.Windows } else { ChildEnvOs.Posix }
+}
+
+/// Split `KEY=VALUE` into `(upper_key, value)`, or `None` when no `=` is present.
+priv fn env_entry_parts(entry: str) -> Option<(str, str)> {
+    let eq: Option<u64> = for i: u64 in 0..entry.len {
+        if entry.byte(i) == 61u8 { break Option<u64>.Some { value: i } }
+    } else { Option<u64>.None }
+    let Option.Some { value: at } = eq else { return Option<(str, str)>.None }
+    Option<(str, str)>.Some { value: (std.text.upper(entry[0u64..at].clone()), entry[at + 1u64..entry.len].clone()) }
+}
+
+/// Whether `upper_key` is one of the minimal Windows system environment variables every Win32
+/// child requires for DLL loading, Winsock/BCrypt initialization, and `host_target_triple()`.
+priv fn win_child_env_keep(upper_key: str) -> bool {
+    upper_key == "SYSTEMROOT"
+        || upper_key == "WINDIR"
+        || upper_key == "COMSPEC"
+        || upper_key == "PATHEXT"
+        || upper_key == "OS"
+        || upper_key == "PROCESSOR_ARCHITECTURE"
+        || upper_key.starts_with("BLOOD_RT_")
+}
+
+/// Pure scrubbed child env builder for `tier` on `os`.
+/// On POSIX: locale/timezone, nonexistent `HOME`, fixed `PATH`, per-case `TMPDIR`, plus `BLOOD_RT_*`.
+/// On Windows: locale/timezone, per-case `TEMP`/`TMP`/`TMPDIR`/`USERPROFILE`/`LOCALAPPDATA`/`APPDATA`, minimal system `PATH`,
+/// plus inherited `SystemRoot`, `WINDIR`, `COMSPEC`, `PATHEXT`, `OS`, `PROCESSOR_ARCHITECTURE`, and
+/// `BLOOD_RT_*`. Uncached `HostEffectful` tests inherit the host environment intact.
+priv fn test_child_env_for(tier: blood.query.TestTier, case_dir: str, move inherited: Vec<str>, os: ChildEnvOs) -> Vec<str> {
+    if !tier.cacheable() { return inherited }
+    match os {
+        ChildEnvOs.Posix => {
+            let env: Vec<str> = ["LC_ALL=C", "TZ=UTC", "LANG=C", "HOME=/nonexistent", "PATH=/usr/bin:/bin", "TMPDIR=$case_dir"]
+            for e in inherited {
+                if e.starts_with("BLOOD_RT_") || e == "BLOOD_BACKTRACE=0" { env.push(e.clone()) }
+            }
+            env
+        }
+        ChildEnvOs.Windows => {
+            let env: Vec<str> = [
+                "LC_ALL=C",
+                "TZ=UTC",
+                "LANG=C",
+                "TEMP=$case_dir",
+                "TMP=$case_dir",
+                "TMPDIR=$case_dir",
+                "USERPROFILE=$case_dir",
+                "LOCALAPPDATA=$case_dir",
+                "APPDATA=$case_dir",
+            ]
+            let sysroot = ""
+            for e in inherited {
+                if env_entry_parts(e) is Option.Some { value: (k, v) } && win_child_env_keep(k) {
+                    if k == "SYSTEMROOT" && sysroot == "" { sysroot = v.clone() }
+                    if k.starts_with("BLOOD_RT_") { env.push("$k=$v") } else { env.push(e.clone()) }
+                }
+            }
+            let win_path = if sysroot != "" { "${sysroot}\\System32;${sysroot}" } else { "C:\\Windows\\System32;C:\\Windows" }
+            env.push("PATH=$win_path")
+            env
+        }
+    }
+}
+
+/// Scrubbed child env for cacheable tiers (`Pure`, `TargetPure`, `Sandboxed`).
+pub fn test_child_env(tier: blood.query.TestTier, case_dir: str) -> Vec<str> needs { std.os.Libc } {
+    let inherited = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    let os = host_child_env_os()
+    test_child_env_for(tier, case_dir, move inherited, os)
+}
+
+/// The host-effectful child env: the inherited host environment plus the compiler that built this
+/// runner. A `.blood` test that spawns the resident supervisor or interprets a launcher must name
+/// the real CLI; a cacheable tier's scrubbed env never carries it, so its verdict stays hermetic.
+priv fn test_host_env() -> Vec<str> needs { std.os.Libc } {
+    let inherited = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    let env: Vec<str> = [e.clone() for e in inherited if !e.starts_with("BLOOD_DEV_TEST_HOST=")]
+    let own = std.os.self_path() ?? return env
+    env.push("BLOOD_DEV_TEST_HOST=$own")
+    env
+}
+
+/// Host-effectful child env with optional [[TestStoreEnv]] defaults applied without mutating
+/// the runner's own environment. Existing parent overrides are read strictly via
+/// `blood.drive_core.env_text` so non-UTF-8 values fall back instead of keeping lossy `U+FFFD`
+/// text from `inherited_env()`.
+pub fn test_host_env_for_store(store: Option<TestStoreEnv>, cwd: str) -> Vec<str> needs { std.os.Libc } {
+    let env = test_host_env()
+    let .Some(s) = store else { return env }
+    let current = TestStoreEnv {
+        db: blood.drive_core.env_text(WS_TEST_DB_ENV),
+        branch: blood.drive_core.env_text(WS_TEST_BRANCH_ENV),
+        compiler: blood.drive_core.env_text(WS_TEST_COMPILER_ENV),
+    }
+    apply_test_store_env_entries(move env, current, s, cwd, host_child_env_os())
+}
+
+priv enum NativeSpecExecPlan {
+    Single { cmd_idx: u64 }
+    Seeded { cmd_start: u64, ring: u64, draws: Vec<Vec<u64>> }
+}
+
+/// Apply per-case isolation, environment, and saturating timeout to `cmd`. Cacheable tiers lazily
+/// allocate `batch_dir` under `scratch_prefix`, absolutized against `cwd` so a relative `TMPDIR`
+/// satisfies `dev_x64`/`dev_arm64` worker directory checks and keeps child `TMPDIR` absolute,
+/// returning `false` when `batch_dir` or `case_dir` cannot be created. Host-effectful tiers reuse
+/// `host_env` across the batch; for non-cacheable tiers, callers needing [[TestStoreEnv]]
+/// defaults must prime `host_env` via [[test_host_env_for_store]] (otherwise `.None` falls back
+/// to [[test_host_env]] without store defaults).
+priv fn configure_native_case_cmd(
+    mut cmd: std.sys.Command,
+    tier: blood.query.TestTier,
+    limit_ms: u64,
+    case_label: str,
+    scratch_prefix: str,
+    cwd: str,
+    mut batch_dir: str,
+    mut host_env: Option<Vec<str>>,
+) -> bool needs { std.os.Libc } {
+    if tier.cacheable() {
+        if batch_dir == "" {
+            let created = (try blood.drive_core.scratch_work_dir(scratch_prefix)).ok() ?? return false
+            batch_dir = abs_against(created, cwd)
+        } else if !blood.drive_core.path_is_abs(batch_dir) {
+            batch_dir = abs_against(batch_dir, cwd)
+        }
+        let case_dir = "${batch_dir}/${case_label}"
+        if (try std.os.mkdir_all(case_dir.clone())).is_err() {
+            return false
+        }
+        std.sys.in_dir(mut cmd, case_dir.clone())
+        cmd.env = .Some(test_child_env(tier, case_dir))
+    } else {
+        if host_env is .None {
+            host_env = .Some(test_host_env())
+        }
+        cmd.env = host_env.clone()
+    }
+    std.sys.timeout(mut cmd, bench_ms_to_ns(limit_ms))
+    true
+}
+
+/// Build one native test child command with dispatch argv, saturating timeout, and per-case
+/// isolation (via `configure_native_case_cmd`). For non-cacheable tiers, callers needing
+/// [[TestStoreEnv]] defaults must prime `host_env` via [[test_host_env_for_store]] (otherwise
+/// `.None` falls back to [[test_host_env]] without store defaults).
+pub fn build_native_case_cmd(
+    bin_abs: str,
+    dispatch: u32,
+    words: Vec<u64>,
+    tier: blood.query.TestTier,
+    limit_ms: u64,
+    case_label: str,
+    scratch_prefix: str,
+    cwd: str,
+    mut batch_dir: str,
+    mut host_env: Option<Vec<str>>,
+) -> Option<std.sys.Command> needs { std.os.Libc } {
+    let cmd = std.sys.command(bin_abs)
+    for a in native_test_argv(dispatch, words) { std.sys.arg(mut cmd, a) }
+    if !configure_native_case_cmd(mut cmd, tier, limit_ms, case_label, scratch_prefix, cwd, mut batch_dir, mut host_env) {
+        return .None
+    }
+    .Some(cmd)
+}
+
+pub enum TestJit { Arm64(blood.dev_arm64.JitImage), X64(blood.dev_x64.Image) }
+
+/// Write actual child results before UTF-8 decoding, verdicts, elapsed-time
+/// formatting or seed reduction. Only the explicit differential harness pays
+/// for the hex encoding; each row is one invocation, including retries.
+priv fn capture_native_rows(names: Vec<str>, plans: Vec<NativeSpecExecPlan>, cmds: Vec<std.sys.Command>, outputs: Vec<std.sys.BytesOutput>, worker: bool, entered: Vec<bool>) -> bool needs { std.os.Libc } {
+    let path = blood.drive_core.env_text("BLOOD_DEV_CAPTURE")
+    if path == "" || !blood.drive_core.dev_capture_process() { return true }
+    if !blood.drive_core.dev_stats_path_ok(path) { return false }
+    let text = ""
+    for i in 0..plans.len() {
+        let (first, size): (u64, u64) = match plans[i] {
+            .Single { cmd_idx } => (cmd_idx, 1)
+            .Seeded { cmd_start, ring, .. } => (cmd_start, ring)
+        }
+        let name = std.enc.hex_str(std.bytes.of_str(names[i]))
+        for at in first..first + size {
+            let r = outputs[at]
+            let lane = if entered.len() != 0 {
+                if entered[at] { "x64" } else { "companion" }
+            } else if worker && case_isolated(cmds[at]) { "jit" } else { "exec" }
+            let argv = std.text.join(cmds[at].args, ",")
+            text.push("$lane\t$name\t$argv\t${r.status}\t${r.timed_out}\t${r.truncated}\t${std.enc.hex_str(r.stdout.view_of())}\t${std.enc.hex_str(r.stderr.view_of())}\n")
+        }
+    }
+    blood.drive_core.dev_stats_append_text(path, text)
+}
+
+/// An isolated case runs in a case directory of its own; a host case runs in the driver's cwd.
+/// This, never `cmd.env`, tells them apart: a host case now carries an env too, so that only the
+/// case directory proves a case belongs to the isolated sub-batch.
+priv fn case_isolated(c: std.sys.Command) -> bool { c.cwd != "" }
+
+/// A batch holds host cases when any case runs in the driver's own cwd instead of a case
+/// directory. That, never `cmd.env`, is what splits an ARM64 batch: a host case now carries an
+/// env too, so only its directory says which sub-batch it joins.
+priv fn batch_has_host(cmds: Vec<std.sys.Command>) -> bool {
+    let found = for c in cmds { if !case_isolated(c) { break true } } else { false }
+    found
+}
+
+/// Keep host-dependent cases in a real process. They inherit the driver's
+/// environment and cwd, neither of which belongs in a reusable supervisor.
+/// Both sub-batches return in submission order; restore the original command
+/// indices before any seed reduction, decoding, or differential capture.
+priv fn merge_native_rows(cmds: Vec<std.sys.Command>, move isolated: Vec<std.sys.BytesOutput>, move host: Vec<std.sys.BytesOutput>) -> Vec<std.sys.BytesOutput> {
+    if isolated.len() + host.len() != cmds.len() { return [] }
+    isolated.reverse()
+    host.reverse()
+    let rows: Vec<std.sys.BytesOutput> = Vec.with_capacity(cmds.len())
+    for c in cmds {
+        if case_isolated(c) { rows.push(isolated.pop() ?? return []) }
+        else { rows.push(host.pop() ?? return []) }
+    }
+    rows
+}
+
+/// Default per-worker RAM cost (GiB) for cross-process jobserver sizing on `blood test` batches.
+priv const TEST_JOBSERVER_GIB_PER_WORKER: u64 = 1u64
+
+/// Desired jobserver slot count for `count` test commands at requested width `jobs`: `0` when
+/// `count == 0`, otherwise `min(count, max(1, jobs))` so non-empty batches never drop below 1 and
+/// small batches never hoard unused slots.
+priv fn test_clamped_width(count: u64, jobs: u64) -> u64 {
+    if count == 0u64 { return 0u64 }
+    let w = if jobs < 1u64 { 1u64 } else { jobs }
+    if count < w { count } else { w }
+}
+
+/// Scoped jobserver lease held across one `blood test` worker or capture batch.
+/// Release promptly via `defer test_lease_release(mut held)` on every exit path.
+priv struct TestJobLease {
+    pool: blood.drive_core.JobPool = blood.drive_core.JobPool {},
+    lease: blood.drive_core.JobLease = blood.drive_core.JobLease { fds: [], active: false },
+    width: u64 = 0u64,
+    owns_pool: bool = false,
+}
+
+/// Acquires up to `wanted` jobserver slots from `pool`: returns `width = 0` without locking when
+/// `wanted == 0`, fails open to `wanted` when `!pool.active` or locking is unsupported, and keeps
+/// at least `1` implicit self-slot when `wanted > 0` and all pool slots are busy.
+priv fn test_acquire_pool_lease(pool: blood.drive_core.JobPool, wanted: u64) -> TestJobLease needs { std.os.Libc } {
+    if wanted == 0u64 { return TestJobLease {} }
+    if !pool.active { return TestJobLease { width: wanted } }
+    let lease = blood.drive_core.jobserver_acquire(pool, wanted)
+    let width = lease.width(wanted)
+    TestJobLease { lease, width }
+}
+
+/// Opens the configured host jobserver pool (skipped when `wanted == 0`) and acquires up to
+/// `wanted` slots via [[test_acquire_pool_lease]].
+priv fn test_acquire_jobserver_lease(wanted: u64) -> TestJobLease needs { std.os.Libc } {
+    if wanted == 0u64 { return TestJobLease {} }
+    let pool = blood.drive_core.jobserver_open(TEST_JOBSERVER_GIB_PER_WORKER)
+    let held = test_acquire_pool_lease(pool, wanted)
+    held.pool = pool
+    held.owns_pool = true
+    held
+}
+
+/// Releases every leased slot descriptor (and closes `pool` when owned by this lease). Idempotent.
+priv fn test_lease_release(mut held: TestJobLease) needs { std.os.Libc } {
+    blood.drive_core.jobserver_release(mut held.lease)
+    if held.owns_pool {
+        blood.drive_core.jobserver_close(held.pool)
+        held.owns_pool = false
+        held.pool = blood.drive_core.JobPool {}
+    }
+}
+
+/// Runs `cmds` via `std.sys.run_capture_batch` while holding a jobserver lease capped at
+/// `test_clamped_width(cmds.len(), jobs)`, returning `[]` without opening the pool when empty and
+/// releasing every held slot via `defer` before returning.
+priv fn test_run_capture_leased(cmds: Vec<std.sys.Command>, jobs: u64) -> Vec<std.sys.BytesOutput> needs { std.os.Libc } fails { std.sys.IoError } {
+    let wanted = test_clamped_width(cmds.len(), jobs)
+    if wanted == 0u64 { return [] }
+    let held = test_acquire_jobserver_lease(wanted)
+    defer test_lease_release(mut held)
+    provide { std.sys.SystemProcess } { std.sys.run_capture_batch(cmds, held.width)? }
+}
+
+/// Run `cmds` through an optional JIT worker or `run_capture_batch` with explicit per-case JIT
+/// requirement (`require`): a host/FFI signed snapshot is not a JIT decline, so it passes `false`.
+priv fn native_window_req(names: Vec<str>, plans: Vec<NativeSpecExecPlan>, cmds: Vec<std.sys.Command>, jobs: u64, jit: Option<TestJit>, require: bool) -> Vec<std.sys.Output> needs { std.os.Libc } {
+    if cmds.len() == 0 { return [] }
+    let raw: Vec<std.sys.BytesOutput> = []
+    let worker = false
+    let entered: Vec<bool> = []
+    let t0 = std.rt.monotonic_ns()
+    if jit is .Some(.X64(image)) {
+        let seen = {
+            let held = test_acquire_jobserver_lease(test_clamped_width(cmds.len(), jobs))
+            defer test_lease_release(mut held)
+            try { blood.dev_x64.run_worker(image, cmds, held.width)? } catch {
+                blood.dev.Fallback { reason } => { let _ = try std.os.eprint("x64 test worker: $reason\n"); return [] }
+            }
+        }
+        let reply = seen.batch
+        entered = seen.direct
+        worker = true
+        let path = blood.drive_core.env_text("BLOOD_DEV_STATS")
+        if blood.drive_core.dev_stats_path_ok(path) && blood.drive_core.dev_capture_process() {
+            let direct: u64 = 0
+            for hit in entered { if hit { direct += 1 } }
+            let line = "runner=x64 pid=${reply.pid} cases=${reply.outputs.len()} witnessed=${entered.len()} direct_x64_executed=$direct companion=${cmds.len() - direct} run_ns=${reply.run_ns} elapsed_ns=${std.rt.monotonic_ns() - t0}\n"
+            let append = blood.drive_core.env_text("BLOOD_DEV_CAPTURE") != ""
+            if !blood.drive_core.dev_stats_write_runner(path, line, append) { return [] }
+        }
+        raw = reply.outputs
+    } else if jit is .Some(.Arm64(image)) {
+        let any_host = batch_has_host(cmds)
+        if any_host && require {
+            let _ = try std.os.eprint("ARM64 worker requires isolated cases; host cases need signed execution\n")
+            return []
+        }
+        let isolated: Vec<std.sys.Command> = if any_host { [c.clone() for c in cmds if case_isolated(c)] } else { [] }
+        let answer = try {
+            if !any_host {
+                let held = test_acquire_jobserver_lease(test_clamped_width(cmds.len(), jobs))
+                defer test_lease_release(mut held)
+                blood.dev_arm64.run_worker(image, cmds, held.width)?
+            } else if isolated.len() > 0 {
+                let held = test_acquire_jobserver_lease(test_clamped_width(isolated.len(), jobs))
+                defer test_lease_release(mut held)
+                blood.dev_arm64.run_worker(image, isolated, held.width)?
+            } else {
+                Option<blood.dev.WorkerOutputs>.None
+            }
+        } catch {
+            e => { let _ = try std.os.eprint("test worker: ${blood.dev.fault_text(e)}\n"); return [] }
+        }
+        if answer is .Some(reply) {
+            worker = true
+            let path = blood.drive_core.env_text("BLOOD_DEV_STATS")
+            if blood.drive_core.dev_stats_path_ok(path) {
+                let line = "runner=jit pid=${reply.pid} cases=${reply.outputs.len()} standalone=${cmds.len() - reply.outputs.len()} run_ns=${reply.run_ns} elapsed_ns=${std.rt.monotonic_ns() - t0}\n"
+                let _ = blood.drive_core.dev_stats_write_runner(path, line, false)
+            }
+            if any_host {
+                let host = [c.clone() for c in cmds if !case_isolated(c)]
+                let results = test_run_capture_leased(host, jobs) ?? return []
+                raw = merge_native_rows(cmds, reply.outputs.clone(), move results)
+            } else { raw = reply.outputs.clone() }
+        }
+    }
+    if !worker {
+        if require {
+            let _ = try std.os.eprint("ARM64 test worker unavailable before execution\n")
+            return []
+        }
+        raw = test_run_capture_leased(cmds, jobs) ?? return []
+    }
+    if raw.len() != cmds.len() || !capture_native_rows(names, plans, cmds, raw, worker, entered) { return [] }
+    outputs_from_capture(raw) ?? []
+}
+
+priv fn outputs_from_capture(raw: Vec<std.sys.BytesOutput>) -> Option<Vec<std.sys.Output>> {
+    let outputs: Vec<std.sys.Output> = Vec.with_capacity(raw.len())
+    for r in raw {
+        if r.spawn is .Some { return .None }
+        outputs.push(std.sys.Output {
+            status: r.status,
+            stdout: std.sys.decode_utf8_lossy(r.stdout),
+            stderr: std.sys.decode_utf8_lossy(r.stderr),
+            timed_out: r.timed_out,
+            elapsed_ms: r.elapsed_ms,
+        })
+    }
+    .Some(outputs)
+}
+
+/// Package constructors can start threads at dlopen. They belong in a fresh
+/// process even when the selected case otherwise qualifies for the worker.
+pub fn test_jit_image(image: blood.dev_arm64.Image, native: blood.emit.NativeLinkSpec) -> Option<TestJit> needs { std.os.Libc } {
+    let inputs = native.inputs
+    if blood.drive_core.env_text("BLOOD_DEV_JIT") == "0" || native.c_sources.len() != 0 || inputs.native_objs.len() != 0 ||
+        inputs.libs.len() != 0 || inputs.frameworks.len() != 0 || inputs.ld_flags.len() != 0 { return .None }
+    let jit = provide { std.sys.SystemFs } { (try blood.dev_arm64.jit_image(image)).ok() } ?? return .None
+    .Some(.Arm64(jit))
+}
+
+/// One finished batch child's `Output` as a `TestOutcome`: `elapsed_ms` is the wall time the
+/// caller measured for that child in the window, and a child that never ran reads as a
+/// crash. A child this run killed for its budget reads `Timeout` at `limit_ms`, never
+/// `Crash { signal: 9 }`: a timeout is not a crash and must not be counted as one. A failure's
+/// site is the assert the child's trap names, else `NO_TEST_SITE`: never the dispatch index.
+priv fn find_unique_sub(hay: str, needle: str) -> Option<u64> {
+    if hay.len < needle.len || needle.len == 0 { return Option.None }
+    let hit: Option<u64> = Option.None
+    for at: u64 in 0..(hay.len - needle.len + 1) {
+        let same = for k: u64 in 0..needle.len {
+            if hay.byte(at + k) != needle.byte(k) { break false }
+        } else { true }
+        if same {
+            if hit is Option.Some { return Option.None }
+            hit = Option.Some { value: at }
+        }
+    }
+    hit
+}
+
+/// Lowercase hex digit (`0-9`, `a-f`) matching the native check emitter's alphabet.
+priv fn native_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return Option.Some { value: b - 48u8 } }
+    if b >= 97u8 && b <= 102u8 { return Option.Some { value: b - 97u8 + 10u8 } }
+    Option.None
+}
+
+/// Reverse `@__blood_rt_write_err_escaped` for a bounded operand: `\\` -> `\`, `\xHH` -> the
+/// escaped C0/DEL/C1 scalar. Any other escape or non-lowercase hex fails closed (None).
+priv fn decode_native_check_str(s: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s.byte(i)
+        if b != 92u8 {
+            if (b < 32u8 && b != 9u8 && b != 10u8) || b == 127u8 || (b == 0xc2u8 && i + 1u64 < s.len && s.byte(i + 1u64) >= 0x80u8 && s.byte(i + 1u64) <= 0x9fu8) {
+                return Option.None
+            }
+            out.push_byte(b)
+            i = i + 1u64
+        } else if i + 1u64 >= s.len {
+            return Option.None
+        } else {
+            let next = s.byte(i + 1u64)
+            if next == 92u8 {
+                out.push_byte(92u8)
+                i = i + 2u64
+            } else if next != 120u8 {
+                return Option.None
+            } else if i + 3u64 >= s.len {
+                return Option.None
+            } else {
+                let hv = match native_hex_nibble(s.byte(i + 2u64)) {
+                    Option.Some { value: v } => v,
+                    Option.None => return Option.None,
+                }
+                let lv = match native_hex_nibble(s.byte(i + 3u64)) {
+                    Option.Some { value: v } => v,
+                    Option.None => return Option.None,
+                }
+                let v: u8 = (hv << 4u8) | lv
+                if (v < 32u8 && v != 9u8 && v != 10u8) || v == 127u8 {
+                    out.push_byte(v)
+                } else if v >= 128u8 && v <= 159u8 {
+                    out.push_byte(0xc2u8)
+                    out.push_byte(v)
+                } else {
+                    return Option.None
+                }
+                i = i + 4u64
+            }
+        }
+    }
+    try { Option.Some(std.bytes.to_str(out.view_of())?) } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+/// Bound overlong native `CheckState.Full` string operands through the shared
+/// `blood.format_assert_str_cmp` window (so the native runner prints the same first-diff detail as
+/// the VM) without touching `blood.eval`: `test_bin_run_fast`'s Emit stage cone stays separate.
+/// Operands are decoded from `bytes` so invalid UTF-8 in the header path cannot taint the body.
+priv fn bound_native_assert_message(move message: str, bytes: [u8]) -> str {
+    if message.len <= 240 { return message }
+    let key = "blood failure: assert failed in "
+    let key_bytes = std.bytes.of_str(key)
+    let at = std.bytes.find(bytes, 0u64, bytes.len, key_bytes.view_of())
+    if at == bytes.len { return message }
+    let nl = std.bytes.find_byte(bytes, at + key.len, bytes.len, 10u8)
+    if nl == bytes.len { return message }
+    let head = native_output_text(bytes[0u64..(nl + 1u64)])
+    let body_end = bytes.len
+    if body_end > nl + 1u64 && bytes[body_end - 1u64] == 10u8 { body_end = body_end - 1u64 }
+    if body_end <= nl + 1u64 { return message }
+    let body_bytes = bytes[(nl + 1u64)..body_end]
+    let (body, body_utf8_ok) = try { (std.bytes.to_str(body_bytes)?, true) } catch {
+        std.Malformed { .. } => (std.path.OsPath.from_bytes(body_bytes).display_safe(), false),
+    }
+    if body.len >= 8 && body.byte(0) == '"' && body.byte(body.len - 1) == '"' {
+        for sep in ["\" != \"", "\" == \""] {
+            if find_unique_sub(body, sep) is Option.Some { value: pos } && pos >= 1 && pos + sep.len <= body.len - 1 {
+                let raw_l = body[1u64..pos]
+                let raw_r = body[(pos + sep.len)..(body.len - 1)]
+                if raw_l.len > blood.ASSERT_MAX_STR_BYTES || raw_r.len > blood.ASSERT_MAX_STR_BYTES {
+                    let op_word = sep[2u64..4u64]
+                    if body_utf8_ok {
+                        if decode_native_check_str(raw_l) is Option.Some { value: dec_l } {
+                            if decode_native_check_str(raw_r) is Option.Some { value: dec_r } {
+                                return "${head}${blood.format_assert_str_cmp(dec_l, dec_r, op_word)}\n"
+                            }
+                        }
+                    }
+                    return "${head}${blood.format_assert_str(raw_l)} ${op_word} ${blood.format_assert_str(raw_r)}\n"
+                }
+                return message
+            }
+        }
+    }
+    if body.len > 512 {
+        let cut: u64 = 480
+        while cut < body.len && cut > 0 && (body.byte(cut) & 192u8) == 128u8 { cut = cut - 1 }
+        return "${head}${body[0u64..cut]}… (len ${body.len})\n"
+    }
+    message
+}
+
+// Native stderr may include raw filenames. Escape only malformed bytes before any str slice.
+fn native_output_text(bytes: [u8]) -> str {
+    try { std.bytes.to_str(bytes)? } catch {
+        std.Malformed { .. } => std.path.OsPath.from_bytes(bytes).display_safe()
+    }
+}
+
+pub fn c3_exit_outcome(o: std.sys.Output, bytes: [u8], elapsed_ms: u64, limit_ms: u64) -> blood.drive_core.TestOutcome {
+    if o.timed_out { return blood.drive_core.TestOutcome.Timeout { elapsed_ms: limit_ms, limit_ms } }
+    let exit_code = match o.status {
+        .Code { code: 0 } => return blood.drive_core.TestOutcome.Pass { elapsed_ms, stdout: o.stdout.clone(), stderr: o.stderr.clone() }
+        .Code { code } => code.to_u32()
+        .Signal { number } => return blood.drive_core.TestOutcome.Crash { signal: number, message: native_output_text(bytes), elapsed_ms }
+        .Unknown => 255u32
+    }
+    let message = native_output_text(bytes)
+    let site = native_trap_site(message) ?? blood.drive_core.NO_TEST_SITE
+    blood.drive_core.TestOutcome.Fail { exit_code, site, elapsed_ms, message: bound_native_assert_message(move message, bytes) }
+}
+
+/// Upper VM step ceiling for huge cold cones (`>= VM_TEST_HUGE_CONE` units with no cached `tbin`)
+/// and standalone trace/sim runs that do not cut over to a native slice.
+pub const VM_TEST_STEPS: u64 = 200000000
+pub const VM_TEST_STEPS_MIN: u64 = 5000000
+pub const VM_TEST_STEPS_MAX: u64 = 50000000
+pub const VM_TEST_STEPS_PER_UNIT: u64 = 25000
+pub const VM_TEST_HUGE_CONE: u64 = 4000
+
+/// Per-test VM step ceiling scaled by reachable unit count: clamps `cone_units * 25_000` to
+/// `[5M, 50M]` so loop-heavy small/medium cones cut over early to native, while keeping up to
+/// `VM_TEST_STEPS` (`200M`) for huge cold cones (`>= 4,000` units with no cached `tbin`).
+pub fn vm_test_steps(cone_units: u64, has_cached_tbin: bool) -> u64 {
+    let cap = if cone_units >= VM_TEST_HUGE_CONE && !has_cached_tbin { VM_TEST_STEPS } else { VM_TEST_STEPS_MAX }
+    if cone_units >= cap / VM_TEST_STEPS_PER_UNIT { return cap }
+    let scaled = cone_units * VM_TEST_STEPS_PER_UNIT
+    if scaled < VM_TEST_STEPS_MIN { VM_TEST_STEPS_MIN } else { scaled }
+}
+
+/// Heap allocations one test may make on the VM before it falls back too: the VM frees nothing, so
+/// a deep walk that rebuilds a growing route string costs O(n²) bytes there and would fill memory.
+/// A million cells and `blood.eval.VM_MAX_BYTES` of built text stop a deep test well inside a test's
+/// wall clock and the machine's memory.
+pub const VM_TEST_ALLOCS: u64 = 1000000
+
+/// Wall-clock cutover ceiling (ms) for non-VM-only tests on the serial BIR VM: a slow pure test
+/// cuts over quickly to the parallel native binary with its full configured `limit_ms`, rather
+/// than burning 30 s × N serially on the interpreter before native runs start.
+pub const VM_TEST_CUTOVER_MS: u64 = 500
+
+/// Effective VM wall-clock ceiling for a non-VM-only test: `min(limit_ms, VM_TEST_CUTOVER_MS)`,
+/// preserving `0` (unbounded) for callers that test step budgets without a wall-clock deadline.
+priv fn vm_cutover_limit_ms(limit_ms: u64) -> u64 {
+    if limit_ms == 0u64 || limit_ms <= VM_TEST_CUTOVER_MS { limit_ms } else { VM_TEST_CUTOVER_MS }
+}
+
+/// `BLOOD_TEST_VM` set to any non-empty value other than `0`
+/// (e.g. `1`, matching `dev_test_auto_backend()`) enables the optional BIR-VM lane for pure
+/// tests that do not already require it (`vm_only()`, `--trace`, `--search`, and `--engine vm`
+/// always stay on the VM regardless). When unset (or `0`), tests execute natively by default;
+/// sanitizer runs (`BLOOD_RT_SCRUB=1`/`BLOOD_RT_NOCACHE=1`/`BLOOD_RT_GUARD=1`) and
+/// `BLOOD_DEV_STRICT=1` always keep the lane off because the VM's own heap never sees those flags.
+pub fn vm_lane_on() -> bool needs { std.os.Libc } {
+    if sanitizer_run() || blood.drive_core.env_is_one("BLOOD_DEV_STRICT") { return false }
+    let mode = provide { std.sys.SystemEnv } { std.sys.env_knob("TEST_VM") } ?? ""
+    mode != "" && mode != "0"
+}
+
+/// The VM's guest OS tag for a program closed for `target`.
+pub fn vm_target_os(target: str) -> Option<u8> {
+    if blood.eval.interp_guest_os(target) is .Some(value) { return .Some(value) }
+    let fallback = if std.text.contains(target, "linux") { compiler.LlvmTarget.X86_64Linux }
+        else if std.text.contains(target, "windows") { compiler.LlvmTarget.X86_64Windows }
+        else if std.text.contains(target, "wasm") { compiler.LlvmTarget.Wasm32Unknown }
+        else { compiler.LlvmTarget.Aarch64MacOs }
+    .Some(compiler.target_os_tag(fallback))
+}
+
+/// A batch's VM module and the functions its link stubbed, each with why: a run refuses only those.
+pub struct VmTestModule { module: compiler.BirModule, gaps: Vec<(u32, str)>, row_hashes: Vec<blood.Hash> }
+
+/// Link `prog` in memory into one report-ABI BIR module (the units, consts and runtime bindings the
+/// native build emits, entered at `prog`'s dispatch unit), no wire written or read. A function that
+/// fails structural verification or the call ABI is one gap (`blood.link.UnitFaults.Gap`), an
+/// unverified proof refuses the whole link, and runtime tables only a native binary reads are not
+/// required; any other link refusal is a `Gap` naming it.
+/// hand: copy the units until the link reads `FinalUnit`s in place
+pub fn vm_test_module(prog: blood.query.ClosedBundle) -> VmTestModule fails { blood.eval.Gap } {
+    let units: Vec<blood.link.LinkUnit> = [cu.unit.clone() for cu in prog.units]
+    let consts: Vec<blood.Baked> = [c.baked.clone() for c in prog.consts]
+    let rt: Vec<blood.link.RtBinding> = Vec.with_capacity(prog.runtime.len())
+    for r in prog.runtime {
+        if r.unit_index >= prog.units.len() { fail blood.eval.Gap { what: "runtime binding unit index out of bounds" } }
+        rt.push(blood.link.RtBinding { name: r.name.clone(), id: prog.units[r.unit_index].content })
+    }
+    let dispatch = vm_dispatch_unit(prog)?
+    if dispatch >= prog.units.len() { fail blood.eval.Gap { what: "test dispatch unit index out of bounds" } }
+    let entry = prog.units[dispatch].unit.id
+    let linked = try {
+        blood.link.link_bir_named(units, prog.sigs, consts, [], rt, prog.target, compiler.EntryAbi.Report, Option<blood.Hash>.Some { value: entry }, blood.link.LinearPolicy.AllowWithProof, blood.link.UnitFaults.Gap)?
+    } catch {
+        blood.Unsupported { .. } => fail blood.eval.Gap { what: "test module link refused" }
+        std.Malformed { at } => fail blood.eval.Gap { what: "malformed test unit at $at" }
+        compiler.InvalidBir { .. } => fail blood.eval.Gap { what: "invalid test module BIR" }
+        compiler.BodyGap { reason } => fail blood.eval.Gap { what: reason }
+        blood.link.RtMissing { names, .. } => fail blood.eval.Gap { what: "missing test runtime: ${std.text.join(names, ", ")}" }
+    }
+    VmTestModule { module: linked.wire.module, gaps: [(g.func, g.what.clone()) for g in linked.gaps], row_hashes: linked.row_hashes }
+}
+
+/// The index in `prog.units` of the unit a test program enters at.
+priv fn vm_dispatch_unit(prog: blood.query.ClosedBundle) -> u64 fails { blood.eval.Gap } {
+    match prog.entry {
+        blood.query.BundleEntry.Tests { dispatch_unit, .. } => dispatch_unit
+        blood.query.BundleEntry.Main { .. } | blood.query.BundleEntry.Exports { .. } => fail blood.eval.Gap { what: "a non-test bundle has no test dispatch" }
+    }
+}
+
+/// Each test case's own symbol (the `SymbolHash` of its unit's `LinkUnit.symbol`, the one the link
+/// writes as that unit's `BirRef.Callee`), in dispatch order; None for a case whose unit has no
+/// symbol or no unit at all, which then runs natively. Every case takes its slot, so entry `i` is
+/// always case `i`'s and a run never hands one test another test's function.
+pub fn closed_test_symbols(prog: blood.query.ClosedBundle) -> Vec<Option<compiler.SymbolHash>> {
+    match prog.entry {
+        blood.query.BundleEntry.Main { .. } | blood.query.BundleEntry.Exports { .. } => []
+        blood.query.BundleEntry.Tests { cases, .. } => {
+            let syms: Vec<Option<compiler.SymbolHash>> = []
+            for c in cases {
+                if prog.unit_by_id.lookup(c.unit_id) is Option.Some { value: idx } && idx < prog.units.len() {
+                    syms.push(match prog.units[idx].unit.symbol { Option.Some { value: name } => Option.Some { value: compiler.symbol_hash(name) }, Option.None => Option<compiler.SymbolHash>.None })
+                } else {
+                    syms.push(Option<compiler.SymbolHash>.None)
+                }
+            }
+            syms
+        }
+    }
+}
+
+/// `tests[i]`'s function index in `m`: the function whose ref row is `BirRef.Callee` of
+/// `tests[i]`; None when `tests[i]` has no symbol or `m` holds no such function.
+pub fn vm_test_entries(m: compiler.BirModule, tests: Vec<Option<compiler.SymbolHash>>) -> Vec<Option<u32>> {
+    vm_test_entries_in(blood.eval.test_index(m), tests)
+}
+
+priv fn vm_test_entries_in(ix: blood.eval.TestIndex, tests: Vec<Option<compiler.SymbolHash>>) -> Vec<Option<u32>> {
+    [match t { Option.Some { value: sym } => ix.function_of(sym), Option.None => Option<u32>.None } for t in tests]
+}
+
+/// The seeds `blood test` rings every seeded test through by default: `0` through `7`. The ring
+/// stops at the first seed that fails and the whole ring is sealed as that test's one verdict, so
+/// a pure test's cache keeps exactly one row.
+pub const TEST_SEED_RING: u64 = blood.query.TEST_SEED_RING_LEN
+
+/// Traps the native run would hit the same way, so the VM's failure is the test's verdict; a spent
+/// step budget or VM limit is the VM's own, and the VM charges allocations native code does not.
+/// A false `requires` or `ensures` stops native code exactly as it stops the VM.
+priv fn vm_trap_final(kind: compiler.BirTrapKind) -> bool {
+    kind is compiler.BirTrapKind.AssertionFailed | compiler.BirTrapKind.BoundsCheck | compiler.BirTrapKind.IntegerOverflow | compiler.BirTrapKind.DivisionByZero | compiler.BirTrapKind.ShiftOutOfBounds | compiler.BirTrapKind.Utf8Boundary | compiler.BirTrapKind.Deadlock | compiler.BirTrapKind.RequiresViolation | compiler.BirTrapKind.EnsuresViolation
+}
+
+/// By case, whether the test reaches a function the VM link left as a gap (`vt.gaps`): a VM run that
+/// never enters the gap would pass a program the native build may not take, and that pass would be
+/// sealed, so each of these runs natively. A gap with no unit of its own taints every test.
+priv fn vm_gap_tainted(prog: blood.query.ClosedBundle, vt: VmTestModule) -> Vec<bool> {
+    let cases: Vec<Option<u64>> = match prog.entry {
+        blood.query.BundleEntry.Tests { cases, .. } => [prog.unit_by_id.get_cloned(c.unit_id) for c in cases]
+        blood.query.BundleEntry.Main { .. } | blood.query.BundleEntry.Exports { .. } => []
+    }
+    let by_sym = Map.new<compiler.SymbolHash, u64>()
+    for i: u64 in 0..prog.units.len() {
+        if prog.units[i].unit.symbol is .Some(name) { by_sym.insert(compiler.symbol_hash(name), i) }
+    }
+    let gaps: Vec<Option<u64>> = []
+    for (fi, _) in vt.gaps {
+        let f = fi.to_u64()
+        let sym: Option<compiler.SymbolHash> = if f < vt.module.functions.len() {
+            let key = vt.module.functions[f].def.to_u64()
+            if key < vt.module.refs.len() { compiler.bir_ref_symbol(vt.module.refs[key]) } else { .None }
+        } else {
+            .None
+        }
+        gaps.push(match sym { .Some(value) => by_sym.get_cloned(value), .None => .None })
+    }
+    let succ: Vec<Vec<Option<u64>>> = Vec.with_capacity(prog.units.len())
+    for cu in prog.units {
+        let out: Vec<Option<u64>> = []
+        for r in cu.unit.refs { if r is .Some(h) { out.push(prog.unit_by_hash.get_cloned(h)) } }
+        succ.push(out)
+    }
+    vm_gap_reach(succ, gaps, [r.unit_index for r in prog.runtime], cases)
+}
+
+/// Whether each of `cases` (a unit index, `.None` for none) reaches a unit in `gaps` over `succ`
+/// (each unit's callees; `.None` an edge out of the program): one reverse walk from the gaps.
+/// A gap with no unit (`.None`) or one in `runtime` (which every test links) taints every case;
+/// a case with no unit (`.None`) or out-of-range index is tainted.
+priv fn vm_gap_reach(succ: Vec<Vec<Option<u64>>>, gaps: Vec<Option<u64>>, runtime: Vec<u64>, cases: Vec<Option<u64>>) -> Vec<bool> {
+    let n = succ.len()
+    let rt = Set.new<u64>()
+    for r in runtime { rt.insert(r); () }
+    let tainted: Vec<bool> = Vec.filled(n, false)
+    let work: Vec<u64> = []
+    let all: bool = false
+    for g in gaps {
+        match g {
+            .Some(u) => if u < n {
+                if rt.contains(u) { all = true }
+                if !tainted[u] { tainted[u] = true; work.push(u) }
+            } else { all = true }
+            .None => all = true
+        }
+    }
+    if all { return Vec.filled(cases.len(), true) }
+    let at: Vec<u64> = Vec.filled(n + 1, 0u64)
+    for i: u64 in 0..n { for edge in succ[i] { if edge is .Some(j) && j < n { at[j + 1] = at[j + 1] + 1 } } }
+    for j: u64 in 0..n { at[j + 1] = at[j + 1] + at[j] }
+    let fill: Vec<u64> = [at[j] for j: u64 in 0..n]
+    let callers: Vec<u64> = Vec.filled(at[n], 0u64)
+    for i: u64 in 0..n { for edge in succ[i] { if edge is .Some(j) && j < n { callers[fill[j]] = i; fill[j] = fill[j] + 1 } } }
+    loop (wi: u64 = 0) {
+        if wi >= work.len() { break }
+        let u = work[wi]
+        for k: u64 in at[u]..at[u + 1] {
+            let c = callers[k]
+            if !tainted[c] { tainted[c] = true; work.push(c) }
+        }
+        continue(wi + 1)
+    }
+    [match c { .Some(u) => u >= n || tainted[u], .None => true } for c in cases]
+}

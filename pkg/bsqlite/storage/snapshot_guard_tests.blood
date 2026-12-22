@@ -1,0 +1,679 @@
+namespace bsqlite;
+
+test "guard exclusive writer blocks a second reader and release permits a fresh snapshot" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("w1-lock")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/plain.db"
+        std.sys.Fs.write(path, test_bytes(FIXTURE_BASIC))?
+        let p = acquire(path, .Exclusive, dir)?
+        assert p.lease.access is .Exclusive && p.files.main is .Some && page_count(p) == 13
+        let busy = try {
+            let q = Pager.open(path)?
+            Pager.close(move q)
+            false
+        } catch { e => e is .Busy }
+        Pager.close(move p)
+        assert busy
+        let reopened = Pager.open(path)?
+        defer Pager.close(move reopened)
+        assert header(reopened).schema_format == 4
+    }
+}
+
+test "guard missing database remains absent and SHM outranks journal which outranks WAL" {
+    provide { std.sys.MemFs } {
+        let p = acquire("/new", .Exclusive, "/")?
+        assert p.lease.guard is .Absent && p.snap.head.extent is .Virtual
+        Pager.close(move p)
+        assert !std.sys.Fs.exists("/new")?
+        std.sys.Fs.write("/new-wal", [1])?
+        std.sys.Fs.write("/new-journal", [2])?
+        std.sys.Fs.write("/new-shm", [3])?
+        assert try { let q = acquire("/new", .Exclusive, "/")?; Pager.close(move q); false } catch { e => e is .Busy }
+        std.sys.Fs.remove("/new-shm")?
+        assert try { let q = acquire("/new", .Exclusive, "/")?; Pager.close(move q); false } catch { e => e is .Unsupported }
+        std.sys.Fs.remove("/new-journal")?
+        assert try { let q = acquire("/new", .Exclusive, "/")?; Pager.close(move q); false } catch { e => e is .Corrupt }
+        assert !std.sys.Fs.exists("/new")?
+    }
+}
+
+priv fn published_three() -> std.bytes.Bytes {
+    // Independent native-endian WalIndexHdr for FIXTURE_WAL frame three.
+    let one: [u8] = b"\x18\xe2\x2d\x00\x00\x00\x00\x00\x07\x00\x00\x00\x01\x00\x00\x10\x03\x00\x00\x00\x02\x00\x00\x00\xe1\x13\x8d\x45\x0c\x3b\xa7\xe5\x16\x2a\x39\x65\x06\x71\x0e\xf2\x8c\x94\x12\x5c\xc1\xe0\x18\xcd"
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_bytes(one)
+    hdr.push_bytes(one)
+    hdr.resize(104, 0)
+    hdr.push_u32_le(3)
+    hdr.resize(120, 255)
+    hdr.resize(32768, 0)
+    hdr
+}
+
+test "guard live index headers require two matching copies, native checksum and bounded marks" {
+    let b = published_three()
+    let h = inspect_index(b.view_of())?
+    assert h.end == 3 && h.pages == 2 && h.size == 4096 && h.change == 7 && !h.big
+    assert h.salt1 == 0x162a3965 && h.salt2 == 0x06710ef2 && h.sum1 == 0x458d13e1 && h.sum2 == 0xe5a73b0c
+    b.set(8, 9)
+    assert try { let _ = inspect_index(b.view_of())?; false } catch { e => e is .Busy }
+    b.set(56, 9)
+    assert try { let _ = inspect_index(b.view_of())?; false } catch { e => e is .Busy }
+    b.set(8, 7)
+    b.set(56, 7)
+    b.put_u32_le(104, 4)
+    assert try { let _ = inspect_index(b.view_of())?; false } catch { e => e is .Busy }
+}
+
+test "guard read-only pin uses the existing mark and cannot invent one on an unmarked index" {
+    provide { std.sys.MemFs } {
+        let b = published_three()
+        std.sys.Fs.write("/marks", test_bytes(b.view_of()))?
+        let fd = std.sys.Fs.open("/marks", .Read)?
+        defer std.sys.close_quiet(move fd)
+        let pin = pin_live(fd, .ReadOnly)?
+        assert pin.slot == .Positive(1, 3) && pin.published.end == 3 && pin.backfill == 0
+        b.put_u32_le(104, 0xffff_ffff)
+        std.sys.Fs.write("/unmarked", test_bytes(b.view_of()))?
+        let unmarked = std.sys.Fs.open("/unmarked", .Read)?
+        defer std.sys.close_quiet(move unmarked)
+        assert try { let _ = pin_live(unmarked, .ReadOnly)?; false } catch { e => e is .Busy }
+    }
+}
+
+test "guard keeps the idle SHM lock and invalidates both index headers together" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/idle", test_bytes(FIXTURE_WAL_DB))?
+        std.sys.Fs.write("/idle-shm", std.bytes.Bytes.into_vec(published_three()))?
+        let p = acquire("/idle", .Exclusive, "/")?
+        defer Pager.close(move p)
+        assert p.lease.guard is .IdleLocked
+        let before = std.sys.Fs.read("/idle-shm")?
+        assert before[12] == 1 && before[60] == 1
+        invalidate_idle(mut p)?
+        let after = std.sys.Fs.read("/idle-shm")?
+        assert after.len() == 32768
+        for i in 0..96 { assert after[i] == 0 }
+        assert before.view_of()[96..32768].eq(after.view_of()[96..32768])
+    }
+}
+
+test "guard rejects an incomplete checkpoint sample before a reader can install a mark" {
+    let b = published_three()
+    assert try { let _ = inspect_index(b.view_range(0, 120))?; false } catch { e => e is .Busy }
+    b.put_u32_le(96, 2)
+    b.put_u32_le(128, 1)
+    assert try { let _ = inspect_index(b.view_of())?; false } catch { e => e is .Busy }
+    b.put_u32_le(128, 4)
+    assert try { let _ = inspect_index(b.view_of())?; false } catch { e => e is .Busy }
+    b.put_u32_le(128, 3)
+    assert inspect_index(b.view_of())?.end == 3
+}
+
+test "guard an older positive mark protects the published end, not a later checked suffix" {
+    let b = published_three()
+    let pub = inspect_index(b.view_of())?
+    let pin = LivePin { published: pub, slot: .Positive(2, 1), backfill: 1, attempted: 1 }
+    let h = parse_wal_header(FIXTURE_WAL)?
+    let sum = Pair { a: pub.sum1, b: pub.sum2 }
+    let log = Rolling { header: h, checked: 3, sum, committed: Frontier { frames: 3, pages: 2, sum } }
+    validate_pin(pin, log)?
+    log.checked = 4
+    assert try { validate_pin(pin, log)?; false } catch { e => e is .Busy }
+    log.checked = 3
+    log.sum.a ^= 1
+    assert try { validate_pin(pin, log)?; false } catch { e => e is .Busy }
+    log.sum = sum
+    pin.backfill = 2
+    pin.attempted = 2
+    assert try { validate_pin(pin, log)?; false } catch { e => e is .Busy }
+    pin.slot = .Positive(1, 3)
+    log.header.salt2 ^= 1
+    assert try { validate_pin(pin, log)?; false } catch { e => e is .Busy }
+}
+
+test "guard a later reader joins the first reader's index and only the index's maker may retire it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("l2-join")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/w.db"
+        std.sys.Fs.write(path, test_bytes(FIXTURE_WAL_DB))?
+        std.sys.Fs.write("$path-wal", test_bytes(FIXTURE_WAL))?
+        // Alone, the maker removes the index it created when it closes.
+        let solo = acquire(path, .Reader, "")?
+        assert solo.lease.guard is .Live && solo.files.made_shm && std.sys.Fs.exists("$path-shm")?
+        Pager.close(move solo)
+        assert !std.sys.Fs.exists("$path-shm")?
+        let first = acquire(path, .Reader, "")?
+        let .Live(a) = first.lease.guard else { fail Error.Busy }
+        let second = acquire(path, .Reader, "")?
+        let .Live(b) = second.lease.guard else { fail Error.Busy }
+        assert first.files.recovered && !second.files.recovered && !second.files.made_shm
+        assert a.published.end == 3 && b.published.end == 3 && b.slot == .Positive(1, 3)
+        // A shared owner bars the exclusive writer and the maker's retirement.
+        assert try { let w = acquire(path, .Exclusive, dir)?; Pager.close(move w); false } catch { e => e is .Busy }
+        Pager.close(move first)
+        assert std.sys.Fs.exists("$path-shm")?
+        Pager.close(move second)
+        assert std.sys.Fs.exists("$path-shm")?
+        // An idle index left behind is rebuilt by the next first opener.
+        let again = acquire(path, .Reader, "")?
+        assert again.lease.guard is .Live && again.files.recovered && !again.files.made_shm
+        Pager.close(move again)
+        let writer = acquire(path, .Exclusive, dir)?
+        assert writer.lease.guard is .IdleLocked
+        Pager.close(move writer)
+    }
+}
+
+test "guard a word past a live map's end falls back to the descriptor instead of reading zero" {
+    assert word_fits(0, 4) && word_fits(GUARD_SHM_PREFIX - 4, GUARD_SHM_PREFIX)
+    assert !word_fits(GUARD_SHM_PREFIX - 3, GUARD_SHM_PREFIX) && !word_fits(5, 4) && !word_fits(std.u64.MAX, 8)
+    provide { std.sys.MemFs } {
+        let index = std.bytes.Bytes.new()
+        for i in 0u64..64u64 { index.push_u32_le((i + 1).to_u32()) }
+        std.sys.Fs.write("/shm", test_bytes(index.view_of()))?
+        let mapped = std.bytes.Bytes.new()
+        for i in 0u64..8u64 { mapped.push_u32_le((i + 100).to_u32()) }
+        let fd = try { std.sys.Fs.open("/shm", .Read)? } catch { _ => fail Error.Io }
+        let maps = no_shm_maps()
+        maps.push_linear(ShmMap { id: std.sys.FileId { dev: 0, low: 0 }, map: std.SharedReadMap.from_bytes(move mapped), rw: std.SharedReadWriteMap.empty() })
+        let scratch = std.bytes.Bytes.new()
+        let words = try {
+            assert guard_word(fd, maps.view_linear(), 28, mut scratch)? == 107
+            assert guard_word(fd, maps.view_linear(), 32, mut scratch)? == 9
+            assert guard_word(fd, maps.view_linear(), 252, mut scratch)? == 64
+        }
+        std.sys.close_quiet(move fd)
+        drop_shm_maps(move maps)
+        if words is .Err(e) { fail e }
+    }
+}
+
+test "guard cold exclusive WAL commit records idle_append and still rejects SHM truncation" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-cold-idle")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        let db = Database.open_writer(path, dir)?
+        defer Database.close(move db)
+        let _ = db.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); PRAGMA wal_checkpoint(TRUNCATE)")?
+        let st = db.prepare("PRAGMA locking_mode=EXCLUSIVE")?
+        let stepped = try st.step(mut db)
+        match Statement.finish(move st, mut db) {
+            .Closed => (),
+            .Failed(e) => fail e,
+            .WrongOwner(still) => { release_statement(move still); fail Error.Usage },
+        }
+        if stepped is .Err(e) { fail e }
+        assert db.session.pager.idle_append is .None
+        // First commit after TRUNCATE is cold and still records idle_append.
+        let _ = db.exec("INSERT INTO t VALUES(1, 10)")?
+        assert db.session.pager.idle_append is .Some
+        let _ = db.exec("INSERT INTO t VALUES(2, 20)")?
+        let shm_bytes = std.sys.Fs.read("$path-shm")?
+        for i in 0..96u64 { assert shm_bytes[i] == 0 }
+        let wal_len = std.sys.Fs.stat("$path-wal")?.len
+        let fd = std.sys.Fs.open("$path-shm", .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, 96)?
+        assert (try db.exec("INSERT INTO t VALUES(3, 30)")) is .Err(.Busy)
+        assert std.sys.Fs.stat("$path-wal")?.len == wal_len
+    }
+}
+
+@derive(Copy)
+priv struct SgLockState {
+    priv target_slot: u64 = 1u64,
+    priv fail_shared: u64 = 0u64,
+    priv shared_code: i32 = 0i32,
+    priv fail_unlock: u64 = 0u64,
+    priv unlock_code: i32 = 0i32,
+    priv short_attempted: u64 = 0u64,
+    priv excl_calls: u64 = 0u64,
+    priv shared_calls: u64 = 0u64,
+    priv unlock_calls: u64 = 0u64,
+}
+
+priv shareable service SgLockCtrl {
+    fn reset();
+    fn set(target_slot: u64, fail_shared: u64, shared_code: i32, fail_unlock: u64, unlock_code: i32, short_attempted: u64);
+    fn counts() -> (u64, u64, u64);
+    fn note_excl(slot: u64);
+    fn take_shared(slot: u64) -> i32;
+    fn take_unlock(slot: u64) -> i32;
+    fn take_short_attempted() -> bool;
+}
+
+priv layer SgLockCtrlMem: SgLockCtrl {
+    let st: std.sync.Shared<std.sync.Mutex<SgLockState>> = std.sync.Shared.new_mutex<SgLockState>(SgLockState {})
+    fn reset() {
+        std.sync.Shared.with_mutex<SgLockState, ()>(st, |mut s: SgLockState| {
+            s = SgLockState {}
+        })
+    }
+    fn set(target_slot: u64, fail_shared: u64, shared_code: i32, fail_unlock: u64, unlock_code: i32, short_attempted: u64) {
+        std.sync.Shared.with_mutex<SgLockState, ()>(st, |mut s: SgLockState| {
+            s = SgLockState {
+                target_slot,
+                fail_shared,
+                shared_code,
+                fail_unlock,
+                unlock_code,
+                short_attempted,
+                excl_calls: 0u64,
+                shared_calls: 0u64,
+                unlock_calls: 0u64,
+            }
+        })
+    }
+    fn counts() -> (u64, u64, u64) {
+        std.sync.Shared.with_mutex<SgLockState, (u64, u64, u64)>(st, |mut s: SgLockState| -> (u64, u64, u64) {
+            (s.excl_calls, s.shared_calls, s.unlock_calls)
+        })
+    }
+    fn note_excl(slot: u64) {
+        std.sync.Shared.with_mutex<SgLockState, ()>(st, |mut s: SgLockState| {
+            if slot == s.target_slot { s.excl_calls += 1 }
+        })
+    }
+    fn take_shared(slot: u64) -> i32 {
+        std.sync.Shared.with_mutex<SgLockState, i32>(st, |mut s: SgLockState| -> i32 {
+            if slot != s.target_slot { return 0i32 }
+            s.shared_calls += 1
+            if s.fail_shared == 0 { return 0i32 }
+            s.fail_shared -= 1
+            s.shared_code
+        })
+    }
+    fn take_unlock(slot: u64) -> i32 {
+        std.sync.Shared.with_mutex<SgLockState, i32>(st, |mut s: SgLockState| -> i32 {
+            if slot != s.target_slot { return 0i32 }
+            s.unlock_calls += 1
+            if s.fail_unlock == 0 { return 0i32 }
+            s.fail_unlock -= 1
+            s.unlock_code
+        })
+    }
+    fn take_short_attempted() -> bool {
+        std.sync.Shared.with_mutex<SgLockState, bool>(st, |mut s: SgLockState| -> bool {
+            if s.short_attempted == 0 { return false }
+            s.short_attempted -= 1
+            true
+        })
+    }
+}
+
+priv layer SgLockFs: std.sys.Fs needs { std.sys.Fs, SgLockCtrl } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        match how {
+            .RangeExclusive { start, len } => {
+                if len == 1 && start >= GUARD_WAL_READ_LOCK && start < GUARD_SQLITE_SHM_DMS {
+                    SgLockCtrl.note_excl(start - GUARD_WAL_READ_LOCK)
+                }
+            }
+            .RangeShared { start, len } => {
+                if len == 1 && start >= GUARD_WAL_READ_LOCK && start < GUARD_SQLITE_SHM_DMS {
+                    let code = SgLockCtrl.take_shared(start - GUARD_WAL_READ_LOCK)
+                    if code != 0i32 { fail std.sys.io_of(code, "") }
+                }
+            }
+            .RangeUnlock { start, len } => {
+                if len == 1 && start >= GUARD_WAL_READ_LOCK && start < GUARD_SQLITE_SHM_DMS {
+                    let code = SgLockCtrl.take_unlock(start - GUARD_WAL_READ_LOCK)
+                    if code != 0i32 { fail std.sys.io_of(code, "") }
+                }
+            }
+            _ => (),
+        }
+        std.sys.Fs.lock(fd, how)?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at == GUARD_SHM_ATTEMPTED && len == 4 && SgLockCtrl.take_short_attempted() {
+            return 0u64
+        }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+priv fn sg_peer_can_share(path: str, slot: u64) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let peer = std.sys.Fs.open(path, .Read)?
+    defer std.sys.close_quiet(move peer)
+    guard_try_lock(peer, .RangeShared { start: GUARD_WAL_READ_LOCK + slot, len: 1 })?
+}
+
+priv fn sg_prepare_stale_mark(mut p: Pager, hold_keep: bool) needs { std.sys.Fs, std.test.Asserts } fails { Error, std.sys.IoError } {
+    release_read_lock(mut p)
+    let .Some(shm) = p.files.shm else { fail Error.Io }
+    let .Live(old) = p.lease.guard else { fail Error.Corrupt }
+    let none = no_shm_maps()
+    defer drop_shm_maps(move none)
+    let fd = std.os.from_raw(shm.raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    for i in 1u64..GUARD_SHM_READERS {
+        assert guard_try_lock(fd, .RangeExclusive { start: GUARD_WAL_READ_LOCK + i, len: 1 })?
+        let val: u32 = if i == 1 { 1u32 } else { GUARD_MARK_UNUSED }
+        guard_write_u32(fd, GUARD_SHM_MARKS + i * 4, val)?
+        if i == 1 && hold_keep {
+            assert guard_try_lock(fd, .RangeShared { start: GUARD_WAL_READ_LOCK + i, len: 1 })?
+        } else {
+            std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + i, len: 1 })?
+        }
+    }
+    let before = std.bytes.Bytes.new()
+    let idx = guard_read_index(fd, none.view_linear(), mut before)?
+    assert idx.published.end >= 2
+    let next_pin = old
+    next_pin.slot = .Positive(1u32, 1u32)
+    p.lease.guard = .Live(next_pin)
+    p.read_lock_held = hold_keep
+}
+
+test "guard abandon slot surfaces downgrade and unlock failures without retrying" {
+    provide { std.sys.MemFs, SgLockCtrlMem } {
+        provide { SgLockFs } {
+            let b = published_three()
+            std.sys.Fs.write("/marked", test_bytes(b.view_of()))?
+            b.put_u32_le(GUARD_SHM_MARKS + 4, GUARD_MARK_UNUSED)
+            std.sys.Fs.write("/unmarked", test_bytes(b.view_of()))?
+
+            // Newly claimed slot: downgrade Busy plus unlock EIO stops retrying and fails Io, leaving the lock held.
+            let fd = std.sys.Fs.open("/unmarked", .ReadWrite)?
+            defer std.sys.close_quiet(move fd)
+            SgLockCtrl.set(1u64, 1u64, std.os.EAGAIN, 1u64, std.os.EIO, 0u64)
+            let take_res = try pin_live(fd, .ReadWrite)
+            let (e1, s1, u1) = SgLockCtrl.counts()
+            SgLockCtrl.reset()
+            assert take_res is .Err(.Io)
+            assert e1 == 1u64 && s1 == 1u64 && u1 == 1u64
+            assert !sg_peer_can_share("/unmarked", 1u64)?
+            let after_unmarked = std.sys.Fs.read("/unmarked")?
+            assert le32(after_unmarked.view_of(), GUARD_SHM_MARKS + 4)? == GUARD_MARK_UNUSED
+            std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+            assert sg_peer_can_share("/unmarked", 1u64)?
+
+            // Control: when unlocking a newly claimed slot succeeds, downgrade Busy retries and pins cleanly.
+            SgLockCtrl.set(1u64, 1u64, std.os.EAGAIN, 0u64, 0i32, 0u64)
+            let retry_res = try pin_live(fd, .ReadWrite)
+            let (er, sr, ur) = SgLockCtrl.counts()
+            SgLockCtrl.reset()
+            assert retry_res is .Ok(_)
+            assert er == 2u64 && sr == 2u64 && ur == 1u64
+            assert sg_peer_can_share("/unmarked", 1u64)?
+            std.sys.Fs.lock(fd, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+
+            // Sample confirm failure: unlock EIO on a provisional slot stops retrying and fails Io.
+            let marked = std.sys.Fs.open("/marked", .ReadWrite)?
+            defer std.sys.close_quiet(move marked)
+            SgLockCtrl.set(1u64, 0u64, 0i32, 1u64, std.os.EIO, 1u64)
+            let sample_res = try pin_live(marked, .ReadWrite)
+            let (e2, s2, u2) = SgLockCtrl.counts()
+            SgLockCtrl.reset()
+            assert sample_res is .Err(.Io)
+            assert e2 == 0u64 && s2 == 1u64 && u2 == 1u64
+            std.sys.Fs.lock(marked, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+
+            // Sample confirm failure on an already-shared kept slot skips redundant downgrade and retries cleanly.
+            assert guard_try_lock(marked, .RangeShared { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+            let before = std.bytes.Bytes.new()
+            let after = std.bytes.Bytes.new()
+            let none = no_shm_maps()
+            defer drop_shm_maps(move none)
+            SgLockCtrl.set(1u64, 0u64, 0i32, 0u64, 0i32, 1u64)
+            let kept_res = try guard_pin_live_keep(marked, .ReadWrite, .Some(1u32), none.view_linear(), mut before, mut after)
+            let (e3, s3, u3) = SgLockCtrl.counts()
+            SgLockCtrl.reset()
+            assert kept_res is .Ok(_)
+            assert e3 == 0u64 && s3 == 2u64 && u3 == 0u64
+            std.sys.Fs.lock(marked, .RangeUnlock { start: GUARD_WAL_READ_LOCK + 1, len: 1 })?
+        }
+    }
+}
+
+test "guard repin poisons pager only when abandoning a slot lock fails" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs, SgLockCtrlMem } {
+        provide { SgLockFs } {
+            let none = no_shm_maps()
+            defer drop_shm_maps(move none)
+            let setup = "CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); PRAGMA journal_mode=WAL; INSERT INTO t VALUES(1, 10); INSERT INTO t VALUES(2, 20)"
+
+            // Control: first downgrade fails EIO, abandon downgrade succeeds -> fails Io without poisoning.
+            let db1 = Database.open_writer("/db1", "/")?
+            defer Database.close(move db1)
+            let _ = db1.exec(setup)?
+            sg_prepare_stale_mark(mut db1.session.pager, true)?
+            SgLockCtrl.set(1u64, 1u64, std.os.EIO, 0u64, 0i32, 0u64)
+            let r1 = try repin_live_in(mut db1.session.pager, 0u64, none.view_linear())
+            let (e1, s1, _) = SgLockCtrl.counts()
+            SgLockCtrl.reset()
+            assert r1 is .Err(.Io)
+            assert !(db1.session.pager.phase is .Poisoned)
+            assert e1 == 1u64 && s1 == 2u64
+            assert sg_peer_can_share("/db1-shm", 1u64)?
+
+            // Kept-slot downgrade contention in guard_abandon_slot -> .Lost poisons pager and fails Io without retrying.
+            SgLockCtrl.set(1u64, 2u64, std.os.EAGAIN, 0u64, 0i32, 0u64)
+            let r2 = try repin_live_in(mut db1.session.pager, 0u64, none.view_linear())
+            let (e2, s2, _) = SgLockCtrl.counts()
+            SgLockCtrl.reset()
+            assert r2 is .Err(.Io)
+            assert db1.session.pager.phase is .Poisoned
+            assert e2 == 1u64 && s2 == 2u64
+            assert !sg_peer_can_share("/db1-shm", 1u64)?
+            let shm1 = std.sys.Fs.read("/db1-shm")?
+            assert le32(shm1.view_of(), GUARD_SHM_MARKS + 4)? == 1u32
+
+            // Kept-slot downgrade EIO in guard_abandon_slot -> .Lost poisons pager and fails Io.
+            let db2 = Database.open_writer("/db2", "/")?
+            defer Database.close(move db2)
+            let _ = db2.exec(setup)?
+            sg_prepare_stale_mark(mut db2.session.pager, true)?
+            SgLockCtrl.set(1u64, 2u64, std.os.EIO, 0u64, 0i32, 0u64)
+            let r3 = try repin_live_in(mut db2.session.pager, 0u64, none.view_linear())
+            let (e3, s3, _) = SgLockCtrl.counts()
+            SgLockCtrl.reset()
+            assert r3 is .Err(.Io)
+            assert db2.session.pager.phase is .Poisoned
+            assert e3 == 1u64 && s3 == 2u64
+
+            // Provisional slot unlock EIO during repin (keep = .None) -> .Lost poisons pager and fails Io without retrying.
+            let db3 = Database.open_writer("/db3", "/")?
+            defer Database.close(move db3)
+            let _ = db3.exec(setup)?
+            sg_prepare_stale_mark(mut db3.session.pager, false)?
+            SgLockCtrl.set(1u64, 1u64, std.os.EAGAIN, 1u64, std.os.EIO, 0u64)
+            let r4 = try repin_live_in(mut db3.session.pager, 0u64, none.view_linear())
+            let (e4, s4, u4) = SgLockCtrl.counts()
+            SgLockCtrl.reset()
+            assert r4 is .Err(.Io)
+            assert db3.session.pager.phase is .Poisoned
+            assert e4 == 1u64 && s4 == 1u64 && u4 == 1u64
+        }
+    }
+}
+
+test "guard post-commit repin keeps poisoned state on lost slot unlock" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs, SgLockCtrlMem } {
+        provide { SgLockFs } {
+            let setup = "CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO t VALUES(1, 10); INSERT INTO t VALUES(2, 20)"
+
+            // Failed provisional unlock during post-commit descriptor-based WAL
+            // repin leaves the pager poisoned without installing a successor,
+            // and subsequent operations fail Io until close releases the slot.
+            {
+                let seed = Database.open_writer("/db-post-lost", "/")?
+                defer Database.close(move seed)
+                let _ = seed.exec(setup)?
+            }
+            // Keep a sibling connection holding shared DMS (with no read-mark
+            // slot held) so closing `db` leaves the index in place to probe
+            // release of the stranded slot lock and verify the committed row.
+            let keeper = Database.open_writer("/db-post-lost", "/")?
+            defer Database.close(move keeper)
+            assert !keeper.session.pager.read_lock_held && !keeper.session.pager.tx_write_lock
+            {
+                let db = Database.open_writer("/db-post-lost", "/")?
+                defer Database.close(move db)
+                assert db.session.pager.lease.access is .SharedWriter && db.session.pager.io.shm_rw is .None
+                let before_succ = db.session.pager.observed.successors
+                let _ = db.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(3, 30)")?
+                assert db.session.pager.tx_write_lock && !db.session.pager.read_lock_held
+                let read = db.prepare("SELECT count(*) FROM t")?
+                SgLockCtrl.set(1u64, 1u64, std.os.EAGAIN, 1u64, std.os.EIO, 0u64)
+                let commit_res = try db.exec("COMMIT")
+                let (e1, s1, u1) = SgLockCtrl.counts()
+                SgLockCtrl.reset()
+                let step_res = try read.step(mut db)
+                let retired = try checked_finish(move read, mut db)
+                assert commit_res is .Err(.Io)
+                assert e1 == 1u64 && s1 == 1u64 && u1 == 1u64
+                assert db.is_poisoned() && db.session.pager.phase is .Poisoned
+                assert db.session.pager.observed.successors == before_succ
+                assert !db.session.pager.tx_write_lock
+                assert !sg_peer_can_share("/db-post-lost-shm", 1u64)?
+                assert step_res is .Err(.Io)
+                assert retired is .Err(.Io)
+                assert (try db.query("SELECT count(*) FROM t")) is .Err(.Io)
+                assert (try db.exec("INSERT INTO t VALUES(4, 40)")) is .Err(.Io)
+                assert (try db.exec("ROLLBACK")) is .Err(.Io)
+                assert prepare_error(mut db, "SELECT 1") is .Some(.Io)
+            }
+            assert sg_peer_can_share("/db-post-lost-shm", 1u64)?
+            assert wr_int(mut keeper, "SELECT count(*) FROM t")? == 3i64
+
+            // Control: a non-poisoning repin Io (provisional unlock succeeds)
+            // still completes the already-published commit and keeps the
+            // connection usable.
+            let ctrl = Database.open_writer("/db-post-io", "/")?
+            defer Database.close(move ctrl)
+            let _ = ctrl.exec(setup)?
+            assert ctrl.session.pager.lease.access is .SharedWriter && ctrl.session.pager.io.shm_rw is .None
+            let ctrl_before = ctrl.session.pager.observed.successors
+            let _ = ctrl.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(3, 30)")?
+            SgLockCtrl.set(1u64, 1u64, std.os.EIO, 0u64, 0i32, 0u64)
+            let ctrl_res = try ctrl.exec("COMMIT")
+            let (e2, s2, u2) = SgLockCtrl.counts()
+            SgLockCtrl.reset()
+            assert ctrl_res is .Ok(_)
+            assert e2 == 1u64 && s2 == 1u64 && u2 == 1u64
+            assert !ctrl.is_poisoned() && ctrl.session.pager.phase is .Snapshot
+            assert ctrl.session.pager.observed.successors == ctrl_before + 1
+            assert sg_peer_can_share("/db-post-io-shm", 1u64)?
+            let _ = ctrl.exec("INSERT INTO t VALUES(4, 40)")?
+            assert wr_int(mut ctrl, "SELECT count(*) FROM t")? == 4i64
+
+            // Sibling phase transitions never clear a poisoned pager back to a live phase.
+            let w1 = Database.open_writer("/db-sticky-rw", "/")?
+            defer Database.close(move w1)
+            let _ = w1.exec(setup)?
+            let w2 = Database.open_writer("/db-sticky-rw", "/")?
+            defer Database.close(move w2)
+            repin_live(mut w1.session.pager)?
+            let .Live(pin1) = w1.session.pager.lease.guard else { fail Error.Corrupt }
+            let slot1 = read_lock_index(pin1.slot)
+            let _ = w2.exec("INSERT INTO t VALUES(3, 30)")?
+            acquire_wal_write_lock(mut w1.session.pager)?
+            let none = no_shm_maps()
+            defer drop_shm_maps(move none)
+            SgLockCtrl.set(slot1, 0u64, 0i32, 1u64, std.os.EIO, 0u64)
+            let rr = try refresh_writer_locked_in(mut w1.session.pager, none.view_linear())
+            SgLockCtrl.reset()
+            assert rr is .Err(.Io) && w1.session.pager.phase is .Poisoned
+            assert (try reload_snapshot(mut w1.session.pager, .SharedWriter)) is .Err(.Io)
+            assert w1.session.pager.phase is .Poisoned
+            let w1_head = w1.session.pager.snap.head
+            let w1_succ = w1.session.pager.observed.successors
+            assert (try install_successor(mut w1.session.pager, w1_head, .Wal)) is .Err(.Io)
+            assert w1.session.pager.phase is .Poisoned && w1.session.pager.observed.successors == w1_succ
+
+            let wa = Database.open_writer("/db-sticky-ab", "/")?
+            defer Database.close(move wa)
+            let _ = wa.exec(setup)?
+            repin_live(mut wa.session.pager)?
+            let .Live(pin_a) = wa.session.pager.lease.guard else { fail Error.Corrupt }
+            let slot_a = read_lock_index(pin_a.slot)
+            begin(mut wa.session.pager, .Explicit)?
+            SgLockCtrl.set(slot_a, 0u64, 0i32, 1u64, std.os.EIO, 0u64)
+            let ar = try abort(mut wa.session.pager)
+            SgLockCtrl.reset()
+            assert ar is .Err(.Io) && wa.session.pager.phase is .Poisoned
+        }
+    }
+}
+
+test "guard idle recovery of a pre-existing non-empty shm still requires main alone" {
+    if !shared_wal_supported() { return }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/idle.db", test_bytes(FIXTURE_WAL_DB))?
+        std.sys.Fs.write("/idle.db-wal", test_bytes(FIXTURE_WAL))?
+        let stale = published_three()
+        std.sys.Fs.write("/idle.db-shm", test_bytes(stale.view_of()))?
+        assert std.sys.Fs.stat("/idle.db-shm")?.len == 32768
+        {
+            let peer = std.sys.Fs.open("/idle.db", .Read)?
+            defer std.sys.close_quiet(move peer)
+            assert guard_try_slot(peer.borrow().raw_fd(), .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+            assert try { let bad = acquire("/idle.db", .Reader, "")?; Pager.close(move bad); false } catch { e => e is .Busy }
+            assert try { let bad = acquire("/idle.db", .SharedWriter, "/")?; Pager.close(move bad); false } catch { e => e is .Busy }
+
+            // Direct idle attach_index with shm_needs_sole_owner == .None resets guard to .Watch and releases SHM locks.
+            let p = opening_pager("/idle.db", .Reader, "")?
+            defer Pager.close(move p)
+            let main_ref = test_slot("/idle.db")?
+            assert guard_try_slot(main_ref.raw, .RangeShared { start: GUARD_LOCK_START, len: GUARD_LOCK_LEN })?
+            p.files.main = .Some(main_ref)
+            let st = std.sys.Fs.stat("/idle.db-shm")?
+            p.lease.guard = guard_pin_shm(mut p.files, st, .Reader)?
+            assert p.lease.guard is .IdleLocked && p.shm_needs_sole_owner is .None
+            assert (try attach_index(mut p)) is .Err(.Busy)
+            assert p.lease.guard is .Watch
+            assert sg_peer_can_share("/idle.db-shm", 0u64)?
+        }
+        let ok = acquire("/idle.db", .Reader, "")?
+        defer Pager.close(move ok)
+        assert ok.lease.guard is .Live && ok.files.recovered && ok.shm_needs_sole_owner is .None
+    }
+}
+
+test "guard reset_index_for_generation poisons pager and clears wal_token on mid-reset write failure" {
+    if !shared_wal_supported() { return }
+    for cut in [1u64, 2u64] {
+        provide { TraceDisk } {
+            provide { std.sys.SimFs } {
+                let _ = write_test_script("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(x); INSERT INTO t VALUES(1)")?
+                let db = Database.open_writer("/db", "/")?
+                defer Database.close(move db)
+                let _ = db.exec("INSERT INTO t VALUES(2)")?
+                assert db.session.pager.lease.access is .SharedWriter && db.session.pager.lease.guard is .Live
+                assert db.session.pager.wal_token is .Some && !(db.session.pager.phase is .Poisoned)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: cut, space: 0 })
+                let res = try reset_index_for_generation(mut db.session.pager)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                assert res is .Err(.Io)
+                assert db.session.pager.phase is .Poisoned
+                assert db.session.pager.wal_token is .None
+            }
+        }
+    }
+    provide { std.sys.MemFs } {
+        let _ = write_test_script("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(x); INSERT INTO t VALUES(1)")?
+        let db = Database.open_writer("/db", "/")?
+        defer Database.close(move db)
+        let _ = db.exec("INSERT INTO t VALUES(2)")?
+        let .Some(before) = db.session.pager.wal_token else { fail Error.Corrupt }
+        reset_index_for_generation(mut db.session.pager)?
+        assert db.session.pager.phase is .Snapshot && !db.session.pager.read_lock_held
+        let .Some(after) = db.session.pager.wal_token else { fail Error.Corrupt }
+        assert after.end == 0 && after.change == before.change.wrapping_add(1)
+    }
+}

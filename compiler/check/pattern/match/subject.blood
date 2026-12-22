@@ -1,0 +1,353 @@
+namespace blood.check;
+
+@derive(Copy)
+pub struct PatHolder { pub local: u32, pub value: u32, pub input: PatInput = PatInput.View, pub staged: bool = false }
+pub struct PatSubject { pub t: blood.TyId, pub input: PatInput, pub holders: Vec<PatHolder>, pub columns: Vec<PatColumn> = [] }
+
+priv struct PatSplitLeaf { priv expr: std.meta.Expr, priv path: Vec<u32>, priv opened: bool }
+priv struct SplitSubject { priv leaves: Vec<PatSplitLeaf>, priv values: Vec<CArg>, priv types: Vec<blood.TyId> }
+
+priv fn pat_fits_tuple(pats: Vec<std.meta.PatNode>, p: std.meta.Pat, arity: u64, trail: PatTrail) -> bool {
+    let .Some(next) = trail.fresh(p, pats) else { return false }
+    match pats[p.id] {
+        std.meta.PatNode.Wildcard => true
+        std.meta.PatNode.Tuple { items } => items.len() == arity
+        std.meta.PatNode.Or { alts } => { for alt in alts { if !pat_fits_tuple(pats, alt, arity, next) { break false } } else { true } }
+        _ => false
+    }
+}
+
+priv fn pat_collect_col_pats(pats: Vec<std.meta.PatNode>, p: std.meta.Pat, index: u64, trail: PatTrail, mut out: Vec<std.meta.Pat>, mut has_wild: bool) {
+    let .Some(next) = trail.fresh(p, pats) else { has_wild = true; return }
+    match pats[p.id] {
+        std.meta.PatNode.Wildcard => { has_wild = true }
+        std.meta.PatNode.Tuple { items } => if index < items.len() { out.push(items[index]) } else { has_wild = true }
+        std.meta.PatNode.Or { alts } => for alt in alts { pat_collect_col_pats(pats, alt, index, next, mut out, mut has_wild) }
+        _ => { has_wild = true }
+    }
+}
+
+priv const PAT_SPLIT_MAX_DEPTH: u64 = 64
+priv const PAT_SPLIT_MAX_LEAVES: u64 = 1024
+
+priv fn pat_can_split_tuple(env: Env, s: State, e: std.meta.Expr, pats: Vec<std.meta.Pat>) -> bool {
+    if e.id >= env.d.exprs.len() || e.id >= s.seen.len() || s.seen[e.id] { return false }
+    let std.meta.ExprNode.Tuple { items } = env.d.exprs[e.id] else { return false }
+    if items.len() == 0 { return false }
+    for p in pats { if !pat_fits_tuple(env.d.pats, p, items.len(), PatTrail { ids: [] }) { break false } } else { true }
+}
+
+/// Preflights the split budget (depth and leaf count) before visiting any tuple operand so a tuple
+/// exceeding the budget falls back cleanly to whole-tuple staging instead of emitting a partial split.
+priv fn pat_split_count(env: Env, s: State, e: std.meta.Expr, pats: Vec<std.meta.Pat>, depth: u64, mut count: u64) -> bool {
+    if pat_can_split_tuple(env, s, e, pats) {
+        if depth >= PAT_SPLIT_MAX_DEPTH { return false }
+        let std.meta.ExprNode.Tuple { items } = env.d.exprs[e.id] else { return false }
+        let elems = items.clone()
+        if elems.len() > PAT_SPLIT_MAX_LEAVES || count + elems.len() > PAT_SPLIT_MAX_LEAVES { return false }
+        for i in 0..elems.len() {
+            let next_pats: Vec<std.meta.Pat> = []
+            let dummy = false
+            for p in pats { pat_collect_col_pats(env.d.pats, p, i, PatTrail { ids: [] }, mut next_pats, mut dummy) }
+            if !pat_split_count(env, s, elems[i], next_pats, depth + 1, mut count) { return false }
+        }
+        return true
+    }
+    count += 1
+    count <= PAT_SPLIT_MAX_LEAVES
+}
+
+/// Stages consumed or explicitly moved non-final split tuple leaves into an owned
+/// `PatternRoot { exit: Whole }` local inside their own operand gap before `v_settle_args`.
+/// Staging into a whole local (rather than an unbound temp or a `PatternExit.Apart` root) ensures
+/// later scalar reads observe the move in left-to-right operand order, earlier lazy reads of the
+/// same root settle ahead of the move, and early `return`/`fail`/`break` edges in later operands
+/// track drops and whole-value linear-exit obligations (including opened linear types with no
+/// linear fields). When the holder itself is `Apart`, its value is rebound to move from the fresh
+/// `Whole` staging root at dispatch once every operand has completed.
+priv fn pat_materialize_moves(env: Env, mut s: State, args: Vec<CArg>, mut holders: Vec<PatHolder>) fails { blood.Unsupported } {
+    if args.len() < 2 { return }
+    for i in 0..(args.len() - 1) {
+        let is_move = (holders[i].input is PatInput.Consume)
+            || (s.vals[args[i].value.to_u64()].shape is VShape.Use { access: blood.Binder.Move, .. })
+        if !is_move { continue }
+        let Option.Some((entry, cont)) = args[i].gap else { continue }
+        if !(s.b.blocks[blood.Ordinal.index(entry)].term is blood.cfg.Term.Open) { continue }
+        let saved = s.b.at
+        let span = s.b.span
+        s.b.at = Option.Some(entry)
+        let row = s.b.g.locals.rows[holders[i].local.to_u64()]
+        if row.role is blood.LocalRole.PatternRoot { exit: blood.PatternExit.Apart } {
+            let stage = pat_root(mut s, row.ty, blood.PatternExit.Whole)
+            if v_bind(env, mut s, stage, args[i].value)? {
+                let origin = v_origin(s, args[i].value)
+                let p = v_new(mut s, VShape.Place { local: stage, path: [] }, row.ty, origin)
+                holders[i].value = v_new(mut s, VShape.Use { place: p, access: blood.Binder.Move, copy: false }, row.ty, origin)
+            } else {
+                holders[i].staged = true
+            }
+        } else {
+            let _ = v_bind(env, mut s, holders[i].local, args[i].value)?
+            holders[i].staged = true
+        }
+        if !s.b.is_dead() { s.b.end(blood.cfg.Term.Goto { to: cont })? }
+        s.b.at = saved
+        s.b.span = span
+    }
+}
+
+priv fn pat_subject_split(env: Env, mut s: State, r: Request, e: std.meta.Expr, pats: Vec<std.meta.Pat>, has_wild: bool, last: bool, move prefix: Vec<u32>, mut out: SplitSubject) -> blood.TyId fails { blood.Rejected, blood.Unsupported } {
+    if prefix.len() < PAT_SPLIT_MAX_DEPTH && out.leaves.len() < PAT_SPLIT_MAX_LEAVES && pat_can_split_tuple(env, s, e, pats) {
+        let std.meta.ExprNode.Tuple { items } = env.d.exprs[e.id] else { return ty(mut s, blood.TyNode.Unit, site(e))? }
+        let elems = items.clone()
+        visit_expr(mut s, e)?
+        let child_tys: Vec<blood.TyId> = Vec.with_capacity(elems.len())
+        for i in 0..elems.len() {
+            let next_pats: Vec<std.meta.Pat> = []
+            let next_wild = has_wild
+            for p in pats { pat_collect_col_pats(env.d.pats, p, i, PatTrail { ids: [] }, mut next_pats, mut next_wild) }
+            let next_prefix = prefix.clone()
+            next_prefix.push(i.to_u32())
+            child_tys.push(pat_subject_split(env, mut s, r, elems[i], next_pats, next_wild, last && i + 1 == elems.len(), move next_prefix, mut out)?)
+        }
+        return ty(mut s, blood.TyNode.Tuple { items: child_tys }, site(e))?
+    }
+    let m = v_mark(s)
+    let value = expr(env, mut s, child(r, e, Option.None))?
+    let vt = known_ty(mut s, value, site(e))?
+    agg_concrete(env, s.b.g.types, vt, site(e))?
+    let opened = !has_wild && pats.len() > 0 && (for p in pats { if !pat_opens(env.d.pats, p, PatTrail { ids: [] }) { break false } } else { true })
+    out.leaves.push(PatSplitLeaf { expr: e, path: move prefix, opened })
+    let arg = v_operand(mut s, m, value)?
+    if !last && arg.gap is Option.None && !s.b.is_dead()
+        && s.vals[value.to_u64()].shape is VShape.Temp
+        && ref_linear(env, mut s, vt, site(e))? {
+        // `v_arg_gap` skips already-formed temps; open a gap for non-final linear temps (e.g.
+        // `mk_fd()` or join temps) so `pat_materialize_moves` stages them into a local ahead of
+        // any later operand that may `return`, `fail`, or `break`.
+        let entry = s.b.new_block()
+        let cont = s.b.new_block()
+        s.b.end(blood.cfg.Term.Goto { to: entry })?
+        s.b.enter(cont)?
+        s.b.record_gap(entry, cont)
+        arg.gap = Option.Some((entry, cont))
+    }
+    out.values.push(arg)
+    out.types.push(vt)
+    vt
+}
+
+priv fn pat_subject_whole(env: Env, mut s: State, r: Request, scrutinee: std.meta.Expr, arms: Vec<std.meta.MatchArm>, value: u32) -> PatSubject fails { blood.Rejected, blood.Unsupported } {
+    let t = known_ty(mut s, value, site(scrutinee))?
+    let input = if ref_linear(env, mut s, t, site(scrutinee))? {
+        pat_linear_input(env, mut s, r, scrutinee, value)?
+    } else { PatInput.View }
+    // A match is exhaustive, so when every arm opens the struct no path leaves it whole.
+    let opened = input is PatInput.Consume && (for arm in arms { if !pat_opens(env.d.pats, arm.pat, PatTrail { ids: [] }) { break false } } else { true })
+    let exit = if opened { blood.PatternExit.Apart } else { blood.PatternExit.Whole }
+    PatSubject { t, input, holders: [PatHolder { local: pat_root(mut s, t, exit), value, input }] }
+}
+
+/// Stages a match scrutinee. Tuple literals that every arm destructures (including nested tuple
+/// literals) are split into independent per-leaf `PatternRoot` holders so each leaf decides its
+/// own `PatInput` (`Consume` vs `View`) without forcing a whole-tuple move across mixed owned and
+/// borrowed operands.
+priv fn pat_subject(env: Env, mut s: State, r: Request, scrutinee: std.meta.Expr, arms: Vec<std.meta.MatchArm>) -> PatSubject fails { blood.Rejected, blood.Unsupported } {
+    let arm_pats: Vec<std.meta.Pat> = [arm.pat for arm in arms]
+    let leaf_budget: u64 = 0
+    if !pat_can_split_tuple(env, s, scrutinee, arm_pats) || !pat_split_count(env, s, scrutinee, arm_pats, 0, mut leaf_budget) {
+        let value = expr(env, mut s, child(r, scrutinee, Option.None))?
+        pat_subject_whole(env, mut s, r, scrutinee, arms, value)?
+    } else {
+        let frames = SplitSubject { leaves: [], values: [], types: [] }
+        let t = pat_subject_split(env, mut s, r, scrutinee, arm_pats, false, true, [], mut frames)?
+        let SplitSubject { leaves, values, types } = move frames
+        // Classify each leaf before settling gaps so owned linear places still mark their
+        // `VShape.Use` as `Move` ahead of later operand reads and mutations.
+        let holders: Vec<PatHolder> = Vec.with_capacity(values.len())
+        let columns: Vec<PatColumn> = Vec.with_capacity(values.len())
+        for i in 0..leaves.len() {
+            let input = if ref_linear(env, mut s, types[i], site(leaves[i].expr))? {
+                let leaf = leaves[i].expr
+                let val = values[i].value
+                if pat_fresh(env.d, leaf) || pat_expr_owned(env, s, r, leaf)? || pat_borrowed_place(s, val) {
+                    pat_linear_input(env, mut s, r, leaf, val)?
+                } else if s.vals[val.to_u64()].shape is VShape.Temp | VShape.Dead && pat_owned_temp(env.d, leaf, 0) {
+                    // A whole owned already-formed linear temp (such as a balanced `if`/`match`/`try`
+                    // join or block ending in an explicit `move` of a local or parameter) is consumed;
+                    // the ownership pass rejects it if the moved source is borrowed. Bare place reads
+                    // and field/index projections — including ones wrapped in a block or join whose
+                    // `flow_value`/`v_feed` materialized them into a temp (e.g. `{ let _ = 1; mk_two().a }`
+                    // or `if c { mk_two().a } else { mk_two().b }`) — stay on `pat_linear_input` so
+                    // they are rejected with `linear_copy`.
+                    PatInput.Consume
+                } else {
+                    pat_linear_input(env, mut s, r, leaf, val)?
+                }
+            } else { PatInput.View }
+            let borrow = input is PatInput.View && pat_peel_has_linear(env, mut s, types[i], site(leaves[i].expr))?
+            let exit = if input is PatInput.Consume && leaves[i].opened { blood.PatternExit.Apart } else { blood.PatternExit.Whole }
+            let local = pat_root(mut s, types[i], exit)
+            holders.push(PatHolder { local, value: values[i].value, input })
+            columns.push(PatColumn { path: leaves[i].path.clone(), local, t: types[i], input, borrow })
+        }
+        pat_materialize_moves(env, mut s, values, mut holders)?
+        v_settle_args(env, mut s, values)?
+        PatSubject { t, input: PatInput.View, holders, columns }
+    }
+}
+
+/// Whether `e` syntactically produces a whole owned value when materialized into a
+/// `VShape.Temp | VShape.Dead` leaf: extends `pat_fresh` with explicit `move` of a local or
+/// parameter and diverging `return`/`break` arms, while rejecting bare place reads, projections,
+/// and `TailLoop` (whose non-tail `break` values cannot be verified by a tail-only walk).
+priv fn pat_owned_temp(d: blood.Def, e: std.meta.Expr, depth: u64) -> bool {
+    if e.id >= d.exprs.len() || depth >= d.exprs.len() { return false }
+    let next = depth + 1
+    match d.exprs[e.id] {
+        std.meta.ExprNode.Call | std.meta.ExprNode.CallClosure | std.meta.ExprNode.StructInit | std.meta.ExprNode.StructUpdate | std.meta.ExprNode.EnumInit | std.meta.ExprNode.Tuple | std.meta.ExprNode.Fork | std.meta.ExprNode.Hole | std.meta.ExprNode.Fail | std.meta.ExprNode.Return | std.meta.ExprNode.Break | std.meta.ExprNode.Quote | std.meta.ExprNode.Recur => true
+        std.meta.ExprNode.Let { body } | std.meta.ExprNode.Destructure { body } | std.meta.ExprNode.Defer { body, .. } | std.meta.ExprNode.Errdefer { body, .. } | std.meta.ExprNode.Provide { body } | std.meta.ExprNode.ProvideItems { body } | std.meta.ExprNode.Scope { body } => pat_owned_temp(d, body, next)
+        std.meta.ExprNode.Propagate { value } => pat_owned_temp(d, value, next)
+        std.meta.ExprNode.Move { value } => {
+            value.id < d.exprs.len() && (d.exprs[value.id] is std.meta.ExprNode.Local | std.meta.ExprNode.Param || pat_owned_temp(d, value, next))
+        }
+        std.meta.ExprNode.Block { has_tail, tail } => has_tail && pat_owned_temp(d, tail, next)
+        std.meta.ExprNode.If { then_branch, else_branch } => pat_owned_temp(d, then_branch, next) && pat_owned_temp(d, else_branch, next)
+        std.meta.ExprNode.Match { arms } => arms.len() != 0 && (for arm in arms { if !pat_owned_temp(d, arm.body, next) { break false } } else { true })
+        std.meta.ExprNode.Try { body, arms } => pat_owned_temp(d, body, next) && (for arm in arms { if !pat_owned_temp(d, arm.body, next) { break false } } else { true })
+        std.meta.ExprNode.FailValue { value, on_fail } => match on_fail {
+            std.meta.OnFail.Default { fallback } => pat_owned_temp(d, value, next) && pat_owned_temp(d, fallback, next)
+            std.meta.OnFail.Result => pat_owned_temp(d, value, next)
+        }
+        _ => false
+    }
+}
+
+/// Whether every `break` targeting the enclosing `TailLoop` inside `body` (including non-tail
+/// statements, nested loop `inits`, and nested breaks inside a `break`'s own value, while stopping
+/// at inner loop/closure bodies) yields a fresh expression. Returns `false` on `ExprNode.Quote`
+/// because `sn_push_children` does not descend into quote splice trees, which run in the enclosing
+/// loop scope.
+priv fn pat_breaks_fresh(d: blood.Def, body: std.meta.Expr, depth: u64) -> bool {
+    let n = d.exprs.len()
+    if body.id >= n || depth >= n { return false }
+    let seen = Vec.filled(n, false)
+    let work: Vec<(u64, bool)> = [(body.id, false)]
+    while work.len() != 0 {
+        let (id, lp) = work.pop() ?? break
+        if lp || id >= n || seen[id] { continue }
+        seen[id] = true
+        if d.exprs[id] is std.meta.ExprNode.Quote { return false }
+        if d.exprs[id] is std.meta.ExprNode.Break { value } {
+            if !pat_fresh_at(d, value, depth + 1) { return false }
+        }
+        sn_push_children(d.exprs[id], false, mut work)
+    }
+    true
+}
+
+priv fn pat_fresh_at(d: blood.Def, e: std.meta.Expr, depth: u64) -> bool {
+    if e.id >= d.exprs.len() || depth >= d.exprs.len() { return false }
+    let next = depth + 1
+    match d.exprs[e.id] {
+        // `Break` diverges and never yields a value to its enclosing expression; `pat_breaks_fresh`
+        // validates each `Break.value` once at its enclosing `TailLoop` (avoiding 2^k blowup on
+        // nested `loop { break loop { ... } }`).
+        std.meta.ExprNode.Call | std.meta.ExprNode.CallClosure | std.meta.ExprNode.StructInit | std.meta.ExprNode.StructUpdate | std.meta.ExprNode.EnumInit | std.meta.ExprNode.Tuple | std.meta.ExprNode.Fork | std.meta.ExprNode.Hole | std.meta.ExprNode.Fail | std.meta.ExprNode.Break | std.meta.ExprNode.Quote | std.meta.ExprNode.Recur => true
+        std.meta.ExprNode.Let { body } | std.meta.ExprNode.Destructure { body } | std.meta.ExprNode.Defer { body, .. } | std.meta.ExprNode.Errdefer { body, .. } | std.meta.ExprNode.Provide { body } | std.meta.ExprNode.ProvideItems { body } | std.meta.ExprNode.Scope { body } => pat_fresh_at(d, body, next)
+        std.meta.ExprNode.TailLoop { body } => pat_fresh_at(d, body, next) && pat_breaks_fresh(d, body, next)
+        std.meta.ExprNode.Return { value } | std.meta.ExprNode.Propagate { value } | std.meta.ExprNode.Move { value } => pat_fresh_at(d, value, next)
+        std.meta.ExprNode.Block { has_tail, tail } => has_tail && pat_fresh_at(d, tail, next)
+        std.meta.ExprNode.If { then_branch, else_branch } => pat_fresh_at(d, then_branch, next) && pat_fresh_at(d, else_branch, next)
+        std.meta.ExprNode.Match { arms } => arms.len() != 0 && (for arm in arms { if !pat_fresh_at(d, arm.body, next) { break false } } else { true })
+        std.meta.ExprNode.Try { body, arms } => pat_fresh_at(d, body, next) && (for arm in arms { if !pat_fresh_at(d, arm.body, next) { break false } } else { true })
+        std.meta.ExprNode.FailValue { value, on_fail } => match on_fail {
+            std.meta.OnFail.Default { fallback } => pat_fresh_at(d, value, next) && pat_fresh_at(d, fallback, next)
+            std.meta.OnFail.Result => true
+        }
+        _ => false
+    }
+}
+
+pub fn pat_fresh(d: blood.Def, e: std.meta.Expr) -> bool { pat_fresh_at(d, e, 0) }
+
+pub fn pat_borrowed_place(s: State, value: u32) -> bool {
+    loop (cur: u32 = value, steps: u64 = 0) {
+        if steps >= s.vals.len() || cur.to_u64() >= s.vals.len() { break false }
+        match s.vals[cur.to_u64()].shape {
+            VShape.Place => break true
+            VShape.Use { place, copy: false, .. } => continue(place, steps + 1)
+            VShape.Project { base, .. } => {
+                let through_ref = match closed_ty(s, base) {
+                    .Some(bt) => blood.Ordinal.index(bt) < s.b.g.types.nodes.len() &&
+                        (s.b.g.types.nodes[blood.Ordinal.index(bt)] is blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Slice)
+                    .None => false
+                }
+                if through_ref { break true } else { continue(base, steps + 1) }
+            }
+            VShape.Get { buffer, .. } => {
+                let through_ref = match closed_ty(s, buffer) {
+                    .Some(bt) => blood.Ordinal.index(bt) < s.b.g.types.nodes.len() &&
+                        (s.b.g.types.nodes[blood.Ordinal.index(bt)] is blood.TyNode.View | blood.TyNode.Mut | blood.TyNode.Slice)
+                    .None => false
+                }
+                if through_ref { break true } else { continue(buffer, steps + 1) }
+            }
+            _ => break false
+        }
+    }
+}
+
+pub fn pat_expr_owned(env: Env, s: State, r: Request, input: std.meta.Expr) -> bool fails { blood.Rejected, blood.Unsupported } {
+    let at = site(input)
+    match env.d.exprs[input.id] {
+        std.meta.ExprNode.Param { index } => local_row(s, index).binder is blood.Binder.Move
+        std.meta.ExprNode.Local { name } => binding(r.scope, name, at)?.binder is blood.Binder.Move
+        // A written `move` names the place it empties: the ownership pass answers for it.
+        std.meta.ExprNode.Move => true
+        _ => false
+    }
+}
+
+/// Marks a checked `VShape.Use` place for `move` consumption, or rejects values without one.
+priv fn pat_take_place(mut s: State, at: blood.Site, value: u32) fails { blood.Rejected } {
+    match s.vals[value.to_u64()].shape {
+        VShape.Use { place, copy: false } => {
+            s.vals[value.to_u64()].shape = VShape.Use { place, access: blood.Binder.Move, copy: false }
+        }
+        // `move` over a value that sits in no one place (a `const`, an `if` over two locals).
+        _ => fail reject(at, blood.Code.LinearCopy, [blood.DiagArg.Word { text: "`move` empties the place it names, and this names none: bind the value with `let` first" }])
+    }
+}
+
+/// Consumes an explicitly `move`d source (`for x in move seq`): a fresh value, or a place
+/// (including projected struct and tuple fields) rooted at an owned parameter, local or `move`.
+/// Implicit matches keep calling `pat_expr_owned` without peeling fields so `match h.st` on an
+/// owned struct's linear field stays borrowed (Stage 1C).
+pub fn pat_consume(env: Env, mut s: State, r: Request, input: std.meta.Expr, value: u32) fails { blood.Rejected, blood.Unsupported } {
+    let at = site(input)
+    if pat_fresh(env.d, input) { return }
+    let root: std.meta.Expr = loop (e: std.meta.Expr = input, steps: u64 = 0) {
+        if steps >= env.d.exprs.len() || e.id >= env.d.exprs.len() { break e }
+        match env.d.exprs[e.id] {
+            std.meta.ExprNode.Field { base, .. } => continue(base, steps + 1)
+            _ => break e
+        }
+    }
+    if root.id < env.d.exprs.len() && pat_expr_owned(env, s, r, root)? {
+        pat_take_place(mut s, at, value)?
+        return
+    }
+    fail reject(at, blood.Code.LinearCopy, [])
+}
+
+pub fn pat_linear_input(env: Env, mut s: State, r: Request, input: std.meta.Expr, value: u32) -> PatInput fails { blood.Rejected, blood.Unsupported } {
+    let at = site(input)
+    if pat_fresh(env.d, input) { return PatInput.Consume }
+    if pat_expr_owned(env, s, r, input)? {
+        pat_take_place(mut s, at, value)?
+        return PatInput.Consume
+    }
+    if pat_borrowed_place(s, value) { return PatInput.View }
+    fail reject(at, blood.Code.LinearCopy, [])
+}

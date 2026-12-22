@@ -1,0 +1,323 @@
+/// `TrapSiteIndex`, `TrapSiteTable`, site-interning, and sorted-definition
+/// helpers split verbatim from `llvm_rt_prelude.blood`.
+namespace compiler;
+
+// Module-scoped sites have stable relocation names. Sort symbols, not numeric expression
+// IDs, when writing definitions (the cold helpers may be requested in any body order).
+/// Row-count threshold above which [[TrapSiteTable]] spills site-key lookups into `Set<str>`.
+priv const TRAP_SITE_INDEX_MIN: u64 = 8u64
+
+/// Shared internal `alwaysinline` SSO string packer symbol recorded in `TrapSiteTable.sites`.
+priv const SSO_PACK_SYM: str = "@__blood_sso_pack"
+
+/// Lazy deduplication and located-site cache attached to [[TrapSiteTable]].
+/// External callers may append directly to `sites`; call [[reset_trap_site_index]] after
+/// replacing or filtering `sites` in place (such as [[compact_wasm_traps_in_fn]]).
+priv struct TrapSiteIndex {
+    priv keys_ready: bool = false
+    priv synced: u64 = 0u64
+    priv min_len: u64 = 0u64
+    priv keys: Set<str> = Set.new<str>()
+    priv loc_owner: str = ""
+    priv loc_syms: Map<str, str> = Map.new<str, str>()
+    priv has_anon_site: bool = false
+    priv has_anon_fn: bool = false
+    priv has_sso_pack: bool = false
+}
+
+/// The records a body's cold paths need beside it, keyed by symbol: `sites` (trap-site records, and
+/// the declarations and thread-locals a runtime inline needs) and `allocs` (out-of-line helper
+/// definitions and `@llvm.used` pins a body needs).
+pub struct TrapSiteTable {
+    sites: Vec<EmitRow>,
+    allocs: Vec<EmitRow>,
+    strip_blame: bool = false,
+    /// Count of [[intern_site]], [[intern_anon_site]], and [[intern_located_site]] calls recorded
+    /// against this table (including deduplicated hits and anonymous-site rewrites), summed across
+    /// [[merge_traps]], so writers such as `@export` wrappers can tell without scanning IR whether
+    /// marshaling emitted a trap site.
+    trap_interns: u64 = 0u64,
+    /// Lazily maintained dedup and located-site cache over `sites` (assumes external append-only;
+    /// call [[reset_trap_site_index]] after replacing `sites` in place).
+    priv idx: TrapSiteIndex = TrapSiteIndex {},
+}
+pub fn trap_table() -> TrapSiteTable { TrapSiteTable { sites: Vec.new(), allocs: Vec.new() } }
+
+/// Clear all cached [[TrapSiteTable]] lookup state after `t.sites` is replaced or shrunk.
+priv fn reset_trap_site_index(mut t: TrapSiteTable) {
+    t.idx.keys_ready = false
+    t.idx.synced = 0u64
+    t.idx.min_len = 0u64
+    t.idx.keys.clear()
+    t.idx.loc_owner = ""
+    t.idx.loc_syms.clear()
+    t.idx.has_anon_site = false
+    t.idx.has_anon_fn = false
+    t.idx.has_sso_pack = false
+}
+
+/// Drop stale cache state if `t.sites` was shrunk externally below the recorded high-water mark.
+@inline
+priv fn trap_check_not_shrunk(mut t: TrapSiteTable) {
+    if t.sites.len() < t.idx.min_len { reset_trap_site_index(mut t) }
+}
+
+/// Record `t.sites.len()` as a high-water mark whenever a cached entry relies on prior rows staying.
+@inline
+priv fn trap_mark_min_len(mut t: TrapSiteTable) {
+    let n = t.sites.len()
+    if n > t.idx.min_len { t.idx.min_len = n }
+}
+
+/// Mirror `sites[from..to]` keys into `idx.keys` without aliasing [[TrapSiteTable]] across fields.
+priv fn trap_sync_keys(sites: Vec<EmitRow>, mut idx: TrapSiteIndex, from: u64, to: u64) {
+    for i in from..to { let _ = idx.keys.insert_str_view(sites[i].key) }
+    idx.synced = to
+    if to > idx.min_len { idx.min_len = to }
+}
+
+/// Whether `t.sites` already holds a row keyed by `key`.
+/// Scans linearly while `t.sites.len() <= TRAP_SITE_INDEX_MIN`, then lazily syncs into `t.idx.keys`.
+priv fn trap_has_site_key(mut t: TrapSiteTable, key: str) -> bool {
+    let n = t.sites.len()
+    if n < t.idx.min_len { reset_trap_site_index(mut t) }
+    if !t.idx.keys_ready {
+        if n <= TRAP_SITE_INDEX_MIN {
+            for r in t.sites { if r.key == key { return true } }
+            return false
+        }
+        t.idx.keys.reserve(n + 1u64)
+        trap_sync_keys(t.sites, mut t.idx, 0u64, n)
+        t.idx.keys_ready = true
+    } else {
+        let synced = t.idx.synced
+        if synced < n { trap_sync_keys(t.sites, mut t.idx, synced, n) }
+    }
+    t.idx.keys.contains_str(key)
+}
+
+/// Append `row` to `t.sites`, keeping `t.idx.keys` synced when already populated.
+priv fn trap_push_site(mut t: TrapSiteTable, move row: EmitRow) {
+    let n = t.sites.len()
+    if n < t.idx.min_len { reset_trap_site_index(mut t) }
+    if t.idx.keys_ready {
+        let synced = t.idx.synced
+        if synced < n { trap_sync_keys(t.sites, mut t.idx, synced, n) }
+        let _ = t.idx.keys.insert_str_view(row.key)
+        let next = n + 1u64
+        t.idx.synced = next
+        if next > t.idx.min_len { t.idx.min_len = next }
+    }
+    t.sites.push(move row)
+}
+
+/// Whether `t.sites` already holds [[SSO_PACK_SYM]], using the cached presence flag on `t`.
+priv fn trap_has_sso_pack(mut t: TrapSiteTable) -> bool {
+    trap_check_not_shrunk(mut t)
+    if t.idx.has_sso_pack { return true }
+    if trap_has_site_key(mut t, SSO_PACK_SYM) {
+        t.idx.has_sso_pack = true
+        trap_mark_min_len(mut t)
+        return true
+    }
+    false
+}
+
+/// Append [[SSO_PACK_SYM]]'s row to `t.sites` and record its cached presence flag.
+priv fn trap_push_sso_pack(mut t: TrapSiteTable, move row: EmitRow) {
+    trap_push_site(mut t, move row)
+    t.idx.has_sso_pack = true
+    trap_mark_min_len(mut t)
+}
+
+/// A library trap unwinds through `_longjmp` into a C caller; clear the per-thread quiet depth
+/// first so the caller's next fallible call traces its failures instead of inheriting a sticky 1.
+pub const FAIL_QUIET_ZERO_IR: str = "%qtr = call ptr @llvm.threadlocal.address.p0(ptr @__blood_fail)\n%qq = getelementptr inbounds %FailTrace, ptr %qtr, i64 0, i32 $FAIL_TRACE_QUIET_FIELD\nstore i32 0, ptr %qq, align 4\n"
+
+/// `pkg/term/exit.c` puts a crashed TUI's terminal back: raw mode off and the alternate screen
+/// (`?1049`) left, so a trap does not strand the shell it ran in. Only a program that links
+/// `term` carries it, so `push_weak_default_stubs` defines it `weak ${link}` (hidden in
+/// `Program`/`Resident`/`Library`, default in `HostExport`): `term`'s strong definition replaces
+/// this no-op at link on macOS `ld64` and ELF alike, and a program without `term` links too.
+pub const RESTORE_ABNORMAL_IR: str = "call void @blood_restore_abnormal_exit()\n"
+/// The crash handler's restore: `pkg/term`'s lock-free, async-signal-safe one, which never waits on
+/// a writer the signal interrupted. Weak no-op here as `blood_restore_abnormal_exit` is.
+pub const RESTORE_ABNORMAL_ASYNC_IR: str = "call void @blood_restore_abnormal_exit_async()\n"
+/// Where a release compiler's stage-id record lives (`blood.emit.render_stage_ids_ll` defines the
+/// strong `@__b2_stage_ids_ptr` beside `@__b2_stage_ids_v1`): every other program links this null,
+/// so reading the record is one call, never a scan of the executable's bytes.
+pub const DEFINE_STAGE_IDS_PTR: str = "define weak hidden ptr @__b2_stage_ids_ptr() #0 {\nret ptr null\n}\n"
+
+
+/// On ELF, give trap-site records a significant address (`linkonce hidden`) instead of `private
+/// unnamed_addr` so symbol resolution deduplicates identical `@.site_` / `@.lsite_` records across
+/// shards (and LLD's safe ICF does not compare their PC-relative relocations quadratically).
+priv fn site_row_linkage(target: LlvmTarget) -> (str, bool) {
+    let local = !(target_profile(target).obj_format is .Elf)
+    let link = if local { "private unnamed_addr" } else { "linkonce hidden" }
+    (link, local)
+}
+
+/// Shared anonymous trap-site symbol emitted under `LocateMode.Strip`.
+pub const ANON_SITE_SYM: str = "@.site_anon"
+/// Shared anonymous blame-function-name symbol emitted under `LocateMode.Strip`.
+pub const ANON_FN_SYM: str = "@.fn_anon"
+
+/// Intern the single shared anonymous trap-site record (`fn_off = 8`, `expr = -1`, inline
+/// `"?\00"`). Self-contained with zero relocations so every stripped trap site collapses onto one
+/// record and LLVM can tail-merge duplicate trap blocks inside a function.
+pub fn intern_anon_site(mut t: TrapSiteTable, target: LlvmTarget) -> str {
+    t.trap_interns = t.trap_interns + 1u64
+    intern_anon_site_inner(mut t, target)
+}
+
+/// Shared body of [[intern_anon_site]] that interns [[ANON_SITE_SYM]] without counting the call.
+priv fn intern_anon_site_inner(mut t: TrapSiteTable, target: LlvmTarget) -> str {
+    trap_check_not_shrunk(mut t)
+    if t.idx.has_anon_site { return ANON_SITE_SYM }
+    if trap_has_site_key(mut t, ANON_SITE_SYM) {
+        t.idx.has_anon_site = true
+        trap_mark_min_len(mut t)
+        return ANON_SITE_SYM
+    }
+    let (link, local) = site_row_linkage(target)
+    trap_push_site(mut t, global_row(ANON_SITE_SYM, "$ANON_SITE_SYM = $link constant { i32, i32, [2 x i8] } { i32 8, i32 $SITE_EXPR_NONE, [2 x i8] c\"?\\00\" }, align 4\n", local))
+    t.idx.has_anon_site = true
+    trap_mark_min_len(mut t)
+    ANON_SITE_SYM
+}
+
+/// Intern the single shared anonymous blame-function-name C string (`"?\00"`) outside
+/// `.blood_blame`, used under `LocateMode.Strip` wherever a caller-site or blame helper expects
+/// a non-null function-name pointer.
+pub fn intern_anon_fn(mut t: TrapSiteTable, target: LlvmTarget) -> str {
+    trap_check_not_shrunk(mut t)
+    if t.idx.has_anon_fn { return ANON_FN_SYM }
+    if trap_has_site_key(mut t, ANON_FN_SYM) {
+        t.idx.has_anon_fn = true
+        trap_mark_min_len(mut t)
+        return ANON_FN_SYM
+    }
+    let (link, local) = site_row_linkage(target)
+    trap_push_site(mut t, global_row(ANON_FN_SYM, "$ANON_FN_SYM = $link constant [2 x i8] c\"?\\00\", align 1\n", local))
+    t.idx.has_anon_fn = true
+    trap_mark_min_len(mut t)
+    ANON_FN_SYM
+}
+
+/// One trap site: an 8-byte { i32 fn_off, i32 expr } record whose first word is the distance from
+/// the record to its owner's blame string (trunc (sub (ptrtoint owner) (ptrtoint site))). The
+/// assembler folds it to one PC-relative relocation against the owner, so a site costs no dynamic
+/// relocation and no pointer word, and a reader recovers the name in two instructions.
+pub fn intern_site(mut t: TrapSiteTable, owner: str, expr: Option<u32>, target: LlvmTarget) -> str {
+    t.trap_interns = t.trap_interns + 1u64
+    if t.strip_blame { return intern_anon_site_inner(mut t, target) }
+    let expr_word: i32 = site_expr_word(expr)
+    let sym = site_symbol(owner, expr_word)
+    if trap_has_site_key(mut t, sym) { return sym }
+    let (link, local) = site_row_linkage(target)
+    trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $expr_word }, align 4\n", local))
+    sym
+}
+
+/// The layout key a `"file:line"` string's content address is derived under.
+pub const SITE_LOC_DOMAIN: str = "b2.llvm.loc.v1"
+
+/// Located sites on ELF have two offsets into mergeable strings. LLD's
+/// safe ICF hashes neither target, so all these 12-byte records enter
+/// one quadratic comparison. Give the record a significant address and
+/// let symbol resolution share it by owner and line across shards.
+pub fn intern_located_site(mut t: TrapSiteTable, owner: str, loc_text: str, target: LlvmTarget) -> str {
+    t.trap_interns = t.trap_interns + 1u64
+    if t.strip_blame { return intern_anon_site_inner(mut t, target) }
+    trap_check_not_shrunk(mut t)
+    if t.idx.loc_owner == owner {
+        if t.idx.loc_syms.lookup_str(loc_text) is Option.Some(cached) { return cached }
+    }
+    let loc_hex = derive_hex64(SITE_LOC_DOMAIN, loc_text)
+    let loc_sym = loc_symbol(loc_hex)
+    if !trap_has_site_key(mut t, loc_sym) {
+        trap_push_site(mut t, cstr_row(loc_sym, loc_text))
+    }
+    let sym = located_site_symbol(owner, loc_hex)
+    if !trap_has_site_key(mut t, sym) {
+        let (link, local) = site_row_linkage(target)
+        trap_push_site(mut t, global_row(sym, "$sym = $link constant { i32, i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $owner to i64), i64 ptrtoint (ptr $sym to i64)) to i32), i32 $SITE_LOCATED_EXPR, i32 trunc (i64 sub (i64 ptrtoint (ptr $loc_sym to i64), i64 ptrtoint (ptr $sym to i64)) to i32) }, align 4\n", local))
+    }
+    if t.idx.loc_owner != owner {
+        t.idx.loc_syms.clear()
+        t.idx.loc_owner = owner.clone()
+    }
+    t.idx.loc_syms.insert_str_view(loc_text, sym.clone())
+    trap_mark_min_len(mut t)
+    sym
+}
+
+/// Inline site decoder: loads `%fn_name_<id>`, computes `#<12-lowercase-hex>`-trimmed `%fn_len_<id>`,
+/// loads `%expr_id_<id>`, and resolves `%is_loc_<id>` / `%loc_ptr_<id>` when `expr_id == -2`.
+priv fn push_site_decode_ir(mut out: str, id: str, site: str) {
+    out.push("%fn_off_$id = load volatile i32, ptr $site, align 4\n%fn_name_$id = getelementptr i8, ptr $site, i32 %fn_off_$id\n%exp_$id = getelementptr inbounds { i32, i32 }, ptr $site, i64 0, i32 1\n%expr_id_$id = load volatile i32, ptr %exp_$id, align 4\nbr label %sd_in_$id\nsd_in_$id:\nbr label %slen_h_$id\nslen_h_$id:\n%slen_i_$id = phi i64 [ 0, %sd_in_$id ], [ %slen_n_$id, %slen_b_$id ]\n%slen_p_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %slen_i_$id\n%slen_c_$id = load i8, ptr %slen_p_$id, align 1\n%slen_z_$id = icmp eq i8 %slen_c_$id, 0\nbr i1 %slen_z_$id, label %slen_d_$id, label %slen_b_$id\nslen_b_$id:\n%slen_n_$id = add i64 %slen_i_$id, 1\nbr label %slen_h_$id\nslen_d_$id:\n%gt13_$id = icmp ugt i64 %slen_i_$id, 13\n%trim_$id = sub i64 %slen_i_$id, 13\nbr i1 %gt13_$id, label %chk_h_$id, label %fn_d_$id\nchk_h_$id:\n%hp_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %trim_$id\n%hc_$id = load i8, ptr %hp_$id, align 1\n%ish_$id = icmp eq i8 %hc_$id, 35\nbr i1 %ish_$id, label %hx_l_$id, label %fn_d_$id\nhx_l_$id:\n%hxi_$id = phi i64 [ 1, %chk_h_$id ], [ %hxn_$id, %hx_ok_$id ]\n%hxd_$id = icmp ugt i64 %hxi_$id, 12\nbr i1 %hxd_$id, label %fn_d_$id, label %hx_b_$id\nhx_b_$id:\n%hxo_$id = add i64 %trim_$id, %hxi_$id\n%hxp_$id = getelementptr inbounds i8, ptr %fn_name_$id, i64 %hxo_$id\n%hxc_$id = load i8, ptr %hxp_$id, align 1\n%hxd0_$id = sub i8 %hxc_$id, 48\n%isd_$id = icmp ult i8 %hxd0_$id, 10\n%hxa0_$id = sub i8 %hxc_$id, 97\n%isaf_$id = icmp ult i8 %hxa0_$id, 6\n%ishx_$id = or i1 %isd_$id, %isaf_$id\nbr i1 %ishx_$id, label %hx_ok_$id, label %fn_d_$id\nhx_ok_$id:\n%hxn_$id = add i64 %hxi_$id, 1\nbr label %hx_l_$id\nfn_d_$id:\n%ktrim_$id = phi i1 [ false, %slen_d_$id ], [ false, %chk_h_$id ], [ true, %hx_l_$id ], [ false, %hx_b_$id ]\n%fnl64_$id = select i1 %ktrim_$id, i64 %trim_$id, i64 %slen_i_$id\n%fn_len_$id = trunc i64 %fnl64_$id to i32\n%is_loc_$id = icmp eq i32 %expr_id_$id, $SITE_LOCATED_EXPR\nbr i1 %is_loc_$id, label %loc_y_$id, label %loc_d_$id\nloc_y_$id:\n%locp_$id = getelementptr inbounds { i32, i32, i32 }, ptr $site, i64 0, i32 2\n%loco_$id = load volatile i32, ptr %locp_$id, align 4\n%locs_$id = getelementptr i8, ptr $site, i32 %loco_$id\nbr label %loc_d_$id\nloc_d_$id:\n%loc_ptr_$id = phi ptr [ %locs_$id, %loc_y_$id ], [ null, %fn_d_$id ]\n")
+}
+
+pub fn merge_traps(mut t: TrapSiteTable, move from: TrapSiteTable) {
+    trap_check_not_shrunk(mut t)
+    t.trap_interns = t.trap_interns + from.trap_interns
+    if t.sites.len() == 0u64 {
+        t.sites.append_move(move from.sites)
+    } else {
+        for p in move from.sites {
+            if !trap_has_site_key(mut t, p.key) { trap_push_site(mut t, move p) }
+        }
+    }
+    t.allocs.append_move(move from.allocs)
+}
+
+/// Indices of the first record per key in `pairs`, in `sorted_text`'s order of their keys.
+priv fn sorted_def_order(pairs: Vec<EmitRow>) -> Vec<u64> {
+    let n = pairs.len()
+    if n == 0u64 { return [] }
+    if n == 1u64 { return [0u64] }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        let c = pairs[a].key.cmp(pairs[b].key)
+        if c is Ordering.Equal { a.cmp(b) } else { c }
+    })
+    let kept: u64 = 1u64
+    for j in 1u64..n {
+        let idx = order[j]
+        if pairs[idx].key != pairs[order[kept - 1u64]].key {
+            order[kept] = idx
+            kept = kept + 1u64
+        }
+    }
+    order.truncate(kept)
+    order
+}
+
+/// Each symbol's record once, in `sorted_text`'s order of their keys. The first record a symbol
+/// carries is the one kept.
+pub fn sorted_defs(pairs: Vec<EmitRow>) -> Vec<EmitRow> {
+    let order = sorted_def_order(pairs)
+    let out: Vec<EmitRow> = Vec.with_capacity(order.len())
+    for idx in order { out.push(pairs[idx].clone()) }
+    out
+}
+
+pub fn push_sorted_defs(mut out: str, pairs: Vec<EmitRow>) {
+    if pairs.len() <= 1u64 {
+        push_rows_text(mut out, pairs)
+        return
+    }
+    let used: Vec<u64> = Vec.new()
+    for idx in sorted_def_order(pairs) {
+        if pairs[idx].kind is RowKind.Used {
+            used.push(idx)
+        } else {
+            push_emit_row(mut out, pairs[idx])
+        }
+    }
+    if used.len() > 0 {
+        push_used_global(mut out, used, |i: u64| -> view str { pairs[i].key })
+    }
+}

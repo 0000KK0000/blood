@@ -1,0 +1,290 @@
+/// Aggregate, recursive, and positional place operations for the BIR interpreter.
+namespace blood.eval;
+
+/// The record field count past which an indexed store banks its sequence root (see `place_compact`).
+priv const PLACE_BANK_ITEMS: u64 = 64
+
+priv fn place_proj_index(proj: compiler.BirProj, f: EvalFrame) -> u64 fails { Trap, Gap } {
+    match proj {
+        compiler.BirProj.Field { field_idx, .. } | compiler.BirProj.Variant { field_idx, .. } => field_idx
+        compiler.BirProj.UnionField { .. } => fail Gap { what: "a @repr(C, union) value answers only a native run: the VM cannot overlay its members' bytes" }
+        compiler.BirProj.Index { index, .. } => eval_bits(eval_reg(f, index)?)?
+        compiler.BirProj.Deref { .. } => fail Gap { what: "a deref has no positional index" }
+    }
+}
+
+@derive(Copy)
+priv enum PlaceCompactTarget {
+    ArrayRoot
+    FieldIndex { field_idx: u64 }
+}
+
+priv fn place_compact_target(p: compiler.BirPlace) -> Option<PlaceCompactTarget> {
+    if p.projections.len() == 0u64 { return Option<PlaceCompactTarget>.None }
+    match p.projections[0] {
+        compiler.BirProj.Index { .. } => Option.Some(PlaceCompactTarget.ArrayRoot)
+        compiler.BirProj.Field { field_idx, .. } if p.projections.len() > 1u64 && p.projections[1] is compiler.BirProj.Index { .. } =>
+            Option.Some(PlaceCompactTarget.FieldIndex { field_idx })
+        _ => Option<PlaceCompactTarget>.None
+    }
+}
+
+/// The banking target and its host-byte cost for a place compaction, before any mutation.
+priv fn place_compact_plan(h: Heap, parents: Vec<Val>, p: compiler.BirPlace) -> (Option<u64>, u64) {
+    if parents.len() == 0u64 { return (Option<u64>.None, 0u64) }
+    match place_compact_target(p) {
+        Option.Some(PlaceCompactTarget.ArrayRoot) => match heap_bank_array_bytes(h, parents[0], PLACE_BANK_ITEMS) {
+            Option.Some(hb) => (Option.Some(0u64), hb)
+            Option.None => (Option<u64>.None, 0u64)
+        }
+        Option.Some(PlaceCompactTarget.FieldIndex { field_idx }) => match heap_bank_field_bytes(h, parents[0], field_idx, PLACE_BANK_ITEMS) {
+            Option.Some(hb) => (Option.Some(1u64), hb)
+            Option.None => (Option<u64>.None, 0u64)
+        }
+        Option.None => (Option<u64>.None, 0u64)
+    }
+}
+
+/// A `LendPlace` stores the pointee itself, so a place reads the same whether it loads or lends.
+priv fn eval_load(p: compiler.BirPlace, f: EvalFrame, h: Heap) -> Val fails { Trap, Gap } {
+    if p.projections.len() == 0 { return place_slot(f, p.root)? }
+    let v = place_slot(f, p.root)?
+    for proj in p.projections { v = place_child(v, proj, f, h)? }
+    v
+}
+
+/// Bounded equivalent of `heap_is_bytes` for intermediate parents, rejecting a cyclic Diff chain.
+priv fn place_bytes_entry_checked(h: Heap, id: CellId) -> bool fails { Gap } {
+    let (tip, _) = heap_newest_checked(h, id)?
+    h.cells[tip.raw.to_u64()] is HeapEntry.Bytes { .. }
+}
+
+/// Runs every fallible `heap_replace_chain` check on the projected store before `place_compact`
+/// mutates the heap or charges the clock. Called only when compaction plans a bank, so every
+/// parent is checked against the post-compaction chain; preserves the `is_bytes` split so a
+/// non-inline string replacement into a byte leaf fails `seq_byte` without being misbilled as
+/// host string bytes.
+priv fn place_store_preflight(h: Heap, parents: Vec<Val>, indices: Vec<u64>, banked_idx: u64, compact_hb: u64, v: Val, clk: EvalClock, f: EvalFrame) fails { Trap, Gap } {
+    let d = parents.len()
+    if d == 0u64 || d != indices.len() { fail Gap { what: "malformed place replace chain" } }
+    let leaf_id = heap_check_id(h, heap_id(parents[d - 1])?)?
+    if h.cells[leaf_id.raw.to_u64()] is HeapEntry.Bytes { .. } && eval_bits(v)? > 255 { fail Gap { what: "byte place store requires u8 bits" } }
+    let chain = heap_replace_chain_plan(h, parents, indices, Option<u64>.Some(banked_idx))?
+    let raw_extra = val_host_str_bytes(v)
+    let pre_extra = match h.cells[leaf_id.raw.to_u64()] {
+        HeapEntry.Bytes { .. } | HeapEntry.Plain { cell: Cell.Bytes { .. } } | HeapEntry.Diff { .. } => 0u64
+        _ => raw_extra
+    }
+    bank_check_copy(h, chain.copies)?
+    heap_check_reserve(clk, f, Spend { host_bytes: seq_cap_add(compact_hb, seq_cap_add(chain.host_bytes, pre_extra)), native_allocs: chain.native_allocs })?
+    if chain.copies > 0u64 {
+        for k in 0..d {
+            let p = if banked_idx == k { ReplacePlan { host_bytes: DIFF_CELL_BYTES, native_allocs: 0u64, copies: 0u64 } } else { heap_replace_plan(h, parents[k], indices[k])? }
+            if p.copies > 0u64 { heap_copy_readable(h, heap_id(parents[k])?)? }
+        }
+    }
+    for k in 0..d {
+        if k + 1 < d && place_bytes_entry_checked(h, heap_id(parents[k])?)? { fail Gap { what: "expected scalar" } }
+    }
+    let is_bytes = heap_is_bytes_checked(h, leaf_id)?
+    if is_bytes { let _ = seq_byte(v)? }
+    let extra_str = if is_bytes { 0u64 } else { raw_extra }
+    heap_check_reserve(clk, f, Spend { host_bytes: seq_cap_add(compact_hb, seq_cap_add(chain.host_bytes, extra_str)), native_allocs: chain.native_allocs })?
+}
+
+priv fn eval_store(p: compiler.BirPlace, v: Val, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    if p.projections.len() == 0 { place_set(mut f, p.root, move v.clone())?; return }
+    let cur = place_slot(f, p.root)?; let parents: Vec<Val> = []; let indices: Vec<u64> = []
+    for proj in p.projections {
+        let at = place_proj_index(proj, f)?
+        let child = place_child(cur, proj, f, h)?
+        heap_check_writable(h, cur)?
+        parents.push(cur); indices.push(at); cur = child
+    }
+    let (compacted, compact_hb) = place_compact_plan(h, parents, p)
+    if compacted is Option.Some(banked_idx) {
+        place_store_preflight(h, parents, indices, banked_idx, compact_hb, v, clk, f)?
+        // Compact and apply only after every projection, parent, copy, leaf, and byte check validates;
+        // roll back heap and clock if a later apply step still fails so `f.slots[p.root]` is untouched.
+        let hmk = heap_mark(h); let cmk = eval_clock_mark(clk)
+        try {
+            place_compact(mut parents, p, f, mut h, mut clk)?
+            let out = heap_replace_chain(mut h, parents, indices, v, mut clk, f)?
+            place_set(mut f, p.root, move out)?
+        } catch {
+            Trap { kind, func, steps, site, detail } => {
+                heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
+                fail Trap { kind, func, steps, site, detail }
+            }
+            Gap { what } => {
+                heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
+                fail Gap { what }
+            }
+        }
+        return
+    }
+    // No bank to add: `heap_replace_chain` atomically re-checks the chain before mutating `h` or
+    // `clk`. The one check it lacks is the bounded cyclic-`Diff` rejection on intermediate parents,
+    // which it would walk with the unbounded `heap_is_bytes`; keep that check here.
+    let d = parents.len()
+    if d > 0u64 && d == indices.len() {
+        for k in 0..d {
+            if k + 1 < d && place_bytes_entry_checked(h, heap_id(parents[k])?)? { fail Gap { what: "expected scalar" } }
+        }
+    }
+    let out = heap_replace_chain(mut h, parents, indices, v, mut clk, f)?
+    place_set(mut f, p.root, move out)?
+}
+
+priv fn place_slot(f: EvalFrame, slot: u32) -> Val fails { Gap } { if !in_frame(slot.to_u64(), f.slots.len()) { fail Gap { what: "place root outside frame" } }; f.slots[slot.to_u64()].clone() }
+priv fn place_set(mut f: EvalFrame, slot: u32, move v: Val) fails { Gap } { if !in_frame(slot.to_u64(), f.slots.len()) { fail Gap { what: "place root outside frame" } }; f.slots[slot.to_u64()] = v }
+priv fn place_bounds(i: u64, n: u64, bounds: compiler.Bounds, f: EvalFrame) fails { Trap, Gap } { if i >= n { if bounds is compiler.Bounds.Proved { fail Gap { what: "unsound proved place bounds" } }; fail eval_trap(f, compiler.BirTrapKind.BoundsCheck) } }
+
+priv fn place_child(v: Val, p: compiler.BirProj, f: EvalFrame, h: Heap) -> Val fails { Trap, Gap } {
+    match p {
+        compiler.BirProj.Field { field_idx, .. } => heap_record_at(h, v, field_idx)?
+        compiler.BirProj.UnionField { .. } => fail Gap { what: "a @repr(C, union) value answers only a native run: the VM cannot overlay its members' bytes" }
+        compiler.BirProj.Variant { variant_idx, field_idx, .. } => heap_enum_at(h, v, variant_idx, field_idx)?
+        compiler.BirProj.Index { index, bounds, .. } => {
+            let i = eval_bits(eval_reg(f, index)?)?
+            place_bounds(i, heap_place_len(h, v)?, bounds, f)?
+            heap_index_at(h, v, i)?
+        }
+        compiler.BirProj.Deref { .. } => v.clone()
+    }
+}
+
+priv fn place_compact(mut parents: Vec<Val>, p: compiler.BirPlace, f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let n = p.projections.len()
+    if n == 0 || parents.len() < n { return }
+    match place_compact_target(p) {
+        Option.Some(PlaceCompactTarget.ArrayRoot) => if heap_bank_array(mut h, parents[0], PLACE_BANK_ITEMS, mut clk, f)? is Option.Some(bank) { parents[0] = move bank }
+        Option.Some(PlaceCompactTarget.FieldIndex { field_idx }) => {
+            if heap_bank_field(mut h, parents[0], field_idx, PLACE_BANK_ITEMS, mut clk, f)? is Option.Some(next) {
+                let banked = heap_record_at(h, next, field_idx)?
+                parents[0] = move next
+                parents[1] = move banked
+            }
+        }
+        Option.None => ()
+    }
+}
+
+priv fn place_replace(v: Val, i: u64, x: Val, mut h: Heap, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    heap_replace_one(mut h, v, i, x, mut clk, f)?
+}
+
+priv fn eval_aggregate(op: compiler.BirOp, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) -> bool fails { Trap, Gap } {
+    match op {
+        compiler.BirOp.MakeStruct { dst, fields, .. } | compiler.BirOp.MakeTuple { dst, elems: fields, .. } => {
+            eval_set(mut f, dst, move heap_own(mut h, move Cell.Record { fields: eval_regs(f, fields)? }, mut clk, f)?)?; true
+        }
+        compiler.BirOp.MakeArrayRepeat { dst, len, elem, .. } => {
+            let item = eval_reg(f, elem)?
+            let out = if item is Val.Str | Val.Cell {
+                heap_alloc_array_repeat(compiler.empty_module(), mut h, len.to_u64(), item, STR_CLONE_ANY_TY, "array repeat materialization limit", mut clk, f)?
+            } else {
+                heap_alloc_record_fill(mut h, len.to_u64(), item, "array repeat materialization limit", mut clk, f)?
+            }
+            eval_set(mut f, dst, move out)?; true
+        }
+        compiler.BirOp.ExtractField { dst, base, field_idx, .. } => { eval_set(mut f, dst, move heap_record_at(h, eval_reg(f, base)?, field_idx)?)?; true }
+        compiler.BirOp.MakeEnum { dst, variant_idx, fields, .. } | compiler.BirOp.ConstructRec { dst, variant_idx, fields, .. } => {
+            eval_set(mut f, dst, move heap_own(mut h, move Cell.Enum { variant: variant_idx, fields: eval_regs(f, fields)? }, mut clk, f)?)?; true
+        }
+        compiler.BirOp.ExtractEnumTag { dst, src, .. } => { eval_set(mut f, dst, move heap_enum_tag_val(h, eval_reg(f, src)?)?)?; true }
+        compiler.BirOp.ExtractEnumField { dst, variant_idx, field_idx, src, .. } => { eval_set(mut f, dst, move heap_enum_at(h, eval_reg(f, src)?, variant_idx, field_idx)?)?; true }
+        compiler.BirOp.LoadPlace { dst, place } | compiler.BirOp.LendPlace { dst, place } => { eval_set(mut f, dst, move eval_load(place, f, h)?)?; true }
+        compiler.BirOp.StorePlace { place, src } => { eval_store(place, eval_reg(f, src)?, mut f, mut h, mut clk)?; true }
+        compiler.BirOp.TakeSlot { dst, slot } => { let v = place_slot(f, slot)?; eval_set(mut f, dst, move v)?; f.slots[slot.to_u64()] = Val.Unit; true }
+        compiler.BirOp.CheckBounds { place, index } => { let v = eval_load(place, f, h)?; heap_observe_val(mut h, v); place_bounds(eval_bits(eval_reg(f, index)?)?, heap_place_len(h, v)?, compiler.Bounds.Checked, f)?; true }
+        compiler.BirOp.TakeRec { dst, owner, variant_idx, field_idx, .. } => { eval_set(mut f, dst, move heap_enum_at(h, place_slot(f, owner)?, variant_idx, field_idx)?)?; true }
+        compiler.BirOp.ReadRecTag { dst, place, .. } => { eval_set(mut f, dst, move heap_enum_tag_val(h, eval_load(place, f, h)?)?)?; true }
+        _ => false
+    }
+}
+
+@derive(Copy)
+priv enum LaneShape { Scalar { scalar: compiler.BirScalar, width: u64 }, Bool { width: u64 } }
+
+priv fn lane_shape(m: compiler.BirModule, ty: u32) -> LaneShape fails { Gap } {
+    if ty.to_u64() >= m.types.len() { fail Gap { what: "lane type outside module" } }
+    let shape = match m.types[ty.to_u64()] {
+        compiler.BirTypeNode.Simd { lane, width } => LaneShape.Scalar { scalar: lane, width: width.to_u64() }
+        compiler.BirTypeNode.Array { elem, len } if elem.to_u64() < m.types.len() && m.types[elem.to_u64()] is compiler.BirTypeNode.Bool => LaneShape.Bool { width: len.to_u64() }
+        _ => fail Gap { what: "expected simd or bool lane type" }
+    }
+    let width = match shape { LaneShape.Scalar { width, .. } | LaneShape.Bool { width } => width }
+    if width > SEQ_MAX_ITEMS { fail Gap { what: "lane width exceeds materialization limit" } }
+    shape
+}
+
+/// Checks that `clk` can cover a `width`-lane result `Cell.Record` without charging `clk`.
+priv fn lane_reserve_check(clk: EvalClock, f: EvalFrame, width: u64) fails { Trap, Gap } {
+    heap_check_reserve(clk, f, Spend { host_bytes: heap_cell_bytes(width), native_allocs: 0 })?
+}
+
+priv fn lane_fields(v: Val, width: u64, h: Heap) -> Vec<Val> fails { Gap } {
+    let fields: Vec<Val> = match heap_try_get(h, heap_id(v)?)? {
+        Cell.Record { fields } | Cell.Buf { items: fields } => fields
+        _ => fail Gap { what: "expected lane vector record" }
+    }
+    if fields.len() != width { fail Gap { what: "lane width mismatch: expected $width, got ${fields.len()}" } }
+    fields
+}
+
+priv fn lane_bool_bin(op: compiler.BirBinOp, a: bool, b: bool) -> bool fails { Gap } {
+    match op {
+        compiler.BirBinOp.Eq => a == b
+        compiler.BirBinOp.Ne | compiler.BirBinOp.BitXor => a != b
+        compiler.BirBinOp.BitOr => a || b
+        compiler.BirBinOp.BitAnd => a && b
+        _ => fail Gap { what: "invalid bool lane binary op" }
+    }
+}
+
+/// Pure SIMD lane operations (LaneSplat, LaneBinary, LaneGet) matching LLVM [N x T] semantics.
+priv fn eval_lane(m: compiler.BirModule, op: compiler.BirOp, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    match op {
+        compiler.BirOp.LaneSplat { dst, ty, src } => {
+            let (width, item): (u64, Val) = match lane_shape(m, ty)? {
+                LaneShape.Scalar { scalar, width } => (width, Val.Bits { bits: eval_bits(eval_reg(f, src)?)? & scalar_mask(scalar) })
+                LaneShape.Bool { width } => (width, Val.Bool { b: scalar_bool(eval_reg(f, src)?)? })
+            }
+            eval_set(mut f, dst, move heap_alloc_record_fill(mut h, width, item, "lane splat materialization limit", mut clk, f)?)?
+        }
+        compiler.BirOp.LaneBinary { dst, ty, op: bin, lhs, rhs } => {
+            let shape = lane_shape(m, ty)?
+            let width = match shape { LaneShape.Scalar { width, .. } | LaneShape.Bool { width } => width }
+            let lv = eval_reg(f, lhs)?; let rv = eval_reg(f, rhs)?
+            lane_reserve_check(clk, f, width)?
+            let out: Vec<Val> = match shape {
+                LaneShape.Scalar { scalar, .. } => {
+                    let lf = lane_fields(lv, width, h)?; let rf = lane_fields(rv, width, h)?
+                    // Match LLVM and native asm: any zero divisor traps before MIN / -1 overflow.
+                    if compiler.is_signed_int(scalar) && (bin is compiler.BirBinOp.IntDivChecked || bin is compiler.BirBinOp.IntRemChecked) {
+                        let mask = scalar_mask(scalar)
+                        for i in 0..width {
+                            if (eval_bits(rf[i])? & mask) == 0 { fail eval_trap(f, compiler.BirTrapKind.DivisionByZero) }
+                        }
+                    }
+                    let elem_ty = compiler.BirTypeNode.Scalar { scalar }
+                    [scalar_binary(elem_ty, bin, lf[i], rf[i], f)? for i in 0..width]
+                }
+                LaneShape.Bool { .. } => {
+                    let lf = lane_fields(lv, width, h)?; let rf = lane_fields(rv, width, h)?
+                    [Val.Bool { b: lane_bool_bin(bin, scalar_bool(lf[i])?, scalar_bool(rf[i])?)? } for i in 0..width]
+                }
+            }
+            eval_set(mut f, dst, move heap_own(mut h, move Cell.Record { fields: out }, mut clk, f)?)?
+        }
+        compiler.BirOp.LaneGet { dst, ty, src, index, bounds } => {
+            let width = match lane_shape(m, ty)? { LaneShape.Scalar { width, .. } | LaneShape.Bool { width } => width }
+            let fields = lane_fields(eval_reg(f, src)?, width, h)?
+            let i = eval_bits(eval_reg(f, index)?)?
+            place_bounds(i, width, bounds, f)?
+            eval_set(mut f, dst, move fields[i].clone())?
+        }
+        _ => fail eval_op_gap(op)
+    }
+}

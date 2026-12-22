@@ -1,0 +1,615 @@
+/// Stage each link under unique names, then serialize publication of the image and its
+/// sidecars on the resolved output path. Clean up every scratch path even on failure.
+namespace blood.drive_core;
+
+/// Link inputs and unpublished binary/metadata, unique to this `(pid, nonce)`. When
+/// `scratch_dir` is set, that directory was created exclusively (`mkdir 0700`) for this attempt,
+/// so cleanup removes `scratch_dir` whole rather than probing sibling names in the parent dir.
+pub struct LinkScratch {
+    rsp: str
+    tmp: str
+    state: str
+    ver: str
+    pe_stage: Option<WindowsPeStage> = Option.None
+    dsym_stage: Option<str> = Option.None
+    scratch_dir: Option<str> = Option.None
+}
+
+priv fn link_hex_u64(v: u64) -> str {
+    let hex = ""
+    hex.push_hex_u64(v, 16u64)
+    hex
+}
+
+/// Bounded scratch prefix `.blood-link-<16hex-basename>-<pid>-<16hex-nonce>` inside `out_path`'s
+/// parent directory (or bare when `out_path` has none). Independent of the output basename length
+/// and fixed-width hex for the nonce so derived scratch leaf names stay well under `NAME_MAX`
+/// even for a 255-byte output basename and `nonce = std.u64.MAX`.
+priv fn link_scratch_stem(out_path: str, pid: i32, nonce: u64) -> str {
+    let base = path_basename(out_path)
+    let base_hex = link_hex_u64(std.hash.fnv1a(base[0u64..base.len()]))
+    let nonce_hex = link_hex_u64(nonce)
+    let leaf = ".blood-link-$base_hex-${pid.to_i64()}-$nonce_hex"
+    let parent = path_parent_dir(out_path)
+    if parent == "" { leaf } else { path_join_sep(parent, leaf) }
+}
+
+pub fn LinkScratch.of(out_path: str, pid: i32, nonce: u64) -> LinkScratch {
+    let stem = link_scratch_stem(out_path, pid, nonce)
+    let rsp = "${stem}.rsp"
+    let ver = "${rsp}.ver"
+    LinkScratch {
+        rsp
+        tmp: "${stem}.tmp"
+        state: "${stem}.state-abi.json"
+        ver
+    }
+}
+
+priv fn write_file_bytes_flags(path: str, bytes: [u8], flags: i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.open(path, flags, 438u32)?
+    let write_err: Option<i32> = try { std.os.write_all(fd, bytes)?; Option<i32>.None } catch {
+        std.os.Errno { code } => Option<i32>.Some(code)
+    }
+    match write_err {
+        .Some(code) => {
+            std.os.close_quiet(move fd)
+            std.os.unlink_quiet(path)
+            fail std.os.Errno { code }
+        }
+        .None => try { std.os.close(move fd)? } catch {
+            std.os.Errno { code } => { std.os.unlink_quiet(path); fail std.os.Errno { code } }
+        }
+    }
+}
+
+/// Create a new file at `path` (`O_CREAT | O_EXCL | O_NOFOLLOW`) and write `bytes` directly in
+/// one create+write+close (no extra temp file + rename churn, avoiding double AV/Defender
+/// scanning on Windows). Unlinks partial output only after creation succeeds and a write or
+/// close fails; an existing file or symlink fails with `EEXIST` untouched.
+pub fn write_file_bytes(path: str, bytes: [u8]) needs { std.os.Libc } fails { std.os.Errno } {
+    write_file_bytes_flags(path, bytes, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow())?
+}
+
+/// Create a fresh scratch or response file without overwriting an existing entry or following a
+/// symlink (`O_CREAT | O_EXCL | O_NOFOLLOW`).
+priv fn write_rsp_exclusive(rsp: str, lines: str) needs { std.os.Libc } fails { std.os.Errno } {
+    write_file_bytes(rsp, lines)?
+}
+
+/// Write `lines` to `rsp`, truncating an existing regular file while refusing a trailing symlink
+/// (`O_NOFOLLOW`). Use [[write_rsp_exclusive]] when creating a fresh scratch file; use this when
+/// intentionally replacing a file already created for the current build or test (such as the
+/// Apple prelink filelist in [[link_static_archive]]).
+pub fn write_rsp(rsp: str, lines: str) needs { std.os.Libc } fails { std.os.Errno } {
+    write_file_bytes_flags(rsp, lines, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.o_nofollow())?
+}
+
+priv fn link_unlink_if_present(path: str) needs { std.os.Libc } fails { std.os.Errno } {
+    try { std.os.unlink(path)? } catch {
+        std.os.Errno { code } => if code != std.os.ENOENT { fail std.os.Errno { code } }
+    }
+}
+
+/// Attempt every cleanup even when one fails; report the first error rather than hiding it.
+pub fn link_scratch_cleanup(scratch: LinkScratch) needs { std.os.Libc } fails { std.os.Errno } {
+    let first: Option<i32> = Option.None
+    if scratch.scratch_dir is .Some(dir) {
+        if (try { std.os.exists(dir)? } catch { std.os.Errno { .. } => false }) {
+            try { std.os.remove_all(dir)? } catch {
+                std.os.Errno { code } => if first is .None { first = Option.Some(code) }
+            }
+        }
+    } else {
+        for path in [
+            scratch.rsp.clone(),
+            "${scratch.rsp}.filelist",
+            "${scratch.rsp}.prelink.exp",
+            scratch.tmp.clone(),
+            scratch.state.clone(),
+            scratch.ver.clone(),
+        ] {
+            try { link_unlink_if_present(path)? } catch {
+                std.os.Errno { code } => if first is .None { first = Option.Some(code) }
+            }
+        }
+        for dir in ["${scratch.tmp}.d", "${scratch.rsp}.d"] {
+            if (try { std.os.exists(dir)? } catch { std.os.Errno { .. } => false }) {
+                try { std.os.remove_all(dir)? } catch {
+                    std.os.Errno { code } => if first is .None { first = Option.Some(code) }
+                }
+            }
+        }
+    }
+    if scratch.pe_stage is .Some(st) {
+        if (try { std.os.exists(st.stage_dir)? } catch { std.os.Errno { .. } => false }) {
+            try { std.os.remove_all(st.stage_dir)? } catch {
+                std.os.Errno { code } => if first is .None { first = Option.Some(code) }
+            }
+        }
+    }
+    if scratch.dsym_stage is .Some(dsym) {
+        let st = std.sys.zero_stat()
+        if std.os.lstat_code(dsym, mut st) == 0 {
+            try { std.os.remove_all(dsym)? } catch {
+                std.os.Errno { code } => if first is .None { first = Option.Some(code) }
+            }
+        }
+    }
+    if first is .Some(code) { fail std.os.Errno { code } }
+}
+
+/// Remove one attempt's scratch files after the attempt itself has finished. Best effort: this
+/// runs after a binary is published (or after a real linker diagnostic was captured), so a
+/// leftover response file must never turn a finished link into an `Io` fault.
+pub fn link_scratch_sweep(scratch: LinkScratch) needs { std.os.Libc } {
+    let _ = try link_scratch_cleanup(scratch)
+}
+
+/// One staged sidecar paired with its published destination. `present: None` probes `tmp` on
+/// disk; `Some(flag)` uses the caller's already-stamped result.
+pub struct StagedSidecar {
+    tmp: str
+    out: str
+    present: Option<bool> = Option<bool>.None
+}
+
+/// Sidecar options for [[link_publish_staged]].
+pub struct PublishSidecars {
+    state_stage: Option<str> = Option<str>.None
+    pdb: Option<StagedSidecar> = Option<StagedSidecar>.None
+    implib: Option<StagedSidecar> = Option<StagedSidecar>.None
+    dsym_stage: Option<str> = Option<str>.None
+    keep_syms: bool = false
+    retire_dsym: bool = false
+}
+
+/// Whether a staged sidecar exists on disk. `Some(flag)` uses the caller's already-stamped
+/// result; otherwise probes `tmp`, where `std.os.exists` already maps `ENOENT`/`ENOTDIR` to
+/// `Ok(false)`. Any other probe failure returns `Err(code)` so publication reports it instead
+/// of silently retiring the stale destination as if the sidecar had been absent.
+priv fn sidecar_is_present(sc: StagedSidecar) -> std.Result<bool, i32> needs { std.os.Libc } {
+    match sc.present {
+        .Some(flag) => .Ok(flag),
+        .None => try {
+            .Ok(std.os.exists(sc.tmp)?)
+        } catch { std.os.Errno { code } => .Err(code) }
+    }
+}
+
+/// Rename staged `src` onto `dst` when present, or retire `dst` when absent. Never fails: a
+/// failed staged rename best-effort unlinks any stale `dst` beside the new binary and returns
+/// the errno so the caller can keep attempting the remaining sidecars.
+priv fn link_replace_or_retire_file(src: Option<str>, dst: str) -> Option<i32> needs { std.os.Libc } {
+    if src is .Some(tmp) {
+        let renamed: Option<i32> = try {
+            std.os.rename(tmp, dst)?
+            Option.None
+        } catch { std.os.Errno { code } => Option.Some(code) }
+        if renamed is .Some(code) {
+            let _ = try { link_unlink_if_present(dst)?; true } catch { std.os.Errno { .. } => false }
+            Option.Some(code)
+        } else {
+            Option.None
+        }
+    } else {
+        let retired: Option<i32> = try {
+            link_unlink_if_present(dst)?
+            Option.None
+        } catch { std.os.Errno { code } => Option.Some(code) }
+        retired
+    }
+}
+
+/// Publish or retire one staged sidecar file, applying the failed-probe rule: a probe failure
+/// (for example EACCES or EIO) is reported rather than mistaken for absence, still retiring a
+/// stale destination beside the new binary best-effort and returning the probe errno.
+priv fn link_publish_sidecar_file(sc: StagedSidecar) -> Option<i32> needs { std.os.Libc } {
+    match sidecar_is_present(sc) {
+        .Ok(true) => link_replace_or_retire_file(Option.Some(sc.tmp.clone()), sc.out)
+        .Ok(false) => link_replace_or_retire_file(Option<str>.None, sc.out)
+        .Err(code) => {
+            let _ = link_replace_or_retire_file(Option<str>.None, sc.out)
+            Option.Some(code)
+        }
+    }
+}
+
+/// The stable lock inode serializes binary and sidecar publication, including metadata removal.
+/// It lives in the user's temp directory ([[link_acquire_publish_lock]]), so the output directory
+/// receives the binary and its sidecars and nothing else. Under the lock, renames the staged
+/// binary onto `out_path` first, so a failed binary rename leaves the existing binary and every
+/// sidecar intact. It then publishes or retires each sidecar in order without short-circuiting:
+/// `.state-abi.json` first (minimizing the window where unlocked readers observe the new binary
+/// with an old hot-state ABI hash), then the managed Windows `.pdb` (published when `keep_syms`
+/// and its stage is present, otherwise unlinked), then a DLL `.lib` (published when present,
+/// otherwise unlinked), and last the Apple `.dSYM` bundle (a staged bundle replaces any existing
+/// one and a `retire_dsym` build removes any existing bundle). A failed staged sidecar rename
+/// or a sidecar presence probe failing for any errno other than `ENOENT`/`ENOTDIR` best-effort
+/// unlinks any stale destination file, and the first `Errno` is returned after every sidecar is
+/// attempted and the lock is released.
+pub fn link_publish_staged(out_path: str, staged_tmp: str, sidecars: PublishSidecars) needs { std.os.Libc } fails { std.os.Errno } {
+    provide { std.sys.Clock.Live } { link_publish_staged_wait(out_path, staged_tmp, sidecars, PUBLISH_LOCK_WAIT_MS)? }
+}
+
+/// `.dSYM` destination probe seam for [[link_publish_staged_wait_with]], returning `0` on
+/// success or an `errno`.
+priv service DsymProbe {
+    fn lstat_code(path: str, mut st: std.sys.CStat) -> i32;
+}
+
+priv layer HostDsymProbe: DsymProbe needs { std.os.Libc } {
+    fn lstat_code(path: str, mut st: std.sys.CStat) -> i32 {
+        std.os.lstat_code(path, mut st)
+    }
+}
+
+priv fn link_publish_staged_wait(out_path: str, staged_tmp: str, sidecars: PublishSidecars, wait_ms: u64) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    provide { HostDsymProbe } { link_publish_staged_wait_with(out_path, staged_tmp, sidecars, wait_ms)? }
+}
+
+priv fn link_publish_staged_wait_with(out_path: str, staged_tmp: str, sidecars: PublishSidecars, wait_ms: u64) needs { std.os.Libc, std.sys.Clock, DsymProbe } fails { std.os.Errno } {
+    let lock = link_acquire_publish_lock_wait(out_path, wait_ms)?
+    let error: Option<i32> = try {
+        std.os.rename(staged_tmp, out_path)?
+        let first_err: Option<i32> = Option.None
+        let state_err = link_replace_or_retire_file(sidecars.state_stage, "${out_path}.state-abi.json")
+        if state_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
+        if sidecars.pdb is .Some(pdb) {
+            let pdb_err: Option<i32> = if !sidecars.keep_syms {
+                link_replace_or_retire_file(Option<str>.None, pdb.out)
+            } else {
+                link_publish_sidecar_file(pdb)
+            }
+            if pdb_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
+        }
+        if sidecars.implib is .Some(imp) {
+            let imp_err: Option<i32> = link_publish_sidecar_file(imp)
+            if imp_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
+        }
+        if sidecars.retire_dsym || sidecars.dsym_stage is .Some(_) {
+            let dsym = "${out_path}.dSYM"
+            let st = std.sys.zero_stat()
+            let can_rename = true
+            let probe = DsymProbe.lstat_code(dsym, mut st)
+            if probe == 0 {
+                let rm_err: Option<i32> = try {
+                    std.os.remove_all(dsym)?
+                    Option.None
+                } catch { std.os.Errno { code } => Option.Some(code) }
+                if rm_err is .Some(code) {
+                    can_rename = false
+                    if first_err is .None { first_err = Option.Some(code) }
+                }
+            } else if probe != std.os.ENOENT && probe != std.os.ENOTDIR {
+                // A failed probe (for example EACCES or EIO) is reported, not mistaken for
+                // absence; do not rename a staged bundle over an unknown destination.
+                can_rename = false
+                if first_err is .None { first_err = Option.Some(probe) }
+            }
+            if can_rename && sidecars.dsym_stage is .Some(dsym_src) {
+                let mv_err: Option<i32> = try {
+                    std.os.rename(dsym_src, dsym)?
+                    Option.None
+                } catch { std.os.Errno { code } => Option.Some(code) }
+                if mv_err is .Some(code) && first_err is .None { first_err = Option.Some(code) }
+            }
+        }
+        first_err
+    } catch { std.os.Errno { code } => Option.Some(code) }
+    link_release_publish_lock(move lock, error)?
+}
+
+priv fn link_release_publish_lock(move lock: std.os.Fd, primary_err: Option<i32>) needs { std.os.Libc } fails { std.os.Errno } {
+    match primary_err {
+        .Some(code) => {
+            std.os.close_quiet(move lock)
+            fail std.os.Errno { code }
+        }
+        .None => std.os.close(move lock)?
+    }
+}
+
+/// The `.state-abi.json` sidecar written next to a published binary naming the state ABI it
+/// was compiled against.
+@derive(std.Json)
+priv struct HotStateAbiV3 { schema: str, hash: str }
+
+/// Write the planned state-abi claim (when any) and publish via [[link_publish_staged]].
+/// Retires any stale Apple `.dSYM` bundle when `keep_syms` is off (matching `link_proof`) or when
+/// `plan.generate_dsym` is set (so a missing/failed `dsymutil` never leaves a stale bundle behind),
+/// and publishes any staged `scratch.dsym_stage` beside `plan.out_path`.
+/// For a staged Windows PE, `.res`/`.exp` stay in `stage_dir` for cleanup.
+pub fn link_publish(plan: LinkPlan, scratch: LinkScratch) needs { std.os.Libc } fails { std.os.Errno } {
+    provide { std.sys.Clock.Live } { link_publish_wait(plan, scratch, PUBLISH_LOCK_WAIT_MS)? }
+}
+
+priv fn link_publish_wait(plan: LinkPlan, scratch: LinkScratch, wait_ms: u64) needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let keep_syms = link_effective_keep_syms(plan, plan.knobs, false)
+    let retire_dsym = plan.target.is_apple() && (!keep_syms || plan.generate_dsym)
+    let sidecars = PublishSidecars {
+        keep_syms,
+        retire_dsym,
+        dsym_stage: scratch.dsym_stage.clone(),
+    }
+    if plan.state_abi is .Some(hash) {
+        let claim = HotStateAbiV3 { schema: "blood.hot_state_abi.v3", hash: compiler.state_abi_hex(hash, 32) }
+        write_rsp_exclusive(scratch.state, "${std.json.encode(claim)}\n")?
+        sidecars.state_stage = .Some(scratch.state.clone())
+    }
+    if scratch.pe_stage is .Some(st) {
+        if st.pdb_mode is WinPdbMode.Managed {
+            sidecars.pdb = .Some(StagedSidecar { tmp: st.pdb_tmp.clone(), out: st.pdb_out.clone() })
+        }
+        if st.implib_tmp is .Some(tmp) && st.implib_out is .Some(out) {
+            sidecars.implib = .Some(StagedSidecar { tmp: tmp.clone(), out: out.clone() })
+        }
+    }
+    link_publish_staged_wait(plan.out_path, scratch.tmp, sidecars, wait_ms)?
+}
+
+/// Open the `0700` directory the effective uid's publish locks live in under `base`, or `None`
+/// when it cannot be opened without following symlinks and proven owned by `uid`: a directory
+/// another local user pre-created is not one to lock inside, and a lock never lands directly in
+/// a world-writable sticky `/tmp`.
+priv fn link_open_publish_lock_dir(base: str, uid: u32) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    let dir = path_join_sep(base, "blood-publish-${uid.to_u64()}")
+    try {
+        std.os.mkdir(dir, 448u32)?
+    } catch {
+        std.os.Errno { code } => if code != std.os.EEXIST { return .None }
+    }
+    let opened = try std.os.DirFd.open_dir_nofollow(dir)
+    let d: std.os.DirFd = match move opened {
+        .Ok(v) => v
+        .Err(_) => return .None
+    }
+    if std.os.target() is .Windows {
+        return .Some(move d)
+    }
+    let owned: bool = try {
+        let st = d.fstatat_bytes(".", 0)?
+        if std.sys.stat_uid(st) != uid {
+            false
+        } else {
+            std.os.fchmod(d.raw_fd(), 448u32)?
+            true
+        }
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    if owned {
+        .Some(move d)
+    } else {
+        std.os.DirFd.close_quiet(move d)
+        .None
+    }
+}
+
+priv fn normalize_lock_slashes(path: str) -> str {
+    path_to_slashes(path)
+}
+
+priv fn normalize_lock_case_for(path: str, os: std.os.Os) -> str {
+    let is_drive = path.len() >= 2u64 && ascii_is_alpha(path.byte(0)) && path.byte(1) == ':'
+    if os is .Windows | .MacOs || is_drive {
+        ascii_lower(path)
+    } else {
+        path.clone()
+    }
+}
+
+priv fn link_publish_lock_is_abs(normalized: str) -> bool {
+    std.path.is_abs(normalized)
+        || (normalized.len() >= 3u64
+            && ascii_is_alpha(normalized.byte(0))
+            && normalized.byte(1) == ':'
+            && normalized.byte(2) == '/')
+}
+
+priv fn link_publish_lock_key_for(normalized: str, cwd: Option<str>) -> str {
+    let abs: str = if link_publish_lock_is_abs(normalized) {
+        normalized.clone()
+    } else {
+        match cwd {
+            .Some(cur) => {
+                let slash_cwd = normalize_lock_slashes(cur)
+                std.path.normalize("$slash_cwd/$normalized")
+            }
+            .None => normalized.clone(),
+        }
+    }
+    normalize_lock_case_for(abs, std.os.target())
+}
+
+priv fn link_lock_key_leaf(key: str) -> str {
+    "lock.${link_hex_u64(std.hash.fnv1a(key[0u64..key.len()]))}"
+}
+
+priv fn link_publish_lock_base() -> str needs { std.os.Libc } {
+    let dir: str = host_temp_dir()
+    if dir != "/tmp" && dir != "." {
+        let _ = try { std.os.mkdir_all(dir)?; true } catch { std.os.Errno { .. } => false }
+    }
+    dir
+}
+
+priv fn link_publish_lock_key(out_path: str) -> str needs { std.os.Libc } {
+    let normalized = std.path.normalize(normalize_lock_slashes(out_path))
+    let cwd: Option<str> = if link_publish_lock_is_abs(normalized) {
+        Option<str>.None
+    } else {
+        // A process with no readable cwd still hashes its lexical path inside `host_temp_dir()`
+        // so one build runner meets one lock without ever locking `out_path` itself.
+        (try { provide { std.sys.FsSys } { std.sys.cwd()? } }).ok()
+    }
+    link_publish_lock_key_for(normalized, cwd)
+}
+
+/// Open and exclusively lock `out_path`'s publish lock inside the pinned, uid-owned `0700`
+/// directory descriptor ([[link_open_publish_lock_dir]]) with `O_NOFOLLOW`.
+///
+/// The lock is `lock.<fnv1a64>` of the normalized absolute output path in the user's temp
+/// directory rather than beside the binary (a holder never removes a shared lock, since removal
+/// races the next process onto a new inode), so two spellings of one `-o` (`app`, `./app`, an
+/// absolute path) meet the same inode, two users sharing `/tmp` never meet, and another local
+/// user cannot pre-create the name. Verifies via `fstat` that the lock entry is a regular file
+/// (rejecting directories with `EISDIR` and other non-regular entries with `EINVAL`), retries
+/// transient `EAGAIN` contention with capped exponential backoff up to [[PUBLISH_LOCK_WAIT_MS]]
+/// (`std.os.flock` retries `EINTR` internally), revalidates after `flock` via `fstatat`
+/// (`AT_SYMLINK_NOFOLLOW`) that the directory entry still matches the locked inode's identity
+/// (reopening on vanish or replacement under the same budget), and fails `EAGAIN` once expired.
+/// Fails with `EACCES` instead of falling back to a predictable lock file in a shared temp directory.
+pub fn link_acquire_publish_lock(out_path: str) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    provide { std.sys.Clock.Live } { link_acquire_publish_lock_wait(out_path, PUBLISH_LOCK_WAIT_MS)? }
+}
+
+priv const PUBLISH_LOCK_WAIT_MS: u64 = 1_000
+priv const LOCK_WAIT_MS_CAP: u64 = 1000000000
+priv const LOCK_BACKOFF_MIN_NS: u64 = 1_000_000
+priv const LOCK_BACKOFF_MAX_NS: u64 = 50_000_000
+
+priv fn lock_next_backoff_ns(current_ns: u64) -> u64 {
+    if current_ns >= LOCK_BACKOFF_MAX_NS { return LOCK_BACKOFF_MAX_NS }
+    let doubled: u64 = current_ns * 2
+    if doubled > LOCK_BACKOFF_MAX_NS { LOCK_BACKOFF_MAX_NS } else { doubled }
+}
+
+@derive(Copy)
+priv struct LinkLockBudget {
+    wait_ms: u64
+    budget_ns: u64
+    max_tries: u64
+    started: bool = false
+    t_start: u64 = 0u64
+    slept_ns: u64 = 0u64
+    tries: u64 = 0u64
+    backoff_ns: u64 = LOCK_BACKOFF_MIN_NS
+}
+
+priv fn link_lock_budget_sleep(mut b: LinkLockBudget) -> bool needs { std.sys.Clock } {
+    if b.wait_ms == 0u64 { return false }
+    let now: u64 = std.sys.Clock.now()
+    if !b.started {
+        b.started = true
+        b.t_start = now
+    }
+    let clock_elapsed_ns: u64 = if now >= b.t_start { now - b.t_start } else { 0u64 }
+    // Lower-bound elapsed time by cumulative requested sleep so a stalled monotonic clock stays bounded.
+    let elapsed_ns: u64 = if clock_elapsed_ns > b.slept_ns { clock_elapsed_ns } else { b.slept_ns }
+    if b.tries >= b.max_tries || elapsed_ns >= b.budget_ns { return false }
+    let remaining_ns: u64 = b.budget_ns - elapsed_ns
+    let sleep_ns: u64 = if b.backoff_ns < remaining_ns { b.backoff_ns } else { remaining_ns }
+    std.sys.Clock.sleep(std.time.nanos(sleep_ns))
+    b.slept_ns = std.u64.saturating_add(b.slept_ns, sleep_ns)
+    b.tries += 1u64
+    b.backoff_ns = lock_next_backoff_ns(b.backoff_ns)
+    true
+}
+
+priv fn link_lock_regular_id(fd: std.os.Fd) -> std.sys.FileId needs { std.os.Libc } fails { std.os.Errno } {
+    let meta = std.sys.stat_meta(fd.fstat()?)
+    if meta.kind is std.sys.FileKind.File {
+        match meta.file_id() {
+            .Some(id) => id
+            .None => fail std.os.Errno { code: std.os.ENOSYS }
+        }
+    } else if meta.kind is std.sys.FileKind.Dir {
+        fail std.os.Errno { code: std.os.EISDIR }
+    } else {
+        fail std.os.Errno { code: std.os.EINVAL }
+    }
+}
+
+priv fn link_lock_matches_entry(dir: std.os.DirFd, leaf: str, want_id: std.sys.FileId) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let st_path = try {
+        dir.fstatat_bytes(leaf, std.os.AT_SYMLINK_NOFOLLOW)?
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT { return false } else { fail std.os.Errno { code } }
+    }
+    let meta_path = std.sys.stat_meta(st_path)
+    meta_path.kind is std.sys.FileKind.File && meta_path.file_id() is .Some(got_id) && got_id == want_id
+}
+
+priv fn link_try_lock_once(fd: std.os.Fd) -> i32 needs { std.os.Libc } {
+    try {
+        std.os.flock(fd, std.os.FlockMode.ExclusiveNonBlocking)?
+        0
+    } catch {
+        std.os.Errno { code } => code
+    }
+}
+
+priv fn link_acquire_publish_lock_wait(out_path: str, wait_ms: u64) -> std.os.Fd needs { std.os.Libc, std.sys.Clock } fails { std.os.Errno } {
+    let leaf = link_lock_key_leaf(link_publish_lock_key(out_path))
+    let dir: std.os.DirFd = match move link_open_publish_lock_dir(link_publish_lock_base(), host_geteuid()) {
+        .Some(d) => d
+        .None => fail std.os.Errno { code: std.os.EACCES }
+    }
+    defer { std.os.DirFd.close_quiet(move dir) }
+    let flags = std.os.O_RDONLY | std.os.O_CREAT | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    let capped: u64 = if wait_ms > LOCK_WAIT_MS_CAP { LOCK_WAIT_MS_CAP } else { wait_ms }
+    let budget = LinkLockBudget {
+        wait_ms: capped,
+        budget_ns: capped * 1_000_000u64,
+        max_tries: capped * 4u64,
+    }
+    loop {
+        let fd = dir.open_at_bytes(leaf, flags, 384u32)?
+        let id_res: std.Result<std.sys.FileId, i32> = try {
+            .Ok(link_lock_regular_id(fd)?)
+        } catch {
+            std.os.Errno { code } => .Err(code)
+        }
+        let want_id = match id_res {
+            .Ok(id) => id
+            .Err(code) => {
+                std.os.close_quiet(move fd)
+                fail std.os.Errno { code }
+            }
+        }
+        let lock_err: i32 = loop {
+            let code = link_try_lock_once(fd)
+            if code != std.os.EAGAIN { break code }
+            if !link_lock_budget_sleep(mut budget) { break std.os.EAGAIN }
+        }
+        if lock_err != 0 {
+            std.os.close_quiet(move fd)
+            fail std.os.Errno { code: lock_err }
+        }
+        // Verify the directory entry still refers to the exact locked regular file
+        // (guards against unlink/replacement during backoff, matching jobserver.blood).
+        let match_res: std.Result<bool, i32> = try {
+            .Ok(link_lock_matches_entry(dir, leaf, want_id)?)
+        } catch {
+            std.os.Errno { code } => .Err(code)
+        }
+        match match_res {
+            .Ok(true) => return fd
+            .Err(code) => {
+                std.os.close_quiet(move fd)
+                fail std.os.Errno { code }
+            }
+            .Ok(false) => {
+                std.os.close_quiet(move fd)
+                if !link_lock_budget_sleep(mut budget) {
+                    fail std.os.Errno { code: std.os.EAGAIN }
+                }
+            }
+        }
+    }
+}
+
+/// Best-effort removal of `out_path`'s publish lock inside the pinned, uid-owned `0700`
+/// directory descriptor ([[link_open_publish_lock_dir]]), never following symlinks. Call only for
+/// private, single-use staged outputs (never for a shared `-o` path, where unlinking races the
+/// next publisher onto a new inode).
+pub fn link_unlink_publish_lock(out_path: str) needs { std.os.Libc } {
+    let leaf = link_lock_key_leaf(link_publish_lock_key(out_path))
+    let dir: std.os.DirFd = match move link_open_publish_lock_dir(link_publish_lock_base(), host_geteuid()) {
+        .Some(d) => d
+        .None => return
+    }
+    defer { std.os.DirFd.close_quiet(move dir) }
+    let _ = try dir.unlink_at(leaf, 0)
+}

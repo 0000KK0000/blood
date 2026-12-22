@@ -1,0 +1,1091 @@
+/// Sequence, string, buffer, view, and guest-arena operations for the BIR interpreter.
+namespace blood.eval;
+
+pub const REPLACEMENT_CHAR: u32 = 0xfffd
+pub const SURROGATE_HI: u64 = 0xdfff
+pub const SURROGATE_LO: u64 = 0xd800
+pub const SCALAR_MAX: u64 = 0x10ffff
+
+@inline pub fn seq_index(f: EvalFrame, r: u32) -> u64 fails { Gap } { eval_bits(eval_reg(f, r)?)? }
+pub fn seq_bounds(f: EvalFrame, b: compiler.Bounds, ok: bool) fails { Trap, Gap } {
+    if !ok { if b is compiler.Bounds.Proved { fail Gap { what: "unsound proved sequence bounds" } }; fail eval_trap(f, compiler.BirTrapKind.BoundsCheck) }
+}
+
+pub fn seq_source(m: compiler.BirModule, source: compiler.BirBufRead, f: EvalFrame, mut h: Heap, mut clk: EvalClock) -> Val fails { Trap, Gap } {
+    match source {
+        compiler.BirBufRead.Place { place } => eval_load(place, f, h)?
+        compiler.BirBufRead.Const { def, fields } => {
+            let value = eval_const_shared(m, def, mut h, f, mut clk)?
+            for i in fields {
+                value = match heap_try_get(h, heap_id(value)?)? {
+                    Cell.Record { fields: parts } => if i < parts.len() { parts[i].clone() } else { fail Gap { what: "constant buffer field $i out of range" } }
+                    _ => fail Gap { what: "constant buffer projection expects a record" }
+                }
+            }
+            value
+        }
+    }
+}
+
+/// A window of a `str` read as `[u8]` is a byte cell of those bytes: it may cut a char, so it is no str.
+pub fn seq_window(buf: Val, start: u64, end: u64, b: compiler.Bounds, f: EvalFrame, mut h: Heap, mut clk: EvalClock) -> Val fails { Trap, Gap } {
+    seq_bounds(f, b, start <= end && end <= heap_live_len(h, buf)?)?
+    if buf is Val.Str { s, meta } { heap_observe_meta(mut h, meta); return heap_alloc_str_bytes(mut h, s, start, end, mut clk, f)? }
+    heap_reserve_view(mut h, buf, start, end - start, mut clk, f)?
+}
+
+pub fn seq_live_len(h: Heap, v: Val) -> u64 fails { Gap } { heap_live_len(h, v)? }
+
+/// One slot's deep copy cost for `BufFilled`: memoized per cell so a shared-cell DAG walks once per cell.
+@derive(Copy)
+priv struct SlotCost { bytes: u64 = 0, allocs: u64 = 0, boxes: u64 = 0, cells: u64 = 0, height: u64 = 0 }
+
+priv fn seq_slot_add(a: SlotCost, b: SlotCost) -> SlotCost {
+    let bh = seq_cap_add(b.height, 1u64)
+    SlotCost {
+        bytes: seq_cap_add(a.bytes, b.bytes),
+        allocs: seq_cap_add(a.allocs, b.allocs),
+        boxes: seq_cap_add(a.boxes, b.boxes),
+        cells: seq_cap_add(a.cells, b.cells),
+        height: if bh > a.height { bh } else { a.height },
+    }
+}
+
+priv struct SlotCostFrame {
+    id: CellId = CellId { raw: 0u32 },
+    key: u64 = 0u64,
+    kind: CloneNodeKind = CloneNodeKind.None,
+    len: u64 = 0u64,
+    ty: u32 = 0u32,
+    is_rc: bool = false,
+    variant: u32 = 0u32,
+    erow: Option<u64> = .None,
+    trim: bool = false,
+    child_depth: u64 = 0u64,
+    source: CloneSource,
+    idx: u64 = 0u64,
+    acc: SlotCost = SlotCost {},
+}
+
+priv fn seq_slot_enter(m: compiler.BirModule, h: Heap, wv: WalkVal, ty: u32, trim_str: bool, depth: u64, mut stack: Vec<SlotCostFrame>, mut visiting: Set<u32>, mut memo: Map<u64, SlotCost>) -> Option<SlotCost> fails { Gap } {
+    if depth > 64u64 { fail Gap { what: "buf_filled element nesting limit" } }
+    if wv is WalkVal.Str { len, cap } {
+        if len > compiler.SSO_MAX_LEN {
+            if trim_str && cap > 0u64 && !heap_ty_is_borrowed(m, ty) {
+                return Option<SlotCost>.Some(SlotCost { bytes: str_usable_cap(len), allocs: 1u64, boxes: 0u64, cells: 0u64 })
+            }
+            return Option<SlotCost>.Some(SlotCost { bytes: len, allocs: 0u64, boxes: 0u64, cells: 0u64 })
+        }
+        return Option<SlotCost>.Some(SlotCost {})
+    }
+    let WalkVal.Cell { id } = wv else { return Option<SlotCost>.Some(SlotCost {}) }
+    let key = (id.raw.to_u64() << 32u64) | (if trim_str { ty.to_u64() } else { 0xffff_fffeu64 })
+    if visiting.contains(id.raw) { fail Gap { what: "cyclic value in clone" } }
+    if memo.get_cloned(key) is Option.Some(value) {
+        if value.height > 64u64 - depth { fail Gap { what: "buf_filled element nesting limit" } }
+        return Option<SlotCost>.Some(value)
+    }
+    let _ = heap_check_id(h, id)?
+    let (newest, _) = heap_newest_checked(h, id)?
+    if trim_str && !heap_ty_no_str(m, ty) && heap_ty_is_owned_buf(m, ty) && heap_is_static_buf_cell(h, id)? {
+        let zero = SlotCost {}
+        memo.insert(key, zero)
+        return Option<SlotCost>.Some(zero)
+    }
+    let trim_kids = trim_str && !heap_ty_no_str(m, ty) && !(h.cells[newest.raw.to_u64()] is HeapEntry.View { .. })
+    let (kind, len, variant, src_opt) = heap_open_walk_source(h, id, newest)?
+    if kind is CloneNodeKind.Bytes {
+        let c = SlotCost { bytes: buf_host_bytes(len, len), allocs: 1u64, boxes: 0u64, cells: 1u64 }
+        memo.insert(key, c)
+        return Option<SlotCost>.Some(c)
+    }
+    if kind is CloneNodeKind.None { return Option<SlotCost>.Some(SlotCost {}) }
+    let Option.Some(source) = src_opt else { fail Gap { what: "missing walk source" } }
+    if kind is CloneNodeKind.Record {
+        let tk = trim_kids && !heap_record_is_union(m, ty)
+        let acc = SlotCost { bytes: heap_cell_bytes(len), allocs: 1u64, boxes: 1u64, cells: 1u64 }
+        let _ = visiting.insert(id.raw)
+        stack.push(SlotCostFrame { id, key, kind: CloneNodeKind.Record, len, ty: if tk { ty } else { STR_CLONE_ANY_TY }, is_rc: false, variant: 0u32, erow: Option<u64>.None, trim: tk, child_depth: depth + 1u64, source, idx: 0u64, acc })
+        Option<SlotCost>.None
+    } else if kind is CloneNodeKind.Enum {
+        let (is_rc, erow) = if trim_kids { heap_enum_variant_info(m, ty, variant) } else { (false, Option<u64>.None) }
+        let acc = SlotCost { bytes: heap_cell_bytes(len), allocs: 1u64, boxes: if is_rc { 0u64 } else { 1u64 }, cells: 1u64 }
+        let child_depth = if is_rc { 0u64 } else { depth + 1u64 }
+        let _ = visiting.insert(id.raw)
+        stack.push(SlotCostFrame { id, key, kind: CloneNodeKind.Enum, len, ty, is_rc, variant, erow, trim: trim_kids, child_depth, source, idx: 0u64, acc })
+        Option<SlotCost>.None
+    } else if kind is CloneNodeKind.Buf {
+        let acc = SlotCost { bytes: buf_host_bytes(len, seq_cap_mul(8u64, len)), allocs: 1u64, boxes: 0u64, cells: 1u64 }
+        let _ = visiting.insert(id.raw)
+        stack.push(SlotCostFrame { id, key, kind: CloneNodeKind.Buf, len, ty: if trim_kids { ty } else { STR_CLONE_ANY_TY }, is_rc: false, variant: 0u32, erow: Option<u64>.None, trim: trim_kids, child_depth: depth + 1u64, source, idx: 0u64, acc })
+        Option<SlotCost>.None
+    } else { Option<SlotCost>.Some(SlotCost {}) }
+}
+
+priv fn seq_slot_cost(m: compiler.BirModule, h: Heap, item: Val, ty: u32, trim_str: bool, depth: u64, mut memo: Map<u64, SlotCost>) -> SlotCost fails { Gap } {
+    let stack: Vec<SlotCostFrame> = []
+    let visiting = Set.new<u32>()
+    let first = seq_slot_enter(m, h, heap_walk_val_of(item), ty, trim_str, depth, mut stack, mut visiting, mut memo)?
+    if first is Option.Some(c) { return c }
+    while stack.len() > 0u64 {
+        let top = stack.len() - 1u64
+        if stack[top].idx < stack[top].len {
+            let ci = stack[top].idx
+            stack[top].idx = ci + 1u64
+            let wv = heap_walk_source_val(h, stack[top].source, ci)
+            let cty = heap_clone_child_ty(m, stack[top].kind, stack[top].ty, stack[top].erow, stack[top].variant, ci)
+            let ctrim = stack[top].trim
+            let cdepth = stack[top].child_depth
+            let res = seq_slot_enter(m, h, wv, cty, ctrim, cdepth, mut stack, mut visiting, mut memo)?
+            if res is Option.Some(cost) {
+                let ti = stack.len() - 1u64
+                stack[ti].acc = seq_slot_add(stack[ti].acc, cost)
+            }
+        } else {
+            let frame = stack.pop() ?? break
+            let out0 = frame.acc
+            let out1 = if frame.kind is CloneNodeKind.Enum && frame.is_rc {
+                let o = out0
+                o.height = 0u64
+                o
+            } else { out0 }
+            memo.insert(frame.key, out1)
+            let _ = visiting.remove(frame.id.raw)
+            if stack.len() > 0u64 {
+                let ti = stack.len() - 1u64
+                stack[ti].acc = seq_slot_add(stack[ti].acc, out1)
+            } else { return out1 }
+        }
+    }
+    SlotCost {}
+}
+
+priv fn seq_cap_add(a: u64, b: u64) -> u64 { if b > std.u64.MAX - a { std.u64.MAX } else { a + b } }
+
+/// Usable byte capacity of a native heap `str` block for `0 < n < std.rt.BUF_CAP_LIMIT`,
+/// matching private `std.rt.buf_bytes_cap`: `std.rt.buf_class_usable(n)`
+/// (`24`/`56`/`64`/`96`/`128`/`192`/`256`/`384`/`512`/`768`/`1024`/`1536`/`2048`/`3072`/`4096`),
+/// else `std.rt.buf_cap(n)`.
+priv fn str_usable_cap(n: u64) -> u64 {
+    let u = std.rt.buf_class_usable(n)
+    if u != 0u64 { u } else { std.rt.buf_cap(n) }
+}
+
+/// Computes the next `Val.Str.cap` and `heap_reserve` spend for a non-empty `StrPush`.
+/// Unreserved (`cap == 0`) strings keep legacy per-push billing pinned by `interp_edges_tests`
+/// and `interp_tests`.
+priv fn str_push_plan(f: EvalFrame, cur_len: u64, cur_cap: u64, tail_len: u64, root_only: bool) -> (u64, Spend) fails { Trap } {
+    let w = seq_cap_add(cur_len, tail_len)
+    if cur_cap > 0u64 {
+        if cur_len >= std.rt.BUF_CAP_LIMIT || tail_len >= std.rt.BUF_CAP_LIMIT - cur_len {
+            fail eval_trap(f, compiler.BirTrapKind.ArenaOutOfMemory)
+        }
+        if w <= cur_cap {
+            (cur_cap, Spend { host_bytes: if root_only { 0u64 } else { w }, native_allocs: 0u64 })
+        } else {
+            let ncap = str_usable_cap(w)
+            (ncap, Spend { host_bytes: ncap, native_allocs: 1u64 })
+        }
+    } else {
+        (0u64, Spend { host_bytes: w, native_allocs: if w > compiler.SSO_MAX_LEN { 1u64 } else { 0u64 } })
+    }
+}
+priv fn seq_cap_mul(per: u64, n: u64) -> u64 { if per != 0 && n > std.u64.MAX / per { std.u64.MAX } else { per * n } }
+
+priv fn seq_zero_ty_info(m: compiler.BirModule, ty: u32, depth: u64, mut memo: Map<u32, (bool, u64)>) -> (bool, u64) fails { Gap } {
+    if depth >= 64u64 || ty.to_u64() >= m.types.len() { fail Gap { what: "volatile_zero unsupported element type" } }
+    if memo.get_cloned(ty) is Option.Some((zst, h)) {
+        if depth + h >= 64u64 { fail Gap { what: "volatile_zero unsupported element type" } }
+        return (zst, h)
+    }
+    let res: (bool, u64) = match m.types[ty.to_u64()] {
+        compiler.BirTypeNode.Unit => (true, 0u64)
+        compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar { .. } => (false, 0u64)
+        compiler.BirTypeNode.Simd { width, .. } => if width > 0u32 && width <= 64u32 { (false, 0u64) } else { fail Gap { what: "volatile_zero unsupported element type" } }
+        compiler.BirTypeNode.Array { elem, len } => {
+            let (ez, eh) = seq_zero_ty_info(m, elem, depth + 1u64, mut memo)?
+            (ez || len == 0u32, eh + 1u64)
+        }
+        compiler.BirTypeNode.Tuple { items } => {
+            let zst = true
+            let best = 0u64
+            for x in items {
+                let (cz, ch) = seq_zero_ty_info(m, x, depth + 1u64, mut memo)?
+                if !cz { zst = false }
+                if ch + 1u64 > best { best = ch + 1u64 }
+            }
+            (zst, best)
+        }
+        compiler.BirTypeNode.Struct { def } => match compiler.struct_at(m, def) {
+            Option.Some { value: si } => {
+                let s = m.structs[si.to_u64()]
+                if !s.copy || s.linear || s.interior_mut || s.repr is compiler.BirRepr.Union { fail Gap { what: "volatile_zero unsupported element type" } }
+                let zst = true
+                let best = 0u64
+                for i: u64 in 0..s.fields.len() {
+                    if i < s.field_ranges.len() && s.field_ranges[i] is Option.Some(r) && !(r.start == 0u64 || r.start > r.end) { fail Gap { what: "volatile_zero unsupported element type" } }
+                    let (cz, ch) = seq_zero_ty_info(m, s.fields[i].ty, depth + 1u64, mut memo)?
+                    if !cz { zst = false }
+                    if ch + 1u64 > best { best = ch + 1u64 }
+                }
+                (zst, best)
+            }
+            Option.None => fail Gap { what: "volatile_zero unsupported element type" }
+        }
+        _ => fail Gap { what: "volatile_zero unsupported element type" }
+    }
+    memo.insert(ty, res)
+    res
+}
+
+priv fn seq_zero_val(m: compiler.BirModule, ty: u32, depth: u64, mut h: Heap, mut clk: EvalClock, f: EvalFrame, mut memo: Map<u32, Val>) -> Val fails { Trap, Gap } {
+    if depth >= 64u64 || ty.to_u64() >= m.types.len() { fail Gap { what: "volatile_zero unsupported element type" } }
+    if memo.get_cloned(ty) is Option.Some(cached) { return cached }
+    let out: Val = match m.types[ty.to_u64()] {
+        compiler.BirTypeNode.Unit => Val.Unit
+        compiler.BirTypeNode.Bool => Val.Bool { b: false }
+        compiler.BirTypeNode.Scalar { .. } => Val.Bits { bits: 0u64 }
+        compiler.BirTypeNode.Simd { width, .. } => {
+            heap_alloc_record_fill(mut h, width.to_u64(), Val.Bits { bits: 0u64 }, "volatile_zero simd materialization limit", mut clk, f)?
+        }
+        compiler.BirTypeNode.Array { elem, len } => {
+            if len == 0u32 { return heap_own(mut h, move Cell.Record { fields: [] }, mut clk, f)? }
+            if len.to_u64() > SEQ_MAX_ITEMS { fail Gap { what: "volatile_zero array materialization limit" } }
+            let ev = seq_zero_val(m, elem, depth + 1u64, mut h, mut clk, f, mut memo)?
+            heap_alloc_record_fill(mut h, len.to_u64(), ev, "volatile_zero array materialization limit", mut clk, f)?
+        }
+        compiler.BirTypeNode.Tuple { items } => {
+            let fields: Vec<Val> = Vec.with_capacity(items.len())
+            for x in items { fields.push(seq_zero_val(m, x, depth + 1u64, mut h, mut clk, f, mut memo)?) }
+            heap_own(mut h, move Cell.Record { fields }, mut clk, f)?
+        }
+        compiler.BirTypeNode.Struct { def } => match compiler.struct_at(m, def) {
+            Option.Some { value: si } => {
+                let s = m.structs[si.to_u64()]
+                let fields: Vec<Val> = Vec.with_capacity(s.fields.len())
+                for field in s.fields { fields.push(seq_zero_val(m, field.ty, depth + 1u64, mut h, mut clk, f, mut memo)?) }
+                heap_own(mut h, move Cell.Record { fields }, mut clk, f)?
+            }
+            Option.None => fail Gap { what: "volatile_zero unsupported element type" }
+        }
+        _ => fail Gap { what: "volatile_zero unsupported element type" }
+    }
+    memo.insert(ty, out.clone())
+    out
+}
+
+priv enum BufFillSnap {
+    None,
+    View { bank: u64, start: u64, old: Vec<Val> },
+    Prefix { cell: u64, bank: BufBank, kind: BankKind, cap: Option<u64>, olders: Vec<CellId>, old: Vec<Val>, sealed: bool },
+    Bytes { cell: u64, bank: u32, len: u64, newest: CellId, olders: Vec<CellId>, old_cells: Vec<(u64, u64)>, old: Vec<u8> },
+}
+
+priv fn seq_buf_fill_snap(h: Heap, buf: Val, len: u64, limit: u64) -> BufFillSnap {
+    let Val.Cell { id } = buf else { return BufFillSnap.None }
+    let k = id.raw.to_u64()
+    if k >= limit || len == 0u64 { return BufFillSnap.None }
+    match h.cells[k] {
+        HeapEntry.View { base, start, .. } => match heap_view_mut_bank(h, id, base) {
+            Option.Some(bank) => {
+                let b = bank.raw.to_u64()
+                if start < h.banks[b].len() && len <= h.banks[b].len() - start {
+                    let old: Vec<Val> = [h.banks[b][start + j].clone() for j in 0u64..len]
+                    BufFillSnap.View { bank: b, start, old }
+                } else { BufFillSnap.None }
+            }
+            Option.None => BufFillSnap.None
+        }
+        HeapEntry.Prefix { bank, kind } => {
+            let b = bank.raw.to_u64()
+            let in_place = match kind {
+                BankKind.Fixed { len: plen } => !heap_locked(h, k) && h.banks[b].len() == plen && len <= plen && heap_floor_peek(h, b) == 0u64
+                _ => false
+            }
+            if in_place {
+                let old: Vec<Val> = [h.banks[b][j].clone() for j in 0u64..len]
+                BufFillSnap.Prefix { cell: k, bank, kind, cap: h.caps[b], olders: h.olders[b].clone(), old, sealed: heap_is_sealed(h, k) }
+            } else { BufFillSnap.None }
+        }
+        HeapEntry.Bytes { bank, len: blen } => {
+            let bk = bank.to_u64()
+            if h.byte_newest[bk].raw.to_u64() == k {
+                let old_cells: Vec<(u64, u64)> = []
+                for o in h.byte_olders[bk] {
+                    let oi = o.raw.to_u64()
+                    if oi < limit && h.cells[oi] is HeapEntry.Bytes { len: olen, .. } { old_cells.push((oi, olen)) }
+                }
+                BufFillSnap.Bytes { cell: k, bank, len: blen, newest: h.byte_newest[bk], olders: h.byte_olders[bk].clone(), old_cells, old: h.bytes[bk].clone() }
+            } else { BufFillSnap.None }
+        }
+        _ => BufFillSnap.None
+    }
+}
+
+priv fn seq_buf_fill_restore(mut h: Heap, move snap: BufFillSnap) {
+    match move snap {
+        BufFillSnap.None => ()
+        BufFillSnap.View { bank, start, old } => {
+            let j = 0u64
+            for v in move old { h.banks[bank][start + j] = v; j += 1u64 }
+        }
+        BufFillSnap.Prefix { cell, bank, kind, cap, olders, old, sealed } => {
+            let b = bank.raw.to_u64()
+            h.cells[cell] = HeapEntry.Prefix { bank, kind }
+            let j = 0u64
+            for v in move old { h.banks[b][j] = v; j += 1u64 }
+            h.caps[b] = cap
+            h.olders[b] = olders
+            if !sealed && cell < h.sealed.len() { h.sealed[cell] = false }
+        }
+        BufFillSnap.Bytes { cell, bank, len, newest, olders, old_cells, old } => {
+            let bk = bank.to_u64()
+            h.cells[cell] = HeapEntry.Bytes { bank, len }
+            for (oi, olen) in old_cells { h.cells[oi] = HeapEntry.Bytes { bank, len: olen } }
+            h.byte_newest[bk] = newest
+            h.byte_olders[bk] = olders
+            h.bytes[bk] = old
+        }
+    }
+}
+
+/// Builds a typed zero fill for `elem_ty` (already validated non-ZST by `seq_zero_ty_info`) and
+/// rolls back heap/clock if materialization or filling fails.
+priv fn seq_volatile_zero_typed(m: compiler.BirModule, mut h: Heap, cur: Val, elem_ty: u32, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    let hmk = heap_mark(h); let cmk = eval_clock_mark(clk)
+    try {
+        let val_memo = Map.new<u32, Val>()
+        let zero = seq_zero_val(m, elem_ty, 0u64, mut h, mut clk, f, mut val_memo)?
+        heap_buf_fill_val(mut h, cur, zero, mut clk, f)?
+    } catch {
+        Trap { kind, func, steps, site, detail } => {
+            heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
+            fail Trap { kind, func, steps, site, detail }
+        }
+        Gap { what } => {
+            heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
+            fail Gap { what }
+        }
+    }
+}
+
+/// Steps one sequence op; direct callers rebuild the type cache per `BufGet` call when `h.bytes`/`h.banks`, `h.has_reserved_str`, or `h.has_enum_cell` (boxed recursive-enum cells) are live, and rebuild `AbiMemo` per `BufPop` or nonzero shrinking `BufTruncate` on static composite buffers, so repeated callers should use `eval_inst`.
+pub fn eval_sequence(m: compiler.BirModule, op: compiler.BirOp, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) -> bool fails { Trap, Gap } {
+    match op {
+        compiler.BirOp.StrConst { dst, value } => { eval_set(mut f, dst, move Val.Str { s: value.clone() })?; true }
+        compiler.BirOp.StrLen { dst, src } => { heap_observe_val(mut h, f.boxed[eval_at(f, src)?]); eval_set(mut f, dst, move Val.Bits { bits: eval_str_len(f, src)? })?; true }
+        compiler.BirOp.StrEq { dst, lhs, rhs } => {
+            let Val.Str { s: a, meta: ma } = f.boxed[eval_at(f, lhs)?] else { fail Gap { what: "expected string operand" } }
+            let Val.Str { s: b, meta: mb } = f.boxed[eval_at(f, rhs)?] else { fail Gap { what: "expected string operand" } }
+            heap_observe_meta(mut h, ma); heap_observe_meta(mut h, mb)
+            let same = a == b; eval_set(mut f, dst, move Val.Bool { b: same })?; true
+        }
+        compiler.BirOp.StrConcat { dst, lhs, rhs } => {
+            let Val.Str { s: a, meta: ma } = f.boxed[eval_at(f, lhs)?] else { fail Gap { what: "expected string operand" } }
+            let Val.Str { s: b, meta: mb } = f.boxed[eval_at(f, rhs)?] else { fail Gap { what: "expected string operand" } }
+            heap_observe_meta(mut h, ma); heap_observe_meta(mut h, mb)
+            let w = seq_cap_add(a.len, b.len)
+            heap_reserve(mut clk, f, Spend { host_bytes: w, native_allocs: if w > compiler.SSO_MAX_LEN { 1 } else { 0 } })?
+            let s = a.concat(b); eval_set(mut f, dst, move Val.Str { s })?; true
+        }
+        compiler.BirOp.StrByte { dst, src, index, bounds } => {
+            let i = seq_index(f, index)?
+            let Val.Str { s, meta } = f.boxed[eval_at(f, src)?] else { fail Gap { what: "expected string operand" } }
+            heap_observe_meta(mut h, meta)
+            seq_bounds(f, bounds, i < s.len)?; let byte = s.byte(i).to_u64()
+            eval_set(mut f, dst, move Val.Bits { bits: byte })?; true
+        }
+        compiler.BirOp.StrSlice { dst, src, start, end, bounds } => {
+            let lo = seq_index(f, start)?; let hi = seq_index(f, end)?
+            let si = eval_at(f, src)?
+            let Val.Str { s, meta } = f.boxed[si] else { fail Gap { what: "expected string operand" } }
+            heap_observe_meta(mut h, meta)
+            seq_bounds(f, bounds, lo <= hi && hi <= s.len)?
+            if !std.text.is_char_boundary(s, lo) || !std.text.is_char_boundary(s, hi) { fail eval_trap(f, compiler.BirTrapKind.Utf8Boundary) }
+            // Native lends `src`'s bytes into a view or borrowed `dst` (`str_slice_lends`); any other
+            // slice is `str_copy_bytes`'s: inline up to 23 bytes, a heap block past that.
+            let is_view = eval_reg_is_view(m, f.func, dst)
+            let lends = is_view || (!eval_reg_is_view(m, f.func, src) && eval_reg_is_borrowed(m, f.func, dst))
+            let span = hi - lo
+            if lends {
+                // Lent slices stay in a register slot and count against the cap while live (dropped
+                // on overwrite/frame reuse): same-register overwrite reuses its prior budget slot,
+                // distinct registers sum. Storing into `Heap` bills `val_host_str_bytes` on insertion.
+                let di = eval_at(f, dst)?
+                let lb = str_host_bytes(span)
+                let old = eval_lent_at(f, di)
+                if lb > 0u64 { heap_check_bytes(clk, f.lent_bytes - old, lb)? }
+                let part = if old > 0u64 && di != si {
+                    eval_put_word(mut f, di, RegKind.Unit, 0)
+                    let Val.Str { s: src_s, .. } = f.boxed[si] else { fail Gap { what: "expected string operand" } }
+                    src_s[lo..hi].clone()
+                } else { s[lo..hi].clone() }
+                eval_put_lent(mut f, di, move Val.Str { s: part }, lb)
+                return true
+            } else {
+                heap_reserve(mut clk, f, Spend { host_bytes: span, native_allocs: if span > compiler.SSO_MAX_LEN { 1 } else { 0 } })?
+            }
+            let part = s[lo..hi].clone(); eval_set(mut f, dst, move Val.Str { s: part })?; true
+        }
+        compiler.BirOp.StrPush { place, src } => {
+            let si = eval_at(f, src)?
+            let Val.Str { s: tail_ref, meta: mt, .. } = f.boxed[si] else { fail Gap { what: "expected string operand" } }
+            let tail_len = tail_ref.len
+            if place.projections.len() == 0u64 {
+                let ri = place.root.to_u64()
+                if !in_frame(ri, f.slots.len()) { fail Gap { what: "place root outside frame" } }
+                let Val.Str { s: cur_ref, meta: mc, cap: cur_cap } = f.slots[ri] else { fail Gap { what: "expected string operand" } }
+                let cur_len = cur_ref.len
+                heap_observe_meta(mut h, mc); heap_observe_meta(mut h, mt)
+                if tail_len == 0u64 { return true }
+                let (next_cap, spend) = str_push_plan(f, cur_len, cur_cap, tail_len, true)?
+                heap_reserve(mut clk, f, spend)?
+                if f.lent_bytes != 0u64 { eval_slot_lent_set(mut f, ri, 0u64) }
+                let tail = tail_ref.clone()
+                let prev = std.mem.replace<Val>(mut f.slots[ri], Val.Unit)
+                let Val.Str { s: cur, .. } = move prev else { fail Gap { what: "expected string operand" } }
+                std.text.push(mut cur, tail)
+                f.slots[ri] = Val.Str { s: cur, cap: next_cap }
+            } else {
+                let Val.Str { s: cur, meta: mc, cap: cur_cap } = eval_load(place, f, h)? else { fail Gap { what: "expected string operand" } }
+                heap_observe_meta(mut h, mc); heap_observe_meta(mut h, mt)
+                if tail_len == 0u64 { return true }
+                let (next_cap, spend) = str_push_plan(f, cur.len, cur_cap, tail_len, false)?
+                heap_reserve(mut clk, f, spend)?
+                std.text.push(mut cur, tail_ref)
+                eval_store(place, Val.Str { s: cur, cap: next_cap }, mut f, mut h, mut clk)?
+            }
+            true
+        }
+        compiler.BirOp.StrFromChar { dst, src } => {
+            let bits = seq_index(f, src)?
+            let di = eval_at(f, dst)?
+            let cp = if bits > SCALAR_MAX || (bits >= SURROGATE_LO && bits <= SURROGATE_HI) { REPLACEMENT_CHAR } else { bits.to_u32() }
+            let encoded_bytes: u64 = if cp <= 0x7fu32 { 1u64 } else if cp <= 0x7ffu32 { 2u64 } else if cp <= 0xffffu32 { 3u64 } else { 4u64 }
+            heap_reserve(mut clk, f, Spend { host_bytes: encoded_bytes, native_allocs: 0 })?
+            let s: str = ""
+            s.push_char(std.text.Char(cp))
+            eval_put(mut f, di, move Val.Str { s }); true
+        }
+        // Native copies 1..=23 bytes inline (`str_copy_bytes`), so only a longer value owns a block.
+        // The bytes are unchecked by contract; where native carries the caller's UB, the VM refuses to
+        // hold an invalid `str` and traps `Utf8Boundary` instead (pinned by `interp_seq_tests`).
+        compiler.BirOp.StrFromUtf8Unchecked { dst, src } => {
+            let v = eval_reg(f, src)?; heap_observe_val(mut h, v); let n = heap_buf_len(h, v)?
+            heap_reserve(mut clk, f, Spend { host_bytes: n, native_allocs: if n > compiler.SSO_MAX_LEN { 1 } else { 0 } })?
+            eval_set(mut f, dst, move seq_utf8(f, h, v, 0, n, compiler.Bounds.Checked)?)?; true
+        }
+        compiler.BirOp.BufIntoStr { dst, src, len, bounds } => {
+            let v = eval_reg(f, src)?; heap_observe_val(mut h, v); let n = seq_index(f, len)?
+            seq_bounds(f, bounds, n <= heap_live_len(h, v)?)?
+            heap_reserve(mut clk, f, Spend { host_bytes: n, native_allocs: 0 })?
+            eval_set(mut f, dst, move seq_utf8(f, h, v, 0, n, compiler.Bounds.Proved)?)?; true
+        }
+        compiler.BirOp.LoadLe { dst, is_u64, src, index, bounds } => { let v = eval_reg(f, src)?; heap_observe_val(mut h, v); eval_set(mut f, dst, move Val.Bits { bits: seq_load_le(f, h, v, seq_index(f, index)?, if is_u64 { 8 } else { 4 }, bounds)? })?; true }
+        compiler.BirOp.StoreLe { place, width, value, index, bounds } => {
+            let w: u64 = match width { compiler.WordWidth.U16 => 2, compiler.WordWidth.U32 => 4, compiler.WordWidth.U64 => 8 }
+            let cur = eval_load(place, f, h)?; let idx = seq_index(f, index)?; let bits = eval_bits(eval_reg(f, value)?)?
+            let wm = if seq_place_is_stack_array(m, f, place) { WriteMode.NoAlloc } else { WriteMode.Native }
+            let next = seq_store_le(f, mut h, move cur, idx, bits, w, bounds, wm, mut clk)?
+            eval_store(place, next, mut f, mut h, mut clk)?; true
+        }
+        compiler.BirOp.VolatileZero { place } => {
+            let cur = eval_load(place, f, h)?
+            let n = heap_live_len(h, cur)?
+            if n != 0u64 {
+                let typed_elem: Option<u32> = match seq_place_buf_elem(m, f, place) {
+                    Option.Some(elem_ty) if !seq_ty_is_u8(m, elem_ty) => {
+                        let info_memo = Map.new<u32, (bool, u64)>()
+                        let (is_zst, _) = seq_zero_ty_info(m, elem_ty, 0u64, mut info_memo)?
+                        if is_zst { return true }
+                        Option.Some(elem_ty)
+                    }
+                    _ => Option.None
+                }
+                if place.projections.len() == 0u64 {
+                    let next = match typed_elem {
+                        Option.Some(elem_ty) => seq_volatile_zero_typed(m, mut h, cur, elem_ty, mut clk, f)?
+                        Option.None => heap_buf_zero(mut h, cur, mut clk, f)?
+                    }
+                    eval_store(place, next, mut f, mut h, mut clk)?
+                } else {
+                    let hmk = heap_mark(h); let cmk = eval_clock_mark(clk)
+                    let snap = seq_buf_fill_snap(h, cur, n, hmk.cells)
+                    try {
+                        let next = match typed_elem {
+                            Option.Some(elem_ty) => seq_volatile_zero_typed(m, mut h, cur, elem_ty, mut clk, f)?
+                            Option.None => heap_buf_zero(mut h, cur, mut clk, f)?
+                        }
+                        eval_store(place, next, mut f, mut h, mut clk)?
+                    } catch {
+                        Trap { kind, func, steps, site, detail } => {
+                            seq_buf_fill_restore(mut h, move snap)
+                            heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
+                            fail Trap { kind, func, steps, site, detail }
+                        }
+                        Gap { what } => {
+                            seq_buf_fill_restore(mut h, move snap)
+                            heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
+                            fail Gap { what }
+                        }
+                    }
+                }
+            }
+            true
+        }
+        compiler.BirOp.BufNew { dst, elem_ty } => {
+            let di = eval_at(f, dst)?
+            let empty = if seq_ty_is_u8(m, elem_ty) { heap_reserve_empty_bytes(mut h, mut clk, f)? } else { heap_reserve_empty_buf(mut h, mut clk, f)? }
+            eval_put(mut f, di, move empty); true
+        }
+        compiler.BirOp.BufFilled { dst, count, elem_ty, elem } => {
+            let n = seq_index(f, count)?; let item = eval_reg(f, elem)?
+            if elem_ty.to_u64() >= m.types.len() { fail Gap { what: "buf_filled unknown element type $elem_ty" } }
+            let is_u8 = m.types[elem_ty.to_u64()] is compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 }
+            let sb: u64 = 0; let sa: u64 = 0
+            if !is_u8 && n > 0u64 {
+                let memo = Map.new<u64, SlotCost>(); let c = seq_slot_cost(m, h, item, elem_ty, true, 0, mut memo)?
+                if seq_cap_mul(c.cells, n) > SEQ_MAX_ITEMS { fail Gap { what: "buf_filled element materialization limit" } }
+                sb = seq_cap_mul(c.bytes, n)
+                sa = seq_cap_mul(std.u64.saturating_sub(c.allocs, c.boxes), n)
+            }
+            eval_set(mut f, dst, move heap_fill_buf_typed(m, mut h, is_u8, item, elem_ty, n, sb, sa, mut clk, f)?)?; true
+        }
+        compiler.BirOp.BufLen { dst, source } => { let buf = seq_source(m, source, f, mut h, mut clk)?; heap_observe_val(mut h, buf); eval_set(mut f, dst, move Val.Bits { bits: heap_buf_len(h, buf)? })?; true }
+        compiler.BirOp.BufGet { dst, source, index, bounds, take } => {
+            let tmp_bc = ByteCode {}
+            eval_buf_get(m, mut tmp_bc, dst, source, index, bounds, take, mut f, mut h, mut clk)?; true
+        }
+        compiler.BirOp.BufPush { place, elem } => { let cur = eval_load(place, f, h)?; let next = heap_buf_push_typed(mut h, cur, eval_reg(f, elem)?, seq_place_is_u8(m, f, place), mut clk, f)?; eval_store(place, next, mut f, mut h, mut clk)?; true }
+        compiler.BirOp.BufPushWithinCap { dst, place, elem, .. } => {
+            // Standalone single-op helper has no (bb, ip); counted VM execution dispatches via interp.blood.
+            let tmp_bc = ByteCode {}
+            eval_buf_push_within_cap(m, mut tmp_bc, 0u64, 0u64, dst, place, elem, mut f, mut h, mut clk)?; true
+        }
+        compiler.BirOp.BufSet { place, index, elem, bounds } => {
+            let buf = eval_load(place, f, h)?; let i = seq_index(f, index)?; seq_bounds(f, bounds, i < heap_buf_len(h, buf)?)?
+            let wm = if seq_place_is_stack_array(m, f, place) { WriteMode.NoAlloc } else { WriteMode.Native }
+            let next = heap_buf_set(mut h, buf, i, eval_reg(f, elem)?, wm, mut clk, f)?
+            eval_store(place, next, mut f, mut h, mut clk)?; true
+        }
+        compiler.BirOp.BufPop { dst, place, bounds } => {
+            let tmp_bc = ByteCode {}
+            eval_buf_pop(m, mut tmp_bc, dst, place, bounds, mut f, mut h, mut clk)?; true
+        }
+        compiler.BirOp.BufTruncate { place, len } => {
+            let tmp_bc = ByteCode {}
+            eval_buf_truncate(m, mut tmp_bc, place, len, mut f, mut h, mut clk)?; true
+        }
+        compiler.BirOp.BufGrowU8 { place, used, new_cap, bounds } => { seq_grow(m, place, seq_index(f, used)?, seq_index(f, new_cap)?, bounds, mut f, mut h, mut clk)?; true }
+        compiler.BirOp.BufDropFrom { place, start } => {
+            let buf = eval_load(place, f, h)?; let n = heap_buf_len(h, buf)?; let from = seq_index(f, start)?
+            if from > n { fail Gap { what: "buf_drop_from starts past the buffer's length" } }
+            // Native releases the items from `start` on, and the block itself goes with the drop that
+            // follows: releasing spends no native allocations, while the fresh empty bank still bills
+            // `EMPTY_BUF_BYTES` of persistent VM host metadata. Truncating instead would keep the dead
+            // block's capacity, and the next growth would bill a block native allocates anew. A block
+            // the frame does not own (a static or stack array, cap 0) is left whole, as native leaves it.
+            if n > 0 && heap_cap(h, buf)? is Option.Some(cap) && cap > 0 {
+                let is_u8 = seq_place_is_u8(m, f, place) || (buf is Val.Cell { id } && heap_is_bytes(h, id))
+                if place.projections.len() == 0u64 {
+                    let empty = if is_u8 { heap_reserve_empty_bytes(mut h, mut clk, f)? } else { heap_reserve_empty_buf(mut h, mut clk, f)? }
+                    eval_store(place, empty, mut f, mut h, mut clk)?
+                } else {
+                    let hmk = heap_mark(h)
+                    let c_allocs = clk.allocs; let c_bytes = clk.bytes; let c_heap_bytes = clk.heap_bytes; let c_wrote = clk.wrote
+                    let saved_pools: Vec<u64> = if clk.alloc_chain.len() > 0u64 { clk.alloc_pools.clone() } else { [] }
+                    try {
+                        let empty = if is_u8 { heap_reserve_empty_bytes(mut h, mut clk, f)? } else { heap_reserve_empty_buf(mut h, mut clk, f)? }
+                        eval_store(place, empty, mut f, mut h, mut clk)?
+                    } catch {
+                        Trap { kind, func, steps, site, detail } => {
+                            heap_rollback(mut h, hmk)
+                            clk.allocs = c_allocs; clk.bytes = c_bytes; clk.heap_bytes = c_heap_bytes; clk.wrote = c_wrote
+                            if clk.alloc_chain.len() > 0u64 { clk.alloc_pools = saved_pools }
+                            fail Trap { kind, func, steps, site, detail }
+                        }
+                        Gap { what } => {
+                            heap_rollback(mut h, hmk)
+                            clk.allocs = c_allocs; clk.bytes = c_bytes; clk.heap_bytes = c_heap_bytes; clk.wrote = c_wrote
+                            if clk.alloc_chain.len() > 0u64 { clk.alloc_pools = saved_pools }
+                            fail Gap { what }
+                        }
+                    }
+                }
+            }
+            true
+        }
+        _ => eval_seq_views(m, op, mut f, mut h, mut clk)?
+    }
+}
+
+priv struct EvalClockMark { allocs: u64, bytes: u64, heap_bytes: u64, wrote: bool, pools: Vec<u64> }
+
+priv fn eval_clock_mark(clk: EvalClock) -> EvalClockMark {
+    EvalClockMark {
+        allocs: clk.allocs, bytes: clk.bytes, heap_bytes: clk.heap_bytes, wrote: clk.wrote,
+        pools: if clk.alloc_chain.len() > 0u64 { clk.alloc_pools.clone() } else { [] },
+    }
+}
+
+priv fn eval_clock_restore(mut clk: EvalClock, move mk: EvalClockMark) {
+    clk.allocs = mk.allocs; clk.bytes = mk.bytes; clk.heap_bytes = mk.heap_bytes; clk.wrote = mk.wrote
+    if clk.alloc_chain.len() > 0u64 { clk.alloc_pools = mk.pools }
+}
+
+priv fn seq_ty_is_owned_u8_buf(m: compiler.BirModule, ty: u32) -> bool {
+    ty.to_u64() < m.types.len() && match m.types[ty.to_u64()] {
+        compiler.BirTypeNode.Buf { elem } => seq_ty_is_u8(m, elem)
+        _ => false
+    }
+}
+
+priv fn seq_validate_u8_buf_readable(h: Heap, id: CellId, len: u64) fails { Gap } {
+    if h.cells[id.raw.to_u64()] is HeapEntry.Bytes { bank, len: blen } {
+        if len > blen || len > h.bytes[bank.to_u64()].len() { fail Gap { what: "buffer view outside its bank" } }
+    } else {
+        let v = Val.Cell { id }
+        for i in 0..len { let _ = seq_byte_at(h, v, i)? }
+    }
+}
+
+priv fn seq_copy_u8_buf_backing(h: Heap, id: CellId, len: u64, alloc_cap: u64) -> Vec<u8> fails { Gap } {
+    let bytes: Vec<u8> = Vec.filled(alloc_cap, 0u8)
+    if h.cells[id.raw.to_u64()] is HeapEntry.Bytes { bank, len: blen } {
+        let bs = h.bytes[bank.to_u64()]
+        if len > blen || len > bs.len() { fail Gap { what: "buffer view outside its bank" } }
+        for i in 0..len { bytes[i] = bs[i] }
+    } else {
+        let v = Val.Cell { id }
+        for i in 0..len { bytes[i] = seq_byte_at(h, v, i)? }
+    }
+    bytes
+}
+
+priv fn eval_buf_get(m: compiler.BirModule, mut bc: ByteCode, dst: u32, source: compiler.BirBufRead, idx: u32, bounds: compiler.Bounds, take: bool, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let buf = seq_source(m, source, f, mut h, mut clk)?; heap_observe_val(mut h, buf); let i = seq_index(f, idx)?
+    if bounds is compiler.Bounds.IndexMax { max } && i > max { fail Gap { what: "buf_get violates index_max proof" } }
+    seq_bounds(f, bounds, i < heap_buf_len(h, buf)?)?
+    let di = eval_at(f, dst)?
+    let elem = heap_buf_at(h, buf, i)?
+    let can_take = take && source is compiler.BirBufRead.Place && heap_cap(h, buf)? is .Some(cap) && cap > 0u64
+    let out = if !can_take && eval_clone_reg_plan(m, mut bc, h, f.func, dst, elem) is Option.Some((ty, want_buf)) {
+        eval_clone_owned_val(m, mut h, move elem, ty, want_buf, mut clk, f)?
+    } else { elem }
+    eval_put(mut f, di, move out)
+}
+
+@inline
+priv fn eval_clone_u8_reg_plan(m: compiler.BirModule, mut bc: ByteCode, h: Heap, func: u32, reg: u32, v: Val) -> Option<u32> {
+    let has_bufs = h.bytes.len() > 0u64 || h.banks.len() > 0u64
+    if !(v is Val.Cell) || (!has_bufs && !h.has_enum_cell) { return Option.None }
+    let Option.Some(ty) = eval_reg_type_of(m, func, reg) else { return Option.None }
+    let mask = bc_ty_clone_mask(mut bc, m, ty)
+    if (has_bufs && (mask & BC_CLONE_U8_BUF) != 0u8) || (h.has_enum_cell && (mask & BC_CLONE_CELL) != 0u8) { Option.Some(ty) } else { Option.None }
+}
+
+@inline
+priv fn eval_clone_reg_plan(m: compiler.BirModule, mut bc: ByteCode, h: Heap, func: u32, reg: u32, v: Val) -> Option<(u32, bool)> {
+    match v {
+        Val.Str { cap, .. } => if cap > 0u64 { Option.Some((eval_reg_type_of(m, func, reg) ?? STR_CLONE_ANY_TY, false)) } else { Option.None }
+        Val.Cell { .. } => {
+            let has_str = h.has_reserved_str
+            let has_bufs = h.bytes.len() > 0u64 || h.banks.len() > 0u64
+            let has_cells = h.has_enum_cell
+            if !has_str && !has_bufs && !has_cells { return Option.None }
+            let ty = eval_reg_type_of(m, func, reg) ?? STR_CLONE_ANY_TY
+            let mask = bc_ty_clone_mask(mut bc, m, ty)
+            let want_str = has_str && (mask & BC_CLONE_STR) != 0u8
+            let want_buf = has_bufs && (mask & BC_CLONE_U8_BUF) != 0u8
+            let want_cell = has_cells && (mask & BC_CLONE_CELL) != 0u8
+            if want_str || want_buf || want_cell { Option.Some((ty, want_buf || want_cell)) } else { Option.None }
+        }
+        _ => Option.None
+    }
+}
+
+/// Clones owned reserved `str` (when `want_str`), owned `buf<u8>`, and boxed recursive-enum
+/// cells (`is_cell`, gated by `h.has_enum_cell`) in one atomic cost/reserve/apply pass so mutating
+/// one owner of a cloned `buf<u8>` never degrades the sibling into a `Diff` snapshot.
+/// `want_buf` gates owned `buf<u8>` and `is_cell` enum traversal; when `!want_buf && !want_str`
+/// the function returns `v` unchanged without cloning `is_cell` enum cells.
+priv fn eval_clone_owned_val_with_str(m: compiler.BirModule, mut h: Heap, move v: Val, ty: u32, want_buf: bool, want_str: bool, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    if !want_buf {
+        if want_str { return heap_str_clone_val(m, mut h, move v, ty, mut clk, f)? }
+        return v
+    }
+    let Val.Cell { id } = v else { return v }
+    let mode = (if want_str && h.has_reserved_str { BC_CLONE_STR } else { 0u8 }) | BC_CLONE_U8_BUF | BC_CLONE_CELL
+    let cm = Map.new<u64, StrCloneCost>()
+    let cost = heap_str_clone_cost(m, h, Val.Cell { id }, ty, 0u64, mode, mut cm)?
+    if !cost.changed { return Val.Cell { id } }
+    if cost.cells > SEQ_MAX_ITEMS { fail Gap { what: "value clone materialization limit" } }
+    let hb = seq_cap_add(cost.cell_bytes, cost.str_bytes)
+    bank_check_copy(h, cost.copies)?
+    if hb > 0u64 || cost.native_allocs > 0u64 {
+        heap_reserve(mut clk, f, Spend { host_bytes: hb, native_allocs: cost.native_allocs })?
+    }
+    let out = heap_str_clone_apply(m, mut h, Val.Cell { id }, ty, mode, cm)?
+    bank_copied_n(mut h, cost.copies)
+    out
+}
+
+priv fn eval_clone_owned_val(m: compiler.BirModule, mut h: Heap, move v: Val, ty: u32, want_buf: bool, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    eval_clone_owned_val_with_str(m, mut h, move v, ty, want_buf, true, mut clk, f)?
+}
+
+priv fn eval_alloc_array_repeat_owned(m: compiler.BirModule, mut h: Heap, len: u64, item: Val, elem_ty: u32, limit_what: str, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    if len > SEQ_MAX_ITEMS { fail Gap { what: limit_what.clone() } }
+    let Val.Cell { .. } = item else { return heap_alloc_record_fill(mut h, len, item, limit_what, mut clk, f)? }
+    let mode = (if h.has_reserved_str { BC_CLONE_STR } else { 0u8 }) | BC_CLONE_U8_BUF | BC_CLONE_CELL
+    heap_clone_array_repeat(m, mut h, len, item, elem_ty, mode, limit_what, mut clk, f)?
+}
+
+priv fn eval_own_cell(kind: u8, tag: u32, move vs: Vec<Val>, mut h: Heap, mut clk: EvalClock, f: EvalFrame) -> Val fails { Trap, Gap } {
+    let cell = if kind == 0u8 { Cell.Record { fields: vs } }
+        else if kind == 1u8 { Cell.Enum { variant: tag, fields: vs } }
+        else { Cell.Closure { func: tag, captures: vs } }
+    heap_own(mut h, move cell, mut clk, f)?
+}
+
+/// Acquires `regs` into a `Record` (`kind == 0`), `Enum` (`kind == 1`), or heap `Closure`
+/// (`kind == 2`), cloning non-movable or repeated-before-last operands whose type contains an
+/// owned `buf<u8>` or boxed recursive-enum cells (`is_cell`, gated by `h.has_enum_cell`;
+/// matching native `init_value`/`finish_copy`) and rolling back atomically on failure.
+priv fn eval_own_args(m: compiler.BirModule, mut bc: ByteCode, bb: u64, ip: u64, regs: Vec<u32>, kind: u8, tag: u32, f: EvalFrame, mut h: Heap, mut clk: EvalClock) -> Val fails { Trap, Gap } {
+    let n = regs.len()
+    if n == 0u64 || !eval_fn_has_counted(m, f.func) || (h.bytes.len() == 0u64 && h.banks.len() == 0u64 && !h.has_enum_cell) {
+        let vs = eval_regs(f, regs)?
+        return eval_own_cell(kind, tag, move vs, mut h, mut clk, f)?
+    }
+    let hmk = heap_mark(h); let cmk = eval_clock_mark(clk)
+    try {
+        let vs: Vec<Val> = Vec.with_capacity(n)
+        for i in 0..n {
+            let r = regs[i]
+            let v = eval_reg(f, r)?
+            if eval_clone_u8_reg_plan(m, mut bc, h, f.func, r, v) is Option.Some(ty) {
+                let dup_later = for j in (i + 1u64)..n { if regs[j] == r { break true } } else { false }
+                if dup_later || !eval_can_move_in(m, f.func, bb, ip, r) {
+                    v = eval_clone_owned_val(m, mut h, move v, ty, true, mut clk, f)?
+                }
+            }
+            vs.push(move v)
+        }
+        eval_own_cell(kind, tag, move vs, mut h, mut clk, f)?
+    } catch {
+        Trap { kind: tk, func, steps, site, detail } => {
+            heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
+            fail Trap { kind: tk, func, steps, site, detail }
+        }
+        Gap { what } => {
+            heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
+            fail Gap { what }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum TryPushSnap {
+    None,
+    Prefix { cell: u64, bank: u64, len: u64, olders: u64, cap: Option<u64>, sealed: bool },
+    Bytes { bank: u64, newest: CellId, cap: u64, olders: u64, has_byte: bool, at: u64, val: u8 },
+}
+
+priv fn seq_try_push_snap(h: Heap, cur: Val, cells: u64) -> TryPushSnap {
+    let Val.Cell { id } = cur else { return TryPushSnap.None }
+    let k = id.raw.to_u64()
+    if k >= cells { return TryPushSnap.None }
+    match h.cells[k] {
+        HeapEntry.Prefix { bank, .. } => {
+            let b = bank.raw.to_u64()
+            TryPushSnap.Prefix { cell: k, bank: b, len: h.banks[b].len(), olders: h.olders[b].len(), cap: h.caps[b], sealed: heap_is_sealed(h, k) }
+        }
+        HeapEntry.Bytes { bank, len } => {
+            let b = bank.to_u64()
+            let has_byte = len < h.bytes[b].len()
+            TryPushSnap.Bytes { bank: b, newest: h.byte_newest[b], cap: h.byte_caps[b], olders: h.byte_olders[b].len(), has_byte, at: len, val: if has_byte { h.bytes[b][len] } else { 0u8 } }
+        }
+        _ => TryPushSnap.None
+    }
+}
+
+priv fn seq_try_push_restore(mut h: Heap, move snap: TryPushSnap) {
+    match move snap {
+        TryPushSnap.None => ()
+        TryPushSnap.Prefix { cell, bank, len, olders, cap, sealed } => {
+            h.banks[bank].truncate(len); h.olders[bank].truncate(olders); h.caps[bank] = cap
+            if !sealed && cell < h.sealed.len() { h.sealed[cell] = false }
+        }
+        TryPushSnap.Bytes { bank, newest, cap, olders, has_byte, at, val } => {
+            h.byte_newest[bank] = newest; h.byte_caps[bank] = cap
+            if h.byte_olders[bank].len() > olders { h.byte_olders[bank].truncate(olders) }
+            if has_byte && bank < h.bytes.len() && at < h.bytes[bank].len() { h.bytes[bank][at] = val }
+        }
+    }
+}
+
+priv fn eval_reg_is_static_str(m: compiler.BirModule, func: u32, reg: u32) -> bool {
+    let k = func.to_u64()
+    let fn_ = if k < m.functions.len() { m.functions[k].function }
+        else if k - m.functions.len() < m.consts.len() { m.consts[k - m.functions.len()].init_fn }
+        else { return false }
+    match fn_.counted {
+        Option.Some(own) => compiler.reg_is_static_str(m, fn_, own, reg)
+        Option.None => false,
+    }
+}
+
+priv fn eval_buf_push_within_cap(m: compiler.BirModule, mut bc: ByteCode, bb: u64, ip: u64, dst: u32, place: compiler.BirPlace, elem: u32, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let di = eval_at(f, dst)?
+    let cur = eval_load(place, f, h)?
+    let ev = eval_reg(f, elem)?
+    let unmoved = eval_fn_has_counted(m, f.func) && !eval_can_move_in(m, f.func, bb, ip, elem)
+    if unmoved {
+        let owns = match eval_reg_type_of(m, f.func, elem) {
+            Option.Some(ty) => seq_ty_owns_heap(m, mut bc, ty, clk.ptr_width)
+            Option.None => true
+        }
+        if owns && !eval_reg_is_static_str(m, f.func, elem) { fail Gap { what: "BufPushWithinCap requires a moved owning element" } }
+    }
+    let hmk = heap_mark(h); let cmk = eval_clock_mark(clk)
+    let snap = seq_try_push_snap(h, cur, hmk.cells)
+    let out_v: Val = Val.Unit
+    try {
+        let push_ev = if unmoved && eval_has_harness_tape(clk) && ev is Val.Cell { eval_detach_tape_val(m, mut bc, f.func, elem, ev.clone(), mut h, mut clk, f)? } else { ev }
+        match heap_buf_try_push(mut h, cur, push_ev.clone(), mut clk, f)? {
+            Option.Some(next) => {
+                let v = heap_own(mut h, Cell.Enum { variant: 0u32, fields: [Val.Unit] }, mut clk, f)?
+                eval_store(place, next, mut f, mut h, mut clk)?
+                out_v = v
+            }
+            Option.None => {
+                let v = heap_own(mut h, Cell.Enum { variant: 1u32, fields: [push_ev] }, mut clk, f)?
+                if place.projections.len() > 0u64 { eval_store(place, cur, mut f, mut h, mut clk)? }
+                out_v = v
+            }
+        }
+    } catch {
+        Trap { kind, func, steps, site, detail } => {
+            seq_try_push_restore(mut h, move snap)
+            heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
+            fail Trap { kind, func, steps, site, detail }
+        }
+        Gap { what } => {
+            seq_try_push_restore(mut h, move snap)
+            heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
+            fail Gap { what }
+        }
+    }
+    eval_put(mut f, di, move out_v)
+}
+
+priv fn eval_buf_push_owned(m: compiler.BirModule, mut bc: ByteCode, bb: u64, ip: u64, place: compiler.BirPlace, elem: u32, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let cur = eval_load(place, f, h)?
+    let ev = eval_reg(f, elem)?
+    let is_u8 = seq_place_is_u8(m, f, place)
+    if eval_fn_has_counted(m, f.func) && !eval_can_move_in(m, f.func, bb, ip, elem) && eval_clone_u8_reg_plan(m, mut bc, h, f.func, elem, ev) is Option.Some(ty) {
+        let hmk = heap_mark(h); let cmk = eval_clock_mark(clk)
+        let has_pref = false; let pbk = 0u64; let pblen = 0u64; let polen = 0u64; let pcap: Option<u64> = Option<u64>.None
+        let pcid = 0u64; let psealed = false
+        if place.projections.len() > 0u64 && cur is Val.Cell { id: cid } && cid.raw.to_u64() < hmk.cells && h.cells[cid.raw.to_u64()] is HeapEntry.Prefix { bank, .. } {
+            has_pref = true; pbk = bank.raw.to_u64(); pblen = h.banks[pbk].len(); polen = h.olders[pbk].len(); pcap = h.caps[pbk]
+            pcid = cid.raw.to_u64(); psealed = heap_is_sealed(h, pcid)
+        }
+        try {
+            let cloned = eval_clone_owned_val(m, mut h, move ev, ty, true, mut clk, f)?
+            let next = heap_buf_push_typed(mut h, cur, cloned, is_u8, mut clk, f)?
+            eval_store(place, next, mut f, mut h, mut clk)?
+        } catch {
+            Trap { kind, func, steps, site, detail } => {
+                if has_pref { h.banks[pbk].truncate(pblen); h.olders[pbk].truncate(polen); h.caps[pbk] = pcap }
+                if has_pref && !psealed && pcid < h.sealed.len() { h.sealed[pcid] = false }
+                heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
+                fail Trap { kind, func, steps, site, detail }
+            }
+            Gap { what } => {
+                if has_pref { h.banks[pbk].truncate(pblen); h.olders[pbk].truncate(polen); h.caps[pbk] = pcap }
+                if has_pref && !psealed && pcid < h.sealed.len() { h.sealed[pcid] = false }
+                heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
+                fail Gap { what }
+            }
+        }
+        return
+    }
+    let next = heap_buf_push_typed(mut h, cur, ev, is_u8, mut clk, f)?
+    eval_store(place, next, mut f, mut h, mut clk)?
+}
+
+priv enum BufSetSnap {
+    None,
+    Prefix { cell: u64, bank: BufBank, kind: BankKind, cap: Option<u64>, olders: Vec<CellId>, sealed: bool },
+    View { bank: u64, at: u64, old: Val },
+}
+
+priv fn seq_buf_set_snap(h: Heap, buf: Val, i: u64, limit: u64) -> BufSetSnap {
+    let Val.Cell { id } = buf else { return BufSetSnap.None }
+    let k = id.raw.to_u64()
+    if k >= limit { return BufSetSnap.None }
+    match h.cells[k] {
+        HeapEntry.Prefix { bank, kind } => BufSetSnap.Prefix { cell: k, bank, kind, cap: h.caps[bank.raw.to_u64()], olders: h.olders[bank.raw.to_u64()].clone(), sealed: heap_is_sealed(h, k) }
+        HeapEntry.View { base, start, .. } => match heap_view_mut_bank(h, id, base) {
+            Option.Some(bank) => {
+                let b = bank.raw.to_u64()
+                if start + i < h.banks[b].len() { BufSetSnap.View { bank: b, at: start + i, old: h.banks[b][start + i].clone() } } else { BufSetSnap.None }
+            }
+            Option.None => BufSetSnap.None
+        }
+        _ => BufSetSnap.None
+    }
+}
+
+priv fn seq_buf_set_restore(mut h: Heap, move snap: BufSetSnap) {
+    match move snap {
+        BufSetSnap.None => ()
+        BufSetSnap.Prefix { cell, bank, kind, cap, olders, sealed } => {
+            let b = bank.raw.to_u64()
+            if h.cells[cell] is HeapEntry.Diff { .. } {
+                let prev = std.mem.replace<HeapEntry>(mut h.cells[cell], HeapEntry.Prefix { bank, kind })
+                if prev is HeapEntry.Diff { index, old, .. } { h.banks[b][index] = old }
+            }
+            h.caps[b] = cap
+            h.olders[b] = olders
+            if !sealed && cell < h.sealed.len() { h.sealed[cell] = false }
+        }
+        BufSetSnap.View { bank, at, old } => { h.banks[bank][at] = old }
+    }
+}
+
+priv fn eval_buf_set_owned(m: compiler.BirModule, mut bc: ByteCode, bb: u64, ip: u64, place: compiler.BirPlace, index: u32, elem: u32, bounds: compiler.Bounds, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let buf = eval_load(place, f, h)?; let i = seq_index(f, index)?; seq_bounds(f, bounds, i < heap_buf_len(h, buf)?)?
+    let ev = eval_reg(f, elem)?
+    let wm = if seq_place_is_stack_array(m, f, place) { WriteMode.NoAlloc } else { WriteMode.Native }
+    if eval_fn_has_counted(m, f.func) && !eval_can_move_in(m, f.func, bb, ip, elem) && eval_clone_u8_reg_plan(m, mut bc, h, f.func, elem, ev) is Option.Some(ty) {
+        let hmk = heap_mark(h); let cmk = eval_clock_mark(clk)
+        let snap = if place.projections.len() > 0u64 { seq_buf_set_snap(h, buf, i, hmk.cells) } else { BufSetSnap.None }
+        try {
+            let cloned = eval_clone_owned_val(m, mut h, move ev, ty, true, mut clk, f)?
+            let next = heap_buf_set(mut h, buf, i, cloned, wm, mut clk, f)?
+            eval_store(place, next, mut f, mut h, mut clk)?
+        } catch {
+            Trap { kind, func, steps, site, detail } => {
+                seq_buf_set_restore(mut h, move snap)
+                heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
+                fail Trap { kind, func, steps, site, detail }
+            }
+            Gap { what } => {
+                seq_buf_set_restore(mut h, move snap)
+                heap_rollback(mut h, hmk); eval_clock_restore(mut clk, move cmk)
+                fail Gap { what }
+            }
+        }
+        return
+    }
+    let next = heap_buf_set(mut h, buf, i, ev, wm, mut clk, f)?
+    eval_store(place, next, mut f, mut h, mut clk)?
+}
+
+priv fn eval_buf_pop(m: compiler.BirModule, mut bc: ByteCode, dst: u32, place: compiler.BirPlace, bounds: compiler.Bounds, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let buf = eval_load(place, f, h)?; let n = heap_buf_len(h, buf)?; seq_bounds(f, bounds, n > 0)?
+    let last = heap_buf_at(h, buf, n - 1)?
+    let allow_static = heap_buf_is_static(h, buf)? && !seq_place_buf_elem_owns(m, mut bc, f, place, clk.ptr_width)
+    let next = heap_buf_truncate(mut h, buf, n - 1, mut clk, f, allow_static)?
+    eval_store(place, next, mut f, mut h, mut clk)?
+    eval_set(mut f, dst, move last)?
+}
+
+priv fn eval_buf_truncate(m: compiler.BirModule, mut bc: ByteCode, place: compiler.BirPlace, len: u32, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) fails { Trap, Gap } {
+    let buf = eval_load(place, f, h)?; let n = seq_index(f, len)?
+    if n < heap_buf_len(h, buf)? {
+        let allow_static = n == 0u64 || (heap_buf_is_static(h, buf)? && !seq_place_buf_elem_owns(m, mut bc, f, place, clk.ptr_width))
+        let next = heap_buf_truncate(mut h, buf, n, mut clk, f, allow_static)?
+        eval_store(place, next, mut f, mut h, mut clk)?
+    }
+}
+
+/// Whether `ty` may own heap memory, matching `compiler.owns_buf_or_unknown` (the LLVM backend's
+/// single source of truth) for types the VM places inline; an out-of-range type index fails closed.
+priv fn seq_ty_owns_heap(m: compiler.BirModule, mut bc: ByteCode, ty: u32, ptr: compiler.PtrWidth) -> bool {
+    let tu = ty.to_u64()
+    if tu >= m.types.len() { return true }
+    match m.types[tu] {
+        compiler.BirTypeNode.Unit | compiler.BirTypeNode.Bool | compiler.BirTypeNode.Scalar
+        | compiler.BirTypeNode.Simd | compiler.BirTypeNode.Slice | compiler.BirTypeNode.View
+        | compiler.BirTypeNode.Mut | compiler.BirTypeNode.Closure => false
+        compiler.BirTypeNode.Str | compiler.BirTypeNode.Buf | compiler.BirTypeNode.Fn
+        | compiler.BirTypeNode.RuntimeCell => true
+        _ => bc_owns_buf_or_unknown(mut bc, m, ty, ptr),
+    }
+}
+
+/// Fail-closed check of whether `place`'s buffer element type may own heap memory.
+priv fn seq_place_buf_elem_owns(m: compiler.BirModule, mut bc: ByteCode, f: EvalFrame, place: compiler.BirPlace, ptr: compiler.PtrWidth) -> bool {
+    let Option.Some(elem) = seq_place_buf_elem(m, f, place) else { return true }
+    seq_ty_owns_heap(m, mut bc, elem, ptr)
+}
+
+/// True when `place` addresses a fixed-size stack `[T; N]` in either a function or a `const` init fn.
+pub fn seq_place_is_stack_array(m: compiler.BirModule, f: EvalFrame, place: compiler.BirPlace) -> bool {
+    let fi = f.func.to_u64()
+    let slots = if fi < m.functions.len() { m.functions[fi].function.slots }
+        else if fi - m.functions.len() < m.consts.len() { m.consts[fi - m.functions.len()].init_fn.slots }
+        else { return false }
+    if place.root.to_u64() >= slots.len() { return false }
+    let ty = slots[place.root.to_u64()].ty
+    for p in place.projections {
+        if p is compiler.BirProj.Index && ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is compiler.BirTypeNode.Buf { return false }
+        ty = match p {
+            compiler.BirProj.Field { field_ty, .. } | compiler.BirProj.UnionField { field_ty, .. } | compiler.BirProj.Variant { field_ty, .. } => field_ty
+            compiler.BirProj.Index { elem_ty, .. } | compiler.BirProj.Deref { elem_ty, .. } => elem_ty
+        }
+    }
+    ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is compiler.BirTypeNode.Array
+}
+
+priv fn eval_seq_views(m: compiler.BirModule, op: compiler.BirOp, mut f: EvalFrame, mut h: Heap, mut clk: EvalClock) -> bool fails { Trap, Gap } {
+    match op {
+        compiler.BirOp.BufSlice { dst, place, start, end, writable, bounds } => {
+            let lo = seq_index(f, start)?; let hi = seq_index(f, end)?; let buf = eval_load(place, f, h)?
+            if writable {
+                seq_bounds(f, bounds, lo <= hi && hi <= heap_buf_len(h, buf)?)?
+                let charge = if seq_place_is_stack_array(m, f, place) { BankCharge.Free } else { BankCharge.Charge }
+                let (fresh, view) = heap_writable_slice(mut h, buf, lo, hi, charge, mut clk, f)?
+                eval_store(place, fresh, mut f, mut h, mut clk)?
+                eval_set(mut f, dst, move view)?
+            } else { eval_set(mut f, dst, move seq_window(buf, lo, hi, bounds, f, mut h, mut clk)?)? }
+            true
+        }
+        compiler.BirOp.SliceSub { dst, src, start, end, bounds } => { eval_set(mut f, dst, move seq_window(eval_reg(f, src)?, seq_index(f, start)?, seq_index(f, end)?, bounds, f, mut h, mut clk)?)?; true }
+        compiler.BirOp.SliceLen { dst, place } => { let v = eval_load(place, f, h)?; heap_observe_val(mut h, v); eval_set(mut f, dst, move Val.Bits { bits: heap_live_len(h, v)? })?; true }
+        compiler.BirOp.BufStrView { dst, place, from, to, bounds } => {
+            let v = eval_load(place, f, h)?; heap_observe_val(mut h, v); let lo = seq_index(f, from)?; let hi = seq_index(f, to)?
+            seq_bounds(f, bounds, lo <= hi && hi <= heap_live_len(h, v)?)?
+            let span = hi - lo
+            let owned = !eval_reg_is_view(m, f.func, dst)
+            // An owned result is `str_copy_bytes`'s: inline up to SSO, a block past that. A `view str`
+            // result allocates a transient host `str` in `seq_utf8` past SSO, tracked as lent bytes
+            // while live in its register: check distinct headroom without permanently charging
+            // `clk.bytes`; storing it into `Heap` bills `val_host_str_bytes` on insertion.
+            if !owned {
+                let di = eval_at(f, dst)?
+                let lb = str_host_bytes(span)
+                if lb > 0u64 { heap_check_bytes(clk, f.lent_bytes - eval_lent_at(f, di), lb)? }
+                let part = seq_utf8(f, h, v, lo, hi, compiler.Bounds.Proved)?
+                eval_put_lent(mut f, di, move part, lb); true
+            } else {
+                if span > 0 {
+                    heap_reserve(mut clk, f, Spend { host_bytes: span, native_allocs: if span > compiler.SSO_MAX_LEN { 1 } else { 0 } })?
+                }
+                eval_set(mut f, dst, move seq_utf8(f, h, v, lo, hi, compiler.Bounds.Proved)?)?; true
+            }
+        }
+        compiler.BirOp.BufCopyBytes { place, at, src, from, count, bounds } => { seq_copy_bytes(m, place, src, seq_index(f, at)?, seq_index(f, from)?, seq_index(f, count)?, bounds, mut f, mut h, mut clk)?; true }
+        compiler.BirOp.ArenaSave { dst } => { eval_set(mut f, dst, move Val.Bits { bits: heap_cell_count(h) })?; true }
+        compiler.BirOp.ArenaRestore { watermark } => { if heap_arena_restore(mut h, seq_index(f, watermark)?)? { clk.wrote = true }; true }
+        compiler.BirOp.ArenaEmptySlice { dst } => { eval_set(mut f, dst, move heap_empty_slice(mut h, mut clk, f)?)?; true }
+        compiler.BirOp.ArenaAllocSlice { dst, len, init } => {
+            eval_set(mut f, dst, move heap_arena_alloc(mut h, seq_index(f, len)?, eval_reg(f, init)?, mut clk, f)?)?; true
+        }
+        _ => false
+    }
+}

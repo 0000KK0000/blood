@@ -1,0 +1,304 @@
+namespace flac
+
+/// Slow fallback when a Rice code reaches 64 bits or crosses the 8-byte
+/// tail guard. Keeps the calling loop free of error-path spills.
+@cold
+priv fn read_rice_slow(mut b: Bits, data: [u8], k: u64) -> i64 fails { Error } {
+    let run = read_unary(mut b, data, 4_294_967_294u64 >> k)?
+    let tail = read_bits(mut b, data, k)?
+    unfold((run << k) | tail)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unfold_unchecked(value: u64) -> i64 {
+    (value >> 1).to_i64() ^ (-(value & 1).to_i64())
+}
+
+/// Fast path for k <= 24: when width < 64, q = width - 1 - k < 63 - k,
+/// so (q << k) | tail <= 63 * 2^24 < 2^30 < 4_294_967_294 and cannot be -2^31.
+/// Caller guarantees b.pos <= data.len() * 8 (with data.len() <= u64::MAX / 8).
+@overflow(wrap)
+priv fn read_partition_fast(mut b: Bits, data: [u8], k: u64, mut samples: [i64]) fails { Error } {
+    let mask = (1u64 << k) - 1
+    let prefix = 1 + k
+    let len = data.len()
+    let has_word = len >= 8
+    let safe = if has_word { len - 8 } else { 0u64 }
+    let pos = b.pos
+    let available = 0u64
+    let word = 0u64
+    for sample in mut samples {
+        let q = word.leading_zeros()
+        let width = q + prefix
+        if width > available {
+            let index = pos >> 3
+            if has_word && index <= safe {
+                let skip = pos & 7
+                word = std.bytes.load_u64_be(data, index) << skip
+                available = 64 - skip
+                q = word.leading_zeros()
+                width = q + prefix
+            }
+            if width > available || width >= 64 {
+                b.pos = pos
+                sample = read_rice_slow(mut b, data, k)?
+                pos = b.pos
+                available = 0
+                word = 0
+                continue
+            }
+        }
+        let tail = (word >> (64 - width)) & mask
+        sample = unfold_unchecked((q << k) | tail)
+        word = word << width
+        available -= width
+        pos += width
+    }
+    b.pos = pos
+}
+
+/// Keep a word of unread bits. Refill only when the next Rice code
+/// crosses the word boundary. Near the end or across a long run of
+/// zeros, the byte reader provides the same bounds checks.
+priv fn read_partition(mut b: Bits, data: [u8], k: u64, mut samples: [i64]) fails { Error } {
+    if k <= 24 && data.len() <= std.u64.MAX / 8 && b.pos <= data.len() * 8 {
+        read_partition_fast(mut b, data, k, mut samples)?
+        return
+    }
+    let mask = (1u64 << k) - 1
+    let prefix = 1 + k
+    let available = 0u64
+    let word = 0u64
+    for sample in mut samples {
+        let q = word.leading_zeros()
+        let width = q + prefix
+        if width > available {
+            let index = b.pos / 8
+            if index + 8 <= data.len() {
+                let skip = b.pos % 8
+                word = std.bytes.load_u64_be(data, index) << skip
+                available = 64 - skip
+                q = word.leading_zeros()
+                width = q + prefix
+            }
+            if width > available || width == 64 {
+                sample = read_rice_slow(mut b, data, k)?
+                available = 0
+                word = 0
+                continue
+            }
+        }
+        let tail = (word >> (64 - width)) & mask
+        sample = unfold((q << k) | tail)?
+        word = word << width
+        available -= width
+        b.pos += width
+    }
+}
+
+@inline
+priv fn unfold(value: u64) -> i64 fails { Error } {
+    // -2^31 is excluded by RFC 9639 section 9.2.7.
+    if value > 4_294_967_294 { fail .Malformed }
+    (value >> 1).to_i64() ^ (-(value & 1).to_i64())
+}
+
+priv fn residuals(mut b: Bits, data: [u8], order: u64, mut samples: [i64]) fails { Error } {
+    let method = read_bits(mut b, data, 2)?
+    if method > 1 { fail .Malformed }
+    let param_bits = 4 + method
+    let escape = (1u64 << param_bits) - 1
+    let porder = read_bits(mut b, data, 4)?
+    let partitions = 1u64 << porder
+    let count = samples.len() >> porder
+    if count <= order || count * partitions != samples.len() { fail .Malformed }
+    for part in 0..partitions {
+        let start = if part == 0 { order } else { part * count }
+        let end = (part + 1) * count
+        let param = read_bits(mut b, data, param_bits)?
+        if param == escape {
+            let width = read_bits(mut b, data, 5)?
+            for i in start..end { samples[i] = if width == 0 { 0i64 } else { read_signed(mut b, data, width)? } }
+        } else {
+            read_partition(mut b, data, param, mut samples[start..end])?
+        }
+    }
+}
+
+/// Checked addition breaks LLVM's AVX2 64x64 emulated-multiply SLP grouping
+/// across pairs of taps so restore_lpc_fixed keeps scalar 1-op imul on the
+/// register-resident sliding window. Caller bounds prevent overflow.
+@inline(always)
+@overflow(trap)
+priv fn sum_pair(a: i64, b: i64) -> i64 { a + b }
+
+/// Scalar sliding-window LPC restoration for constant order in 1..=12.
+/// Keeping prior samples in scalar locals avoids overlapping wide-load
+/// store-to-load forwarding stalls and emulated 64x64 SIMD multiplies.
+/// Coefficients are stored oldest-first, so the newest sample is added last
+/// on the critical path. Returns false if any restored sample leaves [-limit, limit).
+/// Caller guarantees order in 1..=12, coeffs.len() == order, |coeffs[j]| <= 2^14
+/// (15-bit signed precision), warm-up samples in [-limit, limit) with
+/// 0 < limit <= 2^31, residuals in (-2^31, 2^31), and 0 <= shift < 64,
+/// keeping every partial sum below 2^49.
+@inline(always)
+@overflow(wrap)
+priv fn restore_lpc_fixed(order: u64, mut samples: [i64], coeffs: [i64], shift: i64, limit: i64) -> bool {
+    let span = limit.to_u64() << 1
+    let c0 = coeffs[0]
+    let c1 = if order > 1 { coeffs[1] } else { 0 }
+    let c2 = if order > 2 { coeffs[2] } else { 0 }
+    let c3 = if order > 3 { coeffs[3] } else { 0 }
+    let c4 = if order > 4 { coeffs[4] } else { 0 }
+    let c5 = if order > 5 { coeffs[5] } else { 0 }
+    let c6 = if order > 6 { coeffs[6] } else { 0 }
+    let c7 = if order > 7 { coeffs[7] } else { 0 }
+    let c8 = if order > 8 { coeffs[8] } else { 0 }
+    let c9 = if order > 9 { coeffs[9] } else { 0 }
+    let c10 = if order > 10 { coeffs[10] } else { 0 }
+    let c11 = if order > 11 { coeffs[11] } else { 0 }
+    let s0 = samples[0]
+    let s1 = if order > 1 { samples[1] } else { 0 }
+    let s2 = if order > 2 { samples[2] } else { 0 }
+    let s3 = if order > 3 { samples[3] } else { 0 }
+    let s4 = if order > 4 { samples[4] } else { 0 }
+    let s5 = if order > 5 { samples[5] } else { 0 }
+    let s6 = if order > 6 { samples[6] } else { 0 }
+    let s7 = if order > 7 { samples[7] } else { 0 }
+    let s8 = if order > 8 { samples[8] } else { 0 }
+    let s9 = if order > 9 { samples[9] } else { 0 }
+    let s10 = if order > 10 { samples[10] } else { 0 }
+    let s11 = if order > 11 { samples[11] } else { 0 }
+    for i in order..samples.len() {
+        let sum = c0 * s0
+        if order > 1 { sum = sum_pair(sum, c1 * s1) }
+        if order > 2 { sum += c2 * s2 }
+        if order > 3 { sum = sum_pair(sum, c3 * s3) }
+        if order > 4 { sum += c4 * s4 }
+        if order > 5 { sum = sum_pair(sum, c5 * s5) }
+        if order > 6 { sum += c6 * s6 }
+        if order > 7 { sum = sum_pair(sum, c7 * s7) }
+        if order > 8 { sum += c8 * s8 }
+        if order > 9 { sum = sum_pair(sum, c9 * s9) }
+        if order > 10 { sum += c10 * s10 }
+        if order > 11 { sum = sum_pair(sum, c11 * s11) }
+        let value = (sum >> shift) + samples[i]
+        if (value + limit).to_u64() >= span { return false }
+        samples[i] = value
+        s0 = if order > 1 { s1 } else { value }
+        if order > 1 { s1 = if order > 2 { s2 } else { value } }
+        if order > 2 { s2 = if order > 3 { s3 } else { value } }
+        if order > 3 { s3 = if order > 4 { s4 } else { value } }
+        if order > 4 { s4 = if order > 5 { s5 } else { value } }
+        if order > 5 { s5 = if order > 6 { s6 } else { value } }
+        if order > 6 { s6 = if order > 7 { s7 } else { value } }
+        if order > 7 { s7 = if order > 8 { s8 } else { value } }
+        if order > 8 { s8 = if order > 9 { s9 } else { value } }
+        if order > 9 { s9 = if order > 10 { s10 } else { value } }
+        if order > 10 { s10 = if order > 11 { s11 } else { value } }
+        if order > 11 { s11 = value }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn restore_lpc_general(mut samples: [i64], coeffs: [i64], shift: i64, limit: i64) -> bool {
+    let order = coeffs.len()
+    let span = limit.to_u64() << 1
+    for i in order..samples.len() {
+        let sum = 0i64
+        let base = i - order
+        for j in 0..order { sum += coeffs[j] * samples[base + j] }
+        let value = (sum >> shift) + samples[i]
+        if (value + limit).to_u64() >= span { return false }
+        samples[i] = value
+    }
+    true
+}
+
+priv fn restore_lpc(mut samples: [i64], coeffs: [i64], shift: i64, limit: i64) fails { Error } {
+    assert coeffs.len() >= 1 && coeffs.len() <= 32 && samples.len() >= coeffs.len()
+        && shift >= 0 && shift < 64 && limit > 0 && limit <= (1i64 << 31)
+    let ok = match coeffs.len() {
+        1 => restore_lpc_fixed(1, mut samples, coeffs, shift, limit),
+        2 => restore_lpc_fixed(2, mut samples, coeffs, shift, limit),
+        3 => restore_lpc_fixed(3, mut samples, coeffs, shift, limit),
+        4 => restore_lpc_fixed(4, mut samples, coeffs, shift, limit),
+        5 => restore_lpc_fixed(5, mut samples, coeffs, shift, limit),
+        6 => restore_lpc_fixed(6, mut samples, coeffs, shift, limit),
+        7 => restore_lpc_fixed(7, mut samples, coeffs, shift, limit),
+        8 => restore_lpc_fixed(8, mut samples, coeffs, shift, limit),
+        9 => restore_lpc_fixed(9, mut samples, coeffs, shift, limit),
+        10 => restore_lpc_fixed(10, mut samples, coeffs, shift, limit),
+        11 => restore_lpc_fixed(11, mut samples, coeffs, shift, limit),
+        12 => restore_lpc_fixed(12, mut samples, coeffs, shift, limit),
+        _ => restore_lpc_general(mut samples, coeffs, shift, limit),
+    }
+    if !ok { fail .Malformed }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn restore_fixed_order(order: u64, mut samples: [i64], limit: i64) -> bool {
+    let span = limit.to_u64() << 1
+    for i in order..samples.len() {
+        let value = fixed_prediction(samples, i, order) + samples[i]
+        if (value + limit).to_u64() >= span { return false }
+        samples[i] = value
+    }
+    true
+}
+
+priv fn read_subframe(mut b: Bits, data: [u8], depth: u64, mut samples: [i64]) fails { Error } {
+    if depth == 0 { fail .Malformed }
+    if depth > 32 { fail .Unsupported }
+    if read_bits(mut b, data, 1)? != 0 { fail .Malformed }
+    let kind = read_bits(mut b, data, 6)?
+    let wasted = 0u64
+    if read_bits(mut b, data, 1)? != 0 {
+        if depth < 2 { fail .Malformed }
+        wasted = read_unary(mut b, data, depth - 2)? + 1
+    }
+    let width = depth - wasted
+    let n = samples.len()
+    if kind == 0 {
+        let value = read_signed(mut b, data, width)?
+        for sample in mut samples { sample = value }
+    } else if kind == 1 {
+        for sample in mut samples { sample = read_signed(mut b, data, width)? }
+    } else {
+        let fixed = kind >= 8 && kind <= 12
+        if !fixed && kind < 32 { fail .Malformed }
+        let order = if fixed { kind - 8 } else { kind - 31 }
+        if n <= order { fail .Malformed }
+        for i in 0..order { samples[i] = read_signed(mut b, data, width)? }
+        let coeffs: [i64; 32] = [0; 32]
+        let shift = 0i64
+        if !fixed {
+            let precision = read_bits(mut b, data, 4)? + 1
+            if precision > 15 { fail .Malformed }
+            shift = read_signed(mut b, data, 5)?
+            if shift < 0 { fail .Malformed }
+            for j in 0..order { coeffs[order - 1 - j] = read_signed(mut b, data, precision)? }
+        }
+        residuals(mut b, data, order, mut samples)?
+        let limit = 1i64 << (width - 1).to_i64()
+        if fixed {
+            let ok = match order {
+                0 => restore_fixed_order(0, mut samples, limit),
+                1 => restore_fixed_order(1, mut samples, limit),
+                2 => restore_fixed_order(2, mut samples, limit),
+                3 => restore_fixed_order(3, mut samples, limit),
+                _ => restore_fixed_order(4, mut samples, limit),
+            }
+            if !ok { fail .Malformed }
+        } else {
+            restore_lpc(mut samples, coeffs[..order], shift, limit)?
+        }
+    }
+    if wasted != 0 {
+        let scale = 1i64 << wasted.to_i64()
+        for sample in mut samples { sample *= scale }
+    }
+}

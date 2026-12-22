@@ -1,0 +1,873 @@
+namespace grpc;
+
+test "ServerCall queues headers, messages and trailers once and rejects sends after finish" {
+    let call = ServerCall.new(
+        7u32,
+        "/example.v1.Svc/Method",
+        Metadata.new(),
+        .Identity,
+        .None,
+        EnvelopeLimits.default(),
+        .Open,
+    )
+    let headers = Metadata.new()
+    headers.append("x-header", "value")?
+    call.send_initial_metadata(move headers)?
+    call.send_message([1u8, 2u8, 3u8])?
+    let trailers = Metadata.new()
+    trailers.append("x-trailer", "done")?
+    call.set_trailing_metadata(move trailers)
+    call.finish(Status.ok())
+    call.finish(Status.internal("ignored second finish"))
+    let actions: Vec<ServerAction> = call.take_actions()
+    assert actions.len() == 3
+    assert call.path() == "/example.v1.Svc/Method"
+    assert call.is_closed()
+    match actions[0] {
+        .InitialMetadata { metadata } => assert (metadata.get("x-header") ?? "") == "value",
+        _ => assert false,
+    }
+    match actions[1] {
+        .Message { payload } => assert payload.len() == 3 && payload[0] == 1u8 && payload[2] == 3u8,
+        _ => assert false,
+    }
+    match actions[2] {
+        .Trailers { status, metadata } => {
+            assert status.code is .Ok
+            assert (metadata.get("x-trailer") ?? "") == "done"
+        },
+        _ => assert false,
+    }
+    let rejected = try {
+        call.send_message([9u8])?
+        false
+    } catch {
+        Status { code, .. } => code is .Cancelled,
+    }
+    assert rejected
+}
+
+test "server_call_finish_move transfers trailing metadata without cloning and ignores repeat calls" {
+    let call = ServerCall.new(
+        9u32,
+        "/example.v1.Svc/Move",
+        Metadata.new(),
+        .Identity,
+        .None,
+        EnvelopeLimits.default(),
+        .Open,
+    )
+    let trailers = Metadata.new()
+    trailers.append("x-trailer", "moved")?
+    call.set_trailing_metadata(move trailers)
+    assert !call.is_trailing_metadata_empty()
+    call.send_message([4u8, 5u8])?
+    let st = Status.new(.InvalidArgument, "bad input")
+    server_call_finish_move(mut call, move st)
+    assert call.is_closed()
+    assert call.is_trailing_metadata_empty()
+
+    // Second finish_move is a no-op and does not overwrite or append trailers.
+    let late = Metadata.new()
+    late.append("x-late", "ignored")?
+    call.set_trailing_metadata(move late)
+    server_call_finish_move(mut call, Status.internal("ignored"))
+
+    let actions: Vec<ServerAction> = call.take_actions()
+    assert actions.len() == 2
+    match actions[0] {
+        .Message { payload } => assert payload.len() == 2 && payload[0] == 4u8 && payload[1] == 5u8,
+        _ => assert false,
+    }
+    match actions[1] {
+        .Trailers { status, metadata } => {
+            assert status.code is .InvalidArgument
+            assert status.message == "bad input"
+            assert (metadata.get("x-trailer") ?? "") == "moved"
+            assert metadata.get("x-late") is .None
+        },
+        _ => assert false,
+    }
+
+    // Empty trailing metadata path also succeeds and stays empty.
+    let empty_call = ServerCall.new(
+        11u32,
+        "/example.v1.Svc/Empty",
+        Metadata.new(),
+        .Identity,
+        .None,
+        EnvelopeLimits.default(),
+        .HalfClosed,
+    )
+    server_call_finish_move(mut empty_call, Status.ok())
+    assert empty_call.is_closed() && empty_call.is_trailing_metadata_empty()
+    let empty_actions: Vec<ServerAction> = empty_call.take_actions()
+    assert empty_actions.len() == 1
+    match empty_actions[0] {
+        .Trailers { status, metadata } => assert status.code is .Ok && metadata.is_empty(),
+        _ => assert false,
+    }
+}
+
+priv struct FailDataSink {
+    trailers: Vec<http.H2Field> = [],
+    cancels: u64 = 0,
+    headers_sent: u64 = 0,
+}
+
+impl ServerResponseSink for FailDataSink {
+    fn send_headers(mut sink: Self, _stream: u32, move _headers: Vec<http.H2Field>, _end_stream: bool) fails { http.H2Error } {
+        sink.headers_sent += 1
+    }
+    fn send_data(mut _sink: Self, stream: u32, _bytes: [u8], _end_stream: bool) fails { http.H2Error } {
+        fail http.H2Error { stream, code: http.H2Code.StreamClosed }
+    }
+    fn send_trailers(mut sink: Self, _stream: u32, move trailers: Vec<http.H2Field>) fails { http.H2Error } {
+        sink.trailers = move trailers
+    }
+    fn send_grpc_ok_direct(mut _sink: Self, _stream: u32, _payload: [u8]) -> bool fails { http.H2Error } {
+        false
+    }
+    fn send_grpc_data_direct(mut _sink: Self, _stream: u32, _payload: [u8]) -> bool fails { http.H2Error } {
+        false
+    }
+    fn reset_stream(mut _sink: Self, _stream: u32, _code: http.H2Code) {}
+    fn queued_out(_sink: Self, _stream: u32) -> u64 { 0 }
+    fn notify_call_cancel(mut sink: Self, mut _call: ServerCall, _cause: CancelCause) {
+        sink.cancels += 1
+    }
+}
+
+priv fn fail_sink_field(fields: Vec<http.H2Field>, name: str) -> str {
+    for f in fields {
+        if f.named(name) { return std.bytes.to_str(f.value.view_of()) ?? "" }
+    }
+    ""
+}
+
+test "server_apply_call_actions preserves finish_move trailing metadata when send_data fails" {
+    // 1. Two-action unary path (fast_unary=true, deferred .Message + .Trailers).
+    let call1 = ServerCall.new(13u32, "/svc/FailUnary", Metadata.new(), .Identity, .None, EnvelopeLimits.default(), .HalfClosed)
+    let md1 = Metadata.new()
+    md1.append("x-tail", "kept-unary")?
+    call1.set_trailing_metadata(move md1)
+    call1.send_message([1u8, 2u8])?
+    server_call_finish_move(mut call1, Status.ok())
+    let sink1 = FailDataSink {}
+    server_apply_call_actions<FailDataSink>(mut sink1, mut call1, [])
+    assert sink1.headers_sent == 1 && sink1.cancels == 1
+    assert fail_sink_field(sink1.trailers, "x-tail") == "kept-unary"
+    assert fail_sink_field(sink1.trailers, "grpc-status") != "0"
+
+    // 2. Three-action path (non-fast_unary: .InitialMetadata + .Message + .Trailers).
+    let call2 = ServerCall.new(15u32, "/svc/FailInit", Metadata.new(), .Identity, .None, EnvelopeLimits.default(), .HalfClosed)
+    call2.send_initial_metadata(Metadata.new())?
+    let md2 = Metadata.new()
+    md2.append("x-tail", "kept-init")?
+    call2.set_trailing_metadata(move md2)
+    call2.send_message([3u8])?
+    server_call_finish_move(mut call2, Status.ok())
+    let sink2 = FailDataSink {}
+    server_apply_call_actions<FailDataSink>(mut sink2, mut call2, [])
+    assert sink2.headers_sent == 1 && sink2.cancels == 1
+    assert fail_sink_field(sink2.trailers, "x-tail") == "kept-init"
+}
+
+test "ServerCall deframing is incremental and deadline is absolute" {
+    let limits = EnvelopeLimits { max_recv_message_bytes: 1024, max_send_message_bytes: 1024 }
+    let call = ServerCall.new(
+        3u32,
+        "/example.v1.Svc/Stream",
+        Metadata.new(),
+        .Identity,
+        .Some(150u64),
+        limits,
+        .Open,
+    )
+    assert call.deadline_ns() == .Some(150u64)
+    assert !call.is_deadline_due(149u64)
+    assert call.is_deadline_due(150u64)
+    let framed: Vec<u8> = frame_message([7u8, 8u8], .Identity, limits)?
+    let out: Vec<Vec<u8>> = []
+    call.feed_deframer(framed.view_of()[0..2], mut out)?
+    assert out.len() == 0
+    call.feed_deframer(framed.view_of()[2..framed.len()], mut out)?
+    assert out.len() == 1 && out[0].len() == 2 && out[0][0] == 7u8 && out[0][1] == 8u8
+    call.finish_deframer()?
+    let partial: Vec<u8> = [0u8, 0u8, 0u8]
+    call.feed_deframer(partial.view_of(), mut out)?
+    let truncated = try {
+        call.finish_deframer()?
+        false
+    } catch {
+        Status { code, .. } => code is .Internal,
+    }
+    assert truncated
+}
+
+test "ServerCall bounds queued actions and resets capacity after drain" {
+    let limits = EnvelopeLimits { max_recv_message_bytes: 1024, max_send_message_bytes: 64 }
+    let call = ServerCall.new(11u32, "/test/queue", Metadata.new(), .Identity, .None, limits, .Open)
+    for _i: u64 in 0..64 {
+        let p: Vec<u8> = []
+        call.send_message(move p)?
+    }
+    let overflow = try {
+        call.send_message([])?
+        false
+    } catch {
+        Status { code, .. } => code is .ResourceExhausted,
+    }
+    assert overflow
+    let drained = call.take_actions()
+    assert drained.len() == 64
+    let oversize: Vec<u8> = []
+    for _i: u64 in 0..65 { oversize.push(7u8) }
+    let too_big = try {
+        call.send_message(move oversize)?
+        false
+    } catch {
+        Status { code, .. } => code is .ResourceExhausted,
+    }
+    assert too_big
+    call.send_message([1u8])?
+    for _i: u64 in 0..63 {
+        let p: Vec<u8> = []
+        call.send_message(move p)?
+    }
+    call.clear_actions()
+    call.send_message([2u8])?
+    let reused = call.take_actions()
+    assert reused.len() == 1
+    call.finish(Status.ok())
+    assert call.take_actions().len() == 1
+}
+
+test "ServerCall deframes gzip requests and rejects compressed flag without negotiation" {
+    let limits = EnvelopeLimits.default()
+    let gzip_call = ServerCall.new(
+        17u32,
+        "/test/gzip",
+        Metadata.new(),
+        .Gzip,
+        .None,
+        limits,
+        .Open,
+    )
+    let framed = frame_message(b"gzip request body", .Gzip, limits)?
+    let out: Vec<Vec<u8>> = []
+    gzip_call.feed_deframer(framed.view_of(), mut out)?
+    assert out.len() == 1 && std.bytes.eq(out[0].view_of(), b"gzip request body")
+    gzip_call.finish_deframer()?
+
+    let plain_call = ServerCall.new(
+        19u32,
+        "/test/plain",
+        Metadata.new(),
+        .Identity,
+        .None,
+        limits,
+        .Open,
+    )
+    let poison = try {
+        plain_call.feed_deframer([1u8, 0u8, 0u8, 0u8, 1u8, 65u8], mut out)?
+        false
+    } catch {
+        Status { code, .. } => code is .Internal,
+    }
+    assert poison
+    let poisoned = try {
+        plain_call.finish_deframer()?
+        false
+    } catch {
+        Status { code, .. } => code is .Internal,
+    }
+    assert poisoned
+}
+
+struct LoopbackService {}
+
+fn loopback_check(ok: bool) -> () fails { Status } {
+    if !ok { fail Status.internal("loopback check failed") }
+}
+
+fn loopback_early_error(status: Status) -> Option<Status> {
+    .Some(status.clone())
+}
+
+impl ServerHandler for LoopbackService {
+    fn start(mut h: Self, mut call: ServerCall) fails { Status } {
+        let p: str = call.path()
+        if p == "/test/reject" { fail Status.permission_denied("rejected early") }
+        if p == "/test/echo" || p == "/test/gzip" || p == "/test/meta"
+            || p == "/test/empty" || p == "/test/two" || p == "/test/stall"
+            || p == "/test/early" || p == "/test/big" || p == "/test/bigmeta" {
+            return
+        }
+        fail Status.unimplemented("unknown method: ${p}")
+    }
+
+    fn message(mut h: Self, mut call: ServerCall, payload: Vec<u8>) fails { Status } {
+        let p: str = call.path()
+        if p == "/test/echo" || p == "/test/gzip" || p == "/test/early" {
+            call.send_message(payload.clone())?
+            call.finish(Status.ok())
+            return
+        }
+        if p == "/test/meta" {
+            let meta: Metadata = call.metadata()
+            let headers = Metadata.new()
+            for v in meta.get_all("x-test-ascii") { headers.append("x-echo-ascii", v)? }
+            for v in meta.get_all("x-test-dup") { headers.append("x-echo-dup", v)? }
+            for raw in meta.get_all_bin("x-trace-bin") { headers.append_bytes("x-echo-bin", raw.view_of())? }
+            call.send_initial_metadata(move headers)?
+            let trailers = Metadata.new()
+            trailers.append("x-trailer-ascii", "finished")?
+            trailers.append_bytes("x-trailer-bin", b"\xde\xad\xbe\xef\x00")?
+            call.set_trailing_metadata(move trailers)
+            call.send_message(payload.clone())?
+            call.finish(Status.ok())
+            return
+        }
+        if p == "/test/two" {
+            call.send_message([65u8])?
+            call.send_message([66u8])?
+            return
+        }
+        if p == "/test/big" {
+            let big: Vec<u8> = []
+            big.push_bytes(std.text.repeat("a", 1_100_000))
+            call.send_message(move big)?
+            call.finish(Status.ok())
+            return
+        }
+        if p == "/test/bigmeta" {
+            let headers = Metadata.new()
+            headers.append("x-big", std.text.repeat("m", 200_000))?
+            call.send_initial_metadata(move headers)?
+            call.send_message(payload.clone())?
+            call.finish(Status.ok())
+            return
+        }
+    }
+
+    fn half_close(mut h: Self, mut call: ServerCall) fails { Status } {
+        if call.path() == "/test/empty" {
+            call.finish(Status.ok())
+        }
+    }
+
+    fn cancel(mut h: Self, mut call: ServerCall, cause: CancelCause) {
+        let _ = call.id()
+        let _ = cause
+    }
+}
+
+fn loopback_server_run(move socket: http.H2Socket) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let conn = ServerConnection.new(move socket, LoopbackService {})
+    let started: u64 = std.sys.Clock.now()
+    while !conn.is_closed() && std.sys.Clock.now() - started < 8_000_000_000 {
+        let until: u64 = std.sys.Clock.now() + 2_000_000
+        conn.poll(until)
+    }
+    conn.close()
+}
+
+fn loopback_serve(listener: std.os.Fd) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+    match accepted {
+        .Some { value: peer } => {
+            let socket: http.H2Socket = try {
+                http.H2Socket.accept(move peer, http.H2Config.streaming())?
+            } catch { _ => return false }
+            loopback_server_run(move socket)
+            true
+        },
+        .None => false,
+    }
+}
+
+fn loopback_channel(port: u16) -> Channel
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup }
+    fails { Status } {
+    let cfg = ChannelConfig.cleartext("127.0.0.1", port)?
+        .with_private_ips()
+        .with_connect_timeout_ms(1_000)
+        .with_default_timeout_ms(2_000)
+    Channel.open(move cfg)?
+}
+
+fn loopback_unary_echo(mut ch: Channel, payload: [u8]) -> ()
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { Status } {
+    let reply = Channel.unary(mut ch, "/test/echo", payload, CallOptions.default())?
+    if !std.bytes.eq(reply.payload.view_of(), payload) {
+        fail Status.internal("echo payload mismatch")
+    }
+}
+
+fn loopback_client_unary_bounds(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ch: Channel = try { loopback_channel(port)? } catch { _ => return false }
+    let ok: bool = try {
+        loopback_unary_echo(mut ch, b"echo")?
+        let started: u64 = std.sys.Clock.now()
+        let two_error: Option<Status> = try {
+            let _reply = Channel.unary(mut ch, "/test/two", b"two", CallOptions.default().with_timeout_ms(1_500))?
+            .None
+        } catch { err => loopback_early_error(err) }
+        let elapsed: u64 = std.sys.Clock.now() - started
+        let .Some(two_status) = two_error else { fail Status.internal("expected second-message failure") }
+        loopback_check(two_status.code is .Internal)?
+        loopback_check(elapsed < 1_200_000_000)?
+        loopback_unary_echo(mut ch, b"after-two")?
+        let empty_error: Option<Status> = try {
+            let _reply = Channel.unary(mut ch, "/test/empty", b"empty", CallOptions.default())?
+            .None
+        } catch { err => loopback_early_error(err) }
+        let .Some(empty_status) = empty_error else { fail Status.internal("expected empty unary failure") }
+        loopback_check(empty_status.code is .Internal)?
+        loopback_unary_echo(mut ch, b"after-empty")?
+        true
+    } catch { _ => false }
+    Channel.close(move ch)
+    ok
+}
+
+test "client unary bounds response cardinality, rejects empty, and reuses channel" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                loopback_client_unary_bounds(port)
+            }
+            let server_ok: bool = loopback_serve(listener)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}
+
+fn loopback_client_deadlines(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ch: Channel = try { loopback_channel(port)? } catch { _ => return false }
+    let ok: bool = try {
+        let stall = Channel.bidi_stream(mut ch, "/test/stall", CallOptions.default().with_timeout_ms(80))?
+        let tx_a: CallSender = stall.0
+        let rx_a: CallReceiver = stall.1
+        Channel.send(mut ch, tx_a, b"hold")?
+        loopback_unary_echo(mut ch, b"sibling")?
+        let a_error: Option<Status> = try {
+            let _msg = Channel.recv(mut ch, rx_a)?
+            .None
+        } catch { err => loopback_early_error(err) }
+        let .Some(a_status) = a_error else { fail Status.internal("expected sibling deadline") }
+        loopback_check(a_status.code is .DeadlineExceeded)?
+        Channel.release(mut ch, rx_a)
+        loopback_unary_echo(mut ch, b"after-stall")?
+
+        let first = Channel.bidi_stream(mut ch, "/test/stall", CallOptions.default().with_timeout_ms(80))?
+        let tx1: CallSender = first.0
+        let rx1: CallReceiver = first.1
+        Channel.send(mut ch, tx1, b"one")?
+        let second = Channel.bidi_stream(mut ch, "/test/stall", CallOptions.default().with_timeout_ms(250))?
+        let tx2: CallSender = second.0
+        let rx2: CallReceiver = second.1
+        Channel.send(mut ch, tx2, b"two")?
+        let second_error: Option<Status> = try {
+            let _msg = Channel.recv(mut ch, rx2)?
+            .None
+        } catch { err => loopback_early_error(err) }
+        let .Some(second_status) = second_error else { fail Status.internal("expected second deadline") }
+        loopback_check(second_status.code is .DeadlineExceeded)?
+        let first_error: Option<Status> = try {
+            let _msg = Channel.recv(mut ch, rx1)?
+            .None
+        } catch { err => loopback_early_error(err) }
+        let .Some(first_status) = first_error else { fail Status.internal("expected first deadline") }
+        loopback_check(first_status.code is .DeadlineExceeded)?
+        Channel.release(mut ch, rx1)
+        Channel.release(mut ch, rx2)
+        loopback_unary_echo(mut ch, b"after-independent")?
+
+        let cancel_pair = Channel.bidi_stream(mut ch, "/test/stall", CallOptions.default().with_timeout_ms(1_500))?
+        let tx_c: CallSender = cancel_pair.0
+        let rx_c: CallReceiver = cancel_pair.1
+        Channel.send(mut ch, tx_c, b"cancel")?
+        Channel.cancel(mut ch, rx_c)
+        let cancelled: Option<Status> = try {
+            let _msg = Channel.recv(mut ch, rx_c)?
+            .None
+        } catch { err => loopback_early_error(err) }
+        let .Some(cancel_status) = cancelled else { fail Status.internal("expected cancel status") }
+        loopback_check(cancel_status.code is .Cancelled)?
+        Channel.release(mut ch, rx_c)
+        loopback_unary_echo(mut ch, b"after-cancel")?
+        true
+    } catch { _ => false }
+    Channel.close(move ch)
+    ok
+}
+
+test "client deadlines are independent, reset only their call, and keep siblings usable" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                loopback_client_deadlines(port)
+            }
+            let server_ok: bool = loopback_serve(listener)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}
+
+fn loopback_client_early_release(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ch: Channel = try { loopback_channel(port)? } catch { _ => return false }
+    let ok: bool = try {
+        for _i: u64 in 0..105 {
+            let pair = Channel.bidi_stream(mut ch, "/test/early", CallOptions.default().with_timeout_ms(1_500))?
+            let tx: CallSender = pair.0
+            let rx: CallReceiver = pair.1
+            Channel.send(mut ch, tx, b"early")?
+            let first: Option<Vec<u8>> = Channel.recv(mut ch, rx)?
+            let .Some(msg) = first else { fail Status.internal("expected early response") }
+            loopback_check(std.bytes.eq(msg.view_of(), b"early"))?
+            let end: Option<Vec<u8>> = Channel.recv(mut ch, rx)?
+            loopback_check(end is .None)?
+            Channel.release(mut ch, rx)
+        }
+        loopback_unary_echo(mut ch, b"after-early")?
+        true
+    } catch { _ => false }
+    Channel.close(move ch)
+    ok
+}
+
+test "client early bidi responses release half-open streams and keep connection reusable" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                loopback_client_early_release(port)
+            }
+            let server_ok: bool = loopback_serve(listener)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}
+
+fn loopback_client_features(port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } {
+    let ch: Channel = try { loopback_channel(port)? } catch { _ => return false }
+    let ok: bool = try {
+        let short = Channel.unary(mut ch, "/test/echo", b"", CallOptions.default())?
+        loopback_check(short.payload.len() == 0)?
+
+        let gz = CallOptions.default().with_compression(.Gzip)
+        let gz_reply = Channel.unary(mut ch, "/test/gzip", b"gzip request payload", move gz)?
+        loopback_check(std.bytes.eq(gz_reply.payload.view_of(), b"gzip request payload"))?
+
+        let meta = Metadata.new()
+        meta.append("x-test-ascii", "hello")?
+        meta.append("x-test-dup", "alpha")?
+        meta.append("x-test-dup", "beta")?
+        meta.append_bytes("x-trace-bin", b"\x00\x01\x02\x7f\x80\xfe\xff")?
+        let meta_opts = CallOptions.default().with_metadata(move meta)
+        let meta_reply = Channel.unary(mut ch, "/test/meta", b"meta", move meta_opts)?
+        let got_headers: Metadata = meta_reply.headers_copy()
+        loopback_check((got_headers.get("x-echo-ascii") ?? "") == "hello")?
+        let dups: Vec<str> = got_headers.get_all("x-echo-dup")
+        loopback_check(dups.len() == 2 && dups[0] == "alpha" && dups[1] == "beta")?
+        let bins: Vec<Vec<u8>> = got_headers.get_all_bin("x-echo-bin")
+        loopback_check(bins.len() == 1 && std.bytes.eq(bins[0].view_of(), b"\x00\x01\x02\x7f\x80\xfe\xff"))?
+        let trailers: Metadata = meta_reply.trailers
+        loopback_check((trailers.get("x-trailer-ascii") ?? "") == "finished")?
+        let tbins: Vec<Vec<u8>> = trailers.get_all_bin("x-trailer-bin")
+        loopback_check(tbins.len() == 1 && std.bytes.eq(tbins[0].view_of(), b"\xde\xad\xbe\xef\x00"))?
+
+        let big_reply = Channel.unary(mut ch, "/test/big", b"big", CallOptions.default().with_timeout_ms(5_000))?
+        loopback_check(big_reply.payload.len() == 1_100_000)?
+        loopback_check(big_reply.payload[0] == 'a' && big_reply.payload[1_099_999] == 'a')?
+        loopback_unary_echo(mut ch, b"after-big")?
+
+        let bigmeta_error: Option<Status> = try {
+            let _reply = Channel.unary(mut ch, "/test/bigmeta", b"meta", CallOptions.default().with_timeout_ms(1_500))?
+            .None
+        } catch { err => loopback_early_error(err) }
+        let .Some(bigmeta_status) = bigmeta_error else { fail Status.internal("expected oversized metadata failure") }
+        loopback_check(bigmeta_status.code is .Internal)?
+        loopback_unary_echo(mut ch, b"after-bigmeta")?
+
+        let huge: str = std.text.repeat("x", 4_194_305)
+        let huge_error: Option<Status> = try {
+            let _reply = Channel.unary(mut ch, "/test/echo", huge, CallOptions.default())?
+            .None
+        } catch { err => loopback_early_error(err) }
+        let .Some(huge_status) = huge_error else { fail Status.internal("expected oversized request failure") }
+        loopback_check(huge_status.code is .ResourceExhausted)?
+        loopback_unary_echo(mut ch, b"after-huge")?
+
+        let rejected = Channel.bidi_stream(mut ch, "/test/reject", CallOptions.default().with_timeout_ms(1_500))?
+        let rx_reject: CallReceiver = rejected.1
+        let reject_error: Option<Status> = try {
+            let _msg = Channel.recv(mut ch, rx_reject)?
+            .None
+        } catch { err => loopback_early_error(err) }
+        let .Some(reject_status) = reject_error else { fail Status.internal("expected early error") }
+        loopback_check(reject_status.code is .PermissionDenied)?
+        Channel.release(mut ch, rx_reject)
+        loopback_unary_echo(mut ch, b"after-reject")?
+        true
+    } catch { _ => false }
+    Channel.close(move ch)
+    ok
+}
+
+test "client gzip metadata short oversized and early error paths keep channel reusable" {
+    provide { http.LiteralLookup, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let both: bool = scope {
+            let task: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                loopback_client_features(port)
+            }
+            let server_ok: bool = loopback_serve(listener)
+            let joined: Result<bool, std.tasks.NoError> = std.tasks.Task.join<bool, std.tasks.NoError>(move task)
+            let client_ok: bool = match joined { .Ok { value } => value, .Err { .. } => false }
+            server_ok && client_ok
+        }
+        assert both
+    }
+}
+
+test "server frame response skips gzip at or below the 20-byte RFC 1952 floor" {
+    let limits = EnvelopeLimits.default()
+    for n: u64 in [0u64, 1u64, 2u64, 19u64, 20u64] {
+        let payload: Vec<u8> = Vec.filled<u8>(n, 0x61u8)
+        let sf = server_frame_response(payload.view_of(), .Gzip, limits)?
+        assert sf.len() == n + 5 && sf[0] == 0u8
+        assert server_send_uncompressed(.Gzip, n)
+    }
+    let big: Vec<u8> = Vec.filled<u8>(128, 0x61u8)
+    let sf_big = server_frame_response(big.view_of(), .Gzip, limits)?
+    assert sf_big[0] == 1u8 && sf_big.len() < big.len() + 5
+    assert !server_send_uncompressed(.Gzip, 128)
+    // Incompressible payload >= SERVER_GZIP_MIN_BYTES where gzip expands falls back to flag 0.
+    let inc: Vec<u8> = Vec.with_capacity_u8(256u64)
+    let rng: std.rand.Rng = std.rand.seeded(0x9e37_79b9_7f4a_7c15u64)
+    for _ in 0u64..256u64 { inc.push((rng.below(256u64)).to_u8()) }
+    assert std.compress.gzip.compress(inc.view_of()).len() > inc.len()
+    let sf_inc = server_frame_response(inc.view_of(), .Gzip, limits)?
+    assert sf_inc[0] == 0u8 && sf_inc[1] == 0u8 && sf_inc[2] == 0u8 && sf_inc[3] == 1u8 && sf_inc[4] == 0u8 && sf_inc.len() == inc.len() + 5u64
+    assert std.bytes.eq(sf_inc.view_of()[5u64..sf_inc.len()], inc.view_of())
+}
+
+struct ReactorProbe {
+    seen: Vec<Vec<u8>>,
+    half_closed: u64,
+    cancels: u64,
+    last_cancel_proto: bool,
+    finish_on_first: bool,
+    opt_in_gzip: bool,
+}
+
+fn reactor_probe_new() -> ReactorProbe {
+    ReactorProbe {
+        seen: [], half_closed: 0, cancels: 0, last_cancel_proto: false,
+        finish_on_first: false, opt_in_gzip: false,
+    }
+}
+
+impl ServerHandler for ReactorProbe {
+    fn start(mut h: Self, mut call: ServerCall) fails { Status } {
+        if h.opt_in_gzip {
+            let _ = call.enable_gzip_response()
+        }
+    }
+    fn message(mut h: Self, mut call: ServerCall, payload: Vec<u8>) fails { Status } {
+        h.seen.push(payload.clone())
+        call.send_message(payload.clone())?
+        if h.finish_on_first {
+            call.finish(Status.ok())
+        }
+    }
+    fn half_close(mut h: Self, mut call: ServerCall) fails { Status } {
+        h.half_closed += 1
+        call.finish(Status.ok())
+    }
+    fn cancel(mut h: Self, mut call: ServerCall, cause: CancelCause) {
+        let _ = call
+        h.cancels += 1
+        h.last_cancel_proto = cause is .ProtocolError
+    }
+}
+
+fn rp_push_env(mut buf: std.bytes.Bytes, flag: u8, body: [u8]) {
+    buf.push_byte(flag)
+    buf.push_u32_be(body.len().to_u32())
+    if body.len() > 0 { buf.push_bytes(body) }
+}
+
+fn rp_new_pair(gen: u64, move probe: ReactorProbe) -> (http.H2Conn, ReactorSlot<ReactorProbe>) fails { http.H2Error } {
+    let slot: ReactorSlot<ReactorProbe> = reactor_slot_new<ReactorProbe>(gen, -1, move probe)
+    let cwire = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut cwire)
+    let at: u64 = 0
+    let _ = slot.conn.receive_stream(cwire.view_of(), mut at, mut slot.output)?
+    cwire.clear()
+    at = 0
+    let _ = client.receive_stream(slot.output.view_of(), mut at, mut cwire)?
+    slot.output.clear()
+    at = 0
+    let _ = slot.conn.receive_stream(cwire.view_of(), mut at, mut slot.output)?
+    slot.output.clear()
+    (client, slot)
+}
+
+fn rp_open_stream(mut client: http.H2Conn, mut slot: ReactorSlot<ReactorProbe>, accept_gzip: bool) -> u32 needs { std.sys.Clock } fails { http.H2Error } {
+    let hdrs: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "http"),
+        http.H2Field.new(":authority", "127.0.0.1"),
+        http.H2Field.new(":path", "/test/probe"),
+        http.H2Field.new("content-type", "application/grpc"),
+        http.H2Field.new("te", "trailers"),
+    ]
+    if accept_gzip {
+        hdrs.push(http.H2Field.new("grpc-accept-encoding", "identity,deflate,gzip"))
+    }
+    let cwire = std.bytes.Bytes.new()
+    let sid = client.open_stream(move hdrs, false, mut cwire)?
+    let at: u64 = 0
+    let ev = slot.conn.receive_stream(cwire.view_of(), mut at, mut slot.output)?
+    match move ev {
+        .Some(.Headers { stream, headers, end_stream }) => {
+            reactor_slot_on_headers<ReactorProbe>(mut slot, stream, headers, end_stream)
+        },
+        _ => assert false,
+    }
+    sid
+}
+
+fn rp_feed_data_slice(
+    mut client: http.H2Conn,
+    mut slot: ReactorSlot<ReactorProbe>,
+    sid: u32,
+    payload: [u8],
+    end_stream: bool,
+) fails { http.H2Error } {
+    slot.input.clear()
+    client.send_data(sid, payload, end_stream, mut slot.input)?
+    let at: u64 = 0u64
+    match slot.conn.try_receive_data_slice(slot.input.view_of(), mut at, mut slot.output)? {
+        .DataSlice { stream, start, stop, end_stream: es } => {
+            reactor_slot_on_data_slice<ReactorProbe>(mut slot, stream, start, stop, es)
+        },
+        _ => assert false,
+    }
+}
+
+test "reactor slot defaults to identity and lets handlers opt into gzip before headers" {
+    provide { std.sys.Clock.Live } {
+        let (client, slot) = rp_new_pair(1, reactor_probe_new())?
+        let _ = rp_open_stream(mut client, mut slot, true)?
+        assert slot.calls.len() == 1
+        assert slot.calls[0].peer_accepts_gzip()
+        assert slot.calls[0].response_encoding() is .Identity
+        // Opting in before headers are sent succeeds for a gzip-capable peer.
+        assert slot.calls[0].enable_gzip_response()
+        assert slot.calls[0].response_encoding() is .Gzip
+
+        // Identity-only peer cannot opt into gzip.
+        let _ = rp_open_stream(mut client, mut slot, false)?
+        assert slot.calls.len() == 2
+        assert !slot.calls[1].peer_accepts_gzip()
+        assert !slot.calls[1].enable_gzip_response()
+        assert slot.calls[1].response_encoding() is .Identity
+
+        // After headers are sent, enable_gzip_response preserves the already-negotiated encoding.
+        let _ = server_call_begin_headers(mut slot.calls[0])
+        assert slot.calls[0].enable_gzip_response()
+        let late = ServerCall.new(5u32, "/test/p", Metadata.new(), .Identity, .None, EnvelopeLimits.default(), .Open)
+        server_call_set_accepted_encodings(mut late, .IdentityOrGzip)
+        let _ = server_call_begin_headers(mut late)
+        assert !late.enable_gzip_response()
+        assert late.response_encoding() is .Identity
+    }
+}
+
+test "reactor slot on_data_slice handles coalesced, split, malformed, early-finish and END_STREAM" {
+    provide { std.sys.Clock.Live } {
+        // 1. Coalesced empty + non-empty messages with clean END_STREAM over a real H2 stream.
+        let (c1, s1) = rp_new_pair(1, reactor_probe_new())?
+        let id1 = rp_open_stream(mut c1, mut s1, true)?
+        s1.input.clear()
+        rp_push_env(mut s1.input, 0u8, b"")
+        rp_push_env(mut s1.input, 0u8, b"hi")
+        let n1 = s1.input.len()
+        reactor_slot_on_data_slice<ReactorProbe>(mut s1, id1, 0u64, n1, true)
+        assert s1.handler.seen.len() == 2
+        assert s1.handler.seen[0].len() == 0
+        assert std.bytes.eq(s1.handler.seen[1].view_of(), b"hi")
+        assert s1.handler.half_closed == 1 && s1.handler.cancels == 0
+        assert s1.calls.len() == 0 && s1.output.len() > 0
+
+        // 2. Split envelope across two on_data_slice calls (transitions through Deframer).
+        let (c2, s2) = rp_new_pair(2, reactor_probe_new())?
+        let id2 = rp_open_stream(mut c2, mut s2, false)?
+        let env = std.bytes.Bytes.new()
+        rp_push_env(mut env, 0u8, b"world")
+        rp_feed_data_slice(mut c2, mut s2, id2, env.view_range(0, 3), false)?
+        assert s2.handler.seen.len() == 0 && s2.calls.len() == 1
+        rp_feed_data_slice(mut c2, mut s2, id2, env.view_range(3, env.len()), true)?
+        assert s2.handler.seen.len() == 1
+        assert std.bytes.eq(s2.handler.seen[0].view_of(), b"world")
+        assert s2.handler.half_closed == 1 && s2.handler.cancels == 0
+        assert s2.calls.len() == 0
+
+        // 3. Valid first envelope + malformed second envelope (flag=2) delivers zero messages and cancels once.
+        let (c3, s3) = rp_new_pair(3, reactor_probe_new())?
+        let id3 = rp_open_stream(mut c3, mut s3, false)?
+        let bad_env = std.bytes.Bytes.new()
+        rp_push_env(mut bad_env, 0u8, b"ok")
+        rp_push_env(mut bad_env, 2u8, b"bad")
+        rp_feed_data_slice(mut c3, mut s3, id3, bad_env.view_of(), false)?
+        assert s3.handler.seen.len() == 0
+        assert s3.handler.cancels == 1 && s3.handler.last_cancel_proto
+        assert s3.calls.len() == 0
+
+        // 4. Early finish on first message of coalesced pair skips second message and half_close.
+        let p4 = reactor_probe_new()
+        p4.finish_on_first = true
+        let (c4, s4) = rp_new_pair(4, move p4)?
+        let id4 = rp_open_stream(mut c4, mut s4, false)?
+        s4.input.clear()
+        rp_push_env(mut s4.input, 0u8, b"one")
+        rp_push_env(mut s4.input, 0u8, b"two")
+        let n4 = s4.input.len()
+        reactor_slot_on_data_slice<ReactorProbe>(mut s4, id4, 0u64, n4, true)
+        assert s4.handler.seen.len() == 1
+        assert std.bytes.eq(s4.handler.seen[0].view_of(), b"one")
+        assert s4.handler.half_closed == 0 && s4.handler.cancels == 0
+        assert s4.calls.len() == 0
+    }
+}

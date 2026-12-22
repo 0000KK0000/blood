@@ -1,0 +1,610 @@
+/// The store's whole I/O boundary. Every store function that touches a file takes
+/// `mut disk: Disk`; the format logic around it is plain values.
+namespace blood.drive_core;
+
+/// The drive keeps `Disk` a value passed `mut` instead of a service, so store tests can inject `Mem` directly.
+/// `System` is the machine: each op provides `std.sys.SystemFs` to an `fs_*` fn that reaches the OS
+/// only through `std.sys.Fs`, so any `Fs` layer can stand in for it; `Mem` keeps files in the value
+/// itself, so store tests run in the interpreter, deterministically. `calls` counts every operation
+/// a `Mem` disk serves, so a test can hold a path to a budget of file operations. Put back as
+/// `service Disk` with `MemDisk` and `SystemDisk` layers when the store moves to that shape.
+/// `write_fails` makes every `disk_replace` on a `Mem` disk fail `EIO`, so a test
+/// can play a write the drive refused.
+/// Authoritative backend representation for `Disk`: `System` allocates zero in-memory maps, and
+/// `Mem` owns its in-memory files.
+pub enum DiskBackend {
+    System,
+    Mem {
+        files: Map<str, Vec<u8>>,
+    },
+}
+
+pub struct Disk {
+    backend: DiskBackend,
+    calls: u64 = 0,
+    write_fails: bool = false,
+    list_fails: bool = false,
+}
+
+pub fn Disk.is_system(d: Disk) -> bool { d.backend is DiskBackend.System }
+pub fn Disk.is_mem(d: Disk) -> bool { d.backend is DiskBackend.Mem }
+
+/// Whether a `Mem` disk currently holds `path` (always `false` on `System`).
+pub fn Disk.mem_contains(d: Disk, path: str) -> bool {
+    match d.backend {
+        DiskBackend.Mem { files, .. } => files.contains(path)
+        _ => false
+    }
+}
+
+/// Every path currently stored in a `Mem` disk, without incrementing `calls`.
+pub fn Disk.mem_paths(d: Disk) -> Vec<str> {
+    match d.backend {
+        DiskBackend.Mem { files, .. } => files.keys()
+        _ => Vec.new<str>()
+    }
+}
+
+pub fn mem_files() -> Disk { Disk { backend: DiskBackend.Mem { files: Map.new() } } }
+
+pub fn system_disk() -> Disk { Disk { backend: DiskBackend.System } }
+
+/// Cuts a file to its first `len` bytes, as a crash in the middle of an append would.
+priv fn mem_truncate(mut m: Disk, path: str, len: u64) {
+    if !m.is_mem() { return }
+    let prev = move m.backend
+    m.backend = DiskBackend.System
+    let mem = try { take_mem_state(move prev)? } catch { std.NotFound {} => return }
+    let old: Vec<u8> = mem.files.get(path) ?? Vec.new<u8>()
+    let cut: Vec<u8> = Vec.new()
+    for i: u64 in 0..if len < old.len() { len } else { old.len() } { cut.push(old[i]) }
+    mem.files.insert_str_view(path, cut)
+    m.backend = DiskBackend.Mem { files: move mem.files }
+}
+
+priv struct MemState {
+    files: Map<str, Vec<u8>>,
+}
+
+priv fn take_mem_state(move b: DiskBackend) -> MemState fails { std.NotFound } {
+    match b {
+        DiskBackend.Mem { files } => MemState { files }
+        _ => fail std.NotFound {}
+    }
+}
+
+
+/// Result of a size-capped whole-file read: the file bytes when `<= max_bytes`, or its actual
+/// byte size when it exceeds the cap (without allocating the file).
+pub enum DiskReadBounded { Ok { bytes: Vec<u8> }, TooBig { size: u64 } }
+
+pub fn disk_read(mut d: Disk, path: str) -> Vec<u8> fails { std.NotFound, IoFailed } {
+    match d.backend {
+        DiskBackend.System => provide { std.sys.SystemFs } { fs_read_all(path)? }
+        DiskBackend.Mem { files, .. } => {
+            d.calls = d.calls + 1
+            files.get(path)?
+        }
+    }
+}
+
+/// Reads the whole file at `path` in one open/fstat/pread/close only when `size <= max_bytes`;
+/// refuses oversized files without allocating them.
+pub fn disk_read_bounded(mut d: Disk, path: str, max_bytes: u64) -> DiskReadBounded fails { std.NotFound, IoFailed } {
+    match d.backend {
+        DiskBackend.System => provide { std.sys.SystemFs } { fs_read_bounded(path, max_bytes)? }
+        DiskBackend.Mem { files, .. } => {
+            d.calls = d.calls + 1
+            let .Some(bytes) = files.get_view(path) else { fail std.NotFound {} }
+            if bytes.len() > max_bytes { DiskReadBounded.TooBig { size: bytes.len() } } else { DiskReadBounded.Ok { bytes: bytes.to_owned() } }
+        }
+    }
+}
+
+/// Bytes `[at, at + len)`, fewer only at end of file; `NotFound` when the file does not exist.
+priv fn disk_read_at(mut d: Disk, path: str, at: u64, len: u64) -> Vec<u8> fails { std.NotFound, IoFailed } {
+    match d.backend {
+        DiskBackend.System => provide { std.sys.SystemFs } { fs_read_at(path, at, len)? }
+        DiskBackend.Mem { files, .. } => {
+            d.calls = d.calls + 1
+            let .Some(all) = files.get_view(path) else { fail std.NotFound {} }
+            if at >= all.len() { return Vec.new<u8>() }
+            let avail = all.len() - at
+            let take = if len < avail { len } else { avail }
+            std.slice.to_vec(all.view_of()[at..at + take])
+        }
+    }
+}
+
+pub fn disk_size(mut d: Disk, path: str) -> u64 fails { std.NotFound, IoFailed } {
+    match d.backend {
+        DiskBackend.System => sys_size(path)?
+        DiskBackend.Mem { files, .. } => {
+            d.calls = d.calls + 1
+            let .Some(bytes) = files.get_view(path) else { fail std.NotFound {} }
+            bytes.len()
+        }
+    }
+}
+
+/// Replaces the file atomically with explicit `durability`:
+/// - `Durability.Synced`: flushes file and parent directory (`FlushFileBuffers`/`fsync`) for truth data.
+/// - `Durability.RenameOnly`: atomic temp-file + rename without `FlushFileBuffers`/`fsync`, strictly
+///   for disposable, regenerable sidecar caches.
+pub fn disk_replace_with(mut d: Disk, path: str, bytes: Vec<u8>, durability: std.os.Durability) fails { IoFailed } {
+    if d.is_system() {
+        return match durability {
+            std.os.Durability.Synced => try { provide { std.sys.SystemFs } { std.sys.Fs.write(path, bytes)? } } catch { std.sys.IoError { kind, .. } => fail fs_io(path, kind) }
+            std.os.Durability.RenameOnly => try { provide { std.os.Libc } { std.os.replace_file(path, bytes.view_of(), std.os.Durability.RenameOnly)? } } catch { std.os.Errno { code } => fail io(path, code) }
+        }
+    }
+    d.calls = d.calls + 1
+    if d.write_fails { fail io(path, std.os.EIO) }
+    let prev = move d.backend
+    d.backend = DiskBackend.System
+    let mem = try { take_mem_state(move prev)? } catch { std.NotFound {} => return }
+    mem.files.insert_str_view(path, bytes.clone())
+    d.backend = DiskBackend.Mem { files: move mem.files }
+}
+
+/// Replaces the file atomically like [[disk_replace_with]], using `create_mode` (subject to the
+/// process `umask` on POSIX) when creating a new file and preserving an existing regular file's
+/// mode bits. `Mem` disks record the bytes and ignore `create_mode`.
+pub fn disk_replace_with_mode(mut d: Disk, path: str, bytes: Vec<u8>, durability: std.os.Durability, create_mode: u32) fails { IoFailed } {
+    if d.is_system() {
+        return try {
+            provide { std.os.Libc } {
+                std.os.replace_file_bytes_with_mode(path, bytes.view_of(), durability, create_mode)?
+            }
+        } catch {
+            std.os.Errno { code } => fail io(path, code)
+        }
+    }
+    disk_replace_with(mut d, path, bytes, durability)?
+}
+
+/// Replaces the file atomically and durably (`Durability.Synced`): a reader sees the old bytes or
+/// the new, never a mix, and a crash never keeps an empty or partial file. Use for truth data.
+pub fn disk_replace(mut d: Disk, path: str, bytes: Vec<u8>) fails { IoFailed } {
+    disk_replace_with(mut d, path, bytes, std.os.Durability.Synced)?
+}
+
+/// Replaces a strictly disposable, regenerable sidecar cache file atomically without
+/// `FlushFileBuffers`/`fsync` (`Durability.RenameOnly`). Never use for truth data.
+pub fn disk_replace_fast(mut d: Disk, path: str, bytes: Vec<u8>) fails { IoFailed } {
+    disk_replace_with(mut d, path, bytes, std.os.Durability.RenameOnly)?
+}
+
+
+/// Whether `path` resolves to an existing directory (following symbolic links).
+priv fn fs_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Creates a directory at `path` through `std.sys.Fs`, syncing its parent only when newly created.
+/// Accepts `Exists` only when `path` resolves to a directory (including a symlink to an existing
+/// directory); a regular file, symlink to a non-directory, or dangling symlink fails `IoFailed`
+/// with `EEXIST` without modifying it.
+priv fn fs_make_dir(path: str) needs { std.sys.Fs } fails { IoFailed } {
+    let made: bool = try { std.sys.Fs.create_dir(path)?; true } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.Exists && fs_is_dir(path) {
+            false
+        } else {
+            fail fs_io(path, kind)
+        }
+    }
+    if made { fs_sync_parent(path)? }
+}
+
+/// Returns `EEXIST` when a regular file in `files` occupies `path` itself (ignoring trailing `'/'`),
+/// or `parent_code` when a regular file occupies an ancestor segment; `.None` otherwise.
+priv fn mem_dir_block_code(files: Map<str, Vec<u8>>, path: str, parent_code: i32) -> Option<i32> {
+    let end: u64 = std.path.trim_slashes(path)
+    if end == 0 { return .None }
+    for i in 1..end {
+        if path.byte(i) == '/' && path.byte(i - 1) != '/' && files.contains_str(path[0..i]) {
+            return .Some(parent_code)
+        }
+    }
+    if files.contains_str(path[0..end]) { .Some(std.os.EEXIST) } else { .None }
+}
+
+/// Creates a directory, synced into its parent; accepts an existing directory (or symlink to one),
+/// and fails `IoFailed` (`EEXIST`) when a regular file, symlink to a non-directory, or dangling
+/// symlink occupies `path`, leaving it unchanged.
+pub fn disk_make_dir(mut d: Disk, path: str) fails { IoFailed } {
+    match d.backend {
+        DiskBackend.System => provide { std.sys.SystemFs } { fs_make_dir(path)? }
+        DiskBackend.Mem { files, .. } => {
+            d.calls += 1
+            if mem_dir_block_code(files, path, std.os.ENOTDIR) is .Some(code) { fail io(path, code) }
+        }
+    }
+}
+
+/// `path` and every missing parent made on a system disk; rejects a regular file (or a terminal
+/// non-directory or dangling symlink) blocking creation without modifying it. A `Mem` disk tracks
+/// only files, so it rejects `path` or any ancestor held by a file with `EEXIST`.
+pub fn disk_make_dir_all(mut d: Disk, path: str) fails { IoFailed } {
+    match d.backend {
+        DiskBackend.System => provide { std.sys.SystemFs } {
+            try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { kind, .. } => fail fs_io(path, kind) }
+            if !fs_is_dir(path) { fail io(path, std.os.EEXIST) }
+        }
+        DiskBackend.Mem { files, .. } => {
+            if mem_dir_block_code(files, path, std.os.EEXIST) is .Some(code) { fail io(path, code) }
+        }
+    }
+}
+
+/// Whether byte `b` separates directory segments on `style`: `/` always, and `\\` on Windows (a
+/// literal filename byte on POSIX).
+priv fn disk_path_is_sep(style: PathStyle, b: u8) -> bool {
+    b == '/' || (style is PathStyle.Windows && b == '\\')
+}
+
+/// Whether only `\` separates segments for `path` under `style`: true for strict `\\?\` verbatim
+/// Windows paths, where `/` is a literal name byte.
+priv fn disk_path_seps_literal(style: PathStyle, path: str) -> bool {
+    style is PathStyle.Windows && std.path.win_kind_seps_literal(std.path.parse_win_prefix(path).kind)
+}
+
+/// Whether byte `b` separates segments for `style` when `literal_seps` is set: only `\` does,
+/// otherwise `disk_path_is_sep` decides.
+priv fn disk_sep_matches(style: PathStyle, literal_seps: bool, b: u8) -> bool {
+    if literal_seps { b == '\\' } else { disk_path_is_sep(style, b) }
+}
+
+/// The first index at or after `from` in `s` holding a separator for `style` (with `literal_seps`
+/// restricting strict `\\?\` verbatim paths to `\`), or `None`.
+priv fn disk_path_find_sep(style: PathStyle, literal_seps: bool, s: str, from: u64) -> Option<u64> {
+    for i in from..s.len() {
+        if disk_sep_matches(style, literal_seps, s.byte(i)) { return Option<u64>.Some(i) }
+    }
+    Option<u64>.None
+}
+
+/// `path` as the host filesystem addresses it: the empty path names the current directory, so
+/// naming a root as `""` lists and measures `.` on a `System` disk in step with
+/// `join_root_rel("", rel) == rel` and with `Mem`, whose empty-path prefix is `""`.
+priv fn disk_host_path(path: str) -> str {
+    if path == "" { "." } else { path.clone() }
+}
+
+/// Offset in `key` where the child bytes below directory `path` begin for `style`, or `None`
+/// when `key` is not below `path`: `key` at `path` itself, a missing separator boundary, an
+/// empty segment (`//...`, `\\\\...` on Windows), or a Windows drive designator under the empty
+/// root. `path` is `""` for the relative root, which matches unprefixed keys only, in step with
+/// `join_root_rel("", rel)`. Strict `\\?\` verbatim paths use only `\` as a separator.
+priv fn disk_mem_child_from_in(style: PathStyle, path: str, key: str) -> Option<u64> {
+    if path == "" {
+        if key == "" { return Option<u64>.None }
+        if disk_path_is_sep(style, key.byte(0u64)) { return Option<u64>.None }
+        if style is PathStyle.Windows && path_is_drive_prefix(key) { return Option<u64>.None }
+        return Option<u64>.Some(0u64)
+    }
+    if !std.text.starts_with(key, path) { return Option<u64>.None }
+    let literal_seps = disk_path_seps_literal(style, path)
+    let n: u64 = path.len()
+    let from: u64 = if disk_sep_matches(style, literal_seps, path.byte(n - 1u64)) {
+        n
+    } else {
+        if key.len() <= n || !disk_sep_matches(style, literal_seps, key.byte(n)) { return Option<u64>.None }
+        n + 1u64
+    }
+    if from >= key.len() || disk_sep_matches(style, literal_seps, key.byte(from)) { return Option<u64>.None }
+    Option<u64>.Some(from)
+}
+
+/// `key`'s bytes below a `Mem` directory `path` for `style`, or `None` when `key` is not a
+/// child below `path`.
+priv fn disk_mem_strip_child_in(style: PathStyle, path: str, key: str) -> Option<str> {
+    match disk_mem_child_from_in(style, path, key) {
+        Option.Some(from) => Option<str>.Some(key[from..key.len()].clone()),
+        Option.None => Option<str>.None
+    }
+}
+
+/// Whether `key` sits under a `Mem` directory `path` for `style` (including `key` at `path`
+/// itself), rejecting an empty segment right after the boundary (`//...`, `\\\\...` on Windows).
+priv fn disk_mem_is_below_in(style: PathStyle, path: str, key: str) -> bool {
+    key == path || disk_mem_child_from_in(style, path, key) is Option.Some(_)
+}
+
+/// The names in the directory at `path` that contain `part`; none when it cannot be listed.
+pub fn disk_names(mut d: Disk, path: str, part: str) -> Vec<str> {
+    disk_names_in(host_path_style(), mut d, path, part)
+}
+
+/// [[disk_names]] for `style`, so Windows `\\` separators and UNC guards are testable on POSIX.
+priv fn disk_names_in(style: PathStyle, mut d: Disk, path: str, part: str) -> Vec<str> {
+    match d.backend {
+        DiskBackend.System => [name.clone() for name: str in sys_names(disk_host_path(path)) if name.contains(part)]
+        DiskBackend.Mem { files, .. } => {
+            d.calls = d.calls + 1
+            let literal_seps = disk_path_seps_literal(style, path)
+            let out: Vec<str> = []
+            for k: str in files.keys() {
+                if disk_mem_strip_child_in(style, path, k) is Option.Some(rest) {
+                    if disk_path_find_sep(style, literal_seps, rest, 0u64) is Option.None && rest.contains(part) {
+                        out.push(rest.clone())
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Removes the file at `path`; a missing one, or a directory, is left alone.
+pub fn disk_remove(mut d: Disk, path: str) {
+    if d.is_system() { provide { std.sys.SystemFs } { fs_remove_file(path) }; return }
+    d.calls = d.calls + 1
+    let prev = move d.backend
+    d.backend = DiskBackend.System
+    let mem = try { take_mem_state(move prev)? } catch { std.NotFound {} => return }
+    let _ = mem.files.shift_remove(path)
+    d.backend = DiskBackend.Mem { files: move mem.files }
+}
+
+/// The entries directly inside the directory at `path`, subdirectories included (a `Mem` disk's
+/// directories are the first segment of the paths below `path`); none when it cannot be listed.
+/// An empty `path` lists the current directory on `System` and the unprefixed keys on `Mem`.
+pub fn disk_entries(mut d: Disk, path: str) -> Vec<str> {
+    disk_entries_in(host_path_style(), mut d, path)
+}
+
+/// [[disk_entries]] for `style`: on Windows `\\` also splits the first segment and guards empty
+/// segments/UNC prefixes on root listings.
+priv fn disk_entries_in(style: PathStyle, mut d: Disk, path: str) -> Vec<str> {
+    match d.backend {
+        DiskBackend.System => sys_names(disk_host_path(path))
+        DiskBackend.Mem { files, .. } => {
+            d.calls = d.calls + 1
+            let literal_seps = disk_path_seps_literal(style, path)
+            let seen: Set<str> = Set.new()
+            let out: Vec<str> = []
+            for k: str in files.keys() {
+                if disk_mem_strip_child_in(style, path, k) is Option.Some(rest) {
+                    let end: u64 = disk_path_find_sep(style, literal_seps, rest, 0u64) ?? rest.len()
+                    let first: str = rest[0u64..end].clone()
+                    if seen.insert_str_view(first) { out.push(first) }
+                }
+            }
+            out
+        }
+    }
+}
+
+/// The entries directly inside the directory at `path`, plus the raw bytes of every name that
+/// is not valid UTF-8: [[disk_entries]] drops those because a `str` cannot spell them, and a
+/// caller that reports the name it could not read asks here for them instead. A `Mem` tree keys
+/// its files by `str`, so it cannot hold one. Sorted by name on a system disk, in the order
+/// `std.sys.Fs.list` keeps. On a system disk (`DiskBackend.System`), returns `None` when the
+/// directory cannot be listed (including `ENOENT`, `ENOTDIR`, `EACCES`, `EMFILE`, `ELOOP`, and
+/// `EIO`), returning `None` for an absent directory. A `Mem`
+/// disk (`DiskBackend.Mem`) models directories implicitly from stored file paths and cannot
+/// distinguish an absent directory (or a regular file without descendants) from an empty
+/// directory, returning `Some(([], []))` unless `d.list_fails` is set (which returns `None`).
+pub fn disk_try_list(mut d: Disk, path: str) -> Option<(Vec<str>, Vec<Vec<u8>>)> needs { std.os.Libc } {
+    if !d.is_system() {
+        if d.list_fails { return Option.None }
+        let no_invalid: Vec<Vec<u8>> = []
+        return Option.Some((disk_entries(mut d, path), no_invalid))
+    }
+    let listing = try { std.os.list_dir_lossless(disk_host_path(path))? } catch { std.os.Errno { .. } => return Option.None }
+    let names: Vec<str> = [e.name.clone() for e in listing.entries]
+    names.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    Option.Some((names, listing.invalid))
+}
+
+/// [[disk_try_list]], collapsing a listing failure to an empty listing.
+pub fn disk_list(mut d: Disk, path: str) -> (Vec<str>, Vec<Vec<u8>>) needs { std.os.Libc } {
+    match disk_try_list(mut d, path) {
+        Option.Some(pair) => pair,
+        Option.None => ([], []),
+    }
+}
+
+/// The bytes at `path`: a file's size, or the sum over every file below a directory; 0 when gone.
+/// A symbolic link counts 0 and is never followed, so the sum stays inside the tree.
+priv fn disk_tree_bytes(mut d: Disk, path: str) -> u64 {
+    disk_tree_bytes_in(host_path_style(), mut d, path)
+}
+
+/// [[disk_tree_bytes]] for `style`, rejecting an empty segment or Windows UNC lead separator
+/// right after the `Mem` directory prefix; an empty `path` measures the current directory on
+/// `System` and the unprefixed tree on `Mem`.
+priv fn disk_tree_bytes_in(style: PathStyle, mut d: Disk, path: str) -> u64 {
+    match d.backend {
+        DiskBackend.System => provide { std.sys.SystemFs } { fs_tree_bytes(disk_host_path(path)) }
+        DiskBackend.Mem { files, .. } => {
+            d.calls = d.calls + 1
+            let total: u64 = 0
+            for k in files.keys_view() {
+                if disk_mem_is_below_in(style, path, k) {
+                    if files.get_view(k) is .Some(value) { total = total + value.len() }
+                }
+            }
+            total
+        }
+    }
+}
+
+pub fn io(path: str, code: i32) -> IoFailed { IoFailed { path: path.clone(), code } }
+/// A regular file's length in `meta`; 0 for anything else, as for a pipe or a link.
+priv fn file_len(meta: std.sys.Stat) -> u64 { if meta.kind is std.sys.FileKind.File { meta.len } else { 0 } }
+
+/// `path` open to read; a missing file fails `NotFound`.
+priv fn fs_open_read(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.NotFound, IoFailed } {
+    try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { fail std.NotFound {} } else { fail fs_io(path, kind) }
+    }
+}
+
+priv fn fs_open(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { IoFailed } {
+    try { std.sys.Fs.open(path, how)? } catch { std.sys.IoError { kind, .. } => fail fs_io(path, kind) }
+}
+
+/// Closes `fd` on a path whose answer is already settled, so a close error cannot replace it.
+priv fn fs_close(move fd: std.os.Fd) needs { std.sys.Fs } { std.sys.Fs.close(move fd) ?? () }
+
+/// `disk_tree_bytes` on a file system: `stat` is `lstat`, so a link counts 0 and is never followed.
+/// Uses an explicit worklist rather than recursion to bound call-stack depth on deep trees.
+priv fn fs_tree_bytes(path: str) -> u64 needs { std.sys.Fs } {
+    let todo: Vec<str> = [path.clone()]
+    loop (i: u64 = 0, total: u64 = 0) {
+        if i >= todo.len() { break total }
+        let at: str = todo[i].clone()
+        let meta: Option<std.sys.Stat> = try { Option<std.sys.Stat>.Some { value: std.sys.Fs.stat(at)? } } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None }
+        let here: u64 = match meta {
+            .Some(value) => match value.kind {
+                .Dir => { for k: str in fs_names(at) { todo.push(join_root_rel(at, k)) }; 0 }
+                .File => value.len
+                .Symlink | .Other => 0
+            }
+            .None => 0
+        }
+        continue(i + 1, total + here)
+    }
+}
+
+/// Reads `path` in one open/fstat/pread/close, refusing files larger than `max_bytes` without
+/// allocating them when a cap is set.
+priv fn fs_read_file_opt(path: str, max_bytes: Option<u64>) -> DiskReadBounded needs { std.sys.Fs } fails { std.NotFound, IoFailed } {
+    let fd: std.os.Fd = fs_open_read(path)?
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(0)
+    let too_big: Option<u64> = Option<u64>.None
+    let code: i32 = try {
+        let len: u64 = std.sys.Fs.size(fd)?
+        if max_bytes is Option.Some(limit) && len > limit {
+            too_big = Option<u64>.Some(len)
+        } else {
+            b = std.bytes.Bytes.with_capacity(len)
+            let _ = std.sys.Fs.read_at(fd, 0, len, mut b)?
+        }
+        0
+    } catch { std.sys.IoError { kind, .. } => fs_code(kind) }
+    fs_close(move fd)
+    if code != 0 { fail io(path, code) }
+    match too_big {
+        .Some(size) => DiskReadBounded.TooBig { size }
+        .None => DiskReadBounded.Ok { bytes: std.bytes.Bytes.into_vec(move b) }
+    }
+}
+
+/// Reads the whole file at `path` in one open/fstat/pread/close sequence (half the opens of
+/// `sys_size` + `fs_read_at`).
+pub fn fs_read_all(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.NotFound, IoFailed } {
+    let read: DiskReadBounded = fs_read_file_opt(path, Option<u64>.None)?
+    match move read {
+        DiskReadBounded.Ok { bytes } => bytes
+        DiskReadBounded.TooBig { .. } => []
+    }
+}
+
+/// Reads `path` in one open/fstat/pread/close when `size <= max_bytes`, returning `TooBig`
+/// without allocating if the file exceeds `max_bytes`.
+priv fn fs_read_bounded(path: str, max_bytes: u64) -> DiskReadBounded needs { std.sys.Fs } fails { std.NotFound, IoFailed } {
+    fs_read_file_opt(path, Option<u64>.Some(max_bytes))?
+}
+
+priv fn fs_read_at(path: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.NotFound, IoFailed } {
+    let fd: std.os.Fd = fs_open_read(path)?
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let code: i32 = try {
+        let size: u64 = file_len(std.sys.Fs.stat_fd(fd)?)
+        let take: u64 = if at >= size { 0u64 } else { let avail = size - at; if len < avail { len } else { avail } }
+        if take > 0u64 {
+            b = std.bytes.Bytes.with_capacity(take)
+            let _ = std.sys.Fs.read_at(fd, at, take, mut b)?
+        }
+        0
+    } catch { std.sys.IoError { kind, .. } => fs_code(kind) }
+    fs_close(move fd)
+    if code != 0 { fail io(path, code) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// A failed `fstat` fails `IoFailed`, never a size of 0.
+pub fn fs_size(path: str) -> u64 needs { std.sys.Fs } fails { std.NotFound, IoFailed } {
+    let fd: std.os.Fd = fs_open_read(path)?
+    let size: u64 = 0
+    let code: i32 = try { size = file_len(std.sys.Fs.stat_fd(fd)?); 0 } catch { std.sys.IoError { kind, .. } => fs_code(kind) }
+    fs_close(move fd)
+    if code != 0 { fail io(path, code) }
+    size
+}
+
+/// The size of the file at `path` on the machine (`fs_size` over `std.sys.SystemFs`).
+pub fn sys_size(path: str) -> u64 fails { std.NotFound, IoFailed } { provide { std.sys.SystemFs } { fs_size(path)? } }
+
+/// Syncs the directory holding `path`, so a file or directory just made there survives a power loss:
+/// a synced file whose name its directory never synced can vanish with everything a head says it holds.
+/// On Windows, `FlushFileBuffers` on a directory handle requires backup/volume privileges unavailable
+/// to ordinary processes, so parent-directory sync is a no-op (individual files are still flushed
+/// via `fs_flush` with `FlushFileBuffers`).
+pub fn fs_sync_parent(path: str) needs { std.sys.Fs } fails { IoFailed } {
+    if std.os.target() is .Windows { return () }
+    fs_flush(std.path.parent(path) ?? ".", true)?
+}
+
+/// Flushes the file or directory at `path` to stable storage (`SyncMode.Stable`); a directory whose
+/// file system cannot flush one (`std.os.full_sync_unsupported` on the flush itself) counts as flushed.
+/// On Windows, `FlushFileBuffers` requires write access (`ReadWrite`) and directory sync is a no-op.
+priv fn fs_flush(path: str, dir: bool) needs { std.sys.Fs } fails { IoFailed } {
+    if std.os.target() is .Windows && dir { return () }
+    let how = if std.os.target() is .Windows { std.sys.OpenHow.ReadWrite } else { std.sys.OpenHow.Read }
+    let fd: std.os.Fd = fs_open(path, how)?
+    let code: i32 = try { std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?; 0 } catch { std.sys.IoError { kind, .. } => fs_code(kind) }
+    fs_close(move fd)
+    if code != 0 && !(dir && std.os.full_sync_unsupported(code)) { fail io(path, code) }
+}
+
+/// The errno a `std.sys.IoError` kind stands for, so a `std.sys.Fs` failure is the store's `IoFailed`.
+pub fn fs_code(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        std.sys.IoKind.NotFound => std.os.ENOENT
+        std.sys.IoKind.Denied => std.os.EACCES
+        std.sys.IoKind.Exists => std.os.EEXIST
+        std.sys.IoKind.NotDir => std.os.ENOTDIR
+        std.sys.IoKind.IsDir => std.os.EISDIR
+        std.sys.IoKind.Invalid => std.os.EINVAL
+        std.sys.IoKind.NotEmpty => std.os.ENOTEMPTY
+        std.sys.IoKind.TimedOut => std.os.ETIMEDOUT
+        std.sys.IoKind.BrokenPipe => std.os.EPIPE
+        std.sys.IoKind.UnexpectedEof => std.os.EIO
+        std.sys.IoKind.WouldBlock => std.os.EAGAIN
+        std.sys.IoKind.Other { code } => code
+    }
+}
+
+pub fn fs_io(path: str, kind: std.sys.IoKind) -> IoFailed { io(path, fs_code(kind)) }
+
+/// Removes the file or link at `path`, quietly: a missing path, or a directory, is left alone.
+priv fn fs_remove_file(path: str) needs { std.sys.Fs } {
+    let dir: bool = try { std.sys.Fs.stat(path)?.kind is std.sys.FileKind.Dir } catch { std.sys.IoError { .. } => return }
+    if !dir { std.sys.Fs.remove(path) ?? () }
+}
+
+/// `EROFS` (30 on Linux, macOS, and Windows UCRT). Windows write-protected volumes also surface
+/// `EACCES`, which `store_readonly_errno` checks alongside `LOCK_EROFS`.
+pub const LOCK_EROFS: i32 = std.os.EROFS
+
+/// Whether `code` indicates a read-only filesystem or denied write permission across POSIX and Windows.
+pub fn store_readonly_errno(code: i32) -> bool {
+    code == LOCK_EROFS || code == std.os.EACCES || code == std.os.EPERM
+}
+
+/// The names in the directory at `path`, in name order (`std.sys.Fs.list`), or none when it cannot be listed.
+pub fn fs_names(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => return [] }
+    [e.name.clone() for e: std.sys.DirEntry in entries]
+}
+
+/// `fs_names` on the machine.
+pub fn sys_names(path: str) -> Vec<str> { provide { std.sys.SystemFs } { fs_names(path) } }

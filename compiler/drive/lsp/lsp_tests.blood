@@ -1,0 +1,813 @@
+/// End-to-end tests for the read-only `blood lsp` Phase 1a backend (`b1185`).
+namespace blood.drive;
+
+priv fn lt_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn lt_doc(move uri: str, version: i64, move text: str) -> blood.lsp.OpenDoc {
+    let idx = blood.lsp.LineIndex.build(text.clone())
+    blood.lsp.OpenDoc { uri: move uri, language_id: "blood", version, text: move text, index: idx }
+}
+
+priv fn lt_find_byte(hay: str, needle: str) -> u64 {
+    let h = std.bytes.of_str(hay)
+    let n = std.bytes.of_str(needle)
+    assert n.len() > 0u64 && n.len() <= h.len()
+    for i in 0u64..(h.len() - n.len() + 1u64) {
+        let ok = for j in 0u64..n.len() {
+            if h[i + j] != n[j] { break false }
+        } else { true }
+        if ok { return i }
+    }
+    assert false
+    0u64
+}
+
+priv fn lt_diags_for(reply: blood.lsp.LspReply, uri: str) -> Option<(Option<i64>, Vec<blood.lsp.Diagnostic>)> {
+    let .Diagnostics { batch, .. } = reply else { return .None }
+    for item in batch {
+        if item.uri == uri { return .Some((item.version, item.diagnostics.clone())) }
+    }
+    .None
+}
+
+priv fn lt_tree_walk(root: str, rel: str, mut out: Vec<(str, Vec<u8>)>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cur = if rel == "" { root.clone() } else { "$root/$rel" }
+    let entries = std.sys.Fs.list(cur.clone())?
+    let names: Vec<str> = [e.name.clone() for e in entries]
+    names.sort()
+    for name in names {
+        let child_rel = if rel == "" { name.clone() } else { "$rel/$name" }
+        let child = "$root/$child_rel"
+        let st = std.sys.Fs.stat(child.clone())?
+        if st.kind is std.sys.FileKind.Dir {
+            out.push(("D:$child_rel", []))
+            lt_tree_walk(root, child_rel, mut out)?
+        } else {
+            let bytes = std.sys.Fs.read(child)?
+            let dig = blood_core.digest("lsp-test.file", bytes.view_of())
+            out.push(("F:$child_rel:${bytes.len()}", blood_core.packed(dig)))
+        }
+    }
+}
+
+priv fn lt_tree_snapshot(root: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, Vec<u8>)> = []
+    lt_tree_walk(root, "", mut out)?
+    out
+}
+
+priv fn lt_tree_eq(a: [(str, Vec<u8>)], b: [(str, Vec<u8>)]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i].0 != b[i].0 || !std.slice.eq(a[i].1.view_of(), b[i].1.view_of()) { break false }
+    } else { true }
+}
+
+priv fn lt_sym_has(syms: Vec<blood.lsp.DocumentSymbol>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < syms.len() {
+        if syms[i].name.contains(needle) { return true }
+        if lt_sym_has(syms[i].children, needle) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn lt_hover_has(mut be: LspBackend, uri: str, src: str, off: u64, want: str, doc_want: str) -> bool needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let id = blood.lsp.RpcId.Int { value: 1i64 }
+    match lsp_backend_handle(mut be, .Hover { id, doc: lt_doc(uri.clone(), 1i64, src.clone()), byte_offset: off, token: 1u64 }) {
+        .Hover { result: .Some(h), .. } => h.contents.value.contains(want) && h.contents.value.contains(doc_want) && !h.contents.value.contains("_for_")
+        _ => false
+    }
+}
+
+test "lsp_backend: scratch isolation, diagnostics, Phase.Access, hover/def/symbols, inline attr, and last-good recovery" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-lsp")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/proj"
+        std.os.mkdir_all("$root/src")?
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        let src_a = "namespace demo.a;\n\n/// Returns the magic constant.\n@inline pub fn answer() -> u64 {\n    42\n}\n"
+        let src_b = "namespace demo.b;\n\npub fn compute() -> u64 {\n    demo.a.answer() + 1\n}\n"
+        lt_put("$root/src/a.blood", src_a.clone())?
+        lt_put("$root/src/b.blood", src_b.clone())?
+        let uri_a = blood.lsp.path_to_uri("$root/src/a.blood")?
+        let uri_b = blood.lsp.path_to_uri("$root/src/b.blood")?
+        let root_uri = blood.lsp.path_to_uri(root.clone())?
+        let id = k2r_identity()?
+        let id_rpc = blood.lsp.RpcId.Int { value: 1i64 }
+
+        // 1. Fresh checkout with NO `.blood/` store: strictly read-only on `root`, uses scratch.
+        let be = lsp_backend_new(LspBackendConfig { identity: id.clone() })
+        defer lsp_backend_close(mut be)
+        let init_rep = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root_uri.clone()), root_path: .None, encoding: .Utf8 })
+        assert init_rep is .None
+        assert (try std.os.lstat("$root/.blood")).is_err()
+
+        let open_b = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri_b.clone(), 1i64, src_b.clone()) })
+        match lt_diags_for(open_b, uri_b.clone()) {
+            .Some((ver, diags)) => assert ver == .Some(1i64) && diags.len() == 0u64
+            .None => assert false
+        }
+        assert (try std.os.lstat("$root/.blood")).is_err()
+        let scratch_path = be.scratch_db.clone() ?? ""
+        assert scratch_path.len() > 0u64 && (try std.os.lstat(scratch_path.clone())).is_ok()
+
+        // 2. DocumentSymbols on `b.blood`.
+        let dsym = lsp_backend_handle(mut be, .DocumentSymbols { id: id_rpc.clone(), doc: lt_doc(uri_b.clone(), 1i64, src_b.clone()), token: 1u64 })
+        match dsym {
+            .DocumentSymbols { result, token, .. } => {
+                assert token == 1u64 && result.len() >= 1u64
+                assert result[0u64].name == "compute"
+            }
+            _ => assert false
+        }
+
+        // 3. WorkspaceSymbols finds `demo.a.answer` even while `a.blood` is closed.
+        let wsym = lsp_backend_handle(mut be, .WorkspaceSymbols { id: id_rpc.clone(), query: "ANSW", docs: [], token: 2u64 })
+        match wsym {
+            .WorkspaceSymbols { result, token, .. } => {
+                assert token == 2u64 && result.len() == 1u64
+                assert result[0u64].name == "demo.a.answer" && result[0u64].location.uri == uri_a
+            }
+            _ => assert false
+        }
+
+        // 4. Cross-file Hover and Definition on `demo.a.answer()` (inline `@inline pub fn` header on line 3).
+        let call_off = lt_find_byte(src_b, "demo.a.answer") + 7u64
+        let hov = lsp_backend_handle(mut be, .Hover { id: id_rpc.clone(), doc: lt_doc(uri_b.clone(), 1i64, src_b.clone()), byte_offset: call_off, token: 3u64 })
+        match hov {
+            .Hover { result: .Some(h), token, .. } => {
+                assert token == 3u64 && h.range is .Some(_)
+                assert h.contents.value.contains("answer") && h.contents.value.contains("magic constant")
+            }
+            _ => assert false
+        }
+        let def = lsp_backend_handle(mut be, .Definition { id: id_rpc.clone(), doc: lt_doc(uri_b.clone(), 1i64, src_b.clone()), byte_offset: call_off, token: 4u64 })
+        match def {
+            .Definition { result: .Some(loc), token, .. } => {
+                assert token == 4u64 && loc.uri == uri_a && loc.range.start.line == 3u32
+                assert loc.range.start.character == lt_find_byte("@inline pub fn answer", "answer").to_u32()
+            }
+            _ => assert false
+        }
+
+        // 5. Unsaved type error (.Check) AND linearity error (.Access) both emit diagnostics.
+        let bad_type_b = "namespace demo.b;\n\npub fn compute() -> u64 {\n    \"wrong\"\n}\n"
+        let rep_bad = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri_b.clone(), 2i64, bad_type_b) })
+        match lt_diags_for(rep_bad, uri_b.clone()) {
+            .Some((ver, diags)) => assert ver == .Some(2i64) && diags.len() >= 1u64 && diags[0u64].severity == .Some(blood.lsp.DIAG_ERROR)
+            .None => assert false
+        }
+        let bad_lin_b = "namespace demo.b;\n\nlinear struct Tok { v: u64 }\npub fn compute() -> u64 {\n    let t = Tok { v: 1 }\n    0\n}\n"
+        let rep_lin = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri_b.clone(), 3i64, bad_lin_b) })
+        match lt_diags_for(rep_lin, uri_b.clone()) {
+            .Some((ver, diags)) => assert ver == .Some(3i64) && diags.len() >= 1u64
+            .None => assert false
+        }
+
+        // 6. Restore clean `b.blood`, then introduce a syntax error: emits diagnostic and
+        //    preserves last-good snapshot for Hover via `lookup_mapped` (omitting stale range).
+        let _ = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri_b.clone(), 4i64, src_b.clone()) })
+        let bad_syn_b = "namespace demo.b;\n\npub fn compute() -> u64 {\n    demo.a.answer() +\n}\n"
+        let rep_syn = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri_b.clone(), 5i64, bad_syn_b.clone()) })
+        match lt_diags_for(rep_syn, uri_b.clone()) {
+            .Some((ver, diags)) => assert ver == .Some(5i64) && diags.len() >= 1u64
+            .None => assert false
+        }
+        let hov_syn = lsp_backend_handle(mut be, .Hover { id: id_rpc.clone(), doc: lt_doc(uri_b.clone(), 5i64, bad_syn_b), byte_offset: call_off, token: 5u64 })
+        match hov_syn {
+            .Hover { result: .Some(h), token, .. } => assert token == 5u64 && h.range is .None && h.contents.value.contains("answer")
+            _ => assert false
+        }
+
+        // 7. Fixing `b.blood` clears diagnostics.
+        let rep_fix = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri_b.clone(), 6i64, src_b.clone()) })
+        match lt_diags_for(rep_fix, uri_b.clone()) {
+            .Some((ver, diags)) => assert ver == .Some(6i64) && diags.len() == 0u64
+            .None => assert false
+        }
+
+        // 8. Cross-file edit: breaking `answer()` return type in open `a.blood` reports error in `b.blood`.
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri_a.clone(), 1i64, src_a.clone()) })
+        let bad_a = "namespace demo.a;\n\npub fn answer() -> str { \"oops\" }\n"
+        let rep_xf = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri_a.clone(), 2i64, bad_a) })
+        match lt_diags_for(rep_xf, uri_b.clone()) {
+            .Some((_, diags)) => assert diags.len() >= 1u64
+            .None => assert false
+        }
+        // Closing `a.blood` reverts to clean disk `a.blood`, clearing `b.blood`'s error.
+        let rep_close = lsp_backend_handle(mut be, .DidClose { uri: uri_a.clone() })
+        match lt_diags_for(rep_close, uri_b.clone()) {
+            .Some((_, diags)) => assert diags.len() == 0u64
+            .None => assert false
+        }
+        // Closing the final document returns an empty diagnostic batch and clears `defs`.
+        let rep_empty = lsp_backend_handle(mut be, .DidClose { uri: uri_b.clone() })
+        match rep_empty {
+            .Diagnostics { batch, active_uris } => assert batch.len() == 0u64 && (active_uris is .Some(s) && s.len() == 0u64)
+            _ => assert false
+        }
+        let wsym_empty = lsp_backend_handle(mut be, .WorkspaceSymbols { id: id_rpc, query: "", docs: [], token: 6u64 })
+        match wsym_empty {
+            .WorkspaceSymbols { result, .. } => assert result.len() == 0u64
+            _ => assert false
+        }
+
+        lsp_backend_close(mut be)
+        assert (try std.os.lstat(scratch_path)).is_err()
+        assert (try std.os.lstat("$root/.blood")).is_err()
+    }
+}
+
+test "lsp_backend: existing store tree stays untouched, reuses Session, recovers on external HEAD advance, and isolates branches" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-ro")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/proj"
+        let db = "$dir/db"
+        std.os.mkdir_all("$root/src")?
+        lt_put("$root/package.blood", "Package { name: \"ro\" }\n")?
+        let src = "namespace ro;\n\npub fn ok() -> u64 { 7 }\n"
+        lt_put("$root/src/main.blood", src.clone())?
+        let id = k2r_identity()?
+
+        // Accept an initial HEAD via `qv2_run_resident`.
+        let ds = daemon_state_new()
+        defer daemon_state_close(mut ds)
+        let prof = blood.drive_core.RunProfile.off()
+        let inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }
+        let chk = qv2_run_resident(mut ds, inv.clone(), root.clone(), mut QueryStd {}, id.clone(), mut prof)?
+        assert chk.code == 0u8
+        let tree_before = lt_tree_snapshot(db.clone())?
+
+        let be = lsp_backend_new(LspBackendConfig { root: root.clone(), db: db.clone(), identity: id.clone() })
+        defer lsp_backend_close(mut be)
+        let uri = blood.lsp.path_to_uri("$root/src/main.blood")?
+        let r0 = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1i64, src.clone()) })
+        match lt_diags_for(r0, uri.clone()) {
+            .Some((_, diags)) => assert diags.len() == 0u64
+            .None => assert false
+        }
+        assert be.scratch_db is .None
+        assert blood.query.ResidentState.stats(be.resident).session_misses == 1u64
+
+        // Unsaved edit reuses the retained clean Session and leaves the entire `--db` tree byte-identical.
+        let r1 = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 2i64, "namespace ro;\n\npub fn ok() -> u64 { 99 }\n") })
+        match lt_diags_for(r1, uri.clone()) {
+            .Some((_, diags)) => assert diags.len() == 0u64
+            .None => assert false
+        }
+        assert be.scratch_db is .None
+        assert blood.query.ResidentState.stats(be.resident).session_hits == 1u64
+        assert lt_tree_eq(lt_tree_snapshot(db.clone())?.view_of(), tree_before.view_of())
+
+        // Re-park the clean session on gen 1, then advance HEAD externally to gen 2.
+        let _ = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 3i64, src.clone()) })
+        let src2 = "namespace ro;\n\npub fn ok() -> u64 { 123 }\n"
+        lt_put("$root/src/main.blood", src2.clone())?
+        let chk2 = qv2_run_resident(mut ds, inv, root.clone(), mut QueryStd {}, id.clone(), mut prof)?
+        assert chk2.code == 0u8
+        let tree_after_gen2 = lt_tree_snapshot(db.clone())?
+        assert !lt_tree_eq(tree_after_gen2.view_of(), tree_before.view_of())
+
+        let r2 = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(uri.clone(), 4i64, src2.clone()) })
+        match lt_diags_for(r2, uri.clone()) {
+            .Some((_, diags)) => assert diags.len() == 0u64
+            .None => assert false
+        }
+        assert lt_tree_eq(lt_tree_snapshot(db.clone())?.view_of(), tree_after_gen2.view_of())
+
+        // A backend targeting another branch isolates onto a scratch store without touching `--db`.
+        let other = lsp_backend_new(LspBackendConfig { root: root.clone(), db: db.clone(), branch: "other", identity: id })
+        defer lsp_backend_close(mut other)
+        let ro = lsp_backend_handle(mut other, .DidOpen { doc: lt_doc(uri.clone(), 1i64, src2) })
+        match lt_diags_for(ro, uri) {
+            .Some((_, diags)) => assert diags.len() == 0u64
+            .None => assert false
+        }
+        assert other.scratch_db is .Some(_)
+        assert lt_tree_eq(lt_tree_snapshot(db)?.view_of(), tree_after_gen2.view_of())
+    }
+}
+
+test "lsp_backend: symlinked root preserves client URI and UTF-16/UTF-8 non-ASCII diagnostic columns" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-sym")?
+        defer { std.os.remove_all(dir) ?? () }
+        let real_root = "$dir/real_proj"
+        let link_root = "$dir/link_proj"
+        std.os.mkdir_all("$real_root/src")?
+        lt_put("$real_root/package.blood", "Package { name: \"sym\" }\n")?
+        let src_a = "namespace sym.a;\n/// Hello from symlink.\npub fn hi() -> u64 { 1 }\n"
+        let src_b = "namespace sym.b;\npub fn run() -> u64 { sym.a.hi() }\n"
+        lt_put("$real_root/src/a.blood", src_a)?
+        lt_put("$real_root/src/b.blood", src_b.clone())?
+        // Invalid UTF-8 on disk for `c.blood` must be overridden by a valid open overlay.
+        std.sys.Fs.write("$real_root/src/c.blood", [0xffu8, 0xfeu8])?
+        std.sys.Fs.symlink(real_root, link_root.clone())?
+
+        let link_root_uri = blood.lsp.path_to_uri(link_root.clone())?
+        let link_uri_a = blood.lsp.path_to_uri("$link_root/src/a.blood")?
+        let link_uri_b = blood.lsp.path_to_uri("$link_root/src/b.blood")?
+        let link_uri_c = blood.lsp.path_to_uri("$link_root/src/c.blood")?
+        let id = k2r_identity()?
+        let id_rpc = blood.lsp.RpcId.Int { value: 1i64 }
+
+        let link_sub = "$dir/link_sub"
+        std.sys.Fs.symlink("$real_root/src", link_sub.clone())?
+        let be_sub = lsp_backend_new(LspBackendConfig { identity: id.clone() })
+        defer lsp_backend_close(mut be_sub)
+        let _ = lsp_backend_handle(mut be_sub, .Initialize { root_uri: .Some(blood.lsp.path_to_uri(link_sub.clone())?), root_path: .None, encoding: .Utf16 })
+        let sub_uri_c = blood.lsp.path_to_uri("$link_sub/c.blood")?
+        let sub_uri_b = blood.lsp.path_to_uri("$link_sub/b.blood")?
+        let _ = lsp_backend_handle(mut be_sub, .DidOpen { doc: lt_doc(sub_uri_c, 1i64, "namespace sym.c;\npub fn clean() -> u64 { 0 }\n") })
+        match lt_diags_for(lsp_backend_handle(mut be_sub, .DidOpen { doc: lt_doc(sub_uri_b.clone(), 1i64, src_b.clone()) }), sub_uri_b) {
+            .Some((_, diags)) => assert diags.len() == 0u64
+            .None => assert false
+        }
+        assert be_sub.has_indexed && be_sub.cfg.root == lsp_resolve_path(real_root)
+
+        let be = lsp_backend_new(LspBackendConfig { identity: id })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(link_root_uri), root_path: .None, encoding: .Utf16 })
+        let _ = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(link_uri_c.clone(), 1i64, "namespace sym.c;\npub fn clean() -> u64 { 0 }\n") })
+        let rep = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(link_uri_b.clone(), 1i64, src_b.clone()) })
+        match lt_diags_for(rep, link_uri_b.clone()) {
+            .Some((ver, diags)) => assert ver == .Some(1i64) && diags.len() == 0u64
+            .None => assert false
+        }
+        let off = lt_find_byte(src_b, "sym.a.hi") + 6u64
+        match lsp_backend_handle(mut be, .Definition { id: id_rpc.clone(), doc: lt_doc(link_uri_b.clone(), 1i64, src_b.clone()), byte_offset: off, token: 1u64 }) {
+            .Definition { result: .Some(loc), .. } => assert loc.uri == link_uri_a && loc.range.start.line == 2u32
+            _ => assert false
+        }
+        match lsp_backend_handle(mut be, .WorkspaceSymbols { id: id_rpc, query: "hi", docs: [], token: 2u64 }) {
+            .WorkspaceSymbols { result, .. } => assert result.len() == 1u64 && result[0u64].location.uri == link_uri_a
+            _ => assert false
+        }
+
+        // Verify scalar-column conversion under UTF-16 (é = 1 unit, 😀 = 2 units) and UTF-8 (2 + 4 bytes),
+        // including closed-file `byte_lo`/`byte_hi` and line-only spans.
+        let line_text = "/* é😀 */ x"
+        let li = blood.lsp.LineIndex.build(line_text.clone())
+        let x_off = lsp_scalar_col_to_byte(li, line_text, 0u64, 9u64)
+        assert x_off == lt_find_byte(line_text, "x")
+        let p16 = li.offset_to_position(line_text, x_off, .Utf16)
+        let p8 = li.offset_to_position(line_text, x_off, .Utf8)
+        assert p16.character == 10u32 && p8.character == 13u32
+
+        lt_put("$real_root/src/utf.blood", "$line_text\nsecond line\n")?
+        let cache: Map<str, (str, blood.lsp.LineIndex)> = Map.new()
+        let wd_col = ws.Diagnostic {
+            code: "E0",
+            stage: .Check,
+            message: "col test",
+            span: .Some(ws.FileSpan { file: .Some("src/utf.blood"), line: .Some(1u32), col: .Some(10u32) }),
+        }
+        match lsp_ws_to_diagnostic(be, wd_col, "", be.uri_by_rel, Set.new(), mut cache, .Utf16) {
+            .Some((u, d)) => assert u == blood.lsp.path_to_uri("$link_root/src/utf.blood")? && d.range.start.line == 0u32 && d.range.start.character == 10u32
+            .None => assert false
+        }
+        let wd_line = ws.Diagnostic {
+            code: "E1",
+            stage: .Check,
+            message: "line only",
+            span: .Some(ws.FileSpan { file: .Some("src/utf.blood"), line: .Some(2u32) }),
+        }
+        match lsp_ws_to_diagnostic(be, wd_line, "", be.uri_by_rel, Set.new(), mut cache, .Utf16) {
+            .Some((_, d)) => assert d.range.start.line == 1u32 && d.range.start.character == 0u32
+            .None => assert false
+        }
+        let wd_bytes = ws.Diagnostic {
+            code: "E2",
+            stage: .Check,
+            message: "byte span",
+            span: .Some(ws.FileSpan { file: .Some("src/utf.blood"), byte_lo: .Some(x_off.to_u32()), byte_hi: .Some((x_off + 1u64).to_u32()) }),
+        }
+        match lsp_ws_to_diagnostic(be, wd_bytes, "", be.uri_by_rel, Set.new(), mut cache, .Utf16) {
+            .Some((_, d)) => assert d.range.start.character == 10u32 && d.range.end.character == 11u32
+            .None => assert false
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct LtProofCounts {
+    proof_stats: u64 = 0u64
+    proof_opens: u64 = 0u64
+    intern_opens: u64 = 0u64
+    memo_opens: u64 = 0u64
+}
+
+priv shareable service LtProofGate {
+    fn reset();
+    fn note_open(path: str);
+    fn note_stat(path: str);
+    fn snapshot() -> LtProofCounts;
+}
+
+priv layer LtProofStore(): LtProofGate {
+    let state: std.sync.Shared<std.sync.Mutex<LtProofCounts>> = std.sync.Shared.new_mutex<LtProofCounts>(LtProofCounts {})
+    fn reset() {
+        std.sync.Shared.with_mutex<LtProofCounts, ()>(state, |mut s: LtProofCounts| { s = LtProofCounts {} })
+    }
+    fn note_open(path: str) {
+        std.sync.Shared.with_mutex<LtProofCounts, ()>(state, |mut s: LtProofCounts| {
+            if path.ends_with("/std.proof") { s.proof_opens += 1u64 }
+            if path.ends_with("/intern.pack") { s.intern_opens += 1u64 }
+            if path.ends_with("/memo.pack") { s.memo_opens += 1u64 }
+        })
+    }
+    fn note_stat(path: str) {
+        std.sync.Shared.with_mutex<LtProofCounts, ()>(state, |mut s: LtProofCounts| {
+            if path.ends_with("/std.proof") { s.proof_stats += 1u64 }
+        })
+    }
+    fn snapshot() -> LtProofCounts {
+        std.sync.Shared.with_mutex<LtProofCounts, LtProofCounts>(state, |mut s: LtProofCounts| -> LtProofCounts { s })
+    }
+}
+
+priv layer LtProofCountFs: std.sys.Fs needs { std.sys.Fs, LtProofGate } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { LtProofGate.note_open(path.clone()); std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { LtProofGate.note_open(path.clone()); std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { LtProofGate.note_open(path.clone()); std.sys.Fs.read_text(path)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { LtProofGate.note_stat(path.clone()); std.sys.Fs.stat(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { LtProofGate.note_stat(path.clone()); std.sys.Fs.exists(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { LtProofGate.note_open(path.clone()); std.sys.Fs.open(path, how)? }
+    ..
+}
+test "lsp_backend: mounted std-store hover and dot-call hover (frozen), local std/, and fail-closed bad std-store" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, LtProofStore } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-std")?
+        defer { lc_chmod_tree("u+w", dir.clone()); std.os.remove_all(dir) ?? () }
+        let std_src = "$dir/std_src"
+        std.os.mkdir_all("$std_src/std")?
+        lt_put("$std_src/workspace.blood", "Workspace { members: [\"std\"] }\n")?
+        lt_put("$std_src/std/package.blood", "Package { name: \"std\", trust: .Std, batches: [Batch { name: \"std\", include: [\"std/lib.blood\"] }] }\n")?
+        let std_lib_src = "namespace std;\n\n/// Doubles a number.\npub fn dbl(x: u64) -> u64 { x + x }\n\npub struct Counter { n: u64 }\n\n/// Increments a counter by one.\npub fn Counter.inc(c: Counter) -> u64 { c.n + 1 }\n"
+        lt_put("$std_src/std/lib.blood", std_lib_src.clone())?
+
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 11, b: 22, c: 33, d: 44 }, "")?
+        let env = CliEnv { branch: "main", fmt: .Compact, identity: id.clone() }
+        let sysroot = "$dir/sysroot"
+        let built = build_query_std_in(mut disk, std_src.clone(), sysroot.clone(), env)?
+        assert built.code == 0u8
+        let sysroot_before = lt_tree_snapshot(sysroot.clone())?
+
+        // 1. Standalone project consuming mounted `sysroot`: frozen, direct-ref hover, and dot-call hover.
+        let app = "$dir/app"
+        std.os.mkdir_all("$app/src")?
+        lt_put("$app/package.blood", "Package { name: \"app\" }\n")?
+        let app_src = "namespace app;\npub fn main() -> u64 {\n    let c = std.Counter { n: 2 }\n    std.dbl(3) + c.inc()\n}\n"
+        lt_put("$app/src/main.blood", app_src.clone())?
+        let app_uri = blood.lsp.path_to_uri("$app/src/main.blood")?
+        let id_rpc = blood.lsp.RpcId.Int { value: 1i64 }
+
+        let be = lsp_backend_new(LspBackendConfig { root: app, std_store: .Some(sysroot.clone()), identity: id.clone() })
+        defer lsp_backend_close(mut be)
+        LtProofGate.reset()
+        let rep = provide { LtProofCountFs } {
+            lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(app_uri.clone(), 1i64, app_src.clone()) })
+        }
+        let proof_counts = LtProofGate.snapshot()
+        assert proof_counts.proof_stats >= 1u64
+        assert proof_counts.proof_opens >= 1u64
+        assert proof_counts.intern_opens >= 1u64
+        assert proof_counts.memo_opens >= 1u64
+        match lt_diags_for(rep, app_uri.clone()) {
+            .Some((_, diags)) => assert diags.len() == 0u64
+            .None => assert false
+        }
+        assert be.std_lib.frozen
+        let dbl_off = lt_find_byte(app_src, "std.dbl") + 4u64
+        match lsp_backend_handle(mut be, .Hover { id: id_rpc.clone(), doc: lt_doc(app_uri.clone(), 1i64, app_src.clone()), byte_offset: dbl_off, token: 1u64 }) {
+            .Hover { result: .Some(h), .. } => assert h.contents.value.contains("dbl") && h.contents.value.contains("Doubles a number")
+            _ => assert false
+        }
+        let inc_off = lt_find_byte(app_src, "c.inc") + 2u64
+        match lsp_backend_handle(mut be, .Hover { id: id_rpc.clone(), doc: lt_doc(app_uri.clone(), 1i64, app_src), byte_offset: inc_off, token: 2u64 }) {
+            .Hover { result: .Some(h), .. } => assert h.contents.value.contains("inc") && h.contents.value.contains("Increments a counter")
+            _ => assert false
+        }
+        assert lt_tree_eq(lt_tree_snapshot(sysroot.clone())?.view_of(), sysroot_before.view_of())
+
+        // 2. Local workspace `std/` package skips external `sysroot` and gets full symbols/hover/diagnostics.
+        let local_uri = blood.lsp.path_to_uri("$std_src/std/lib.blood")?
+        let be_local = lsp_backend_new(LspBackendConfig { root: std_src, std_store: .Some(sysroot), identity: id.clone() })
+        defer lsp_backend_close(mut be_local)
+        let r_loc = lsp_backend_handle(mut be_local, .DidOpen { doc: lt_doc(local_uri.clone(), 1i64, std_lib_src.clone()) })
+        match lt_diags_for(r_loc, local_uri.clone()) {
+            .Some((_, diags)) => assert diags.len() == 0u64
+            .None => assert false
+        }
+        assert be_local.std_dir is .None
+        match lsp_backend_handle(mut be_local, .DocumentSymbols { id: id_rpc.clone(), doc: lt_doc(local_uri.clone(), 1i64, std_lib_src), token: 3u64 }) {
+            .DocumentSymbols { result, .. } => assert result.len() >= 2u64
+            _ => assert false
+        }
+        let r_loc_bad = lsp_backend_handle(mut be_local, .DidChange { doc: lt_doc(local_uri.clone(), 2i64, "namespace std;\npub fn dbl(x: u64) -> u64 { \"nope\" }\n") })
+        match lt_diags_for(r_loc_bad, local_uri) {
+            .Some((_, diags)) => assert diags.len() >= 1u64
+            .None => assert false
+        }
+
+        // 3. Invalid explicit `std_store` fails closed (returns `LspReply.None`, never false-green or bogus errors).
+        let be_bad = lsp_backend_new(LspBackendConfig { root: "$dir/app", std_store: .Some("$dir/no-such-sysroot"), identity: id })
+        defer lsp_backend_close(mut be_bad)
+        let r_bad = lsp_backend_handle(mut be_bad, .DidOpen { doc: lt_doc(app_uri, 1i64, "namespace app;\npub fn main() -> u64 { 0 }\n") })
+        assert r_bad is .None && !be_bad.std_loaded
+    }
+}
+
+priv fn lt_diag(
+    line: u32,
+    character: u32,
+    severity: u32,
+    code: Option<str>,
+    move message: str,
+) -> blood.lsp.Diagnostic {
+    let p = blood.lsp.Position { line, character }
+    blood.lsp.Diagnostic {
+        range: blood.lsp.Range { start: p, end: p },
+        severity: .Some(severity),
+        code: code.clone(),
+        source: .Some(blood.lsp.DIAG_SOURCE_BLOOD),
+        message,
+    }
+}
+
+test "lsp_backend: lsp_build_diag_reply sorts diagnostics deterministically for open and extra URIs" {
+    let uri_a = "file:///repo/a.blood"
+    let uri_b = "file:///repo/b.blood"
+    let uri_c = "file:///repo/c.blood"
+    let uri_d = "file:///repo/d.blood"
+
+    let open_docs: Map<str, blood.lsp.OpenDoc> = Map.new()
+    open_docs.insert(uri_b.clone(), lt_doc(uri_b.clone(), 2i64, "namespace b;\n"))
+    open_docs.insert(uri_a.clone(), lt_doc(uri_a.clone(), 1i64, "namespace a;\n"))
+
+    let by_uri: Map<str, Vec<blood.lsp.Diagnostic>> = Map.new()
+    by_uri.insert(uri_d.clone(), [
+        lt_diag(4u32, 0u32, blood.lsp.DIAG_WARNING, .Some("D1"), "d only"),
+    ])
+    by_uri.insert(uri_a.clone(), [
+        lt_diag(5u32, 0u32, blood.lsp.DIAG_ERROR, .Some("E5"), "late line"),
+        lt_diag(1u32, 4u32, blood.lsp.DIAG_ERROR, .Some("C2"), "aaa"),
+        lt_diag(1u32, 4u32, blood.lsp.DIAG_ERROR, .Some("C1"), "zeta"),
+        lt_diag(1u32, 4u32, blood.lsp.DIAG_ERROR, .Some("C1"), "alpha"),
+        lt_diag(1u32, 4u32, blood.lsp.DIAG_WARNING, .Some("A0"), "aaa"),
+    ])
+    by_uri.insert(uri_c.clone(), [
+        lt_diag(2u32, 0u32, blood.lsp.DIAG_ERROR, .None, "c late"),
+        lt_diag(0u32, 0u32, blood.lsp.DIAG_ERROR, .None, "c early"),
+    ])
+    by_uri.insert(uri_b.clone(), [
+        lt_diag(3u32, 0u32, blood.lsp.DIAG_INFO, .Some("B2"), "b late"),
+        lt_diag(0u32, 2u32, blood.lsp.DIAG_INFO, .Some("B1"), "b early"),
+    ])
+
+    match lsp_build_diag_reply(open_docs, by_uri) {
+        .Diagnostics { batch, active_uris } => {
+            assert batch.len() == 4u64
+            assert batch[0u64].uri == uri_a && batch[0u64].version == .Some(1i64)
+            assert batch[1u64].uri == uri_b && batch[1u64].version == .Some(2i64)
+            assert batch[2u64].uri == uri_c && batch[2u64].version is .None
+            assert batch[3u64].uri == uri_d && batch[3u64].version is .None
+
+            let diags_a = batch[0u64].diagnostics.clone()
+            assert diags_a.len() == 5u64
+            assert diags_a[0u64].message == "alpha" && diags_a[0u64].code == .Some("C1") && diags_a[0u64].severity == .Some(blood.lsp.DIAG_ERROR)
+            assert diags_a[1u64].message == "zeta" && diags_a[1u64].code == .Some("C1")
+            assert diags_a[2u64].message == "aaa" && diags_a[2u64].code == .Some("C2")
+            assert diags_a[3u64].message == "aaa" && diags_a[3u64].severity == .Some(blood.lsp.DIAG_WARNING)
+            assert diags_a[4u64].message == "late line" && diags_a[4u64].range.start.line == 5u32
+
+            let diags_b = batch[1u64].diagnostics.clone()
+            assert diags_b.len() == 2u64
+            assert diags_b[0u64].message == "b early" && diags_b[1u64].message == "b late"
+
+            let diags_c = batch[2u64].diagnostics.clone()
+            assert diags_c.len() == 2u64
+            assert diags_c[0u64].message == "c early" && diags_c[1u64].message == "c late"
+
+            let diags_d = batch[3u64].diagnostics.clone()
+            assert diags_d.len() == 1u64 && diags_d[0u64].message == "d only"
+
+            match active_uris {
+                .Some(s) => assert s.len() == 4u64 && s.contains_str(uri_a) && s.contains_str(uri_b) && s.contains_str(uri_c) && s.contains_str(uri_d)
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "lsp_backend: hover escapes triple backticks in signature, trims with --- separator, and returns None when blank" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let uri = "file:///repo/consts.blood"
+        let text = "namespace demo;\nconst S: str = \"```\"\n"
+        let off = lt_find_byte(text.clone(), "S:")
+        let span = blood.lsp.ByteSpan.new(off, off + 2u64)
+        let sel = blood.lsp.ByteSpan.new(off, off + 1u64)
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 5, b: 6, c: 7, d: 8 }, "")?
+        let be = lsp_backend_new(LspBackendConfig { identity: id })
+        defer lsp_backend_close(mut be)
+        be.has_indexed = true
+        be.encoding = .Utf8
+        be.defs = [LspDefInfo {
+            id: blood_core.DefId { hi: 1u64, lo: 1u64 },
+            def_index: 0u64,
+            name: "S",
+            display: "demo.S",
+            path: "src/consts.blood",
+            tag: "const",
+            is_upstream_std: false,
+            has_span: true,
+            sig: "const S: str = \"```\"",
+            doc: "  Doc line.\n",
+            span,
+            selection_span: sel,
+        }]
+        be.snapshots.record_doc(lt_doc(uri.clone(), 1i64, text.clone()), blood.lsp.FileIndex.build([
+            blood.lsp.IndexedDef { def_index: 0u64, span, selection_span: sel, parent_def_index: .None, exprs: [] },
+        ]))
+        let id_rpc = blood.lsp.RpcId.Int { value: 1i64 }
+        match lsp_backend_handle(mut be, .Hover { id: id_rpc.clone(), doc: lt_doc(uri.clone(), 1i64, text.clone()), byte_offset: off, token: 1u64 }) {
+            .Hover { result: .Some(h), token, .. } => {
+                assert token == 1u64
+                assert h.contents.kind == blood.lsp.MARKUP_MARKDOWN
+                assert h.contents.value == "````blood\nconst S: str = \"```\"\n````\n\n---\n\nDoc line."
+                assert h.range is .Some(_)
+            }
+            _ => assert false
+        }
+        be.defs[0u64].sig = "   "
+        be.defs[0u64].doc = "\n\t"
+        match lsp_backend_handle(mut be, .Hover { id: id_rpc, doc: lt_doc(uri, 1i64, text), byte_offset: off, token: 2u64 }) {
+            .Hover { result: .None, token, .. } => assert token == 2u64
+            _ => assert false
+        }
+    }
+}
+
+test "lsp_backend: derive stubs are excluded from physical spans, hover, and symbols" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-derive")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/proj"
+        std.os.mkdir_all("$root/src")?
+        std.os.mkdir_all("$root/std")?
+        lt_put("$root/workspace.blood", "Workspace { members: [\"std\", \".\"] }\n")?
+        lt_put("$root/package.blood", "Package { name: \"demo\" }\n")?
+        lt_put("$root/std/package.blood", "Package { name: \"std\", trust: .Std }\n")?
+        lt_put("$root/std/probe.blood", blood.query.LIVE_DERIVER_STD_SRC)?
+        let src = "namespace demo;\n\npub struct GenV<T> { items: buf<T> }\npub struct GenSchema { target: u64, trait_def: u64, defs: u64, types: u64, implemented: u64, uses: u64 }\npub enum GenPlan {\n    Emit { types: GenV<u8>, pats: GenV<u8>, exprs: GenV<u8>, fns: GenV<u8> },\n    Refuse { field: str, reason: str },\n}\npub fn noop_gen(_s: GenSchema) -> GenPlan {\n    GenPlan.Emit { types: GenV<u8> { items: std.test_probe.bnew<u8>() }, pats: GenV<u8> { items: std.test_probe.bnew<u8>() }, exprs: GenV<u8> { items: std.test_probe.bnew<u8>() }, fns: GenV<u8> { items: std.test_probe.bnew<u8>() } }\n}\n@deriver(noop_gen)\npub trait MyEq {}\n@deriver(noop_gen)\npub trait LeafA {}\n@deriver(noop_gen)\npub trait LeafB {}\n@deriver(expand_derives: [LeafA, LeafB])\npub trait Pack {}\n@deriver(noop_gen)\npub trait VeryLongNamespaceLikeTraitName {}\n\n/// A 2D point.\n@derive(MyEq, Pack)\npub struct Point {\n    pub x: i64\n}\n\n@derive(VeryLongNamespaceLikeTraitName)\npub struct S {}\npub fn neighbor(x: i64, y: i64) -> i64 { x + y + 1234567890 }\n\npub struct Det {}\n@derive impl MyEq for Det;\n@derive impl Pack for Det;\n"
+        lt_put("$root/src/main.blood", src)?
+        let uri = blood.lsp.path_to_uri("$root/src/main.blood")?
+        let root_uri = blood.lsp.path_to_uri(root)?
+        let id = k2r_identity()?
+        let id_rpc = blood.lsp.RpcId.Int { value: 1i64 }
+        let be = lsp_backend_new(LspBackendConfig { identity: id })
+        defer lsp_backend_close(mut be)
+        let _ = lsp_backend_handle(mut be, .Initialize { root_uri: .Some(root_uri), root_path: .None, encoding: .Utf8 })
+        let open_rep = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1i64, src.clone()) })
+        match lt_diags_for(open_rep, uri) {
+            .Some((_, diags)) => assert diags.len() == 0u64
+            .None => assert false
+        }
+
+        // Every derive stub is present in the index and guarded off physical spans, including
+        // the inline bundle-expanded leaves from Point's @derive(MyEq, Pack).
+        let stub_names: Vec<str> = [
+            "MyEq_for_Point",
+            "VeryLongNamespaceLikeTraitName_for_S",
+            "MyEq_for_Det",
+            "LeafA_for_Det",
+            "LeafB_for_Det",
+            "LeafA_for_Point",
+            "LeafB_for_Point",
+        ]
+        for stub in stub_names {
+            let seen = false
+            let leaked_span = false
+            let di: u64 = 0u64
+            while di < be.defs.len() {
+                if be.defs[di].name == stub {
+                    seen = true
+                    if be.defs[di].has_span { leaked_span = true }
+                }
+                di += 1u64
+            }
+            assert seen && !leaked_span
+        }
+
+        // Hover on Point's doc comment, header, and name resolves to Point, never MyEq_for_Point.
+        let doc_off = lt_find_byte(src, "/// A 2D point.")
+        let struct_off = lt_find_byte(src, "pub struct Point")
+        let point_off = lt_find_byte(src, "Point") + 2u64
+        assert lt_hover_has(mut be, uri, src, doc_off, "Point", "A 2D point.")
+        assert lt_hover_has(mut be, uri, src, struct_off, "Point", "A 2D point.")
+        assert lt_hover_has(mut be, uri, src, point_off, "Point", "A 2D point.")
+
+        // Hover on neighbor and its pub keyword resolves to neighbor, never the long-trait stub.
+        let neigh_pub_off = lt_find_byte(src, "pub fn neighbor")
+        let neigh_off = lt_find_byte(src, "neighbor") + 3u64
+        assert lt_hover_has(mut be, uri, src, neigh_pub_off, "neighbor", "")
+        assert lt_hover_has(mut be, uri, src, neigh_off, "neighbor", "")
+
+        // Detached @derive impl and detached bundle leave the target hoverable.
+        let det_off = lt_find_byte(src, "pub struct Det")
+        assert lt_hover_has(mut be, uri, src, det_off, "Det", "")
+
+        // DocumentSymbols lists real items and omits every derive stub.
+        match lsp_backend_handle(mut be, .DocumentSymbols { id: id_rpc.clone(), doc: lt_doc(uri.clone(), 1i64, src.clone()), token: 2u64 }) {
+            .DocumentSymbols { result, token, .. } => {
+                assert token == 2u64
+                assert lt_sym_has(result, "Point") && lt_sym_has(result, "S") && lt_sym_has(result, "neighbor") && lt_sym_has(result, "Det")
+                assert !lt_sym_has(result, "_for_")
+            }
+            _ => assert false
+        }
+
+        // WorkspaceSymbols finds Point and Det and reports no stub for a "_for_" query.
+        match lsp_backend_handle(mut be, .WorkspaceSymbols { id: id_rpc.clone(), query: "Point", docs: [], token: 3u64 }) {
+            .WorkspaceSymbols { result, token, .. } => assert token == 3u64 && result.len() == 1u64 && result[0u64].name == "demo.Point"
+            _ => assert false
+        }
+        match lsp_backend_handle(mut be, .WorkspaceSymbols { id: id_rpc.clone(), query: "Det", docs: [], token: 4u64 }) {
+            .WorkspaceSymbols { result, token, .. } => assert token == 4u64 && result.len() == 1u64 && result[0u64].name == "demo.Det"
+            _ => assert false
+        }
+        match lsp_backend_handle(mut be, .WorkspaceSymbols { id: id_rpc, query: "_for_", docs: [], token: 5u64 }) {
+            .WorkspaceSymbols { result, token, .. } => assert token == 5u64 && result.len() == 0u64
+            _ => assert false
+        }
+    }
+}
+
+priv fn lt_k2_stub(loaded: bool, attached: Option<blood_core.DefId>, move def: blood.Def) -> K2Def {
+    K2Def {
+        id: blood_core.DefId { hi: 1u64, lo: 1u64 },
+        name: blood.store_v2.named("app", "d", "Stub"),
+        display: "d.Stub",
+        path: "src/a.blood",
+        private: false,
+        trust: blood.PackageTrust.User,
+        tag: "impl",
+        stem: blood.Hash { a: 1u64, b: 0u64, c: 0u64, d: 0u64 },
+        source: "",
+        spans: [],
+        prefix: 0u32,
+        anchor: .None,
+        line: 0u64,
+        slots: [],
+        attached,
+        sidecar: blood.query.FormSidecar { owner: blood.query.ImplOwnership.Marker, kinds: [] },
+        def,
+        open: [],
+        dots: [],
+        loaded,
+    }
+}
+
+priv fn lt_impl_def(with_op: bool, derive_site: str) -> blood.Def {
+    let def = blood.codec.empty_def()
+    let ops: Vec<blood.DefOp> = if with_op {
+        [blood.DefOp { name: "m", func: blood.DefFn {
+            type_params: [], budget: .None, todo: .None, params: [], ret: std.meta.Ty { id: 0u64 },
+            from_clause: std.meta.FromClause { rows: [] }, errors: [], services: [], pre: [], post: [],
+            body: std.meta.Expr { id: 0u64 }, overflow: .Default, always_inline: false,
+        } }]
+    } else { [] }
+    let site = if derive_site.len() == 0u64 { Option<str>.None } else { Option<str>.Some { value: derive_site.clone() } }
+    def.kind = blood.DefKind.Impl {
+        type_params: [], target: std.meta.Def { id: 0u64 }, args: [],
+        self_type: std.meta.Ty { id: 0u64 }, ops, derive_site: site,
+    }
+    def
+}
+
+test "lsp_is_derive_stub gates loaded unexpanded derive impl stubs only" {
+    let attached = Option<blood_core.DefId>.Some { value: blood_core.DefId { hi: 2u64, lo: 2u64 } }
+    let attached2 = Option<blood_core.DefId>.Some { value: blood_core.DefId { hi: 2u64, lo: 2u64 } }
+    assert lsp_is_derive_stub(lt_k2_stub(true, attached, lt_impl_def(false, "d")))
+    assert lsp_is_derive_stub(lt_k2_stub(true, Option<blood_core.DefId>.None, lt_impl_def(false, "d")))
+    assert !lsp_is_derive_stub(lt_k2_stub(false, Option<blood_core.DefId>.None, lt_impl_def(false, "d")))
+    assert !lsp_is_derive_stub(lt_k2_stub(true, Option<blood_core.DefId>.None, lt_impl_def(true, "d")))
+    assert !lsp_is_derive_stub(lt_k2_stub(true, Option<blood_core.DefId>.None, lt_impl_def(false, "")))
+    assert !lsp_is_derive_stub(lt_k2_stub(true, attached2, blood.codec.empty_def()))
+    assert !lsp_is_derive_stub(lt_k2_stub(true, Option<blood_core.DefId>.None, blood.codec.empty_def()))
+}

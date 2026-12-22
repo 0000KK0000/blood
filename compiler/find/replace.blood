@@ -1,0 +1,706 @@
+/// Pattern-based replacement planning over pinned K2 subjects: compile a typed template, refuse any edit
+/// whose source span is absent or whose bytes moved, and render the substitution from the bytes
+/// the item was captured with. Nothing here writes.
+namespace blood.find;
+
+@derive(std.Json, std.Eq)
+pub enum Into {
+    Each { to: str }
+}
+
+@derive(std.Json, std.Eq)
+pub struct Rule {
+    pattern: str,
+    into: Into,
+    paths: Vec<str> = [],
+    @std.Json(omit_empty: true) only_exprs: Option<Vec<u32>> = .None,
+}
+
+pub enum RewriteWhy {
+    Pattern { text: str, why: PatWhy }
+    Overlap { symbol: str }
+    Unfilled { name: str }
+    /// A match or one of its holes with no span of its own bytes in the pinned source (a mounted
+    /// row, a form without a map, a synthetic expression). Rendering it from a reprint would write
+    /// over bytes the plan never named, so the edit is refused instead.
+    Unmapped { symbol: str }
+}
+
+pub struct RewriteFault { why: RewriteWhy }
+
+pub fn RewriteWhy.text(w: RewriteWhy) -> str {
+    match w {
+        RewriteWhy.Pattern { text, why } => "`$text`: ${why.text()}"
+        RewriteWhy.Overlap { symbol } => "two rules rewrite overlapping code in `$symbol`: run them as two rewrites"
+        RewriteWhy.Unfilled { name } => "the template has no hole `$$$name` in the pattern"
+        RewriteWhy.Unmapped { symbol } => "the pin holds no exact source for `$symbol`: run `blood load .` and retry"
+    }
+}
+
+/// One replacement: item-source offsets, the code it was and the code it becomes.
+pub struct Edit {
+    rule: u64
+    id: blood_core.DefId
+    symbol: str
+    path: str
+    /// Offsets into the item body (after its synthetic namespace line).
+    lo: u64
+    hi: u64
+    before: str
+    after: str
+    expr: u64
+}
+
+pub struct Plan { edits: Vec<Edit> = [], unmapped: u32 = 0, candidates: u32 = 0, skipped: u32 = 0 }
+
+/// Index the immediate enclosing-expression context and inherited parser gates of every expression
+/// in `d` via a monotone worklist fixed point (independent of arena index order). Exhaustive over
+/// `std.meta.ExprNode` and `blood.DefKind` so new AST forms are classified explicitly.
+priv fn build_outer_ctx(d: blood.Def, spans: Vec<blood.ingest.ExprSpan>, body: str) -> Vec<OuterSlot> {
+    let n = d.exprs.len()
+    let slots: Vec<OuterSlot> = Vec.filled(n, OuterSlot { ctx: OuterCtx.Free, gates: OuterGates {} })
+    let wrapped_cache: Vec<u8> = Vec.filled(n, 0u8)
+    let work: Vec<u64> = []
+    let in_work: Vec<bool> = Vec.filled(n, false)
+    match d.kind {
+        blood.DefKind.Fn { func } => seed_fn_contracts(func, mut slots, mut work, mut in_work)
+        blood.DefKind.Impl { ops, .. } | blood.DefKind.Layer { ops, .. } => {
+            for op in ops { seed_fn_contracts(op.func, mut slots, mut work, mut in_work) }
+        }
+        blood.DefKind.Struct { .. } | blood.DefKind.Enum { .. } | blood.DefKind.Const { .. }
+        | blood.DefKind.Test { .. } | blood.DefKind.Service { .. } | blood.DefKind.Refined { .. }
+        | blood.DefKind.Trait { .. } | blood.DefKind.Bundle { .. } | blood.DefKind.Unsupported { .. } => ()
+    }
+    for i in 0..n {
+        propagate_outer_node(d, spans, body, i, mut slots, mut wrapped_cache, mut work, mut in_work)
+    }
+    while work.len() > 0u64 {
+        let i = work.pop() ?? break
+        in_work[i] = false
+        propagate_outer_node(d, spans, body, i, mut slots, mut wrapped_cache, mut work, mut in_work)
+    }
+    slots
+}
+
+priv fn surface_pat_braced(t: blood.Surface, pat: blood.SurfacePatId) -> bool {
+    let stack: Vec<u64> = [pat.index()]
+    let limit = t.pats.len()
+    let steps: u64 = 0u64
+    while stack.len() > 0u64 && steps <= limit {
+        steps = steps + 1u64
+        let idx = stack.pop() ?? break
+        if idx >= limit { continue }
+        match t.pats[idx].kind {
+            blood.SurfacePatKind.Variant { braced, .. } => if braced { return true }
+            blood.SurfacePatKind.QuoteVariant { .. } => return true
+            blood.SurfacePatKind.Or { alts } => for a in alts { stack.push(a.index()) }
+            blood.SurfacePatKind.Wildcard | blood.SurfacePatKind.Name { .. } | blood.SurfacePatKind.Lit { .. }
+            | blood.SurfacePatKind.Tuple { .. } | blood.SurfacePatKind.Splice { .. } => ()
+        }
+    }
+    false
+}
+
+priv fn surface_ends_with_brace_expr(t: blood.Surface, id: blood.SurfaceExprId, whole: str) -> bool {
+    let idx = id.index()
+    if idx >= t.exprs.len() { return false }
+    let sp = t.exprs[idx].span
+    if text_span_wrapped(whole, sp) { return false }
+    match slice_span(whole, sp.lo.to_u64(), sp.hi.to_u64()) {
+        .Some(seg) => last_non_ws_byte(seg) == '}'
+        .None => true
+    }
+}
+
+priv fn surface_splice_count_at_most_one(t: blood.Surface, root: blood.SurfaceExprId) -> bool {
+    let limit = t.exprs.len()
+    let stack: Vec<u64> = [root.index()]
+    let seen: u64 = 0u64
+    let steps: u64 = 0u64
+    while stack.len() > 0u64 && steps <= limit {
+        steps = steps + 1u64
+        let idx = stack.pop() ?? break
+        if idx >= limit { continue }
+        match t.exprs[idx].kind {
+            blood.SurfaceExprKind.Splice { .. } | blood.SurfaceExprKind.SpliceList { .. } => {
+                seen = seen + 1u64
+                if seen > 1u64 { return false }
+            }
+            blood.SurfaceExprKind.SpliceField { base, name } => {
+                seen = seen + 1u64
+                if seen > 1u64 { return false }
+                stack.push(base.index())
+                stack.push(name.index())
+            }
+            blood.SurfaceExprKind.Unary { operand, .. } | blood.SurfaceExprKind.Propagate { operand }
+            | blood.SurfaceExprKind.TryResult { operand } | blood.SurfaceExprKind.Move { value: operand }
+            | blood.SurfaceExprKind.Fail { value: operand } | blood.SurfaceExprKind.Field { base: operand, .. }
+            | blood.SurfaceExprKind.Applied { base: operand, .. }
+            | blood.SurfaceExprKind.Repeat { value: operand, .. }
+            | blood.SurfaceExprKind.Scope { body: operand, .. } | blood.SurfaceExprKind.Fork { body: operand }
+            | blood.SurfaceExprKind.Closure { body: operand, .. } | blood.SurfaceExprKind.Assert { cond: operand } => {
+                stack.push(operand.index())
+            }
+            blood.SurfaceExprKind.Defer { action, body } | blood.SurfaceExprKind.Errdefer { action, body } => {
+                stack.push(action.index())
+                stack.push(body.index())
+            }
+            blood.SurfaceExprKind.Return { value } | blood.SurfaceExprKind.Break { value } => {
+                if value is .Some(v) { stack.push(v.index()) }
+            }
+            blood.SurfaceExprKind.Binary { lhs, rhs, .. } => { stack.push(lhs.index()); stack.push(rhs.index()) }
+            blood.SurfaceExprKind.Assign { place, value } => { stack.push(place.index()); stack.push(value.index()) }
+            blood.SurfaceExprKind.Default { operand, fallback } => { stack.push(operand.index()); stack.push(fallback.index()) }
+            blood.SurfaceExprKind.Is { value, .. } => stack.push(value.index())
+            blood.SurfaceExprKind.Index { base, index } => { stack.push(base.index()); stack.push(index.index()) }
+            blood.SurfaceExprKind.ByteSlice { base, lo, hi } => {
+                stack.push(base.index())
+                if lo is .Some(v) { stack.push(v.index()) }
+                if hi is .Some(v) { stack.push(v.index()) }
+            }
+            blood.SurfaceExprKind.Call { callee, args, .. } => {
+                stack.push(callee.index())
+                for a in args { stack.push(a.value.index()) }
+            }
+            blood.SurfaceExprKind.DotCall { recv, args, .. } => {
+                stack.push(recv.index())
+                for a in args { stack.push(a.value.index()) }
+            }
+            blood.SurfaceExprKind.Construct { head, fields, update } => {
+                stack.push(head.index())
+                for fld in fields { stack.push(fld.value.index()) }
+                if update is .Some(u) { stack.push(u.index()) }
+            }
+            blood.SurfaceExprKind.QuoteRecord { head, fields } => { stack.push(head.index()); stack.push(fields.index()) }
+            blood.SurfaceExprKind.List { items } | blood.SurfaceExprKind.Tuple { items } => {
+                for it in items { stack.push(it.index()) }
+            }
+            blood.SurfaceExprKind.All { arms } | blood.SurfaceExprKind.Race { arms, .. } => {
+                for a in arms { stack.push(a.index()) }
+            }
+            blood.SurfaceExprKind.WithTimeout { duration, body } => {
+                stack.push(duration.index())
+                stack.push(body.index())
+            }
+            blood.SurfaceExprKind.Recur { args } => for a in args { stack.push(a.index()) }
+            blood.SurfaceExprKind.Provide { items, body } => {
+                for it in items { stack.push(it.value.index()) }
+                stack.push(body.index())
+            }
+            blood.SurfaceExprKind.Format { parts, .. } => {
+                for pt in parts { if pt is blood.SurfaceStringPart.Hole { expr } { stack.push(expr.index()) } }
+            }
+            blood.SurfaceExprKind.TaggedFormat { tag, parts, .. } => {
+                stack.push(tag.index())
+                for pt in parts { if pt is blood.SurfaceStringPart.Hole { expr } { stack.push(expr.index()) } }
+            }
+            blood.SurfaceExprKind.Let { value, body, .. } => { stack.push(value.index()); stack.push(body.index()) }
+            blood.SurfaceExprKind.LetPat { value, otherwise, body, .. } => {
+                stack.push(value.index())
+                if otherwise is .Some(o) { stack.push(o.index()) }
+                stack.push(body.index())
+            }
+            blood.SurfaceExprKind.Block { stmts, tail } => {
+                for st in stmts { stack.push(st.index()) }
+                if tail is .Some(tv) { stack.push(tv.index()) }
+            }
+            blood.SurfaceExprKind.If { cond, then_branch, else_branch } => {
+                stack.push(cond.index())
+                stack.push(then_branch.index())
+                if else_branch is .Some(eb) { stack.push(eb.index()) }
+            }
+            blood.SurfaceExprKind.While { cond, body } => { stack.push(cond.index()); stack.push(body.index()) }
+            blood.SurfaceExprKind.For { start, end, body, otherwise, .. } => {
+                stack.push(start.index())
+                if end is .Some(ev) { stack.push(ev.index()) }
+                stack.push(body.index())
+                if otherwise is .Some(o) { stack.push(o.index()) }
+            }
+            blood.SurfaceExprKind.TailLoop { init, body } => {
+                for ini in init { stack.push(ini.value.index()) }
+                stack.push(body.index())
+            }
+            blood.SurfaceExprKind.Comprehension { item, source, end, filter, .. } => {
+                stack.push(item.index())
+                stack.push(source.index())
+                if end is .Some(ev) { stack.push(ev.index()) }
+                if filter is .Some(fl) { stack.push(fl.index()) }
+            }
+            blood.SurfaceExprKind.Match { scrutinee, arms } | blood.SurfaceExprKind.Try { body: scrutinee, arms, .. } => {
+                stack.push(scrutinee.index())
+                for arm in arms {
+                    if arm.guard is .Some(gd) { stack.push(gd.index()) }
+                    stack.push(arm.body.index())
+                }
+            }
+            blood.SurfaceExprKind.QuoteMatch { scrutinee, arms } => {
+                stack.push(scrutinee.index())
+                for qa in arms {
+                    match qa {
+                        blood.SurfaceQuoteArm.Arm { arm } => {
+                            if arm.guard is .Some(gd) { stack.push(gd.index()) }
+                            stack.push(arm.body.index())
+                        }
+                        blood.SurfaceQuoteArm.Splice { expr } => {
+                            seen = seen + 1u64
+                            if seen > 1u64 { return false }
+                            stack.push(expr.index())
+                        }
+                    }
+                }
+            }
+            blood.SurfaceExprKind.Lit { .. } | blood.SurfaceExprKind.Path { .. } | blood.SurfaceExprKind.Pinned { .. }
+            | blood.SurfaceExprKind.Hole { .. } | blood.SurfaceExprKind.Quote { .. } | blood.SurfaceExprKind.ImplicitVariant { .. } => ()
+        }
+    }
+    stack.len() == 0u64
+}
+
+priv fn surface_has_construct(t: blood.Surface, id: blood.SurfaceExprId, whole: str) -> bool {
+    let root = id.index()
+    let stack: Vec<blood.SurfaceExprId> = [id]
+    let limit = t.exprs.len()
+    let steps: u64 = 0u64
+    while stack.len() > 0u64 && steps <= limit {
+        steps = steps + 1u64
+        let cur = stack.pop() ?? break
+        let idx = cur.index()
+        if idx >= limit { continue }
+        if idx != root && text_span_wrapped(whole, t.exprs[idx].span) { continue }
+        match t.exprs[idx].kind {
+            blood.SurfaceExprKind.Construct { .. } | blood.SurfaceExprKind.QuoteRecord { .. }
+            | blood.SurfaceExprKind.Scope { .. } | blood.SurfaceExprKind.All { .. }
+            | blood.SurfaceExprKind.Race { .. } | blood.SurfaceExprKind.Fork { .. }
+            | blood.SurfaceExprKind.WithTimeout { .. } | blood.SurfaceExprKind.Quote { .. } => return true
+            blood.SurfaceExprKind.Binary { lhs, rhs, .. } => { stack.push(lhs); stack.push(rhs) }
+            blood.SurfaceExprKind.Assign { place, value } => { stack.push(place); stack.push(value) }
+            blood.SurfaceExprKind.Default { operand, fallback } => { stack.push(operand); stack.push(fallback) }
+            blood.SurfaceExprKind.Is { value, pat } => {
+                if surface_pat_braced(t, pat) || surface_ends_with_brace_expr(t, value, whole) { return true }
+                stack.push(value)
+            }
+            blood.SurfaceExprKind.Unary { operand, .. } | blood.SurfaceExprKind.Propagate { operand }
+            | blood.SurfaceExprKind.TryResult { operand } | blood.SurfaceExprKind.Move { value: operand }
+            | blood.SurfaceExprKind.Fail { value: operand }
+            | blood.SurfaceExprKind.Field { base: operand, .. } | blood.SurfaceExprKind.Index { base: operand, .. }
+            | blood.SurfaceExprKind.ByteSlice { base: operand, .. } | blood.SurfaceExprKind.Applied { base: operand, .. }
+            | blood.SurfaceExprKind.SpliceField { base: operand, .. } => stack.push(operand)
+            blood.SurfaceExprKind.Closure { body: cbody, .. } => {
+                let clo = t.exprs[idx].span.lo.to_u64()
+                if clo < whole.len && whole.byte(clo) == '|' { stack.push(cbody) }
+            }
+            blood.SurfaceExprKind.Try { body: tbody, .. } => {
+                if tbody.index() < limit && !(t.exprs[tbody.index()].kind is blood.SurfaceExprKind.Block) { stack.push(tbody) }
+            }
+            blood.SurfaceExprKind.Let { body: lbody, .. } => {
+                if surface_same_span(t, cur, lbody) { stack.push(lbody) }
+            }
+            blood.SurfaceExprKind.DotCall { recv, .. } => {
+                if has_trailing_block_closure(t, cur, whole) || has_trailing_pipe_closure(t, cur, whole) { return true }
+                stack.push(recv)
+            }
+            blood.SurfaceExprKind.Call { callee, args, .. } => {
+                if has_trailing_block_closure(t, cur, whole) { return true }
+                if synthetic_call_surface(t, callee) {
+                    for a in args { stack.push(a.value) }
+                } else {
+                    if has_trailing_pipe_closure(t, cur, whole) { return true }
+                    stack.push(callee)
+                }
+            }
+            blood.SurfaceExprKind.Lit { .. } | blood.SurfaceExprKind.Format { .. } | blood.SurfaceExprKind.TaggedFormat { .. } | blood.SurfaceExprKind.Path { .. }
+            | blood.SurfaceExprKind.Pinned { .. } | blood.SurfaceExprKind.Provide { .. } | blood.SurfaceExprKind.Return { .. }
+            | blood.SurfaceExprKind.Hole { .. } | blood.SurfaceExprKind.Splice { .. } | blood.SurfaceExprKind.SpliceList { .. }
+            | blood.SurfaceExprKind.ImplicitVariant { .. } | blood.SurfaceExprKind.QuoteMatch { .. } | blood.SurfaceExprKind.LetPat { .. }
+            | blood.SurfaceExprKind.List { .. } | blood.SurfaceExprKind.Comprehension { .. }
+            | blood.SurfaceExprKind.Repeat { .. } | blood.SurfaceExprKind.Tuple { .. } | blood.SurfaceExprKind.Block { .. }
+            | blood.SurfaceExprKind.If { .. } | blood.SurfaceExprKind.Match { .. } | blood.SurfaceExprKind.For { .. }
+            | blood.SurfaceExprKind.TailLoop { .. } | blood.SurfaceExprKind.While { .. } | blood.SurfaceExprKind.Recur { .. }
+            | blood.SurfaceExprKind.Break { .. } | blood.SurfaceExprKind.Assert { .. } | blood.SurfaceExprKind.Defer { .. }
+            | blood.SurfaceExprKind.Errdefer { .. } => ()
+        }
+    }
+    false
+}
+
+priv fn surface_has_range(t: blood.Surface, id: blood.SurfaceExprId, whole: str) -> bool {
+    let root = id.index()
+    let stack: Vec<blood.SurfaceExprId> = [id]
+    let limit = t.exprs.len()
+    let steps: u64 = 0u64
+    while stack.len() > 0u64 && steps <= limit {
+        steps = steps + 1u64
+        let cur = stack.pop() ?? break
+        let idx = cur.index()
+        if idx >= limit { continue }
+        if idx != root && text_span_wrapped(whole, t.exprs[idx].span) { continue }
+        match t.exprs[idx].kind {
+            blood.SurfaceExprKind.Call { callee, .. } => if synthetic_call_surface(t, callee) { return true }
+            blood.SurfaceExprKind.Assign { place, value } => { stack.push(place); stack.push(value) }
+            blood.SurfaceExprKind.Binary { lhs, rhs, .. } => { stack.push(lhs); stack.push(rhs) }
+            blood.SurfaceExprKind.Let { body: lbody, .. } => {
+                if surface_same_span(t, cur, lbody) { stack.push(lbody) }
+            }
+            blood.SurfaceExprKind.Lit { .. } | blood.SurfaceExprKind.Format { .. } | blood.SurfaceExprKind.TaggedFormat { .. } | blood.SurfaceExprKind.Path { .. }
+            | blood.SurfaceExprKind.Pinned { .. } | blood.SurfaceExprKind.Unary { .. } | blood.SurfaceExprKind.Field { .. }
+            | blood.SurfaceExprKind.DotCall { .. } | blood.SurfaceExprKind.Index { .. } | blood.SurfaceExprKind.ByteSlice { .. }
+            | blood.SurfaceExprKind.Is { .. } | blood.SurfaceExprKind.Closure { .. } | blood.SurfaceExprKind.Provide { .. }
+            | blood.SurfaceExprKind.Applied { .. } | blood.SurfaceExprKind.Return { .. } | blood.SurfaceExprKind.Hole { .. }
+            | blood.SurfaceExprKind.Quote { .. } | blood.SurfaceExprKind.Splice { .. } | blood.SurfaceExprKind.SpliceList { .. }
+            | blood.SurfaceExprKind.QuoteRecord { .. } | blood.SurfaceExprKind.SpliceField { .. } | blood.SurfaceExprKind.ImplicitVariant { .. }
+            | blood.SurfaceExprKind.QuoteMatch { .. } | blood.SurfaceExprKind.TryResult { .. } | blood.SurfaceExprKind.LetPat { .. }
+            | blood.SurfaceExprKind.Construct { .. } | blood.SurfaceExprKind.Propagate { .. }
+            | blood.SurfaceExprKind.Fail { .. } | blood.SurfaceExprKind.Default { .. } | blood.SurfaceExprKind.List { .. }
+            | blood.SurfaceExprKind.Comprehension { .. } | blood.SurfaceExprKind.Repeat { .. } | blood.SurfaceExprKind.Tuple { .. }
+            | blood.SurfaceExprKind.Block { .. } | blood.SurfaceExprKind.If { .. } | blood.SurfaceExprKind.Match { .. }
+            | blood.SurfaceExprKind.Try { .. } | blood.SurfaceExprKind.For { .. } | blood.SurfaceExprKind.TailLoop { .. }
+            | blood.SurfaceExprKind.While { .. } | blood.SurfaceExprKind.Recur { .. } | blood.SurfaceExprKind.Break { .. }
+            | blood.SurfaceExprKind.Assert { .. } | blood.SurfaceExprKind.Defer { .. } | blood.SurfaceExprKind.Scope { .. }
+            | blood.SurfaceExprKind.All { .. } | blood.SurfaceExprKind.Race { .. } | blood.SurfaceExprKind.Fork { .. }
+            | blood.SurfaceExprKind.WithTimeout { .. } | blood.SurfaceExprKind.Errdefer { .. } | blood.SurfaceExprKind.Move { .. } => ()
+        }
+    }
+    false
+}
+
+priv fn surface_holds_lt(t: blood.Surface, id: blood.SurfaceExprId) -> bool {
+    let stack: Vec<u64> = [id.index()]
+    let limit = t.exprs.len()
+    let steps: u64 = 0u64
+    while stack.len() > 0u64 && steps <= limit {
+        steps = steps + 1u64
+        let idx = stack.pop() ?? break
+        if idx >= limit { continue }
+        match t.exprs[idx].kind {
+            blood.SurfaceExprKind.Binary { op, lhs, rhs } => {
+                if op is std.meta.BinOp.Lt | std.meta.BinOp.Le | std.meta.BinOp.Shl { return true }
+                stack.push(lhs.index())
+                stack.push(rhs.index())
+            }
+            blood.SurfaceExprKind.Is { value, .. } => stack.push(value.index())
+            blood.SurfaceExprKind.Lit { .. } | blood.SurfaceExprKind.Format { .. } | blood.SurfaceExprKind.TaggedFormat { .. } | blood.SurfaceExprKind.Path { .. }
+            | blood.SurfaceExprKind.Pinned { .. } | blood.SurfaceExprKind.Unary { .. } | blood.SurfaceExprKind.Field { .. }
+            | blood.SurfaceExprKind.Call { .. } | blood.SurfaceExprKind.DotCall { .. } | blood.SurfaceExprKind.Index { .. }
+            | blood.SurfaceExprKind.ByteSlice { .. } | blood.SurfaceExprKind.Closure { .. } | blood.SurfaceExprKind.Provide { .. }
+            | blood.SurfaceExprKind.Applied { .. } | blood.SurfaceExprKind.Return { .. } | blood.SurfaceExprKind.Hole { .. }
+            | blood.SurfaceExprKind.Quote { .. } | blood.SurfaceExprKind.Splice { .. } | blood.SurfaceExprKind.SpliceList { .. }
+            | blood.SurfaceExprKind.QuoteRecord { .. } | blood.SurfaceExprKind.SpliceField { .. } | blood.SurfaceExprKind.ImplicitVariant { .. }
+            | blood.SurfaceExprKind.QuoteMatch { .. } | blood.SurfaceExprKind.TryResult { .. } | blood.SurfaceExprKind.LetPat { .. }
+            | blood.SurfaceExprKind.Construct { .. } | blood.SurfaceExprKind.Propagate { .. }
+            | blood.SurfaceExprKind.Fail { .. } | blood.SurfaceExprKind.Default { .. } | blood.SurfaceExprKind.Assign { .. }
+            | blood.SurfaceExprKind.List { .. } | blood.SurfaceExprKind.Comprehension { .. } | blood.SurfaceExprKind.Repeat { .. }
+            | blood.SurfaceExprKind.Tuple { .. } | blood.SurfaceExprKind.Let { .. } | blood.SurfaceExprKind.Block { .. }
+            | blood.SurfaceExprKind.If { .. } | blood.SurfaceExprKind.Match { .. } | blood.SurfaceExprKind.Try { .. }
+            | blood.SurfaceExprKind.For { .. } | blood.SurfaceExprKind.TailLoop { .. } | blood.SurfaceExprKind.While { .. }
+            | blood.SurfaceExprKind.Recur { .. } | blood.SurfaceExprKind.Break { .. } | blood.SurfaceExprKind.Assert { .. }
+            | blood.SurfaceExprKind.Defer { .. } | blood.SurfaceExprKind.Scope { .. } | blood.SurfaceExprKind.All { .. }
+            | blood.SurfaceExprKind.Race { .. } | blood.SurfaceExprKind.Fork { .. } | blood.SurfaceExprKind.WithTimeout { .. }
+            | blood.SurfaceExprKind.Errdefer { .. } | blood.SurfaceExprKind.Move { .. } => ()
+        }
+    }
+    false
+}
+
+priv fn surface_starts_with_move(t: blood.Surface, id: blood.SurfaceExprId, whole: str) -> bool {
+    let root = id.index()
+    let cur = root
+    let limit = t.exprs.len()
+    let steps: u64 = 0u64
+    while cur < limit && steps <= limit {
+        steps = steps + 1u64
+        if cur != root && text_span_wrapped(whole, t.exprs[cur].span) { return false }
+        match t.exprs[cur].kind {
+            blood.SurfaceExprKind.Move { .. } => return true
+            blood.SurfaceExprKind.Binary { lhs, .. } => cur = lhs.index()
+            blood.SurfaceExprKind.Assign { place, .. } => cur = place.index()
+            blood.SurfaceExprKind.Default { operand, .. } | blood.SurfaceExprKind.Propagate { operand } => cur = operand.index()
+            blood.SurfaceExprKind.Is { value, .. } => cur = value.index()
+            blood.SurfaceExprKind.Field { base, .. } | blood.SurfaceExprKind.Index { base, .. }
+            | blood.SurfaceExprKind.ByteSlice { base, .. } | blood.SurfaceExprKind.Applied { base, .. } => cur = base.index()
+            blood.SurfaceExprKind.DotCall { recv, .. } => cur = recv.index()
+            blood.SurfaceExprKind.Try { body: tbody, .. } => {
+                if tbody.index() < limit && !(t.exprs[tbody.index()].kind is blood.SurfaceExprKind.Block) { cur = tbody.index() } else { return false }
+            }
+            blood.SurfaceExprKind.Call { callee, args, .. } => {
+                if synthetic_call_surface(t, callee) && args.len() > 0u64 { cur = args[0].value.index() } else { return false }
+            }
+            blood.SurfaceExprKind.Lit { .. } | blood.SurfaceExprKind.Format { .. } | blood.SurfaceExprKind.TaggedFormat { .. } | blood.SurfaceExprKind.Path { .. }
+            | blood.SurfaceExprKind.Pinned { .. } | blood.SurfaceExprKind.Unary { .. } | blood.SurfaceExprKind.Closure { .. }
+            | blood.SurfaceExprKind.Provide { .. } | blood.SurfaceExprKind.Return { .. } | blood.SurfaceExprKind.Hole { .. }
+            | blood.SurfaceExprKind.Quote { .. } | blood.SurfaceExprKind.Splice { .. } | blood.SurfaceExprKind.SpliceList { .. }
+            | blood.SurfaceExprKind.QuoteRecord { .. } | blood.SurfaceExprKind.SpliceField { .. } | blood.SurfaceExprKind.ImplicitVariant { .. }
+            | blood.SurfaceExprKind.QuoteMatch { .. } | blood.SurfaceExprKind.TryResult { .. } | blood.SurfaceExprKind.LetPat { .. }
+            | blood.SurfaceExprKind.Construct { .. } | blood.SurfaceExprKind.Fail { .. }
+            | blood.SurfaceExprKind.List { .. } | blood.SurfaceExprKind.Comprehension { .. } | blood.SurfaceExprKind.Repeat { .. }
+            | blood.SurfaceExprKind.Tuple { .. } | blood.SurfaceExprKind.Let { .. } | blood.SurfaceExprKind.Block { .. }
+            | blood.SurfaceExprKind.If { .. } | blood.SurfaceExprKind.Match { .. } | blood.SurfaceExprKind.For { .. }
+            | blood.SurfaceExprKind.TailLoop { .. } | blood.SurfaceExprKind.While { .. } | blood.SurfaceExprKind.Recur { .. }
+            | blood.SurfaceExprKind.Break { .. } | blood.SurfaceExprKind.Assert { .. } | blood.SurfaceExprKind.Defer { .. }
+            | blood.SurfaceExprKind.Scope { .. } | blood.SurfaceExprKind.All { .. } | blood.SurfaceExprKind.Race { .. }
+            | blood.SurfaceExprKind.Fork { .. } | blood.SurfaceExprKind.WithTimeout { .. } | blood.SurfaceExprKind.Errdefer { .. } => return false
+        }
+    }
+    false
+}
+
+priv fn is_ascii_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_ident_paste_byte(b: u8) -> bool {
+    is_ascii_ident_byte(b) || b >= 128u8
+}
+
+priv fn trailing_comma_tpl_end(cur: str, lit_idx: u64, chunk_tpl_lo: Vec<u64>, chunk_tpl_hi: Vec<u64>, chunk_lit: Vec<u64>, chunk_base: Vec<u64>) -> u64 {
+    let prev = loop (i: u64 = cur.len) { if i > 0 && is_ascii_ws(cur.byte(i - 1)) { continue(i - 1) } else { break i } }
+    if prev == 0u64 || cur.byte(prev - 1u64) != ',' { return 0u64 }
+    let pos = prev - 1u64
+    let n = chunk_lit.len()
+    for k in 0..n {
+        let ci = n - 1u64 - k
+        if chunk_lit[ci] == lit_idx {
+            let base = chunk_base[ci]
+            let len = chunk_tpl_hi[ci] - chunk_tpl_lo[ci]
+            if pos >= base && pos - base < len { return chunk_tpl_lo[ci] + (pos - base) + 1u64 }
+        }
+    }
+    0u64
+}
+
+/// The first template hole whose name the hit has no capture for, when fill refuses.
+fn missing_capture(tpl: Template, hit: Hit) -> Option<str> {
+    for s in tpl.slots {
+        match s.fill {
+            Fill.Hole { name, .. } | Fill.Rest { name } => {
+                let found = for c in hit.caps { if c.name == name { break true } } else { false }
+                if !found { return Option<str>.Some(name.clone()) }
+            }
+            Fill.Break => ()
+        }
+    }
+    Option<str>.None
+}
+
+/// One rule's matches to apply. Spans are body-relative, so only matches of one definition are
+/// compared: a match that encloses one already kept gives way to it (the innermost stays), and a
+/// partial overlap within one definition refuses.
+/// Visiting spans by `(hi asc, lo desc)` (innermost first and left to right, preserving input
+/// order on ties) ensures each definition's kept spans have strictly increasing `lo` and `hi`
+/// with `prev.hi <= next.lo`, so only the most recently kept span for `item.id` can witness an
+/// enclosure or overlap.
+fn kept_matches(placed: Vec<Edit>) -> Vec<Edit> fails { RewriteFault } {
+    let order: Vec<u64> = [i for i in 0..placed.len()]
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        placed[a].hi.cmp(placed[b].hi).then(placed[b].lo.cmp(placed[a].lo))
+    })
+    let kept: Vec<Edit> = []
+    let last: Map<blood_core.DefId, (u64, u64)> = Map.new()
+    for idx in order {
+        let item = placed[idx]
+        if last.get_cloned(item.id) is .Some((prev_lo, prev_hi)) {
+            if item.lo <= prev_lo && prev_hi <= item.hi { continue }
+            if item.lo < prev_hi && prev_lo < item.hi {
+                fail RewriteFault { why: RewriteWhy.Overlap { symbol: item.symbol.clone() } }
+            }
+        }
+        last.insert(item.id, (item.lo, item.hi))
+        kept.push(item.clone())
+    }
+    kept
+}
+
+/// Whether `code` has a depth-0 generic-head `<` whose closing `>` is not inside `code`, so a
+/// following `>` could turn it into a generic type-argument list. Closed generics like
+/// `f<T>()` return `false` and skip building the full rendered right tail.
+priv fn has_unclosed_generic_lt(code: str) -> bool {
+    if !code.contains("<") { return false }
+    let toks: Vec<blood.LexToken> = try { blood.parse_lex_for_parse(code)? } catch { blood.Rejected { .. } => return true }
+    let depth: u64 = 0u64
+    let ti: u64 = 0u64
+    while ti < toks.len() {
+        match toks[ti].kind {
+            blood.Tok.Punct { p: blood.Punct.LParen | blood.Punct.LBracket | blood.Punct.LBrace } => depth = depth + 1u64
+            blood.Tok.Punct { p: blood.Punct.RParen | blood.Punct.RBracket | blood.Punct.RBrace } => if depth > 0u64 { depth = depth - 1u64 }
+            blood.Tok.Punct { p: blood.Punct.Lt } if depth == 0u64 && is_generic_head(toks, ti) => {
+                let end_ti = expr_type_args_end_idx(toks, ti) ?? return true
+                if end_ti >= ti { ti = end_ti + 1u64; continue }
+            }
+            _ => ()
+        }
+        ti = ti + 1u64
+    }
+    false
+}
+
+/// Edits of different rules over one definition must be disjoint: an edit inside or across another
+/// rule's would write over bytes that rule already replaced. Each rule's own edits are disjoint
+/// (`kept_matches`), so any overlap here is between two rules, and dry-run and commit both see it.
+fn disjoint_rules(edits: Vec<Edit>) fails { RewriteFault } {
+    let order: Vec<u64> = [i for i in 0..edits.len()]
+    order.sort_by(|a: u64, b: u64| -> Ordering { edits[a].lo.cmp(edits[b].lo) })
+    let reach: Map<blood_core.DefId, u64> = Map.new()
+    for i in order {
+        let e = edits[i]
+        let held = reach.get_cloned(e.id) ?? 0u64
+        if held > e.lo { fail RewriteFault { why: RewriteWhy.Overlap { symbol: e.symbol.clone() } } }
+        reach.insert(e.id, e.hi)
+    }
+}
+
+/// Plan every rule over `scope`, refusing an absent source span, a moved byte or a cross-rule
+/// overlap. A rule's own contained matches keep the innermost; edits dropped by generic-angle
+/// finalization count in `Plan.unmapped`.
+pub fn plan(scope: Scope, rules: Vec<Rule>, only: Option<Vec<u64>>) -> Plan fails { RewriteFault } {
+    let plan = Plan {}
+    let ctxs: Vec<DefRewriteCtx> = []
+    let interps: Vec<InterpIndex> = []
+    let ctx_by_row: Map<u64, u64> = Map.new()
+    let edits_by_ci: Vec<Vec<Edit>> = []
+    let planned_by_ci: Vec<Vec<PlannedEdit>> = []
+    let single_row: Option<u64> = match only {
+        .Some(rs) => if rs.len() == 1u64 { Option.Some(rs[0]) } else { Option.None }
+        .None => Option.None
+    }
+    for ri in 0..rules.len() {
+        let rule = rules[ri]
+        let p = try { Pattern.parse_with(rule.pattern, scope.names)? } catch { fault => fail RewriteFault { why: RewriteWhy.Pattern { text: rule.pattern.clone(), why: fault.why } } }
+        let Into.Each { to } = rule.into
+        let tpl = compile_template(to, p)?
+        let (rows, read, skipped) = if single_row is .Some(srow) {
+            // Keep the `pub fn scan_with` wrapper wired for single-row plans.
+            let (found, read, skipped) = scan_with(scope, p, rule.paths, only, ScanMode.Rewrite, false)
+            let rows: Vec<ScanRow> = []
+            for f in move found { rows.push(ScanRow { found: f, row: srow }) }
+            (rows, read, skipped)
+        } else {
+            scan_with_rows(scope, p, rule.paths, only, ScanMode.Rewrite, false)
+        }
+        plan.candidates = plan.candidates + read
+        plan.skipped = plan.skipped + skipped
+        let only_expr_set: Option<Set<u32>> = match rule.only_exprs {
+            .Some(oe) => {
+                let s = Set.new<u32>()
+                for e in oe { let _ = s.insert(e) }
+                Option.Some(s)
+            }
+            .None => Option.None
+        }
+        for sr in rows {
+            let f = sr.found
+            let row = sr.row
+            if f.spans.len() == 0 { fail RewriteFault { why: RewriteWhy.Unmapped { symbol: f.symbol.clone() } } }
+            let body: view str = item_body_view(f.source, f.prefix)
+            let def_row = Option<u64>.Some(row)
+            let eol = def_eol(scope, def_row)
+            if ctx_by_row.get_cloned(row) is .None && f.hits.len() > 0u64 {
+                ctx_by_row.insert(row, ctxs.len())
+                ctxs.push(DefRewriteCtx { id: f.id, body: body.to_owned(), spans: f.spans.clone(), row: def_row })
+                interps.push(InterpIndex {})
+                edits_by_ci.push([])
+                planned_by_ci.push([])
+            }
+            let ci: u64 = ctx_by_row.get_cloned(row) ?? 0u64
+            let outer_ctxs: Vec<OuterSlot> = if row < scope.defs.len() {
+                let has_single = for h in f.hits { if h.first == h.last { break true } } else { false }
+                if has_single { build_outer_ctx(scope.defs[row].def, f.spans, body) } else { [] }
+            } else { [] }
+            let empty_exprs: Vec<std.meta.ExprNode> = []
+            let row_placed: Vec<Edit> = []
+            let row_meta: Map<(u64, u64, u64), EditMeta> = Map.new()
+            for i in 0..f.hits.len() {
+                let hit = f.hits[i]
+                if only_expr_set is .Some(oes) {
+                    if hit.first > std.u32.MAX.to_u64() || !oes.contains(hit.first.to_u32()) { continue }
+                }
+                let .Some((lo, hi)) = span_of(f.spans, hit.first, hit.last) else { fail RewriteFault { why: RewriteWhy.Unmapped { symbol: f.symbol.clone() } } }
+                let .Some(before) = slice_span(body, lo, hi) else { fail RewriteFault { why: RewriteWhy.Unmapped { symbol: f.symbol.clone() } } }
+                let is_single = hit.first == hit.last
+                let slot = if is_single && hit.first < outer_ctxs.len() { outer_ctxs[hit.first] } else { OuterSlot { ctx: OuterCtx.Free, gates: OuterGates {} } }
+                let is_shorthand = is_single && before.len >= 2u64 && before.byte(0u64) == '$'
+                    && ci < interps.len() && interp_is_shorthand_name(mut interps[ci], body, lo, hi)
+                // Keep the bare `fill` compatibility-preserving wrapper wired via a reachable literal-only template
+                // (zero slots have no captures, so trailing-closure preservation does not apply).
+                let filled = if tpl.slots.len() == 0u64 && !is_shorthand && rules.len() == 1u64 && f.hits.len() == 1u64 {
+                    fill(body, f.spans, hit, tpl, lo, hi, slot, eol)
+                } else if row < scope.defs.len() {
+                    fill_with(body, f.spans, hit, tpl, FillRange { lo: lo, hi: hi, shorthand: is_shorthand }, slot, eol, scope.defs[row].def.exprs, mut interps[ci])
+                } else {
+                    fill_with(body, f.spans, hit, tpl, FillRange { lo: lo, hi: hi, shorthand: is_shorthand }, slot, eol, empty_exprs, mut interps[ci])
+                }
+                let after = match filled {
+                    .Some(code) => code,
+                    .None => match missing_capture(tpl, hit) {
+                        .Some(name) => fail RewriteFault { why: RewriteWhy.Unfilled { name } }
+                        .None => fail RewriteFault { why: RewriteWhy.Unmapped { symbol: f.symbol.clone() } }
+                    }
+                }
+                let (allowed, allowed_nl) = if after.contains("<") && after.contains(">") {
+                    let (cg, cn) = captured_generic_counts(body, f.spans, hit, tpl)
+                    (tpl.generic_spans + cg, tpl.generic_nl_calls + cn)
+                } else {
+                    (0u64, 0u64)
+                }
+                let meta = EditMeta {
+                    single: is_single && !is_shorthand,
+                    no_struct: slot.gates.no_struct && !is_shorthand,
+                    allowed_generics: allowed,
+                    allowed_nl_calls: allowed_nl,
+                }
+                let meta_key = (lo, hi, hit.first)
+                if !row_meta.contains(meta_key) { row_meta.insert(meta_key, meta) }
+                row_placed.push(Edit { rule: ri, id: f.id, symbol: f.symbol.clone(), path: f.path.clone(), lo, hi, before, after, expr: hit.first })
+            }
+            let kept = kept_matches(row_placed)?
+            if ci < edits_by_ci.len() {
+                for e in move kept {
+                    let meta_key = (e.lo, e.hi, e.expr)
+                    let meta = match row_meta.get_cloned(meta_key) {
+                        .Some(m) => m
+                        .None => EditMeta { single: false, no_struct: false, allowed_generics: 0u64, allowed_nl_calls: 0u64 }
+                    }
+                    planned_by_ci[ci].push(PlannedEdit { edit: e.clone(), single: meta.single, allowed_generics: meta.allowed_generics, allowed_nl_calls: meta.allowed_nl_calls, no_struct: meta.no_struct })
+                    edits_by_ci[ci].push(e)
+                }
+            }
+        }
+    }
+    for ci in 0..edits_by_ci.len() {
+        disjoint_rules(edits_by_ci[ci])?
+    }
+    let body_has_angle = for c in ctxs {
+        if c.body.contains("<") || c.body.contains(">") { break true }
+    } else { false }
+    let edit_has_angle = false
+    for ci in 0..planned_by_ci.len() {
+        if edit_has_angle { break }
+        for pe in planned_by_ci[ci] {
+            if pe.edit.after.contains("<") || pe.edit.after.contains(">") { edit_has_angle = true; break }
+        }
+    }
+    let any_edits = for ci in 0..planned_by_ci.len() {
+        if planned_by_ci[ci].len() > 0u64 { break true }
+    } else { false }
+    let needs_generic_pass = any_edits && (body_has_angle || edit_has_angle)
+    let final_edits: Vec<Edit> = if needs_generic_pass && ctxs.len() > 0u64 {
+        let out: Vec<Edit> = []
+        let ci: u64 = 0u64
+        for grp in move planned_by_ci {
+            grp.sort_by(|a: PlannedEdit, b: PlannedEdit| -> Ordering { a.edit.lo.cmp(b.edit.lo) })
+            let fixed = finalize_def_generic_edits(scope, ctxs[ci], move grp, mut plan.unmapped)
+            for pe in move fixed { out.push(pe.edit) }
+            ci = ci + 1u64
+        }
+        out
+    } else {
+        let out: Vec<Edit> = []
+        for bucket in move edits_by_ci {
+            for e in move bucket { out.push(e) }
+        }
+        out
+    }
+    final_edits.sort_by(|a: Edit, b: Edit| -> Ordering {
+        a.rule.cmp(b.rule).then(a.path.cmp(b.path)).then(a.lo.cmp(b.lo))
+    })
+    plan.edits = final_edits
+    plan
+}

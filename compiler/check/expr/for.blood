@@ -1,0 +1,522 @@
+/// `for` loops: the source saved, then a loop whose head tests the position (or asks the
+/// iterator for its next item), binds the item and runs the body; `continue` goes to the step.
+namespace blood.check;
+
+/// A `for`'s source, saved before the loop: the item each turn reads (Count) or the iterator
+/// each turn asks (Iter). `alias` says the item is a place the binder names (`for x in mut xs`
+/// binds `x` to `xs[i]` itself) rather than a value it copies.
+@derive(Copy)
+pub struct ForWalk { item: Option<u32>, step: ForStep, alias: bool = false }
+
+/// A consuming walk of a `Vec` (`for x in move xs`): each turn takes the item at the cursor out of
+/// the saved vector, which leaves that position empty, and `taken` counts the positions emptied.
+/// The vector is given up with that count (`buf_drop_from`: the items past it released, then the
+/// block). Where its items may be dropped a defer does so on every way out, and `defer_depth` is
+/// the scope under that defer; where they are linear only a walk that ran out gives it up, so
+/// leaving early with items still in the vector is the ownership pass's `linear_not_consumed`.
+@derive(Copy)
+pub struct ForDrain { saved: u32, taken: u32, elem: blood.TyId, vec: blood.TyId, defer_depth: Option<u64> }
+
+@derive(Copy)
+pub enum ForStep { Count { counter: blood.TyId, cursor: u32, init: u32, limit: u32, drain: Option<ForDrain> = Option<ForDrain>.None, inclusive: bool = false }, Iter { cursor: u32 } }
+
+/// The written name a call's callee names, read off the definition's dependency slots: a member or
+/// intrinsic callee has no `Target`, and probing for one would turn an ordinary
+/// `for i in 0..xs.len()` into a refusal.
+pub fn callee_written_name(env: Env, callee: std.meta.Def) -> str {
+    if callee.id >= env.d.refs.len() { return "" }
+    let slot = match env.d.refs[callee.id] { blood.DefRef.External { slot } => slot, _ => return "" }
+    if slot.to_u64() >= env.sigs.slot.len() { return "" }
+    let row = env.sigs.slot[slot.to_u64()]
+    if row.to_u64() >= env.sigs.names.len() { return "" }
+    env.sigs.names[row.to_u64()].clone()
+}
+
+/// An inclusive source arrives as `std.iter.inclusive_bound(b)`: the marker is read here and never
+/// evaluated, so nothing computes `b + 1` and `b` at `T::MAX` is a final turn rather than an overflow.
+pub fn for_inclusive_bound(env: Env, end: std.meta.Expr) -> (std.meta.Expr, bool) {
+    if end.id >= env.d.exprs.len() { return (end, false) }
+    match env.d.exprs[end.id] {
+        std.meta.ExprNode.Call { callee, args, type_args, has_member: false, .. } => {
+            if args.len() == 1 && type_args.len() == 0 && callee_written_name(env, callee) == "std.iter.inclusive_bound" {
+                let trusted = match env.d.refs[callee.id] {
+                    blood.DefRef.External { slot } => provide_row_trusted(env, blood.SlotPath { slots: [slot] }, true),
+                    _ => false,
+                }
+                if trusted { return (args[0].value, true) }
+            }
+            (end, false)
+        }
+        _ => (end, false),
+    }
+}
+
+/// `n` held in a fresh local of type `t` from here on.
+pub fn for_save(env: Env, mut s: State, n: u32, t: blood.TyId) -> u32 fails { blood.Unsupported } {
+    let local = new_view_local(mut s, t)
+    let _ = v_bind(env, mut s, local, n)?
+    local
+}
+
+pub fn for_range(env: Env, mut s: State, r: Request, written: Option<blood.TyId>, start: std.meta.Expr, end: std.meta.Expr) -> ForWalk fails { blood.Rejected, blood.Unsupported } {
+    let marked = end
+    let (limit_expr, inclusive) = for_inclusive_bound(env, marked)
+    // The marker call itself is never evaluated; its argument is, so account for the node here.
+    if inclusive { visit_expr(mut s, marked)? }
+    let declared: Option<blood.TyId> = if written is .None && scalar_bare(env, start) && scalar_bare(env, limit_expr) {
+        Option.Some(index_ty(mut s, site(r.expr))?)
+    } else { written }
+    let flip = declared is .None && scalar_bare(env, start)
+    let anchor = if flip { limit_expr } else { start }
+    let bound = match declared {
+        .Some(t) => flow_operand(env, mut s, r, anchor, t)?
+        .None => {
+            let n = expr(env, mut s, child(r, anchor, Option.None))?
+            refine_operand(env, mut s, n, anchor)?
+        }
+    }
+    let t = declared ?? known_ty(mut s, bound, site(anchor))?
+    if !(s.b.g.types.nodes[blood.Ordinal.index(t)] is blood.TyNode.Int) { fail reject_mismatch(s.b.g.types, site(anchor), index_ty(mut s, site(anchor))?, t) }
+    // The bound checked first is read before the other is checked.
+    let held = for_save(env, mut s, bound, t)?
+    let other = flow_operand(env, mut s, r, if flip { start } else { limit_expr }, t)?
+    let held_other = for_save(env, mut s, other, t)?
+    let first = if flip { held_other } else { held }
+    let last = if flip { held } else { held_other }
+    let cursor = new_view_local(mut s, t)
+    let init = scalar_read(mut s, first, start)?
+    ForWalk { item: Option.Some(scalar_read(mut s, cursor, r.expr)?), step: ForStep.Count { counter: t, cursor, init, limit: last, inclusive } }
+}
+
+/// Snapshot a plain-bits read-only `Vec<T>` as a local `[T]` slice once before a `for` loop.
+/// Keeping `{ ptr, len }` in a non-escaping slice local instead of re-reading the `Vec` header
+/// through `vec_get` on every turn stops LLVM from reloading `ptr`/`len` across aliased stores or
+/// calls (e.g. `for v in edges[u]` or `for v in g.xs`) and lets the bounds prover discharge each
+/// turn's index against the slice slot's own length rather than a field projection reset by
+/// loop-body field epochs. Non-plain-bits elements and scope-bound reference origins (such as
+/// `CancelToken` and `BorrowedFd`) stay on `vec_get`: reference-free plain-bits values always
+/// lower to `Release.Copy` at `ValMode.Static` with no element loans even when the binder is moved
+/// in the body, whereas non-copy `Op.Read` on a slice index can pick `Release.Take` when the binder
+/// is moved and fail `BorrowedWrite`, and reference-bearing values keep `check_element_origin`
+/// lender attribution on `vec_get`.
+priv fn for_vec_slice(env: Env, mut s: State, n: u32, source: blood.TyId, elem: blood.TyId, word: blood.TyId, move pure_place: Option<(u32, Vec<VStep>)>, seq: std.meta.Expr, origin: std.meta.Expr) -> (u32, u32) fails { blood.Rejected, blood.Unsupported } {
+    let slice_ty = ty(mut s, blood.TyNode.Slice { elem }, site(seq))?
+    let (local, path): (u32, Vec<VStep>) = match move pure_place {
+        Option.Some(pair) => pair
+        Option.None => (for_save(env, mut s, n, source)?, Vec.new<VStep>())
+    }
+    let base_len = v_local_use(mut s, local, path.clone(), source, seq)
+    let length = vec_len(env, mut s, base_len, origin)?
+    let base_slice = v_local_use(mut s, local, move path, source, seq)
+    let items = vec_items(env, mut s, base_slice, origin)?
+    let zero = v_lit(mut s, 0, word, seq)?
+    let handle = v_intrinsic_vals(env, mut s, "buf_slice", [items.buffer, zero, length], [], slice_ty, origin)?
+    let elems = for_save(env, mut s, handle, slice_ty)?
+    s.b.mark_loop_source(blood.Ordinal.of(elems.to_u64()))?
+    (elems, length)
+}
+
+pub fn for_seq(env: Env, mut s: State, r: Request, declared: Option<blood.TyId>, access: std.meta.Convention, seq: std.meta.Expr) -> ForWalk fails { blood.Rejected, blood.Unsupported } {
+    if access is std.meta.Convention.Inout { return for_mut_seq(env, mut s, r, declared, seq)? }
+    let n = expr(env, mut s, child(r, seq, Option.None))?
+    if access is std.meta.Convention.Move { pat_consume(env, mut s, r, seq, n)? }
+    let source = known_ty(mut s, n, site(seq))?
+    if s.b.g.types.nodes[blood.Ordinal.index(source)] is blood.TyNode.Named && std_vec(env, s, source, site(seq))? is .None { return for_iter(env, mut s, n, seq)? }
+    let word = index_ty(mut s, site(seq))?
+    let (elem, named, arr_len): (blood.TyId, bool, Option<u64>) = match s.b.g.types.nodes[blood.Ordinal.index(source)] {
+        blood.TyNode.Array { elem, len } => (elem, false, Option<u64>.Some(len.to_u64()))
+        blood.TyNode.Slice { elem } => (elem, false, Option<u64>.None)
+        blood.TyNode.Named => (std_vec(env, s, source, site(seq))? ?? fail missing(site(seq), blood.Construct.Malformed), true, Option<u64>.None)
+        blood.TyNode.Param => fail gap(site(seq), blood.Feature.TraitCall)
+        _ => fail reject(site(seq), blood.Code.TypeMismatch, [blood.DiagArg.Word { text: "a `for` walks an array, a slice, a `Vec` or an `Iter`" }, scalar_arg(s.b.g.types, source)])
+    }
+    if declared is .Some(t) { expect_same(env, s.b.g.types, t, elem, Rel.Read, site(r.expr))? }
+    let at = site(seq)
+    // `PlainBits` leaves scope-bound `@derive(Copy)` origins (`CancelToken`, `BorrowedFd`) to
+    // `NoReferences`; requiring both guarantees `implicit_copy && !holds_ref` in `blood.own`.
+    let slice_vec = named && !(access is std.meta.Convention.Move) && call_type_ok(env, mut s, elem, CallTypeRule.PlainBits, at)? && call_type_ok(env, mut s, elem, CallTypeRule.NoReferences, at)?
+    let pure_place: Option<(u32, Vec<VStep>)> = if slice_vec { coerce_pure_place(s, n) } else { Option<(u32, Vec<VStep>)>.None }
+    let (saved, cursor, i, length): (u32, u32, u32, u32) = if slice_vec {
+        let (elems, len) = for_vec_slice(env, mut s, n, source, elem, word, move pure_place, seq, r.expr)?
+        let c = new_view_local(mut s, word)
+        let idx = scalar_read(mut s, c, r.expr)?
+        (elems, c, idx, len)
+    } else {
+        let held = for_save(env, mut s, n, source)?
+        s.b.mark_loop_source(blood.Ordinal.of(held.to_u64()))?
+        let c = new_view_local(mut s, word)
+        let idx = scalar_read(mut s, c, r.expr)?
+        let len = match arr_len {
+            Option.Some(n_elems) => v_lit(mut s, n_elems, word, seq)?
+            Option.None if named => {
+                let base = scalar_read(mut s, held, seq)?
+                vec_len(env, mut s, base, r.expr)?
+            }
+            Option.None => {
+                let base = scalar_read(mut s, held, seq)?
+                v_intrinsic_vals(env, mut s, "slice_len", [base], [], word, r.expr)?
+            }
+        }
+        (held, c, idx, len)
+    }
+    let limit = for_save(env, mut s, length, word)?
+    let init = v_lit(mut s, 0, word, seq)?
+    if named && access is std.meta.Convention.Move {
+        let drain = for_drain(env, mut s, saved, source, elem, seq)?
+        return ForWalk { item: Option.None, step: ForStep.Count { counter: word, cursor, init, limit, drain: Option.Some(drain) } }
+    }
+    // The item is a read of the source at the position, made each turn.
+    let item = if named && !slice_vec {
+        let base = scalar_read(mut s, saved, seq)?
+        vec_get(env, mut s, base, i, r.expr)?
+    } else {
+        let owned = access is std.meta.Convention.Move && !ref_linear(env, mut s, elem, site(seq))?
+        let place = v_new(mut s, VShape.Place { local: saved, path: [VStep.Index { at: i, ty: elem }] }, elem, seq)
+        v_new(mut s, VShape.Use { place, access: blood.Binder.View, copy: owned }, elem, seq)
+    }
+    ForWalk { item: Option.Some(item), step: ForStep.Count { counter: word, cursor, init, limit } }
+}
+
+/// The element type a `for x in mut xs` walks: a `Vec`'s, an array's or a slice's, refused with
+/// the one message for anything else (`buf<T>` included: it is not an iterable the source order
+/// of `for` names).
+priv fn for_mut_elem(env: Env, s: State, source: blood.TyId, at: blood.Site) -> blood.TyId fails { blood.Rejected, blood.Unsupported } {
+    match s.b.g.types.nodes[blood.Ordinal.index(source)] {
+        blood.TyNode.Array { elem, .. } | blood.TyNode.Slice { elem } => elem
+        blood.TyNode.Named => std_vec(env, s, source, at)? ?? fail reject(at, blood.Code.TypeMismatch, [blood.DiagArg.Word { text: "`for x in mut xs` walks a `Vec`, an array or a slice" }, scalar_arg(s.b.g.types, source)])
+        blood.TyNode.Param => fail gap(at, blood.Feature.TraitCall)
+        _ => fail reject(at, blood.Code.TypeMismatch, [blood.DiagArg.Word { text: "`for x in mut xs` walks a `Vec`, an array or a slice" }, scalar_arg(s.b.g.types, source)])
+    }
+}
+
+/// `for x in mut xs`: each turn binds `x` as an exclusive borrow of `xs[i]` itself — the element's
+/// own place, never a copy — so `x = x + 1` and `it.qty = it.qty - 1` write the element where it
+/// lives, and an element that owns memory is never duplicated. The source is taken as one mutable
+/// place (`assign_address`), which is what refuses a read-only borrow or a `view` binding (Law M1,
+/// #147), and it is lent for the whole loop through the `[T]` handle the element places are read
+/// through. The handle is the loop source, so the loop-source rule refuses every other write to the
+/// source while an element is bound: a `push`, an assignment to `xs`, a `mut` argument or a
+/// mutating method call all name a path overlapping it (`AliasedLoopSource`).
+pub fn for_mut_seq(env: Env, mut s: State, r: Request, declared: Option<blood.TyId>, seq: std.meta.Expr) -> ForWalk fails { blood.Rejected, blood.Unsupported } {
+    let at = site(seq)
+    let src = assign_address(env, mut s, child(r, seq, Option.None))?
+    let source = known_ty(mut s, src, at)?
+    let elem = for_mut_elem(env, s, source, at)?
+    if declared is .Some(t) { expect_same(env, s.b.g.types, t, elem, Rel.Read, site(r.expr))? }
+    let word = index_ty(mut s, at)?
+    let slice_ty = ty(mut s, blood.TyNode.Slice { elem }, at)?
+    // The walk's length, read from the source before it is lent for the loop.
+    let as_view = v_new(mut s, VShape.Use { place: src, access: blood.Binder.View, copy: false }, source, seq)
+    let length = match s.b.g.types.nodes[blood.Ordinal.index(source)] {
+        blood.TyNode.Array { len, .. } => v_lit(mut s, len.to_u64(), word, seq)?
+        blood.TyNode.Slice { .. } => v_intrinsic_vals(env, mut s, "slice_len", [as_view], [], word, seq)?
+        _ => vec_len(env, mut s, as_view, r.expr)?
+    }
+    // The one handle over the source's own storage: the elements are read and written through it,
+    // so nothing is copied out and back, and the borrow it takes is what holds the source still.
+    let elems = new_local(mut s, slice_ty, blood.Binder.Mut)
+    let node = s.b.g.types.nodes[blood.Ordinal.index(source)]
+    let handle = match node {
+        // A slice is already that handle: an exclusive borrow of it is the one its elements read.
+        blood.TyNode.Slice { .. } => v_new(mut s, VShape.Use { place: src, access: blood.Binder.Mut, copy: false }, source, seq)
+        blood.TyNode.Array { .. } => {
+            let zero = v_lit(mut s, 0, word, seq)?
+            v_intrinsic_vals(env, mut s, "buf_slice_mut", [src, zero, length], [], slice_ty, seq)?
+        }
+        // A `Vec`'s elements live in the buffer its one field holds.
+        _ => {
+            let items = vec_items(env, mut s, src, r.expr)?
+            let zero = v_lit(mut s, 0, word, seq)?
+            v_intrinsic_vals(env, mut s, "buf_slice_mut", [items.buffer, zero, length], [], slice_ty, seq)?
+        }
+    }
+    let _ = v_bind(env, mut s, elems, handle)?
+    // The handle is the loop's source: reads of it are this turn's element, and any other write to
+    // what it lends is `AliasedLoopSource`.
+    s.b.mark_loop_source(blood.Ordinal.of(elems.to_u64()))?
+    let cursor = new_view_local(mut s, word)
+    let limit = for_save(env, mut s, length, word)?
+    let init = v_lit(mut s, 0, word, seq)?
+    let i = scalar_read(mut s, cursor, r.expr)?
+    let item = v_new(mut s, VShape.Place { local: elems, path: [VStep.Index { at: i, ty: elem }] }, elem, seq)
+    ForWalk { item: Option.Some(item), step: ForStep.Count { counter: word, cursor, init, limit }, alias: true }
+}
+
+/// Starts a consuming walk of the vector in `saved`: nothing taken yet, and when its items may be
+/// dropped, the defer that gives it up on every way out.
+pub fn for_drain(env: Env, mut s: State, saved: u32, vec: blood.TyId, elem: blood.TyId, seq: std.meta.Expr) -> ForDrain fails { blood.Rejected, blood.Unsupported } {
+    let word = index_ty(mut s, site(seq))?
+    let taken = new_view_local(mut s, word)
+    let none = v_lit(mut s, 0, word, seq)?
+    let _ = v_bind(env, mut s, taken, none)?
+    let defer_depth: Option<u64> = if call_discardable(env, mut s, elem, site(seq))? {
+        let depth = s.b.unwinds.len()
+        let scope = s.b.begin_defer()
+        for_release(env, mut s, saved, taken, vec, seq)?
+        let _ = s.b.end_defer(scope)?
+        Option.Some(depth)
+    } else { Option.None }
+    ForDrain { saved, taken, elem, vec, defer_depth }
+}
+
+/// Gives up the vector a consuming walk saved: the items it has not taken are released, then the
+/// block.
+pub fn for_release(env: Env, mut s: State, saved: u32, taken: u32, vec: blood.TyId, origin: std.meta.Expr) fails { blood.Rejected, blood.Unsupported } {
+    let unit = ty(mut s, blood.TyNode.Unit, site(origin))?
+    let place = v_new(mut s, VShape.Place { local: saved, path: [] }, vec, origin)
+    let moved = v_new(mut s, VShape.Use { place, access: blood.Binder.Move, copy: false }, vec, origin)
+    let from = scalar_read(mut s, taken, origin)?
+    let _ = v_intrinsic_vals(env, mut s, "buf_drop_from", [moved, from], [], unit, origin)?
+}
+
+pub fn for_iter(env: Env, mut s: State, n: u32, seq: std.meta.Expr) -> ForWalk fails { blood.Rejected, blood.Unsupported } {
+    let source = known_ty(mut s, n, site(seq))?
+    ForWalk { item: Option.None, step: ForStep.Iter { cursor: for_save(env, mut s, n, source)? } }
+}
+
+pub fn for_binder(d: blood.Def, p: std.meta.Pat, at: blood.Site, trail: PatTrail) fails { blood.Rejected, blood.Unsupported } {
+    let next = (trail.fresh(p, d.pats)) ?? fail missing(at, blood.Construct.Malformed)
+    match d.pats[p.id] {
+        std.meta.PatNode.Bind | std.meta.PatNode.Wildcard => ()
+        std.meta.PatNode.Tuple { items } => {
+            for part in items { for_binder(d, part, at, next)? }
+        }
+        std.meta.PatNode.Struct { fields, .. } => {
+            for f in fields { for_binder(d, f.pat, at, next)? }
+        }
+        _ => fail reject(at, blood.Code.UnsupportedPattern, [blood.DiagArg.Word { text: "a `for` binder only allows bindings, wildcards (`_`), tuples, and struct patterns" }])
+    }
+}
+
+/// One turn's test, written at the loop's head: on the continue side the item (bound to a fresh
+/// root) and the block the turn's step goes to; the side where the source is exhausted.
+@derive(Copy)
+pub struct ForTurn { item: u32, exhausted: blood.cfg.BlockId, cont: Option<blood.cfg.BlockId>, item_local: Option<u32> = Option.None }
+
+/// The test of a counting turn (`cursor < limit`), then the successor position, held before the
+/// body runs: `continue` and the body's end go on with it.
+pub fn for_count_turn(env: Env, mut s: State, r: Request, w: ForWalk, ef: EmitLoopFrame) -> ForTurn fails { blood.Rejected, blood.Unsupported } {
+    let ForStep.Count { counter, cursor, limit, drain, inclusive, .. } = w.step else { fail missing(site(r.expr), blood.Construct.Malformed) }
+    let boolean = ty(mut s, blood.TyNode.Bool, site(r.expr))?
+    let i = scalar_read(mut s, cursor, r.expr)?
+    let last = scalar_read(mut s, limit, r.expr)?
+    // An inclusive source tests `<=` and its last turn leaves the loop instead of adding one to the
+    // bound, so `T::MAX` is visited rather than overflowing.
+    let op: std.meta.BinOp = if inclusive { std.meta.BinOp.Le } else { std.meta.BinOp.Lt }
+    let cond = v_binary(env, mut s, op, i, last, boolean, r.expr)?
+    let .Some((yes, no)) = v_branch(env, mut s, cond, r.expr)? else { fail missing(site(r.expr), blood.Construct.Malformed) }
+    s.b.enter(yes)?
+    let successor: Option<u32> = if inclusive {
+        Option<u32>.None
+    } else {
+        let next = new_view_local(mut s, counter)
+        let one = v_lit(mut s, 1, counter, r.expr)?
+        let at = scalar_read(mut s, cursor, r.expr)?
+        let plus = v_binary(env, mut s, std.meta.BinOp.Add, at, one, counter, r.expr)?
+        let _ = v_bind(env, mut s, next, plus)?
+        Option<u32>.Some(next)
+    }
+    // A consuming turn takes its item here and counts it gone before anything else can run.
+    let item = match drain {
+        .Some(d) => {
+            let base = scalar_read(mut s, d.saved, r.expr)?
+            let items = vec_items(env, mut s, base, r.expr)?
+            let pos = scalar_read(mut s, cursor, r.expr)?
+            let took = v_intrinsic_vals(env, mut s, "buf_take", [items.buffer, pos], [], d.elem, r.expr)?
+            let .Some(drain_next) = successor else { fail missing(site(r.expr), blood.Construct.Malformed) }
+            let gone = scalar_read(mut s, drain_next, r.expr)?
+            let _ = v_bind(env, mut s, d.taken, gone)?
+            took
+        }
+        .None => w.item ?? fail missing(site(r.expr), blood.Construct.Malformed)
+    }
+    // The step: the next turn at the successor position.
+    let saved = s.b.at
+    let cont = s.b.new_block()
+    s.b.enter(cont)?
+    match successor {
+        .Some(next_local) => {
+            let next = scalar_read(mut s, next_local, r.expr)?
+            let .Some(temp) = v_value(env, mut s, next)? else { fail missing(site(r.expr), blood.Construct.Malformed) }
+            s.b.loop_recur(ef, [temp])?
+        }
+        .None => {
+            // The last turn leaves for the exhausted block instead of computing `limit + 1`.
+            let cur = scalar_read(mut s, cursor, r.expr)?
+            let lim = scalar_read(mut s, limit, r.expr)?
+            let eq = v_binary(env, mut s, std.meta.BinOp.Eq, cur, lim, boolean, r.expr)?
+            let .Some((fin, more)) = v_branch(env, mut s, eq, r.expr)? else { fail missing(site(r.expr), blood.Construct.Malformed) }
+            s.b.enter(fin)?
+            s.b.end(blood.cfg.Term.Goto { to: no })?
+            s.b.enter(more)?
+            let next_local = new_view_local(mut s, counter)
+            let one = v_lit(mut s, 1, counter, r.expr)?
+            let at = scalar_read(mut s, cursor, r.expr)?
+            let plus = v_binary(env, mut s, std.meta.BinOp.Add, at, one, counter, r.expr)?
+            let _ = v_bind(env, mut s, next_local, plus)?
+            let next = scalar_read(mut s, next_local, r.expr)?
+            let .Some(temp) = v_value(env, mut s, next)? else { fail missing(site(r.expr), blood.Construct.Malformed) }
+            s.b.loop_recur(ef, [temp])?
+        }
+    }
+    s.b.at = saved
+    ForTurn { item, exhausted: no, cont: Option.Some(cont) }
+}
+
+/// The test of an iterator turn: its `next` asked, the item bound from `Some`.
+pub fn for_iter_turn(env: Env, mut s: State, r: Request, w: ForWalk, declared: Option<blood.TyId>) -> ForTurn fails { blood.Rejected, blood.Unsupported } {
+    let ForStep.Iter { cursor } = w.step else { fail missing(site(r.expr), blood.Construct.Malformed) }
+    let seq_at = site(r.expr)
+    let step = iter_step(env, mut s, cursor, wiring_of(r, ImplNeed.All), r.expr)?
+    let option = known_ty(mut s, step.call, seq_at)?
+    let parts = failure_parts(env, mut s, option, blood.STD_OPTION_ORIGIN, seq_at)?
+    if parts.len() != 2 || parts[0].len() != 0 || parts[1].len() != 1 || !same(env, s.b.g.types, parts[1][0], step.item, seq_at)? { fail missing(seq_at, blood.Construct.TraitOpForm) }
+    let got = new_view_local(mut s, step.item)
+    let .Some(temp) = v_value(env, mut s, step.call)? else { fail missing(seq_at, blood.Construct.Malformed) }
+    let none = s.b.new_block()
+    let some = s.b.new_block()
+    v_at(mut s, r.expr.id.to_u32())
+    s.b.end(blood.cfg.Term.Switch { on: temp, arms: [blood.cfg.Arm { tag: 0, to: none }, blood.cfg.Arm { tag: 1, to: some }], default: Option.None })?
+    s.b.enter(some)?
+    let whole = s.b.root(blood.cfg.Root.Temp { temp }, option)
+    let .Some(place) = v_path(env, mut s, whole, [VStep.VariantField { variant: 1, index: 0, ty: step.item }])? else { fail missing(seq_at, blood.Construct.Malformed) }
+    let use_site = s.b.next_use(place, blood.cfg.Use.View)
+    let _ = s.b.emit(blood.cfg.Op.Bind { local: blood.Ordinal.of(got.to_u64()), site: use_site })?
+    let read = v_local_use(mut s, got, move [], step.item, r.expr)
+    let item = match declared {
+        .Some(t) => {
+            let m = refine_read(env, mut s, read, t, blood.Binder.View, r.expr)?
+            let mt = known_ty(mut s, m, site(r.expr))?
+            expect_same(env, s.b.g.types, t, mt, Rel.Read, site(r.expr))?
+            m
+        }
+        .None => read
+    }
+    ForTurn { item, exhausted: none, cont: Option.None, item_local: Option.Some(got) }
+}
+
+/// The body of a turn: the binder's pattern over the item, the body, and on its end the step.
+/// Returns the loop's frame with its exits. A `Mut` binder is an exclusive walk: each binding names
+/// the element's own place instead of a value copied out of it.
+pub fn for_body(env: Env, mut s: State, r: Request, each: std.meta.ForExpr, turn: ForTurn, move frame: LoopFrame, elem: blood.TyId, unit: blood.TyId, binder: blood.Binder) -> LoopFrame fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    for_binder(env.d, each.binder, at, PatTrail { ids: [] })?
+    let linear = ref_linear(env, mut s, elem, at)?
+    let owned_item = binder is blood.Binder.Move || turn.item_local is Option.Some
+    let consume = owned_item && linear
+    let access = if consume { PatInput.Consume } else { PatInput.View }
+    let plan = pat_walk(env, mut s, each.binder, PatPlace { path: [], t: elem, input: access }, at, PatTrail { ids: [] })?
+    let pat = pat_scope(mut s, plan, binder)
+    let borrow = !(binder is blood.Binder.Mut) && access is PatInput.View && pat_peel_has_linear(env, mut s, elem, at)?
+    if borrow { pat_downgrade_linear_views(env, mut s, mut pat.bindings, at)? }
+    let apart = consume && pat_opens(env.d.pats, each.binder, PatTrail { ids: [] })
+    // The item is bound to its root here; the pattern's tree is written here once the body is.
+    // An exclusive walk (`for x in mut xs`) binds no value at all: its root and every binding name
+    // the element's own place, so the body's reads and writes land on `xs[i]`.
+    let root = if apart { pat_root(mut s, elem, blood.PatternExit.Apart) } else { new_view_local(mut s, elem) }
+    if binder is blood.Binder.Mut {
+        let .Some(place) = v_place_of(env, mut s, turn.item, VForming.Hold)? else { fail missing(at, blood.Construct.Malformed) }
+        s.b.alias_local(blood.Ordinal.of(root.to_u64()), place)
+        for item in mut pat.bindings {
+            let .Some(sub) = v_path(env, mut s, place, item.path.clone())? else { fail missing(at, blood.Construct.Malformed) }
+            if s.b.g.place_view(sub).steps.any(|st| st is blood.cfg.Step.Deref) {
+                item.binding.binder = blood.Binder.View
+            }
+            s.b.alias_local(blood.Ordinal.of(item.binding.local.to_u64()), sub)
+        }
+    } else if !consume && linear { let _ = v_bind_view(env, mut s, root, turn.item)? }
+    else { let _ = v_bind(env, mut s, root, turn.item)? }
+    let req = statement(r, each.body)
+    for b in pat.bindings { req.scope.push(b.binding.clone()) }
+    let dispatch = s.b.at
+    s.b.at = Option.None
+    let body = s.b.new_block()
+    s.b.enter(body)?
+    let locals = pat_locals(root, pat.bindings)
+    if turn.item_local is .Some(got) { locals.push(blood.Ordinal.of(got.to_u64())) }
+    let depth = s.b.open_scope(move locals)
+    let (n, out): (u32, LoopFrame) = try { with_loop(env, mut s, move frame, req)? } catch {
+        other => { s.b.unwinds.truncate(depth); fail other }
+    }
+    if !flow_dead(s, n) {
+        try {
+            let m = discard_value(env, mut s, n, each.body)?
+            let _ = expect_node(env, mut s, m, unit, site(each.body), blood.Code.TypeMismatch)?
+            let _ = v_value(env, mut s, m)?
+            loop_continue(mut s.b, s.cur, out, [], r.expr)?
+        } catch {
+            other => { s.b.unwinds.truncate(depth); fail other }
+        }
+    }
+    // loop_continue above (and every early exit) already unwound this turn.
+    s.b.close_scope(depth)?
+    let done = s.b.at
+    let rows = ref_rows(plan, pat.bindings, body, at)?
+    let fuel: u64 = 8192
+    s.b.at = dispatch
+    pat_tree(env, mut s, DecisionEnv { root, origin: r.expr, borrow }, rows, [], mut fuel)?
+    s.b.at = done
+    out
+}
+
+pub fn for_loop(env: Env, mut s: State, r: Request, each: std.meta.ForExpr) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    if env.own.node is blood.SigNode.Const { fail reject(at, blood.Code.InvalidConstExpression, []) }
+    let declared: Option<blood.TyId> = if open_for(env.open, r.expr.id.to_u32()) { Option.None } else { Option.Some(annotation(env, mut s, each.ty, at)?) }
+    let w = match each.source {
+        std.meta.ForSource.Range { start, end } => for_range(env, mut s, r, declared, start, end)?
+        std.meta.ForSource.Seq { access, seq } => for_seq(env, mut s, r, declared, access, seq)?
+    }
+    let unit = ty(mut s, blood.TyNode.Unit, at)?
+    let drain: Option<ForDrain> = match w.step { ForStep.Count { drain, .. } => drain, ForStep.Iter { .. } => Option.None }
+    let (state, init): (Vec<u32>, Vec<blood.cfg.TempId>) = match w.step {
+        ForStep.Count { counter, cursor, init, .. } => ([cursor], [v_value_as(env, mut s, init, counter)? ?? s.b.temp(counter)])
+        ForStep.Iter { .. } => ([], [])
+    }
+    let loop_elab: Mode = if each.else_body is .None { Mode.Check { expected: unit, origin: ExpectOrigin.LoopBreak { site: at } } } else { r.ctx.elab }
+    let ef = loop_open(mut s, r.expr, loop_elab, state, init)?
+    let turn = match w.step {
+        ForStep.Count { .. } => for_count_turn(env, mut s, r, w, ef)?
+        ForStep.Iter { .. } => for_iter_turn(env, mut s, r, w, declared)?
+    }
+    let elem = known_ty(mut s, turn.item, at)?
+    if declared is .None { seal_patch(mut s, SealPatch.ForTy { expr: r.expr.id.to_u32(), ty: elem }) }
+    let next: Option<u32> = match w.step { ForStep.Count { cursor, .. } => Option.Some(cursor), ForStep.Iter { .. } => Option.None }
+    let frame = LoopFrame { state, elab: loop_elab, kind: LoopKind.For { next, with_else: each.else_body is Option.Some }, emit: Option.Some(ef.clone()), body: s.cur, cont: turn.cont }
+    // A range's position and an item taken out of a consumed vector are the body's own. An
+    // exclusive walk (`for x in mut xs`) binds the element itself rather than a value of it.
+    let owned = !(each.source is std.meta.ForSource.Seq) || drain is Option.Some
+    let binder: blood.Binder = if w.alias { blood.Binder.Mut } else if owned { blood.Binder.Move } else { blood.Binder.View }
+    let out = for_body(env, mut s, r, each, turn, move frame, elem, unit, binder)?
+    // The source exhausted: the loop leaves with unit, or with its `else`'s value when it breaks
+    // with one.
+    s.b.at = Option.None
+    s.b.enter(turn.exhausted)?
+    // A walk that ran out took every item: where no defer gives the vector up, this does.
+    if drain is .Some(d) && d.defer_depth is .None { for_release(env, mut s, d.saved, d.taken, d.vec, r.expr)? }
+    let value = match each.else_body {
+        .Some(e) if out.exit is Option.Some => {
+            let bt = out.exit ?? fail missing(at, blood.Construct.Malformed)
+            let fb = expr(env, mut s, child_mode(r, e, loop_break_mode(out.exit, r.ctx.elab, site(e))))?
+            elab_join_arm_as(env, mut s, mut bt, fb, Rel.Exact, ExpectOrigin.Slot { site: site(e) }, blood.Code.TypeMismatch)?
+            // The else's value leaves the `for` itself, as a break does.
+            loop_exit(env, mut s, mut out, fb, r.expr)?
+            loop_close(env, mut s, ef, out, bt, r.expr)?
+        }
+        .Some(e) => {
+            let done = v_unit(mut s, unit, r.expr)?
+            loop_exit(env, mut s, mut out, done, r.expr)?
+            let _ = loop_close(env, mut s, ef, out, unit, r.expr)?
+            let fb = expr(env, mut s, child_mode(r, e, loop_break_mode(out.exit, r.ctx.elab, site(e))))?
+            fb
+        }
+        .None => {
+            let done = v_unit(mut s, unit, r.expr)?
+            loop_exit(env, mut s, mut out, done, r.expr)?
+            loop_close(env, mut s, ef, out, unit, r.expr)?
+        }
+    }
+    // The loop is left: the defer that gives a consumed vector up runs here and goes out of scope.
+    if drain is .Some(d) && d.defer_depth is .Some(depth) { s.b.pop_scope(depth)? }
+    value
+}

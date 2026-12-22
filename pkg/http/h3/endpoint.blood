@@ -1,0 +1,1617 @@
+/// Live UDP HTTP/3 `Client` and multi-connection `Server` built over `quic.Client` / `quic.Server`.
+///
+/// Shares 100% of the RFC 9114 + RFC 9204 + RFC 9297 protocol state machine (`State`) with
+/// sans-I/O `Connection`, adding batched UDP transport I/O, convenience synchronous/pipelined
+/// `request` / `recv_response` helpers, and multi-connection server event dispatch.
+namespace http.h3
+
+priv const CL_RESERVE_THRESHOLD: u64 = 65_536u64
+priv const CL_RESERVE_MAX: u64 = 16_777_216u64
+
+priv fn u64_vec_contains(v: Vec<u64>, x: u64) -> bool {
+    for item in v {
+        if item == x { return true }
+    }
+    false
+}
+
+priv struct PartialResponse {
+    status: u16 = 0u16,
+    expected_cl: Option<u64> = .None,
+    headers: Vec<Header> = [],
+    body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    trailers: Vec<Header> = [],
+}
+
+/// Live UDP HTTP/3 client connection.
+///
+/// Linear resource: consume once via `Client.close` or `Client.destroy`.
+pub linear struct Client {
+    priv qcli: quic.Client,
+    priv state: State,
+    priv rx_buf: std.bytes.Bytes,
+    priv partials: Map<u64, PartialResponse>,
+    priv completed: Map<u64, Response>,
+    priv reset_streams: Map<u64, u64>,
+    priv oversized_streams: Map<u64, u8>,
+    priv active_streams: Map<u64, u8>,
+    priv conn_closed: Option<(bool, u64, str)>,
+}
+
+/// Connects to an HTTP/3 server at `remote`, enforces ALPN `"h3"`, and sends opening `SETTINGS`.
+pub fn Client.connect(
+    remote: std.sys.SocketAddr,
+    quic_config: quic.ClientConfig,
+    h3_config: Config,
+) -> Client needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let qcli = quic.Client.connect(remote, quic_config) catch { e => fail map_quic_err(e) }
+
+    let alpn = qcli.negotiated_alpn()
+    if !(alpn == .Some(ALPN)) {
+        qcli.close(ERR_GENERAL_PROTOCOL_ERROR, "ALPN h3 not negotiated")
+        fail Error.ProtocolError { code: ERR_GENERAL_PROTOCOL_ERROR, detail: "server did not negotiate h3 ALPN" }
+    }
+
+    let cli = Client {
+        qcli: move qcli,
+        state: State.new(.Client, h3_config),
+        rx_buf: std.bytes.Bytes.with_capacity(RX_CHUNK_BYTES),
+        partials: Map.new(),
+        completed: Map.new(),
+        reset_streams: Map.new(),
+        oversized_streams: Map.new(),
+        active_streams: Map.new(),
+        conn_closed: .None,
+    }
+    errdefer cli.destroy()
+
+    let ctrl = cli.qcli.open_uni_stream() catch { e => fail map_quic_err(e) }
+    let qenc = cli.qcli.open_uni_stream() catch { e => fail map_quic_err(e) }
+    let qdec = cli.qcli.open_uni_stream() catch { e => fail map_quic_err(e) }
+    let init_res: Result<(), Error> = try {
+        cli.state.init_local_streams(ctrl, qenc, qdec)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if init_res is .Err(e) {
+        if cli.state.is_protocol_closed() {
+            let _ = cli.apply_actions()
+        }
+        fail e
+    }
+    let _ = cli.flush_control_streams()
+    cli.qcli.flush() catch { e => fail map_quic_err(e) }
+    cli
+}
+
+pub fn Client.local_addr(c: Client) -> std.sys.SocketAddr { c.qcli.local_addr() }
+pub fn Client.remote_addr(c: Client) -> std.sys.SocketAddr { c.qcli.remote_addr() }
+pub fn Client.negotiated_alpn(c: Client) -> Option<str> needs { quic.Native } { c.qcli.negotiated_alpn() }
+pub fn Client.peer_settings(c: Client) -> Option<Settings> { c.state.peer_settings() }
+pub fn Client.stats(c: Client) -> quic.ConnStats needs { quic.Native } { c.qcli.stats() }
+pub fn Client.is_closed(c: Client) -> bool needs { quic.Native } { c.qcli.is_closed() || c.state.is_protocol_closed() || c.conn_closed is .Some(_) }
+pub fn Client.close_info(c: Client) -> Option<quic.CloseInfo> needs { quic.Native } { c.qcli.close_info() }
+
+priv fn Client.closed_error(c: Client) -> Error needs { quic.Native } {
+    if c.conn_closed is .Some((is_app, code, reason)) {
+        return Error.Closed { is_application: is_app, code, reason: reason.clone() }
+    }
+    if c.state.closed_err is .Some((code, reason)) {
+        return Error.Closed { is_application: true, code, reason: reason.clone() }
+    }
+    if c.qcli.close_info() is .Some(ci) {
+        return Error.Closed { is_application: ci.is_application, code: ci.code, reason: ci.reason.clone() }
+    }
+    Error.Closed { is_application: false, code: 0u64, reason: "HTTP/3 connection closed" }
+}
+
+priv fn Client.record_closed(mut c: Client, is_application: bool, code: u64, reason: str) {
+    if c.conn_closed is .None {
+        c.conn_closed = .Some((is_application, code, reason.clone()))
+    }
+}
+
+priv fn Client.ensure_open(c: Client) needs { quic.Native } fails { Error } {
+    if c.is_closed() {
+        fail c.closed_error()
+    }
+}
+
+priv fn Client.ensure_open_draining(mut c: Client) needs { quic.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    if c.state.is_protocol_closed() {
+        let _ = c.apply_actions()
+    }
+    c.ensure_open()?
+}
+
+priv fn drain_buf_to_qcli(
+    mut qcli: quic.Client,
+    sid_opt: Option<quic.StreamId>,
+    mut buf: CriticalTxBuf,
+) -> bool needs { quic.Native } {
+    if critical_tx_is_empty(buf) { return false }
+    let .Some(sid) = sid_opt else { return false }
+    let wr = try qcli.stream_write(sid, critical_tx_view(buf), false)
+    let queued = false
+    if wr is .Ok(n) && n > 0u64 {
+        queued = true
+        critical_tx_advance(mut buf, n)
+    }
+    queued
+}
+
+priv fn Client.flush_control_streams(mut c: Client) -> bool needs { quic.Native } {
+    if !c.state.local_streams_ready() || c.state.is_protocol_closed() { return false }
+    let a = drain_buf_to_qcli(mut c.qcli, c.state.local_ctrl_stream, mut c.state.ctrl_tx)
+    let b = drain_buf_to_qcli(mut c.qcli, c.state.local_qpack_enc_stream, mut c.state.qpack_enc_tx)
+    let d = drain_buf_to_qcli(mut c.qcli, c.state.local_qpack_dec_stream, mut c.state.qpack_dec_tx)
+    a || b || d
+}
+
+priv fn Client.write_stream_bytes(
+    mut c: Client,
+    stream_id: quic.StreamId,
+    data: [u8],
+    fin: bool,
+) needs { quic.Native } fails { Error } {
+    let raw = stream_id.raw()
+    if state_has_pending_tx(c.state, raw) {
+        state_queue_stream_tx(mut c.state, raw, data, fin)
+        let _ = c.flush_one_pending(stream_id)
+        return
+    }
+    if data.len() == 0u64 {
+        if fin {
+            let _ = c.qcli.stream_write(stream_id, b"", true) catch { e => fail map_quic_err(e) }
+        }
+        return
+    }
+    let n = c.qcli.stream_write(stream_id, data, fin) catch { e => fail map_quic_err(e) }
+    if n < data.len() {
+        state_queue_stream_tx(mut c.state, raw, data[n..data.len()], fin)
+    }
+}
+
+priv fn Client.flush_one_pending(mut c: Client, stream_id: quic.StreamId) -> bool needs { quic.Native } {
+    let raw = stream_id.raw()
+    let .Some(p) = c.state.pending_tx.remove(raw) else { return false }
+    let view = p.buf.view_of()
+    let queued = false
+    if p.offset < view.len() {
+        let wr = try c.qcli.stream_write(stream_id, view[p.offset..view.len()], p.fin)
+        match wr {
+            .Ok(n) => {
+                p.offset += n
+                if n > 0u64 { queued = true }
+            }
+            .Err(_) => { return queued }
+        }
+    } else if p.fin {
+        match (try c.qcli.stream_write(stream_id, b"", true)) {
+            .Ok(_) => { queued = true }
+            .Err(_) => { return queued }
+        }
+    }
+    if p.offset < view.len() {
+        c.state.pending_tx.insert(raw, move p)
+    }
+    queued
+}
+
+priv fn Client.apply_actions(mut c: Client) -> bool needs { quic.Native, std.sys.Net, std.sys.Clock } {
+    let queued = false
+    while c.state.next_action() is .Some(act) {
+        match act {
+            .ResetStream { stream_id, error_code } => {
+                match (try c.qcli.stream_reset(stream_id, error_code)) {
+                    .Ok(()) => { queued = true }
+                    .Err(_) => ()
+                }
+            }
+            .StopSending { stream_id, error_code } => {
+                match (try c.qcli.stream_stop_sending(stream_id, error_code)) {
+                    .Ok(()) => { queued = true }
+                    .Err(_) => ()
+                }
+            }
+            .CloseConn { error_code, reason } => {
+                c.qcli.send_close(error_code, reason)
+                if c.conn_closed is .None {
+                    c.conn_closed = .Some((true, error_code, reason.clone()))
+                }
+                c.state.events.push(.Closed { is_application: true, code: error_code })
+            }
+        }
+    }
+    queued
+}
+
+priv fn Client.pump_events(mut c: Client) -> bool needs { quic.Native, std.sys.Net, std.sys.Clock } {
+    let queued = false
+    while c.qcli.next_event() is .Some(ev) {
+        match ev {
+            .StreamReadable { id, fin: ev_fin } => {
+                let want = state_rx_chunk_hint(c.state, id)
+                loop {
+                    c.rx_buf.clear()
+                    let r_res = try c.qcli.stream_read(id, mut c.rx_buf, want)
+                    match r_res {
+                        .Err(_) => break
+                        .Ok(r) => {
+                            let is_reset = if r.fin && !ev_fin {
+                                match (try c.qcli.stream_state(id)) {
+                                    .Ok(ss) => ss.peer_reset is .Some(_),
+                                    .Err(_) => false,
+                                }
+                            } else {
+                                false
+                            }
+                            if !is_reset && (r.bytes_read > 0u64 || r.fin) {
+                                let taken = std.mem.take(mut c.rx_buf)
+                                c.rx_buf = state_on_stream_data_owned(mut c.state, id, move taken, r.fin)
+                            }
+                            if r.fin || r.bytes_read < want { break }
+                            want = RX_CHUNK_BYTES
+                        }
+                    }
+                }
+            }
+            .StreamWritable { id } => {
+                if c.flush_one_pending(id) { queued = true }
+            }
+            .StreamReset { id, error_code } => {
+                c.state.on_stream_reset(id, error_code)
+            }
+            .StreamStopSending { id, error_code } => {
+                c.state.on_stop_sending(id, error_code)
+            }
+            .StreamClosed { id, .. } => {
+                c.state.on_stream_closed(id)
+            }
+            .DatagramReceived => {
+                loop {
+                    c.rx_buf.clear()
+                    let dg_res = try c.qcli.recv_datagram(mut c.rx_buf)
+                    match dg_res {
+                        .Ok(.Some(n)) => c.state.on_datagram(c.rx_buf.view_of()[0u64..n])
+                        _ => break
+                    }
+                }
+            }
+            .ConnectionClosed { is_application, code } => {
+                if c.conn_closed is .None {
+                    match c.qcli.close_info() {
+                        .Some(info) => c.conn_closed = .Some((info.is_application, info.code, info.reason.clone())),
+                        .None => c.conn_closed = .Some((is_application, code, "QUIC connection closed")),
+                    }
+                }
+                c.state.events.push(.Closed { is_application, code })
+            }
+            _ => ()
+        }
+    }
+    if !c.is_closed() {
+        if c.flush_control_streams() { queued = true }
+    }
+    if c.apply_actions() { queued = true }
+    queued
+}
+
+/// Flushes queued HTTP/3 frames and outgoing UDP packets.
+pub fn Client.flush(mut c: Client) needs { quic.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    c.ensure_open_draining()?
+    if !c.is_closed() {
+        let _ = c.flush_control_streams()
+    }
+    let _ = c.apply_actions()
+    c.qcli.flush() catch { e => {
+        if e is .Closed { is_application, code, reason } {
+            c.record_closed(is_application, code, reason.clone())
+        }
+        fail map_quic_err(e)
+    } }
+}
+
+/// Drives one UDP poll/recv/timer/flush iteration and pumps HTTP/3 events.
+pub fn Client.drive_once(
+    mut c: Client,
+    timeout_ms: u64,
+) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    if c.is_closed() {
+        let _ = c.pump_events()
+        if c.state.is_protocol_closed() {
+            let _ = c.apply_actions()
+        }
+        fail c.closed_error()
+    }
+    let _ = c.flush_control_streams()
+    let drive_res = try c.qcli.drive_once(timeout_ms)
+    match drive_res {
+        .Ok(()) => {
+            let queued = c.pump_events()
+            if queued && !c.is_closed() {
+                let flush_res = try c.qcli.flush()
+                match flush_res {
+                    .Ok(()) => ()
+                    .Err(.Closed { is_application, code, reason }) => {
+                        c.record_closed(is_application, code, reason)
+                        let _ = c.pump_events()
+                        fail Error.Closed { is_application, code, reason }
+                    }
+                    .Err(other) => fail map_quic_err(other)
+                }
+            }
+        }
+        .Err(quic.Error.Closed { is_application, code, reason }) => {
+            let _ = c.pump_events()
+            c.record_closed(is_application, code, reason)
+            fail Error.Closed { is_application, code, reason }
+        }
+        .Err(other) => {
+            let _ = c.pump_events()
+            fail map_quic_err(other)
+        }
+    }
+}
+
+/// Pops the next raw HTTP/3 `Event` (for streaming or custom event-loop callers).
+pub fn Client.next_event(mut c: Client) -> Option<Event> {
+    let ev = c.state.next_event()
+    if ev is .Some(e) {
+        match e {
+            .Headers { stream_id, fin } => {
+                if fin { let _ = c.active_streams.remove(stream_id.raw()) }
+            }
+            .Data { stream_id, fin } => {
+                if fin { let _ = c.active_streams.remove(stream_id.raw()) }
+            }
+            .Finished { stream_id } => { let _ = c.active_streams.remove(stream_id.raw()) }
+            .StreamReset { stream_id, .. } => { let _ = c.active_streams.remove(stream_id.raw()) }
+            _ => ()
+        }
+    }
+    ev
+}
+
+/// Returns a consumed `Event.Data` buffer to this client's bounded recycle pool.
+pub fn Client.recycle_buf(mut c: Client, move buf: std.bytes.Bytes) {
+    c.state.recycle_buf(move buf)
+}
+
+/// Opens a request stream and queues `HEADERS` (with optional `end_stream`).
+///
+/// If the newly opened stream exceeds the peer's `GOAWAY` ID, cancellation (`RESET_STREAM`/`STOP_SENDING`)
+/// is transmitted immediately before returning `Error.GoAway`.
+/// Call `flush()`, `drive_once()`, or `recv_response()` to transmit batched UDP packets.
+pub fn Client.send_headers(
+    mut c: Client,
+    headers: Vec<Header>,
+    end_stream: bool,
+) -> quic.StreamId needs { quic.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    c.ensure_open_draining()?
+    let _ = validate_request_headers(headers, peer_connect_protocol_enabled(c.state))?
+    let sid = c.qcli.open_bidi_stream() catch { e => fail map_quic_err(e) }
+    match c.state.peer_goaway_id() {
+        .Some(gid) => {
+            if sid.raw() >= gid {
+                c.state.cancel_stream(sid, ERR_REQUEST_CANCELLED)
+                if !c.is_closed() {
+                    let _ = c.flush_control_streams()
+                }
+                let _ = c.apply_actions()
+                fail Error.GoAway { id: gid }
+            }
+        }
+        .None => ()
+    }
+    c.state.register_client_request(sid, headers)
+    c.state.frame_scratch.clear()
+    let fbuf = std.mem.take(mut c.state.frame_scratch)
+    let enc_res: Result<(), Error> = try {
+        c.state.encode_headers_into(sid, headers, mut fbuf)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if enc_res is .Err(e) {
+        c.state.frame_scratch = move fbuf
+        if c.state.is_protocol_closed() {
+            let _ = c.apply_actions()
+        }
+        fail e
+    }
+    let _ = c.flush_control_streams()
+    c.write_stream_bytes(sid, fbuf.view_of(), end_stream)?
+    c.state.frame_scratch = move fbuf
+    c.active_streams.insert(sid.raw(), 1u8)
+    sid
+}
+
+/// Queues a streaming `DATA` chunk on `stream_id` with optional `end_stream`.
+pub fn Client.send_data(
+    mut c: Client,
+    stream_id: quic.StreamId,
+    data: [u8],
+    end_stream: bool,
+) needs { quic.Native } fails { Error } {
+    c.ensure_open()?
+    if data.len() == 0u64 {
+        if end_stream {
+            c.write_stream_bytes(stream_id, b"", true)?
+        }
+        return
+    }
+    c.state.frame_scratch.clear()
+    let fbuf = std.mem.take(mut c.state.frame_scratch)
+    if data.len() <= COALESCE_BODY_MAX {
+        let _ = encode_data_frame(data, mut fbuf)?
+        c.write_stream_bytes(stream_id, fbuf.view_of(), end_stream)?
+    } else {
+        let _ = encode_frame_header(FRAME_DATA, data.len(), mut fbuf)?
+        c.write_stream_bytes(stream_id, fbuf.view_of(), false)?
+        c.write_stream_bytes(stream_id, data, end_stream)?
+    }
+    c.state.frame_scratch = move fbuf
+}
+
+/// Queues trailing `HEADERS` on `stream_id` and closes the request send side.
+/// If encoding overflows `max_control_tx_buf`, the pending `CONNECTION_CLOSE` is transmitted on the
+/// next `flush()`, `drive_once()`, `recv_response()`, `close()`, or `send_*` call that carries `Net`
+/// and `Clock`.
+pub fn Client.send_trailers(
+    mut c: Client,
+    stream_id: quic.StreamId,
+    trailers: Vec<Header>,
+) needs { quic.Native } fails { Error } {
+    c.ensure_open()?
+    validate_trailers(trailers)?
+    c.state.frame_scratch.clear()
+    let fbuf = std.mem.take(mut c.state.frame_scratch)
+    let res: Result<(), Error> = try {
+        c.state.encode_headers_into(stream_id, trailers, mut fbuf)?
+        let _ = c.flush_control_streams()
+        c.write_stream_bytes(stream_id, fbuf.view_of(), true)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    c.state.frame_scratch = move fbuf
+    match res {
+        .Ok(()) => ()
+        .Err(e) => fail e
+    }
+}
+
+/// Zero-copy fast path: queues a request directly from `target` and a body slice `[u8]` without
+/// allocating intermediate header vectors or cloning the body.
+///
+/// If the newly opened stream exceeds the peer's `GOAWAY` ID, cancellation (`RESET_STREAM`/`STOP_SENDING`)
+/// is transmitted immediately before returning `Error.GoAway`.
+/// Call `flush()`, `drive_once()`, or `recv_response()` to transmit batched UDP packets.
+pub fn Client.send_request_bytes(
+    mut c: Client,
+    target: RequestTarget,
+    headers: Vec<Header>,
+    body: [u8],
+) -> quic.StreamId needs { quic.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    c.ensure_open_draining()?
+    validate_request_parts(target, headers)?
+    let sid = c.qcli.open_bidi_stream() catch { e => fail map_quic_err(e) }
+    match c.state.peer_goaway_id() {
+        .Some(gid) => {
+            if sid.raw() >= gid {
+                c.state.cancel_stream(sid, ERR_REQUEST_CANCELLED)
+                if !c.is_closed() {
+                    let _ = c.flush_control_streams()
+                }
+                let _ = c.apply_actions()
+                fail Error.GoAway { id: gid }
+            }
+        }
+        .None => ()
+    }
+    state_register_client_method(mut c.state, sid, target.method)
+    c.state.frame_scratch.clear()
+    let fbuf = std.mem.take(mut c.state.frame_scratch)
+    let enc_res: Result<(), Error> = try {
+        state_encode_request_headers(mut c.state, sid, target, headers, mut fbuf)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if enc_res is .Err(e) {
+        c.state.frame_scratch = move fbuf
+        if c.state.is_protocol_closed() {
+            let _ = c.apply_actions()
+        }
+        fail e
+    }
+    if body.len() > 0u64 && body.len() <= COALESCE_BODY_MAX {
+        let _ = encode_data_frame(body, mut fbuf)?
+        let _ = c.flush_control_streams()
+        c.write_stream_bytes(sid, fbuf.view_of(), true)?
+    } else if body.len() == 0u64 {
+        let _ = c.flush_control_streams()
+        c.write_stream_bytes(sid, fbuf.view_of(), true)?
+    } else {
+        let _ = encode_frame_header(FRAME_DATA, body.len(), mut fbuf)?
+        let _ = c.flush_control_streams()
+        c.write_stream_bytes(sid, fbuf.view_of(), false)?
+        c.write_stream_bytes(sid, body, true)?
+    }
+    c.state.frame_scratch = move fbuf
+    c.active_streams.insert(sid.raw(), 1u8)
+    sid
+}
+
+/// Submits a complete `Request` (coalesced single write for small/medium payloads) and returns its `StreamId`.
+///
+/// If the newly opened stream exceeds the peer's `GOAWAY` ID, cancellation (`RESET_STREAM`/`STOP_SENDING`)
+/// is transmitted immediately before returning `Error.GoAway`.
+/// Queues frames onto the QUIC stream without forcing an immediate UDP flush so pipelined requests
+/// coalesce into a single batched `sendmsg_x` / `sendmmsg` call during `drive_once()`,
+/// `recv_response()`, or explicit `flush()`.
+pub fn Client.send_request(
+    mut c: Client,
+    req: Request,
+) -> quic.StreamId needs { quic.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    c.ensure_open_draining()?
+    let target = RequestTarget {
+        method: req.method.clone(),
+        scheme: req.scheme.clone(),
+        authority: req.authority.clone(),
+        path: req.path.clone(),
+    }
+    if req.trailers.len() == 0u64 {
+        return c.send_request_bytes(target, req.headers, req.body.view_of())?
+    }
+    validate_request_parts(target, req.headers)?
+    validate_trailers(req.trailers)?
+    let sid = c.qcli.open_bidi_stream() catch { e => fail map_quic_err(e) }
+    match c.state.peer_goaway_id() {
+        .Some(gid) => {
+            if sid.raw() >= gid {
+                c.state.cancel_stream(sid, ERR_REQUEST_CANCELLED)
+                if !c.is_closed() {
+                    let _ = c.flush_control_streams()
+                }
+                let _ = c.apply_actions()
+                fail Error.GoAway { id: gid }
+            }
+        }
+        .None => ()
+    }
+    state_register_client_method(mut c.state, sid, req.method)
+    let body_v = req.body.view_of()
+    c.state.frame_scratch.clear()
+    let fbuf = std.mem.take(mut c.state.frame_scratch)
+    let enc_res: Result<(), Error> = try {
+        state_encode_request_headers(mut c.state, sid, target, req.headers, mut fbuf)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if enc_res is .Err(e) {
+        c.state.frame_scratch = move fbuf
+        if c.state.is_protocol_closed() {
+            let _ = c.apply_actions()
+        }
+        fail e
+    }
+    if body_v.len() > 0u64 {
+        let _ = encode_frame_header(FRAME_DATA, body_v.len(), mut fbuf)?
+        let _ = c.flush_control_streams()
+        c.write_stream_bytes(sid, fbuf.view_of(), false)?
+        c.write_stream_bytes(sid, body_v, false)?
+    } else {
+        let _ = c.flush_control_streams()
+        c.write_stream_bytes(sid, fbuf.view_of(), false)?
+    }
+    let tr_res: Result<(), Error> = try {
+        fbuf.clear()
+        c.state.encode_headers_into(sid, req.trailers, mut fbuf)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if tr_res is .Err(e) {
+        c.state.frame_scratch = move fbuf
+        if c.state.is_protocol_closed() {
+            let _ = c.apply_actions()
+        }
+        fail e
+    }
+    let _ = c.flush_control_streams()
+    c.write_stream_bytes(sid, fbuf.view_of(), true)?
+    c.state.frame_scratch = move fbuf
+    c.active_streams.insert(sid.raw(), 1u8)
+    sid
+}
+
+priv fn Client.fold_response_events(mut c: Client) -> bool {
+    let max_body = c.state.config().max_body_size
+    let canceled = false
+    while c.state.next_event() is .Some(ev) {
+        match move ev {
+            .Headers { stream_id, headers, fin } => {
+                let raw = stream_id.raw()
+                if !c.active_streams.contains(raw) { continue }
+                let status: u16 = 0u16
+                let expected_cl: Option<u64> = .None
+                let clean: Vec<Header> = if headers.len() > 1u64 {
+                    Vec.with_capacity(headers.len() - 1u64)
+                } else {
+                    []
+                }
+                for h in headers {
+                    if h.name == ":status" {
+                        status = parse_status_code(h.value) ?? 0u16
+                    } else {
+                        if h.name == "content-length" {
+                            if (try parse_content_length(h.value)) is .Ok(v) {
+                                expected_cl = .Some(v)
+                            }
+                        }
+                        clean.push(h.clone())
+                    }
+                }
+                if fin {
+                    let _ = c.active_streams.remove(raw)
+                    c.completed.insert(raw, Response { status, headers: move clean })
+                } else {
+                    c.partials.insert(raw, PartialResponse { status, expected_cl, headers: move clean })
+                }
+            }
+            .Data { stream_id, data, fin } => {
+                let raw = stream_id.raw()
+                if c.partials.remove(raw) is .Some(p) {
+                    if data.len() > max_body || p.body.len() > max_body - data.len() {
+                        c.state.recycle_buf(move data)
+                        c.state.cancel_stream(stream_id, ERR_EXCESSIVE_LOAD)
+                        let _ = c.active_streams.remove(raw)
+                        c.oversized_streams.insert(raw, 1u8)
+                        canceled = true
+                    } else {
+                        let next_len = p.body.len() + data.len()
+                        if p.body.len() == 0u64 && fin {
+                            // Single-chunk response body: zero-copy ownership move
+                            p.body = move data
+                        } else {
+                            if next_len >= CL_RESERVE_THRESHOLD {
+                                if p.expected_cl is .Some(cl) {
+                                    if cl <= max_body && cl <= CL_RESERVE_MAX && p.body.cap() < cl {
+                                        p.body.reserve(cl - p.body.len())
+                                    }
+                                }
+                            }
+                            p.body.push_bytes(data.view_of())
+                            c.state.recycle_buf(move data)
+                        }
+                        if fin {
+                            let _ = c.active_streams.remove(raw)
+                            c.completed.insert(raw, Response {
+                                status: p.status,
+                                headers: move p.headers,
+                                body: move p.body,
+                                trailers: move p.trailers,
+                            })
+                        } else {
+                            c.partials.insert(raw, move p)
+                        }
+                    }
+                } else {
+                    c.state.recycle_buf(move data)
+                }
+            }
+            .Trailers { stream_id, trailers } => {
+                let raw = stream_id.raw()
+                if c.partials.remove(raw) is .Some(p) {
+                    p.trailers = move trailers
+                    c.partials.insert(raw, move p)
+                }
+            }
+            .Finished { stream_id } => {
+                let raw = stream_id.raw()
+                let _ = c.active_streams.remove(raw)
+                if c.partials.remove(raw) is .Some(p) {
+                    c.completed.insert(raw, Response {
+                        status: p.status,
+                        headers: move p.headers,
+                        body: move p.body,
+                        trailers: move p.trailers,
+                    })
+                }
+            }
+            .StreamReset { stream_id, error_code } => {
+                let raw = stream_id.raw()
+                let _ = c.partials.remove(raw)
+                if c.active_streams.remove(raw) is .Some(_) && !c.oversized_streams.contains(raw) {
+                    c.reset_streams.insert(raw, error_code)
+                }
+            }
+            .Closed { is_application, code } => {
+                c.record_closed(is_application, code, "HTTP/3 connection closed")
+            }
+            _ => ()
+        }
+    }
+    canceled
+}
+
+/// Drives the client until the complete `Response` for `stream_id` arrives (or `timeout_ms` elapses).
+///
+/// Safe to call with multiplexed / pipelined requests in any order.
+pub fn Client.recv_response(
+    mut c: Client,
+    stream_id: quic.StreamId,
+    timeout_ms: u64,
+) -> Response needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let raw = stream_id.raw()
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let _ = c.fold_response_events()
+        let ctrl_queued = if !c.is_closed() { c.flush_control_streams() } else { false }
+        let acted = c.apply_actions()
+        if (ctrl_queued || acted) && !c.is_closed() {
+            match (try c.qcli.flush()) {
+                .Ok(()) => ()
+                .Err(.Closed { is_application, code, reason }) => {
+                    c.record_closed(is_application, code, reason.clone())
+                }
+                .Err(e) => fail map_quic_err(e)
+            }
+        }
+        if c.completed.remove(raw) is .Some(resp) {
+            let _ = c.active_streams.remove(raw)
+            return resp
+        }
+        if c.oversized_streams.remove(raw) is .Some(_) {
+            let _ = c.active_streams.remove(raw)
+            let _ = c.reset_streams.remove(raw)
+            fail Error.ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: "response body exceeds max_body_size" }
+        }
+        if c.reset_streams.remove(raw) is .Some(code) {
+            let _ = c.active_streams.remove(raw)
+            fail Error.StreamReset { stream_id: raw, code }
+        }
+        if c.is_closed() {
+            if c.state.is_protocol_closed() {
+                let _ = c.apply_actions()
+            }
+            fail c.closed_error()
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail Error.Timeout }
+        let rem_ms = (deadline - now) / 1_000_000u64
+        let wait_ms = if rem_ms > 20u64 { 20u64 } else if rem_ms == 0u64 { 1u64 } else { rem_ms }
+        match (try c.drive_once(wait_ms)) {
+            .Ok(()) => ()
+            .Err(.Closed { is_application, code, reason }) => c.record_closed(is_application, code, reason)
+            .Err(e) => fail e
+        }
+    }
+}
+
+/// Sends `req` and waits up to `timeout_ms` for the full `Response`.
+pub fn Client.request(
+    mut c: Client,
+    req: Request,
+    timeout_ms: u64,
+) -> Response needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let sid = c.send_request(req)?
+    let resp = c.recv_response(sid, timeout_ms) catch { e => {
+        if e is .Timeout {
+            c.cancel_stream(sid, ERR_REQUEST_CANCELLED)
+        }
+        fail e
+    } }
+    resp
+}
+
+/// Sends an HTTP/3 `GOAWAY` frame on the client control stream.
+pub fn Client.send_goaway(mut c: Client) -> u64 needs { quic.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    c.ensure_open_draining()?
+    let go_res = try c.state.queue_goaway(.None)
+    match go_res {
+        .Ok(id) => {
+            c.flush()?
+            id
+        }
+        .Err(e) => {
+            if c.state.is_protocol_closed() {
+                let _ = c.apply_actions()
+            }
+            fail e
+        }
+    }
+}
+
+/// Cancels `stream_id` with `error_code`.
+pub fn Client.cancel_stream(
+    mut c: Client,
+    stream_id: quic.StreamId,
+    error_code: u64,
+) needs { quic.Native, std.sys.Net, std.sys.Clock } {
+    let raw = stream_id.raw()
+    let _ = c.active_streams.remove(raw)
+    let _ = c.partials.remove(raw)
+    let _ = c.completed.remove(raw)
+    let _ = c.oversized_streams.remove(raw)
+    let _ = c.reset_streams.remove(raw)
+    c.state.cancel_stream(stream_id, error_code)
+    if !c.is_closed() {
+        let _ = c.flush_control_streams()
+    }
+    let _ = c.apply_actions()
+    match (try c.qcli.flush()) { .Ok(()) => (), .Err(_) => () }
+}
+
+/// Sends an RFC 9297 HTTP/3 datagram associated with `stream_id`.
+pub fn Client.send_datagram(
+    mut c: Client,
+    stream_id: quic.StreamId,
+    payload: [u8],
+) needs { quic.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    c.ensure_open_draining()?
+    if !c.state.datagrams_enabled() {
+        fail Error.InvalidState { detail: "HTTP/3 datagrams not negotiated by both peers" }
+    }
+    c.state.frame_scratch.clear()
+    let fbuf = std.mem.take(mut c.state.frame_scratch)
+    let _ = encode_h3_datagram(stream_id, payload, mut fbuf)?
+    c.qcli.send_datagram(fbuf.view_of()) catch { e => {
+        c.state.frame_scratch = move fbuf
+        fail map_quic_err(e)
+    } }
+    c.state.frame_scratch = move fbuf
+}
+
+/// Sends a graceful `CONNECTION_CLOSE` with the caller-supplied `error_code` and releases all resources.
+pub fn Client.close(
+    move c: Client,
+    error_code: u64,
+    reason: str,
+) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let cli = move c
+    if cli.state.is_protocol_closed() {
+        let _ = cli.apply_actions()
+    }
+    let Client { qcli, .. } = move cli
+    qcli.close(error_code, reason)
+}
+
+/// Releases all resources without sending a close packet.
+pub fn Client.destroy(move c: Client) needs { quic.Native, std.sys.Net, std.sys.Poll } {
+    let Client { qcli, .. } = move c
+    qcli.destroy()
+}
+
+// --------------------------------------------------------------------------
+// Multi-connection live UDP HTTP/3 Server
+// --------------------------------------------------------------------------
+
+/// Multi-connection live UDP HTTP/3 server over `quic.Server`.
+///
+/// Linear resource: consume once via `Server.close`.
+pub linear struct Server {
+    priv qsrv: quic.Server,
+    priv config: Config,
+    priv conns: Map<u64, State>,
+    priv pending_drain: Vec<u64> = [],
+    priv rx_buf: std.bytes.Bytes,
+    priv qevents: Vec<quic.ServerEvent>,
+    priv events: Vec<ServerEvent>,
+    priv event_head: u64,
+}
+
+/// Binds a live UDP HTTP/3 server on `local` (port `0` selects an ephemeral port).
+pub fn Server.bind(
+    local: std.sys.SocketAddr,
+    quic_config: quic.ServerConfig,
+    h3_config: Config,
+) -> Server needs { quic.Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    let qsrv = quic.Server.bind(local, quic_config) catch { e => fail map_quic_err(e) }
+    Server {
+        qsrv: move qsrv,
+        config: h3_config.clone(),
+        conns: Map.new(),
+        pending_drain: [],
+        rx_buf: std.bytes.Bytes.with_capacity(RX_CHUNK_BYTES),
+        qevents: Vec.with_capacity(32u64),
+        events: [],
+        event_head: 0u64,
+    }
+}
+
+pub fn Server.local_addr(s: Server) -> std.sys.SocketAddr { s.qsrv.local_addr() }
+
+/// Returns a consumed `ServerEvent.Data` buffer to `conn_id`'s bounded recycle pool.
+pub fn Server.recycle_buf(mut s: Server, conn_id: u64, move buf: std.bytes.Bytes) {
+    if s.conns.remove(conn_id) is .Some(st) {
+        st.recycle_buf(move buf)
+        s.conns.insert(conn_id, move st)
+    }
+}
+
+/// Pops the next queued `ServerEvent` in FIFO order.
+pub fn Server.next_event(mut s: Server) -> Option<ServerEvent> {
+    if s.event_head >= s.events.len() {
+        if s.events.len() > 0u64 {
+            s.events.clear()
+            s.event_head = 0u64
+        }
+        return .None
+    }
+    let idx = s.event_head
+    s.event_head += 1u64
+    let ev = std.mem.replace(mut s.events[idx], .PeerClosed { conn_id: 0u64, is_application: true, code: 0u64 })
+    if s.event_head >= s.events.len() {
+        s.events.clear()
+        s.event_head = 0u64
+    }
+    .Some(ev)
+}
+
+priv fn drain_buf_to_qsrv(
+    mut qsrv: quic.Server,
+    conn_id: u64,
+    sid_opt: Option<quic.StreamId>,
+    mut buf: CriticalTxBuf,
+) needs { quic.Native } {
+    if critical_tx_is_empty(buf) { return }
+    let .Some(sid) = sid_opt else { return }
+    let wr = try qsrv.stream_write(conn_id, sid, critical_tx_view(buf), false)
+    if wr is .Ok(n) && n > 0u64 {
+        critical_tx_advance(mut buf, n)
+    }
+}
+
+priv fn flush_state_tx_qsrv(mut qsrv: quic.Server, conn_id: u64, mut st: State) needs { quic.Native } {
+    if !st.local_streams_ready() || st.is_protocol_closed() { return }
+    drain_buf_to_qsrv(mut qsrv, conn_id, st.local_ctrl_stream, mut st.ctrl_tx)
+    drain_buf_to_qsrv(mut qsrv, conn_id, st.local_qpack_enc_stream, mut st.qpack_enc_tx)
+    drain_buf_to_qsrv(mut qsrv, conn_id, st.local_qpack_dec_stream, mut st.qpack_dec_tx)
+}
+
+priv fn write_stream_qsrv(
+    mut qsrv: quic.Server,
+    conn_id: u64,
+    mut st: State,
+    stream_id: quic.StreamId,
+    data: [u8],
+    fin: bool,
+) needs { quic.Native } fails { Error } {
+    let raw = stream_id.raw()
+    if state_has_pending_tx(st, raw) {
+        state_queue_stream_tx(mut st, raw, data, fin)
+        flush_one_pending_qsrv(mut qsrv, conn_id, mut st, stream_id)
+        return
+    }
+    if data.len() == 0u64 {
+        if fin {
+            qsrv.stream_finish(conn_id, stream_id) catch { e => fail map_quic_err(e) }
+        }
+        return
+    }
+    let n = qsrv.stream_write(conn_id, stream_id, data, fin) catch { e => fail map_quic_err(e) }
+    if n < data.len() {
+        state_queue_stream_tx(mut st, raw, data[n..data.len()], fin)
+    }
+}
+
+priv fn flush_one_pending_qsrv(
+    mut qsrv: quic.Server,
+    conn_id: u64,
+    mut st: State,
+    stream_id: quic.StreamId,
+) needs { quic.Native } {
+    let raw = stream_id.raw()
+    let .Some(p) = st.pending_tx.remove(raw) else { return }
+    let view = p.buf.view_of()
+    if p.offset < view.len() {
+        let wr = try qsrv.stream_write(conn_id, stream_id, view[p.offset..view.len()], p.fin)
+        match wr {
+            .Ok(n) => { p.offset += n }
+            .Err(_) => { return }
+        }
+    } else if p.fin {
+        match (try qsrv.stream_finish(conn_id, stream_id)) { .Ok(()) => (), .Err(_) => { return } }
+    }
+    if p.offset < view.len() {
+        st.pending_tx.insert(raw, move p)
+    }
+}
+
+priv fn Server.drain_conn_state(
+    mut s: Server,
+    conn_id: u64,
+    mut st: State,
+    emit_peer_closed: bool,
+) -> bool needs { quic.Native, std.sys.Net, std.sys.Clock } {
+    if !st.local_streams_ready() && !st.is_protocol_closed() {
+        s.open_missing_local_streams(conn_id, mut st)
+    }
+    flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
+    while st.next_event() is .Some(ev) {
+        match move ev {
+            .SettingsReceived { settings } => s.events.push(.SettingsReceived { conn_id, settings })
+            .Headers { stream_id, headers, fin } => s.events.push(.Headers { conn_id, stream_id, headers: move headers, fin })
+            .Data { stream_id, data, fin } => s.events.push(.Data { conn_id, stream_id, data: move data, fin })
+            .Trailers { stream_id, trailers } => s.events.push(.Trailers { conn_id, stream_id, trailers: move trailers })
+            .Finished { stream_id } => s.events.push(.Finished { conn_id, stream_id })
+            .StreamReset { stream_id, error_code } => s.events.push(.StreamReset { conn_id, stream_id, error_code })
+            .GoAway { id } => s.events.push(.GoAway { conn_id, id })
+            .Datagram { stream_id, data } => s.events.push(.Datagram { conn_id, stream_id, data: move data })
+            .Closed { is_application, code } => s.events.push(.PeerClosed { conn_id, is_application, code })
+            .InformationalHeaders { .. } => ()
+        }
+    }
+    let closed_now = false
+    let is_closed: bool = st.is_protocol_closed()
+    while st.next_action() is .Some(act) {
+        match act {
+            .ResetStream { stream_id, error_code } => {
+                if !is_closed {
+                    match (try s.qsrv.stream_reset(conn_id, stream_id, error_code)) { .Ok(()) => (), .Err(_) => () }
+                }
+            }
+            .StopSending { stream_id, error_code } => {
+                if !is_closed {
+                    match (try s.qsrv.stream_stop_sending(conn_id, stream_id, error_code)) { .Ok(()) => (), .Err(_) => () }
+                }
+            }
+            .CloseConn { error_code, reason } => {
+                match (try s.qsrv.close_conn(conn_id, error_code, reason)) { .Ok(()) => (), .Err(_) => () }
+                if emit_peer_closed {
+                    s.events.push(.PeerClosed { conn_id, is_application: true, code: error_code })
+                }
+                closed_now = true
+            }
+        }
+    }
+    closed_now
+}
+
+priv fn Server.queue_pending_conn(mut s: Server, conn_id: u64) {
+    s.pending_drain.push(conn_id)
+}
+
+priv fn Server.finish_conn_state(mut s: Server, conn_id: u64, move st: State) {
+    let need_drain: bool = st.is_protocol_closed() || !st.local_streams_ready()
+    if need_drain && !st.in_pending_drain {
+        st.in_pending_drain = true
+        s.queue_pending_conn(conn_id)
+    }
+    s.conns.insert(conn_id, move st)
+}
+
+priv fn Server.flush_pending_conns(mut s: Server, closed_only: bool) -> bool needs { quic.Native, std.sys.Net, std.sys.Clock } {
+    let list = std.mem.take(mut s.pending_drain)
+    let any_progress: bool = false
+    for conn_id in list {
+        let .Some(st) = s.conns.remove(conn_id) else { continue }
+        if closed_only && !st.is_protocol_closed() {
+            if !st.local_streams_ready() {
+                s.pending_drain.push(conn_id)
+            } else {
+                st.in_pending_drain = false
+            }
+            s.conns.insert(conn_id, move st)
+            continue
+        }
+        let was_ready: bool = st.local_streams_ready()
+        st.in_pending_drain = false
+        let closed: bool = s.drain_conn_state(conn_id, mut st, true)
+        if closed {
+            any_progress = true
+        } else {
+            if !was_ready && st.local_streams_ready() {
+                any_progress = true
+            }
+            s.finish_conn_state(conn_id, move st)
+        }
+    }
+    any_progress
+}
+
+priv fn Server.open_missing_local_streams(
+    mut s: Server,
+    conn_id: u64,
+    mut st: State,
+) needs { quic.Native } {
+    if st.local_streams_ready() || st.is_protocol_closed() { return }
+    if st.local_ctrl_stream is .None {
+        match (try s.qsrv.open_uni_stream(conn_id)) {
+            .Ok(sid) => st.local_ctrl_stream = .Some(sid),
+            .Err(.StreamLimit) | .Err(.WouldBlock) | .Err(.FlowControl) => return,
+            .Err(_) => {
+                state_fail_conn(mut st, ERR_INTERNAL_ERROR, "failed to open HTTP/3 critical unidirectional stream")
+                return
+            }
+        }
+    }
+    if st.local_qpack_enc_stream is .None {
+        match (try s.qsrv.open_uni_stream(conn_id)) {
+            .Ok(sid) => st.local_qpack_enc_stream = .Some(sid),
+            .Err(.StreamLimit) | .Err(.WouldBlock) | .Err(.FlowControl) => return,
+            .Err(_) => {
+                state_fail_conn(mut st, ERR_INTERNAL_ERROR, "failed to open HTTP/3 critical unidirectional stream")
+                return
+            }
+        }
+    }
+    if st.local_qpack_dec_stream is .None {
+        match (try s.qsrv.open_uni_stream(conn_id)) {
+            .Ok(sid) => st.local_qpack_dec_stream = .Some(sid),
+            .Err(.StreamLimit) | .Err(.WouldBlock) | .Err(.FlowControl) => return,
+            .Err(_) => {
+                state_fail_conn(mut st, ERR_INTERNAL_ERROR, "failed to open HTTP/3 critical unidirectional stream")
+                return
+            }
+        }
+    }
+    let .Some(ctrl) = st.local_ctrl_stream else { return }
+    let .Some(qenc) = st.local_qpack_enc_stream else { return }
+    let .Some(qdec) = st.local_qpack_dec_stream else { return }
+    if (try st.init_local_streams(ctrl, qenc, qdec)) is .Err(_) {
+        state_fail_conn(mut st, ERR_INTERNAL_ERROR, "failed to initialize HTTP/3 critical streams")
+    }
+}
+
+priv fn Server.ensure_conn_state(mut s: Server, conn_id: u64) -> State needs { quic.Native } {
+    if s.conns.remove(conn_id) is .Some(st) {
+        s.open_missing_local_streams(conn_id, mut st)
+        return st
+    }
+    let st = State.new(.Server, s.config)
+    s.open_missing_local_streams(conn_id, mut st)
+    st
+}
+
+priv fn batch_has_stream_reset(batch: Vec<quic.ServerEvent>, cid: u64, sid: quic.StreamId) -> bool {
+    for ev in batch {
+        if ev is .StreamReset { conn_id, stream_id, .. } {
+            if conn_id == cid && stream_id == sid {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Drives one poll/recv/timer/flush cycle on the server and translates QUIC events to `ServerEvent`s.
+pub fn Server.drive_once(
+    mut s: Server,
+    timeout_ms: u64,
+) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
+    let had_closed: bool = s.flush_pending_conns(true)
+    let wait_ms: u64 = if had_closed { 0u64 } else { timeout_ms }
+    s.qsrv.drive_once(wait_ms) catch { e => fail map_quic_err(e) }
+    let batch = std.mem.take(mut s.qevents)
+    batch.clear()
+    let has_any_reset = false
+    while s.qsrv.next_event() is .Some(ev) {
+        if ev is .StreamReset { .. } {
+            has_any_reset = true
+        }
+        batch.push(ev)
+    }
+    let closed_conns: Vec<u64> = []
+    for ev in batch {
+        match ev {
+            .PeerConnected { conn_id, peer_addr } => {
+                if u64_vec_contains(closed_conns, conn_id) { continue }
+                let alpn_res = try s.qsrv.negotiated_alpn(conn_id)
+                match alpn_res {
+                    .Err(_) => {
+                        closed_conns.push(conn_id)
+                        continue
+                    }
+                    .Ok(alpn) => {
+                        if !(alpn == .Some(ALPN)) {
+                            match (try s.qsrv.close_conn(conn_id, ERR_GENERAL_PROTOCOL_ERROR, "ALPN h3 not negotiated")) { _ => () }
+                            closed_conns.push(conn_id)
+                            continue
+                        }
+                    }
+                }
+                let st = s.ensure_conn_state(conn_id)
+                let closed = s.drain_conn_state(conn_id, mut st, false)
+                if closed {
+                    closed_conns.push(conn_id)
+                } else {
+                    s.finish_conn_state(conn_id, move st)
+                    s.events.push(.PeerConnected { conn_id, peer_addr })
+                }
+            }
+            .StreamReadable { conn_id, stream_id, .. } => {
+                if u64_vec_contains(closed_conns, conn_id) { continue }
+                // RFC 9000 §3.2: if peer RESET_STREAM arrived in the same batch, discard unread
+                // bytes instead of fabricating a clean FIN from ngtcp2's reset-closed stream state.
+                if has_any_reset && batch_has_stream_reset(batch, conn_id, stream_id) {
+                    continue
+                }
+                let .Some(st) = s.conns.remove(conn_id) else { continue }
+                let want = state_rx_chunk_hint(st, stream_id)
+                loop {
+                    s.rx_buf.clear()
+                    let r_res = try s.qsrv.stream_read(conn_id, stream_id, mut s.rx_buf, want)
+                    match r_res {
+                        .Err(_) => break
+                        .Ok(r) => {
+                            if r.bytes_read > 0u64 || r.fin {
+                                let taken = std.mem.take(mut s.rx_buf)
+                                s.rx_buf = state_on_stream_data_owned(mut st, stream_id, move taken, r.fin)
+                            }
+                            if r.fin || r.bytes_read < want { break }
+                            want = RX_CHUNK_BYTES
+                        }
+                    }
+                }
+                let closed = s.drain_conn_state(conn_id, mut st, true)
+                if closed { closed_conns.push(conn_id) } else { s.finish_conn_state(conn_id, move st) }
+            }
+            .StreamWritable { conn_id, stream_id } => {
+                if u64_vec_contains(closed_conns, conn_id) { continue }
+                if s.conns.remove(conn_id) is .Some(st) {
+                    flush_one_pending_qsrv(mut s.qsrv, conn_id, mut st, stream_id)
+                    let closed = s.drain_conn_state(conn_id, mut st, true)
+                    if closed { closed_conns.push(conn_id) } else { s.finish_conn_state(conn_id, move st) }
+                }
+            }
+            .StreamReset { conn_id, stream_id, error_code } => {
+                if u64_vec_contains(closed_conns, conn_id) { continue }
+                if s.conns.remove(conn_id) is .Some(st) {
+                    st.on_stream_reset(stream_id, error_code)
+                    let closed = s.drain_conn_state(conn_id, mut st, true)
+                    if closed { closed_conns.push(conn_id) } else { s.finish_conn_state(conn_id, move st) }
+                }
+            }
+            .StreamStopSending { conn_id, stream_id, error_code } => {
+                if u64_vec_contains(closed_conns, conn_id) { continue }
+                if s.conns.remove(conn_id) is .Some(st) {
+                    st.on_stop_sending(stream_id, error_code)
+                    let closed = s.drain_conn_state(conn_id, mut st, true)
+                    if closed { closed_conns.push(conn_id) } else { s.finish_conn_state(conn_id, move st) }
+                }
+            }
+            .StreamClosed { conn_id, stream_id, .. } => {
+                if u64_vec_contains(closed_conns, conn_id) { continue }
+                if s.conns.remove(conn_id) is .Some(st) {
+                    st.on_stream_closed(stream_id)
+                    let closed = s.drain_conn_state(conn_id, mut st, true)
+                    if closed { closed_conns.push(conn_id) } else { s.finish_conn_state(conn_id, move st) }
+                }
+            }
+            .DatagramReceived { conn_id } => {
+                if u64_vec_contains(closed_conns, conn_id) { continue }
+                if s.conns.remove(conn_id) is .Some(st) {
+                    loop {
+                        s.rx_buf.clear()
+                        let dg_res = try s.qsrv.recv_datagram(conn_id, mut s.rx_buf)
+                        match dg_res {
+                            .Ok(.Some(n)) => st.on_datagram(s.rx_buf.view_of()[0u64..n])
+                            _ => break
+                        }
+                    }
+                    let closed = s.drain_conn_state(conn_id, mut st, true)
+                    if closed { closed_conns.push(conn_id) } else { s.finish_conn_state(conn_id, move st) }
+                }
+            }
+            .PeerClosed { conn_id, is_application, code } => {
+                let was_present: bool = s.conns.remove(conn_id) is .Some(_)
+                if u64_vec_contains(closed_conns, conn_id) { continue }
+                closed_conns.push(conn_id)
+                if was_present {
+                    s.events.push(.PeerClosed { conn_id, is_application, code })
+                }
+            }
+            _ => ()
+        }
+    }
+    let had_batch: bool = batch.len() > 0u64
+    batch.clear()
+    s.qevents = move batch
+    let drained_pending: bool = s.flush_pending_conns(false)
+    if had_batch || drained_pending {
+        s.qsrv.flush_all() catch { e => fail map_quic_err(e) }
+    }
+}
+
+/// Flushes pending outgoing UDP packets across all active connections.
+pub fn Server.flush_all(mut s: Server) needs { quic.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    let _ = s.flush_pending_conns(false)
+    s.qsrv.flush_all() catch { e => fail map_quic_err(e) }
+}
+
+/// Sends response `HEADERS` on `stream_id` of `conn_id`.
+pub fn Server.send_headers(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: quic.StreamId,
+    headers: Vec<Header>,
+    end_stream: bool,
+) needs { quic.Native } fails { Error } {
+    let _ = validate_response_headers(headers)?
+    let .Some(st) = s.conns.remove(conn_id) else {
+        fail Error.InvalidState { detail: "unknown HTTP/3 server connection ($conn_id)" }
+    }
+    if st.closed_err is .Some((code, reason)) {
+        let err = Error.Closed { is_application: true, code, reason: reason.clone() }
+        s.finish_conn_state(conn_id, move st)
+        fail err
+    }
+    if !st.local_streams_ready() && !st.is_protocol_closed() {
+        s.open_missing_local_streams(conn_id, mut st)
+    }
+    st.frame_scratch.clear()
+    let fbuf = std.mem.take(mut st.frame_scratch)
+    let res: Result<(), Error> = try {
+        st.encode_headers_into(stream_id, headers, mut fbuf)?
+        flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
+        write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), end_stream)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    st.frame_scratch = move fbuf
+    s.finish_conn_state(conn_id, move st)
+    if res is .Err(e) { fail e }
+}
+
+/// Sends a streaming `DATA` chunk on `stream_id` of `conn_id`.
+pub fn Server.send_data(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: quic.StreamId,
+    data: [u8],
+    end_stream: bool,
+) needs { quic.Native } fails { Error } {
+    let .Some(st) = s.conns.remove(conn_id) else {
+        fail Error.InvalidState { detail: "unknown HTTP/3 server connection ($conn_id)" }
+    }
+    if st.closed_err is .Some((code, reason)) {
+        let err = Error.Closed { is_application: true, code, reason: reason.clone() }
+        s.finish_conn_state(conn_id, move st)
+        fail err
+    }
+    st.frame_scratch.clear()
+    let fbuf = std.mem.take(mut st.frame_scratch)
+    let res: Result<(), Error> = try {
+        if data.len() == 0u64 {
+            if end_stream {
+                write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, b"", true)?
+            }
+        } else if data.len() <= COALESCE_BODY_MAX {
+            let _ = encode_data_frame(data, mut fbuf)?
+            write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), end_stream)?
+        } else {
+            let _ = encode_frame_header(FRAME_DATA, data.len(), mut fbuf)?
+            write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), false)?
+            write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, data, end_stream)?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    st.frame_scratch = move fbuf
+    s.finish_conn_state(conn_id, move st)
+    if res is .Err(e) { fail e }
+}
+
+/// Sends trailing `HEADERS` on `stream_id` of `conn_id` and finishes the stream.
+pub fn Server.send_trailers(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: quic.StreamId,
+    trailers: Vec<Header>,
+) needs { quic.Native } fails { Error } {
+    validate_trailers(trailers)?
+    let .Some(st) = s.conns.remove(conn_id) else {
+        fail Error.InvalidState { detail: "unknown HTTP/3 server connection ($conn_id)" }
+    }
+    if st.closed_err is .Some((code, reason)) {
+        let err = Error.Closed { is_application: true, code, reason: reason.clone() }
+        s.finish_conn_state(conn_id, move st)
+        fail err
+    }
+    st.frame_scratch.clear()
+    let fbuf = std.mem.take(mut st.frame_scratch)
+    let res: Result<(), Error> = try {
+        st.encode_headers_into(stream_id, trailers, mut fbuf)?
+        flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
+        write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), true)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    st.frame_scratch = move fbuf
+    s.finish_conn_state(conn_id, move st)
+    if res is .Err(e) { fail e }
+}
+
+/// Zero-copy fast path: sends an HTTP/3 response directly from `status`, `headers`, and a
+/// borrowed `body: [u8]` slice without cloning the body or allocating temporary header vectors.
+pub fn Server.send_response_bytes(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: quic.StreamId,
+    status: u16,
+    headers: Vec<Header>,
+    body: [u8],
+) needs { quic.Native } fails { Error } {
+    validate_response_parts(status, headers)?
+    let .Some(st) = s.conns.remove(conn_id) else {
+        fail Error.InvalidState { detail: "unknown HTTP/3 server connection ($conn_id)" }
+    }
+    if st.closed_err is .Some((code, reason)) {
+        let err = Error.Closed { is_application: true, code, reason: reason.clone() }
+        s.finish_conn_state(conn_id, move st)
+        fail err
+    }
+    if !st.local_streams_ready() && !st.is_protocol_closed() {
+        s.open_missing_local_streams(conn_id, mut st)
+    }
+    st.frame_scratch.clear()
+    let fbuf = std.mem.take(mut st.frame_scratch)
+    let res: Result<(), Error> = try {
+        state_encode_response_headers(mut st, stream_id, status, headers, mut fbuf)?
+        if body.len() > 0u64 && body.len() <= COALESCE_BODY_MAX {
+            let _ = encode_data_frame(body, mut fbuf)?
+            flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
+            write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), true)?
+        } else if body.len() == 0u64 {
+            flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
+            write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), true)?
+        } else {
+            let _ = encode_frame_header(FRAME_DATA, body.len(), mut fbuf)?
+            flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
+            write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), false)?
+            write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, body, true)?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    st.frame_scratch = move fbuf
+    s.finish_conn_state(conn_id, move st)
+    if res is .Err(e) { fail e }
+}
+
+/// Sends a complete `Response` on `stream_id` of `conn_id`, coalescing small/medium bodies.
+pub fn Server.send_response(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: quic.StreamId,
+    resp: Response,
+) needs { quic.Native } fails { Error } {
+    if resp.trailers.len() == 0u64 {
+        s.send_response_bytes(conn_id, stream_id, resp.status, resp.headers, resp.body.view_of())?
+        return
+    }
+    validate_response_parts(resp.status, resp.headers)?
+    validate_trailers(resp.trailers)?
+    let body_v = resp.body.view_of()
+    let .Some(st) = s.conns.remove(conn_id) else {
+        fail Error.InvalidState { detail: "unknown HTTP/3 server connection ($conn_id)" }
+    }
+    if st.closed_err is .Some((code, reason)) {
+        let err = Error.Closed { is_application: true, code, reason: reason.clone() }
+        s.finish_conn_state(conn_id, move st)
+        fail err
+    }
+    if !st.local_streams_ready() && !st.is_protocol_closed() {
+        s.open_missing_local_streams(conn_id, mut st)
+    }
+    st.frame_scratch.clear()
+    let fbuf = std.mem.take(mut st.frame_scratch)
+    let res: Result<(), Error> = try {
+        state_encode_response_headers(mut st, stream_id, resp.status, resp.headers, mut fbuf)?
+        if body_v.len() > 0u64 {
+            let _ = encode_frame_header(FRAME_DATA, body_v.len(), mut fbuf)?
+            flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
+            write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), false)?
+            write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, body_v, false)?
+        } else {
+            flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
+            write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), false)?
+        }
+        fbuf.clear()
+        st.encode_headers_into(stream_id, resp.trailers, mut fbuf)?
+        flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
+        write_stream_qsrv(mut s.qsrv, conn_id, mut st, stream_id, fbuf.view_of(), true)?
+        .Ok(())
+    } catch { e => .Err(e) }
+    st.frame_scratch = move fbuf
+    s.finish_conn_state(conn_id, move st)
+    if res is .Err(e) { fail e }
+}
+
+/// Sends an HTTP/3 `GOAWAY` frame on `conn_id`.
+pub fn Server.send_goaway(
+    mut s: Server,
+    conn_id: u64,
+    explicit_id: Option<u64>,
+) -> u64 needs { quic.Native } fails { Error } {
+    let .Some(st) = s.conns.remove(conn_id) else {
+        fail Error.InvalidState { detail: "unknown HTTP/3 server connection ($conn_id)" }
+    }
+    if st.closed_err is .Some((code, reason)) {
+        let err = Error.Closed { is_application: true, code, reason: reason.clone() }
+        s.finish_conn_state(conn_id, move st)
+        fail err
+    }
+    let res = try st.queue_goaway(explicit_id)
+    flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
+    s.finish_conn_state(conn_id, move st)
+    match res {
+        .Ok(id) => id,
+        .Err(e) => fail e,
+    }
+}
+
+/// Cancels `stream_id` on `conn_id` with `error_code`.
+pub fn Server.cancel_stream(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: quic.StreamId,
+    error_code: u64,
+) needs { quic.Native } {
+    if s.conns.remove(conn_id) is .Some(st) {
+        if st.closed_err is .Some(_) {
+            s.finish_conn_state(conn_id, move st)
+        } else {
+            st.cancel_stream(stream_id, error_code)
+            flush_state_tx_qsrv(mut s.qsrv, conn_id, mut st)
+            if !st.is_protocol_closed() {
+                while st.next_action() is .Some(act) {
+                    match act {
+                        .ResetStream { stream_id: sid, error_code: code } => {
+                            match (try s.qsrv.stream_reset(conn_id, sid, code)) { .Ok(()) => (), .Err(_) => () }
+                        }
+                        .StopSending { stream_id: sid, error_code: code } => {
+                            match (try s.qsrv.stream_stop_sending(conn_id, sid, code)) { .Ok(()) => (), .Err(_) => () }
+                        }
+                        .CloseConn { .. } => ()
+                    }
+                }
+            }
+            s.finish_conn_state(conn_id, move st)
+        }
+    }
+}
+
+/// Sends an RFC 9297 HTTP/3 datagram on `conn_id` for `stream_id`.
+pub fn Server.send_datagram(
+    mut s: Server,
+    conn_id: u64,
+    stream_id: quic.StreamId,
+    payload: [u8],
+) needs { quic.Native } fails { Error } {
+    let .Some(st) = s.conns.remove(conn_id) else {
+        fail Error.InvalidState { detail: "unknown HTTP/3 server connection ($conn_id)" }
+    }
+    if st.closed_err is .Some((code, reason)) {
+        let err = Error.Closed { is_application: true, code, reason: reason.clone() }
+        s.finish_conn_state(conn_id, move st)
+        fail err
+    }
+    if !st.datagrams_enabled() {
+        s.finish_conn_state(conn_id, move st)
+        fail Error.InvalidState { detail: "HTTP/3 datagrams not negotiated by both peers" }
+    }
+    st.frame_scratch.clear()
+    let fbuf = std.mem.take(mut st.frame_scratch)
+    let res: Result<(), Error> = try {
+        let _ = encode_h3_datagram(stream_id, payload, mut fbuf)?
+        s.qsrv.send_datagram(conn_id, fbuf.view_of()) catch { e => fail map_quic_err(e) }
+        .Ok(())
+    } catch { e => .Err(e) }
+    st.frame_scratch = move fbuf
+    s.finish_conn_state(conn_id, move st)
+    if res is .Err(e) { fail e }
+}
+
+/// Sends `CONNECTION_CLOSE` to `conn_id` and removes its state.
+pub fn Server.close_conn(
+    mut s: Server,
+    conn_id: u64,
+    error_code: u64,
+    reason: str,
+) needs { quic.Native, std.sys.Net, std.sys.Clock } fails { Error } {
+    if s.conns.remove(conn_id) is .Some(st) {
+        if st.is_protocol_closed() && s.drain_conn_state(conn_id, mut st, false) {
+            return
+        }
+    }
+    s.qsrv.close_conn(conn_id, error_code, reason) catch { e => fail map_quic_err(e) }
+}
+
+/// Gracefully closes all active HTTP/3 connections and releases the server socket.
+pub fn Server.close(move s: Server) needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let srv = move s
+    let _ = srv.flush_pending_conns(true)
+    let Server { qsrv, .. } = move srv
+    qsrv.close()
+}

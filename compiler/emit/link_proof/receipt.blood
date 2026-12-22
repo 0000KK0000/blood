@@ -1,0 +1,342 @@
+/// Race-free regular-file stamping, `OutputReceipt` capture, and lock-guarded
+/// output artifact verification for `link_proof.blood`.
+namespace blood.emit;
+
+priv fn lp_stat_same_identity(st: std.sys.CStat, base: std.sys.CStat, check_mode: Option<u32>) -> bool {
+    let sm = std.sys.stat_meta(st)
+    let bm = std.sys.stat_meta(base)
+    if !(sm.kind is std.sys.FileKind.File) || sm.len != bm.len { return false }
+    let smt = std.sys.stat_mtime(st); let sct = std.sys.stat_ctime(st)
+    let bmt = std.sys.stat_mtime(base); let bct = std.sys.stat_ctime(base)
+    if smt.sec != bmt.sec || smt.nsec != bmt.nsec || sct.sec != bct.sec || sct.nsec != bct.nsec { return false }
+    if !std.os.windows() {
+        if check_mode is .Some(want) && (std.sys.stat_mode(st).to_u32() & 0xfffu32) != want { return false }
+        if std.sys.stat_dev(st) != std.sys.stat_dev(base) || std.sys.stat_ino(st) != std.sys.stat_ino(base) { return false }
+    }
+    true
+}
+
+/// Stream exactly `len` bytes from `raw_fd` in `OUTPUT_READ_CHUNK` reads into `OUTPUT_FILE_DOMAIN`
+/// keyed BLAKE3, forwarding each chunk to `on_chunk` before advancing, and probe 1 byte past `len`
+/// so concurrent truncation or append fails closed. Callers own their own pre/post `fstat`/`lstat`
+/// identity checks.
+/// The `[u8]` view passed to `on_chunk` is only valid during the callback; the chunk buffer is cleared on the next read.
+priv fn emit_stream_output_fd(raw_fd: i32, len: u64, on_chunk: |[u8]|) -> Option<blood.Hash> needs { std.os.Libc } {
+    let hasher = std.hash.Blake3.derive_key(OUTPUT_FILE_DOMAIN)
+    let chunk = std.bytes.Bytes.with_capacity(OUTPUT_READ_CHUNK)
+    let off: u64 = 0u64
+    while off < len {
+        chunk.clear()
+        let rem = len - off
+        let want = if rem < OUTPUT_READ_CHUNK { rem } else { OUTPUT_READ_CHUNK }
+        let got: u64 = try { chunk.read_at(raw_fd, off, want)? } catch {
+            std.os.Errno { .. } => return .None
+        }
+        if got == 0u64 || got > rem { return .None }
+        let bytes = chunk.view_of()
+        hasher.update(bytes)
+        on_chunk(bytes)
+        off += got
+    }
+    if off != len { return .None }
+    // Probe 1 byte past `len` to catch concurrent append before EOF.
+    chunk.clear()
+    let extra: u64 = try { chunk.read_at(raw_fd, len, 1u64)? } catch {
+        std.os.Errno { .. } => return .None
+    }
+    if extra != 0u64 { return .None }
+    .Some(blood.hash_from_bytes(hasher.finish()))
+}
+
+/// Read and hash a regular file without following symlinks, verifying `(dev, ino)` stability via
+/// both `fd.fstat()` and post-read `std.os.lstat()`, and probing 1 byte past `flen` so
+/// concurrent truncation, append, or atomic `rename()` replacement fails closed.
+priv fn lp_stamp_regular_file_at(
+    actual_path: str,
+    logical_path: str,
+    allow_empty: bool,
+    mut disk: blood.drive_core.Disk,
+) -> Option<OutputFileStamp> needs { std.os.Libc } {
+    if !disk.is_system() {
+        let bytes = try { blood.drive_core.disk_read(mut disk, actual_path)? } catch {
+            NotFound { .. } => return .None
+            blood.drive_core.IoFailed { .. } => return .None
+        }
+        if !allow_empty && bytes.len() == 0 { return .None }
+        return .Some(OutputFileStamp {
+            path: logical_path.clone(),
+            digest: blood.digest(OUTPUT_FILE_DOMAIN, bytes.view_of()),
+            mode: 0u32,
+        })
+    }
+    let lst = try { std.os.lstat(actual_path)? } catch {
+        std.os.Errno { .. } => return .None
+    }
+    let lmeta = std.sys.stat_meta(lst)
+    if !(lmeta.kind is std.sys.FileKind.File) { return .None }
+
+    let .Some((fd, fst, flen)) = emit_open_regular_file(actual_path) else { return .None }
+    let raw_fd: i32 = fd.raw
+    defer { std.os.close_quiet(move fd) }
+
+    if !allow_empty && flen == 0 { return .None }
+    if !lp_stat_same_identity(lst, fst, .None) { return .None }
+    let mode: u32 = if std.os.windows() {
+        0u32
+    } else {
+        std.sys.stat_mode(fst).to_u32() & 0xfffu32
+    }
+
+    let .Some(digest) = emit_stream_output_fd(raw_fd, flen, |_| ()) else { return .None }
+
+    let after: std.sys.CStat = try { fd.fstat()? } catch {
+        std.os.Errno { .. } => return .None
+    }
+    if !lp_stat_same_identity(after, fst, .Some(mode)) { return .None }
+
+    // Re-check `lstat(actual_path)` so a concurrent `rename()` or in-place write fails closed.
+    let lst_after = try { std.os.lstat(actual_path)? } catch {
+        std.os.Errno { .. } => return .None
+    }
+    if !lp_stat_same_identity(lst_after, fst, .None) { return .None }
+
+    .Some(OutputFileStamp {
+        path: logical_path.clone(),
+        digest,
+        mode,
+    })
+}
+
+/// Stamp one regular output file on disk (refusing symlinks, directories, FIFOs, and concurrent writes).
+pub fn stamp_output_file(path: str, mut disk: blood.drive_core.Disk) -> Option<OutputFileStamp> needs { std.os.Libc } {
+    lp_stamp_regular_file_at(path, path, true, mut disk)
+}
+
+priv fn lp_windows_stem(base: str, kind: blood.drive_core.LinkKind) -> str {
+    let shared = blood.drive_core.link_is_shared(kind)
+    let ext = if shared { ".dll" } else { ".exe" }
+    let raw = if blood.drive_core.ascii_ends_with_ignore_case(base, ext) {
+        base[0..(base.len() - ext.len())].clone()
+    } else {
+        base.clone()
+    }
+    if raw == "" {
+        if shared { "blood-lib" } else { "blood" }
+    } else {
+        raw
+    }
+}
+
+priv fn lp_join_parent(parent: str, leaf: str) -> str {
+    if parent == "" { leaf } else { blood.drive_core.path_join_sep(parent, leaf) }
+}
+
+priv fn lp_path_absent_on_disk(path: str, mut disk: blood.drive_core.Disk) -> bool needs { std.os.Libc } {
+    if !disk.is_system() {
+        return try {
+            let _ = blood.drive_core.disk_read(mut disk, path)?
+            false
+        } catch {
+            NotFound { .. } => true
+            blood.drive_core.IoFailed { code, .. } => code == std.os.ENOENT || code == std.os.ENOTDIR
+        }
+    }
+    let st = std.sys.zero_stat()
+    let code = std.os.lstat_code(path, mut st)
+    code == std.os.ENOENT || code == std.os.ENOTDIR
+}
+
+@derive(Copy, Eq)
+priv enum LpOptionalStamp { Present, Absent, Invalid }
+
+@derive(Copy, Eq)
+priv enum LpCompanionScope { Live, Staged }
+
+priv struct LpCompanionPlan {
+    priv ok: bool
+    priv sidecars: blood.drive_core.PublishSidecars
+}
+
+priv fn lp_stamp_optional_companion(
+    src_path: str,
+    dst_path: str,
+    mut companions: Vec<OutputFileStamp>,
+    mut absent: Vec<str>,
+    mut disk: blood.drive_core.Disk,
+) -> LpOptionalStamp needs { std.os.Libc } {
+    if lp_stamp_regular_file_at(src_path, dst_path, false, mut disk) is .Some(stamp) {
+        companions.push(stamp)
+        .Present
+    } else if lp_path_absent_on_disk(src_path, mut disk) {
+        absent.push(dst_path.clone())
+        .Absent
+    } else {
+        .Invalid
+    }
+}
+
+/// Inspect, stamp, and plan output companions (`.state-abi.json`, Windows `.lib` and managed
+/// `.pdb`, and Apple `.dSYM`) from `src_out` against `plan.out_path`.
+///
+/// `scope == .Live` checks that every forbidden companion is absent on disk and stops at the first
+/// invalid or unexpected entry. `scope == .Staged` appends forbidden destinations without reading
+/// disk ([[blood.drive_core.link_publish_staged]] retires stale destinations under the publish
+/// lock) and continues populating `sidecars` even after a stamp failure so publishing still sees
+/// accurate presence flags while returning `ok: false`.
+///
+/// `pdb_mode` gates Windows `<stem>.pdb`: callers with `LinkInputs` (staged
+/// [[link_package_with_proof]]) pass `.External` when `win_ld_flags_has_pdb` is true so an explicit
+/// user `/PDB:` or `-PDB:` flag is neither claimed nor retired; [[capture_output_receipt]] sees
+/// only `LinkPlan` (no `ld_flags`) and conservatively passes `.Managed` so an unexpected sibling
+/// `.pdb` fails closed when `!keep_syms`.
+priv fn lp_plan_output_companions(
+    plan: blood.drive_core.LinkPlan,
+    knobs: blood.drive_core.LinkKnobs,
+    src_out: str,
+    pdb_mode: blood.drive_core.WinPdbMode,
+    scope: LpCompanionScope,
+    mut companions: Vec<OutputFileStamp>,
+    mut absent: Vec<str>,
+    mut disk: blood.drive_core.Disk,
+) -> LpCompanionPlan needs { std.os.Libc } {
+    let keep_syms = blood.drive_core.link_effective_keep_syms(plan, knobs, blood.drive_core.env_is_one("BLOOD_KEEP_SYMS"))
+    let windows = plan.target.is_windows()
+    let retire_dsym = plan.target.is_apple() && !keep_syms
+    let sidecars = blood.drive_core.PublishSidecars { keep_syms, retire_dsym }
+    let ok = true
+    let live = scope is .Live
+
+    let src_abi = "${src_out}.state-abi.json"
+    let dst_abi = "${plan.out_path}.state-abi.json"
+    if plan.state_abi is .Some(_) {
+        if lp_stamp_regular_file_at(src_abi, dst_abi, false, mut disk) is .Some(astamp) {
+            companions.push(astamp)
+        } else {
+            ok = false
+            if live { return LpCompanionPlan { ok: false, sidecars } }
+        }
+        sidecars.state_stage = .Some(src_abi)
+    } else {
+        if live && !lp_path_absent_on_disk(src_abi, mut disk) {
+            return LpCompanionPlan { ok: false, sidecars }
+        }
+        absent.push(dst_abi)
+    }
+
+    if windows {
+        let src_dir = blood.drive_core.path_parent_dir(src_out)
+        let dst_dir = blood.drive_core.path_parent_dir(plan.out_path)
+        let stem = lp_windows_stem(blood.drive_core.path_basename(plan.out_path), plan.kind)
+        if blood.drive_core.link_is_shared(plan.kind) {
+            let src_lib = lp_join_parent(src_dir, "$stem.lib")
+            let dst_lib = lp_join_parent(dst_dir, "$stem.lib")
+            let status = lp_stamp_optional_companion(src_lib, dst_lib, mut companions, mut absent, mut disk)
+            if status is .Invalid {
+                ok = false
+                if live { return LpCompanionPlan { ok: false, sidecars } }
+            }
+            sidecars.implib = .Some(blood.drive_core.StagedSidecar { tmp: src_lib, out: dst_lib, present: .Some(status is .Present) })
+        }
+        if pdb_mode is blood.drive_core.WinPdbMode.Managed {
+            let src_pdb = lp_join_parent(src_dir, "$stem.pdb")
+            let dst_pdb = lp_join_parent(dst_dir, "$stem.pdb")
+            let has_pdb = false
+            if keep_syms {
+                let status = lp_stamp_optional_companion(src_pdb, dst_pdb, mut companions, mut absent, mut disk)
+                has_pdb = status is .Present
+                if status is .Invalid {
+                    ok = false
+                    if live { return LpCompanionPlan { ok: false, sidecars } }
+                }
+            } else {
+                if live && !lp_path_absent_on_disk(src_pdb, mut disk) {
+                    return LpCompanionPlan { ok: false, sidecars }
+                }
+                absent.push(dst_pdb.clone())
+            }
+            sidecars.pdb = .Some(blood.drive_core.StagedSidecar { tmp: src_pdb, out: dst_pdb, present: .Some(has_pdb) })
+        }
+    } else if retire_dsym {
+        let dsym_path = "${plan.out_path}.dSYM"
+        if live && !lp_path_absent_on_disk(dsym_path, mut disk) {
+            return LpCompanionPlan { ok: false, sidecars }
+        }
+        absent.push(dsym_path)
+    }
+
+    LpCompanionPlan { ok, sidecars }
+}
+
+/// Capture an `OutputReceipt` for a non-empty regular `plan.out_path` and its expected/forbidden companions.
+/// Because `LinkPlan` carries no `ld_flags`, Windows `<stem>.pdb` is inspected as
+/// [[blood.drive_core.WinPdbMode.Managed]] so an unexpected sibling `.pdb` fails closed when
+/// `!keep_syms`; staged links with explicit `/PDB:` flags go through [[link_package_with_proof]].
+pub fn capture_output_receipt(
+    plan: blood.drive_core.LinkPlan,
+    header_path: Option<str>,
+    mut disk: blood.drive_core.Disk,
+) -> Option<OutputReceipt> needs { std.os.Libc } {
+    let .Some(primary) = lp_stamp_regular_file_at(plan.out_path, plan.out_path, false, mut disk) else {
+        return .None
+    }
+    let companions: Vec<OutputFileStamp> = []
+    let absent: Vec<str> = []
+
+    if header_path is .Some(hdr) {
+        let .Some(hstamp) = stamp_output_file(hdr, mut disk) else { return .None }
+        companions.push(hstamp)
+    }
+
+    let planned = lp_plan_output_companions(
+        plan,
+        plan.knobs,
+        plan.out_path,
+        blood.drive_core.WinPdbMode.Managed,
+        .Live,
+        mut companions,
+        mut absent,
+        mut disk,
+    )
+    if !planned.ok { return .None }
+    .Some(OutputReceipt { primary, companions, absent })
+}
+
+priv fn lp_verify_output_unlocked(
+    out_path: str,
+    receipt: OutputReceipt,
+    mut disk: blood.drive_core.Disk,
+) -> bool needs { std.os.Libc } {
+    if receipt.primary.path != out_path { return false }
+    let .Some(now_primary) = lp_stamp_regular_file_at(out_path, out_path, false, mut disk) else { return false }
+    if !(now_primary == receipt.primary) { return false }
+
+    for comp in receipt.companions {
+        let .Some(now_comp) = stamp_output_file(comp.path, mut disk) else { return false }
+        if !(now_comp == comp) { return false }
+    }
+    for abs_path in receipt.absent {
+        if !lp_path_absent_on_disk(abs_path, mut disk) { return false }
+    }
+    true
+}
+
+/// Verify under `blood.drive_core.link_acquire_publish_lock(out_path)` that `out_path` and every recorded companion
+/// still match `receipt` byte-for-byte, mode-for-mode, and regular-file kind (never a symlink or
+/// 0-byte primary), and that every forbidden stale companion in `receipt.absent` is absent.
+pub fn verify_output_artifact(
+    out_path: str,
+    receipt: OutputReceipt,
+    mut disk: blood.drive_core.Disk,
+) -> bool needs { std.os.Libc } {
+    if receipt.primary.path != out_path { return false }
+    if !disk.is_system() {
+        return lp_verify_output_unlocked(out_path, receipt, mut disk)
+    }
+    let lock = try {
+        blood.drive_core.link_acquire_publish_lock(out_path)?
+    } catch {
+        std.os.Errno { .. } => return false
+    }
+    defer { std.os.close_quiet(move lock) }
+    lp_verify_output_unlocked(out_path, receipt, mut disk)
+}

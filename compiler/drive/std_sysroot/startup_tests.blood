@@ -1,0 +1,379 @@
+namespace blood.drive;
+
+@derive(Copy, Eq)
+priv struct QssFsCounts {
+    names_opens: u64 = 0u64
+    sources_opens: u64 = 0u64
+    pack_opens: u64 = 0u64
+    genesis_opens: u64 = 0u64
+    proof_stats: u64 = 0u64
+}
+
+priv shareable service QssFsGate {
+    fn reset();
+    fn note_open(path: str);
+    fn note_stat(path: str);
+    fn snapshot() -> QssFsCounts;
+}
+
+priv layer QssFsStore(): QssFsGate {
+    let state: std.sync.Shared<std.sync.Mutex<QssFsCounts>> = std.sync.Shared.new_mutex<QssFsCounts>(QssFsCounts {})
+    fn reset() {
+        std.sync.Shared.with_mutex<QssFsCounts, ()>(state, |mut s: QssFsCounts| { s = QssFsCounts {} })
+    }
+    fn note_open(path: str) {
+        std.sync.Shared.with_mutex<QssFsCounts, ()>(state, |mut s: QssFsCounts| {
+            if path.ends_with("/std.names") { s.names_opens += 1u64 }
+            if path.ends_with("/std.sources") { s.sources_opens += 1u64 }
+            if path.ends_with("/backing.pack") { s.pack_opens += 1u64 }
+            if path.ends_with("/genesis.k2") { s.genesis_opens += 1u64 }
+        })
+    }
+    fn note_stat(path: str) {
+        std.sync.Shared.with_mutex<QssFsCounts, ()>(state, |mut s: QssFsCounts| {
+            if path.ends_with("/std.proof") { s.proof_stats += 1u64 }
+        })
+    }
+    fn snapshot() -> QssFsCounts {
+        std.sync.Shared.with_mutex<QssFsCounts, QssFsCounts>(state, |mut s: QssFsCounts| -> QssFsCounts { s })
+    }
+}
+
+priv layer QssCountFs: std.sys.Fs needs { std.sys.Fs, QssFsGate } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { Option.None }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { QssFsGate.note_open(path.clone()); std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { QssFsGate.note_open(path.clone()); std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { QssFsGate.note_open(path.clone()); std.sys.Fs.read_text(path)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { QssFsGate.note_stat(path.clone()); std.sys.Fs.stat(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { QssFsGate.note_stat(path.clone()); std.sys.Fs.exists(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { QssFsGate.note_open(path.clone()); std.sys.Fs.open(path, how)? }
+    ..
+}
+
+priv fn qss_proof_request(lib: QueryStd, db: str, identity: blood.emit.BinaryIdentity) -> blood.query.QueryRequest needs { std.os.Libc } {
+    let (program, delta) = qs_test_app_program(lib)
+    let q = qv2_request(db, Command.Check { names: [] }, identity)
+    q.copy_answers = false
+    q.upstream = .Some(lib.key)
+    qv2_pkg_parameters(program.names, delta.pkgs, lib.packages, mut q)
+    q.scope = .Default(q.durable.clone())
+    q.parameters.insert(
+        blood.query.close_target_key(),
+        blood_core.packed(blood.query.CloseTarget { triple: blood.drive_core.host_target_triple() }),
+    )
+    q
+}
+
+test "K2 genesis reads std.names and std.sources once, proofs re-authenticates tables, and source unpack stays deferred" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, QssFsStore } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qss-once")?
+        defer {
+            k2_test_thaw("$dir/sysroot")
+            std.os.remove_all(dir) ?? ()
+        }
+        let src = "$dir/src"
+        k2_test_seed(src)?
+        let disk = blood.drive_core.system_disk()
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 71, b: 72, c: 73, d: 74 }, "")?
+        let env = CliEnv { branch: "main", fmt: .Compact, identity: identity.clone() }
+        assert build_query_std_in(mut disk, src, "$dir/sysroot", env)?.code == 0u8
+        k2_test_thaw("$dir/sysroot")
+
+        let lib = query_std(mut disk, "$dir/sysroot", identity.image)?
+        let bundle = std_bundle("$dir/sysroot", lib.key)
+        let cache = "$dir/cache"
+        std.sys.Fs.make_dir_all(cache.clone())?
+        let location = Option.Some("$cache/std.pack")
+
+        // 1. `emit = true` bundle hit (`bundle != dir`): each sealed file opened exactly once,
+        //    and `std.sources` stays deferred until the first `StdOverlay.source` lookup.
+        QssFsGate.reset()
+        let (overlay, _) = provide { QssCountFs } {
+            lib.genesis(mut disk, cache.clone(), location.clone(), true)
+        } ?? fail NotFound {}
+        let c1 = QssFsGate.snapshot()
+        assert c1 == QssFsCounts { names_opens: 1u64, sources_opens: 1u64, pack_opens: 1u64, genesis_opens: 1u64 }
+        assert lib.files is .None
+        let empty_packed = blood_core.packed(blood.ingest.FrozenLookup.empty<blood_core.DefName, ItemSource>())
+        assert blood_core.packed(overlay.sources) == empty_packed && overlay.deferred_sources.raw.len() > 0u64
+
+        // Probing serves directly from `deferred_sources` without unpacking into `overlay.sources`,
+        // and clones answer identically for both trap and line-table requests.
+        let alias = overlay.clone()
+        let helper = blood_core.DefName { pkg: "std", ns: "std", label: "helper" }
+        let traps = overlay.source(helper.clone(), blood.emit.SourceRequest.Traps) ?? fail NotFound {}
+        assert blood_core.packed(overlay.sources) == empty_packed
+        let lines = alias.source(helper.clone(), blood.emit.SourceRequest.Lines { dir: "" }) ?? fail NotFound {}
+        assert traps.file == lines.file && traps.name == lines.name && lines.file.contains("std/lib.blood")
+        assert overlay.source(blood_core.DefName { pkg: "std", ns: "std", label: "absent" }, blood.emit.SourceRequest.Traps) is .None
+
+        // 2. Subsequent `lib.proofs` on the same `QueryStd` still re-authenticates both sealed tables once on disk.
+        let q1 = qss_proof_request(lib, "$dir/db1", identity.clone())
+        QssFsGate.reset()
+        provide { QssCountFs } { lib.proofs(disk, location.clone(), Set.new(), mut q1) }
+        let c2 = QssFsGate.snapshot()
+        assert q1.proofs is .Some(_) && c2.names_opens == 1u64 && c2.sources_opens == 1u64 && c2.proof_stats >= 1u64
+
+        // 3. A fresh `QueryStd` without a prior `genesis` still authenticates both tables in `proofs`.
+        let fresh = query_std(mut disk, "$dir/sysroot", identity.image)?
+        let q2 = qss_proof_request(fresh, "$dir/db2", identity.clone())
+        QssFsGate.reset()
+        provide { QssCountFs } { fresh.proofs(disk, location.clone(), Set.new(), mut q2) }
+        let c3 = QssFsGate.snapshot()
+        assert q2.proofs is .Some(_) && c3.names_opens == 1u64 && c3.sources_opens == 1u64
+
+        // 4. `emit = false` also opens each file once, verifies `std.sources`, and leaves `deferred_sources` empty.
+        QssFsGate.reset()
+        let (no_emit, _) = provide { QssCountFs } {
+            lib.genesis(mut disk, bundle.clone(), Option.Some("$bundle/std.pack"), false)
+        } ?? fail NotFound {}
+        let c4 = QssFsGate.snapshot()
+        assert c4 == QssFsCounts { names_opens: 1u64, sources_opens: 1u64, pack_opens: 1u64, genesis_opens: 1u64 }
+        assert blood_core.packed(no_emit.sources) == empty_packed && no_emit.deferred_sources.raw.len() == 0u64
+        assert no_emit.source(helper.clone(), blood.emit.SourceRequest.Traps) is .None
+
+        // 5. Tampering `std.sources` causes both `lib.genesis` and `lib.proofs` to fail closed.
+        let orig_sources = std.sys.Fs.read("$bundle/std.sources")?
+        std.sys.Fs.write("$bundle/std.sources", std.bytes.of_str("tampered"))?
+        assert lib.genesis(mut disk, cache.clone(), location.clone(), true) is .None
+        let q3 = qss_proof_request(lib, "$dir/db3", identity.clone())
+        QssFsGate.reset()
+        provide { QssCountFs } { lib.proofs(disk, location.clone(), Set.new(), mut q3) }
+        let c5 = QssFsGate.snapshot()
+        assert q3.proofs is .None && c5.names_opens == 1u64 && c5.sources_opens == 1u64
+        std.sys.Fs.write("$bundle/std.sources", orig_sources)?
+    }
+}
+
+test "K2 proofs rejects tampered std.names or std.sources after genesis on the same handle" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, QssFsStore } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qss-tamper")?
+        defer {
+            k2_test_thaw("$dir/sysroot")
+            std.os.remove_all(dir) ?? ()
+        }
+        let src = "$dir/src"
+        k2_test_seed(src)?
+        let disk = blood.drive_core.system_disk()
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 91, b: 92, c: 93, d: 94 }, "")?
+        let env = CliEnv { branch: "main", fmt: .Compact, identity: identity.clone() }
+        assert build_query_std_in(mut disk, src, "$dir/sysroot", env)?.code == 0u8
+        k2_test_thaw("$dir/sysroot")
+
+        let lib = query_std(mut disk, "$dir/sysroot", identity.image)?
+        let bundle = std_bundle("$dir/sysroot", lib.key)
+        let cache = "$dir/cache"
+        std.sys.Fs.make_dir_all(cache.clone())?
+        let location = Option.Some("$cache/std.pack")
+
+        assert lib.genesis(mut disk, cache.clone(), location.clone(), true) is .Some(_)
+        let orig_names = std.sys.Fs.read("$bundle/std.names")?
+        let orig_sources = std.sys.Fs.read("$bundle/std.sources")?
+
+        let q_ok = qss_proof_request(lib, "$dir/db-ok", identity.clone())
+        QssFsGate.reset()
+        provide { QssCountFs } { lib.proofs(disk, location.clone(), Set.new(), mut q_ok) }
+        let c_ok = QssFsGate.snapshot()
+        assert q_ok.proofs is .Some(_) && c_ok.names_opens == 1u64 && c_ok.sources_opens == 1u64 && c_ok.proof_stats >= 1u64
+
+        // Tamper `std.sources` directly between `genesis` and `proofs` without calling `genesis` again.
+        std.sys.Fs.write("$bundle/std.sources", std.bytes.of_str("tampered-sources"))?
+        let q_bad_src = qss_proof_request(lib, "$dir/db-src", identity.clone())
+        QssFsGate.reset()
+        provide { QssCountFs } { lib.proofs(disk, location.clone(), Set.new(), mut q_bad_src) }
+        let c_src = QssFsGate.snapshot()
+        assert q_bad_src.proofs is .None && c_src.names_opens == 1u64 && c_src.sources_opens == 1u64 && c_src.proof_stats == 0u64
+        std.sys.Fs.write("$bundle/std.sources", orig_sources.clone())?
+
+        // Tamper `std.names` directly between `genesis` and `proofs` without calling `genesis` again.
+        std.sys.Fs.write("$bundle/std.names", std.bytes.of_str("tampered-names"))?
+        let q_bad_names = qss_proof_request(lib, "$dir/db-names", identity.clone())
+        QssFsGate.reset()
+        provide { QssCountFs } { lib.proofs(disk, location.clone(), Set.new(), mut q_bad_names) }
+        let c_names = QssFsGate.snapshot()
+        assert q_bad_names.proofs is .None && c_names.names_opens == 1u64 && c_names.sources_opens == 1u64 && c_names.proof_stats == 0u64
+        std.sys.Fs.write("$bundle/std.names", orig_names)?
+
+        // Restoring both sealed tables lets the same handle attach proofs again.
+        let q_restored = qss_proof_request(lib, "$dir/db-restored", identity.clone())
+        lib.proofs(disk, location.clone(), Set.new(), mut q_restored)
+        assert q_restored.proofs is .Some(_)
+
+        // A failed `genesis` (missing `genesis.k2`) followed by tampering also fails closed in `proofs`.
+        std.sys.Fs.remove("$bundle/genesis.k2")?
+        lib.frozen = true
+        assert lib.genesis(mut disk, cache, location.clone(), true) is .None
+        std.sys.Fs.write("$bundle/std.sources", std.bytes.of_str("tampered-after-miss"))?
+        let q_miss = qss_proof_request(lib, "$dir/db-miss", identity)
+        QssFsGate.reset()
+        provide { QssCountFs } { lib.proofs(disk, location, Set.new(), mut q_miss) }
+        let c_miss = QssFsGate.snapshot()
+        assert q_miss.proofs is .None && c_miss.names_opens == 1u64 && c_miss.sources_opens == 1u64 && c_miss.proof_stats == 0u64
+    }
+}
+
+test "K2 genesis does not reuse bundle tables when falling back to a separate cache dir" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qss-fallback")?
+        defer {
+            k2_test_thaw("$dir/sysroot")
+            std.os.remove_all(dir) ?? ()
+        }
+        let src = "$dir/src"
+        k2_test_seed(src)?
+        let disk = blood.drive_core.system_disk()
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 81, b: 82, c: 83, d: 84 }, "")?
+        let env = CliEnv { branch: "main", fmt: .Compact, identity: identity.clone() }
+        assert build_query_std_in(mut disk, src, "$dir/sysroot", env)?.code == 0u8
+        k2_test_thaw("$dir/sysroot")
+
+        let lib = query_std(mut disk, "$dir/sysroot", identity.image)?
+        let bundle = std_bundle("$dir/sysroot", lib.key)
+        let cache = "$dir/cache"
+        std.sys.Fs.make_dir_all(cache.clone())?
+        for name in ["std.names", "std.sources", "backing.pack", "genesis.k2"] {
+            std.sys.Fs.write("$cache/$name", std.sys.Fs.read("$bundle/$name")?)?
+        }
+        // Remove bundle genesis so `genesis_at` falls back to `cache`, then corrupt `cache/std.sources`.
+        std.sys.Fs.remove("$bundle/genesis.k2")?
+        std.sys.Fs.write("$cache/std.sources", std.bytes.of_str("corrupt-cache-sources"))?
+        lib.frozen = true
+        assert lib.genesis(mut disk, cache, Option.Some("$dir/cache/std.pack"), true) is .None
+    }
+}
+
+test "std_sources_spans and in-place probe match blood_core.unpacked_within on valid and malformed payloads" {
+    let empty_raw = blood_core.packed(blood.ingest.FrozenLookup.empty<blood_core.DefName, ItemSource>())
+    let table = Map.new<blood_core.DefName, ItemSource>()
+    let ctx = qv2_doc_ctx()
+    let name = blood_core.DefName { pkg: "std", ns: "std", label: "pick" }
+    table.insert(name.clone(), item_source(ctx))
+    for i in 0u64..12u64 {
+        let extra = blood_core.DefName { pkg: "std", ns: "std", label: "item_$i" }
+        table.insert(extra, item_source(ctx))
+    }
+    let frozen = blood.ingest.freeze_lookup(table)
+    let full_raw = blood_core.packed(frozen)
+    let truncated = full_raw.view_of()[0..full_raw.len() - 1u64].to_vec()
+    let trailing = full_raw.clone()
+    trailing.push(0u8)
+    let huge: Vec<u8> = [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x0fu8, 0u8]
+    let single_vec: Vec<u8> = [0u8]
+    let blank: Vec<u8> = []
+    for sample in [empty_raw.clone(), full_raw.clone(), truncated, trailing, huge, single_vec, blank] {
+        let want = (try blood_core.unpacked_within<blood.ingest.FrozenLookup<blood_core.DefName, ItemSource>>(sample.view_of(), STD_PACK_LIMIT)).ok() is .Some(_)
+        assert (std_sources_spans(sample.view_of()) is .Some(_)) == want
+    }
+    // Verify `frozen_lookup_skip` (used by `std_sources_spans`) matches `@derive(bind.Pack)`
+    // record cost (`FROZEN_LOOKUP_PACK_COST = 11`, not 2), offset, and depth exactly.
+    for payload in [empty_raw.view_of(), full_raw.view_of()] {
+        let r_unpack = bind.reader_with_budget(0u64, 1_048_576u64, 1_048_576u64)
+        let r_skip = bind.reader_with_budget(0u64, 1_048_576u64, 1_048_576u64)
+        let _: blood.ingest.FrozenLookup<blood_core.DefName, ItemSource> = bind.Pack.unpack(payload, mut r_unpack)?
+        let _ = blood.ingest.frozen_lookup_skip(payload, mut r_skip)?
+        assert r_skip.budget == r_unpack.budget && r_skip.depth == r_unpack.depth && r_skip.at == r_unpack.at
+        let exact_cost: u64 = 1_048_576u64 - r_unpack.budget
+        let r_tight = bind.reader_with_budget(0u64, exact_cost - 1u64, 1_048_576u64)
+        assert (try blood.ingest.frozen_lookup_skip(payload, mut r_tight)).ok() is .None
+    }
+    let (slots_lo, slots_hi, rows_lo, rows_hi) = std_sources_spans(full_raw.view_of()) ?? fail NotFound {}
+    let overlay = StdOverlay { deferred_sources: StdSourcesRaw { raw: move full_raw, slots_lo, slots_hi, rows_lo, rows_hi } }
+    let eager = StdOverlay { sources: move frozen }
+    for label in ["pick", "item_0", "item_5", "item_11", "missing"] {
+        let key = blood_core.DefName { pkg: "std", ns: "std", label: label.clone() }
+        assert overlay.source(key.clone(), blood.emit.SourceRequest.Traps) == eager.source(key.clone(), blood.emit.SourceRequest.Traps)
+        let lreq = blood.emit.SourceRequest.Lines { dir: "/work" }
+        assert overlay.source(key.clone(), lreq.clone()) == eager.source(key, lreq)
+    }
+}
+
+test "qv2_run native dev_image build reuses bundled canonical std.proof" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess, QssFsStore } {
+        blood.dev_x64.enable_test_host_override()
+        let saved = bp_save_env([
+            "BLOOD_DEV_BACKEND", "BLOOD_QUERY_V2_COLD", "BLOOD_VERIFY",
+            "BLOOD_STD_SNAPSHOT", "BLOOD_OBJ_CACHE", "BLOOD_QUERY_PROFILE",
+            "XDG_CACHE_HOME",
+        ])
+        defer { bp_restore_env(saved) }
+        bp_unsetenv("BLOOD_QUERY_V2_COLD")
+        bp_unsetenv("BLOOD_VERIFY")
+        bp_unsetenv("BLOOD_STD_SNAPSHOT")
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
+        blood.drive_core.host_setenv("BLOOD_QUERY_PROFILE", "0")
+        let host = blood.drive_core.host_target_triple()
+        let linux_x64 = host == "x86_64-unknown-linux-gnu"
+        if linux_x64 {
+            blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "x64")
+        } else if std.os.macos() {
+            blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "arm64")
+        }
+        let dir = std.os.temp_dir(sse_tmp(), "b2-qss-dev-image-proof")?
+        defer {
+            k2_test_thaw("$dir/sysroot")
+            std.os.remove_all(dir) ?? ()
+        }
+        blood.drive_core.host_setenv("XDG_CACHE_HOME", "$dir/xdg-cache")
+        let out_bin = "$dir/app.bin"
+        let dev_cmd = Command.Build { entry: "app.main", out: out_bin.clone(), dev: true }
+        let can_native = qv2_native(dev_cmd.clone(), host)
+        if linux_x64 || host == "aarch64-apple-darwin" { assert can_native }
+        if !can_native { return }
+
+        let src = "$dir/src"
+        std.sys.Fs.make_dir_all("$src/std")?
+        std.sys.Fs.write("$src/workspace.blood", std.bytes.of_str("Workspace { members: [\"std\"] }\n"))?
+        std.sys.Fs.write("$src/std/package.blood", std.bytes.of_str("Package { name: \"std\", trust: .Std, batches: [Batch { name: \"std\", include: [\"std/lib.blood\"] }] }\n"))?
+        std.sys.Fs.write("$src/std/lib.blood", std.bytes.of_str(
+            "namespace std;\npub fn helper(x: u64) -> u64 { x + 1 }\npub const K: u64 = helper(40)\npub fn unused_fn(x: u64) -> u64 { x + 2 }\n"
+        ))?
+        let disk = blood.drive_core.system_disk()
+        let identity = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 97, b: 98, c: 99, d: 100 }, "")?
+        let env = CliEnv { branch: "main", fmt: .Compact, identity: identity.clone() }
+        assert build_query_std_in(mut disk, src, "$dir/sysroot", env)?.code == 0u8
+
+        let app = "$dir/app"
+        std.sys.Fs.make_dir_all("$app/src")?
+        std.sys.Fs.write("$app/package.blood", std.bytes.of_str("Package { name: \"app\", version: \"0.1.0\" }\n"))?
+        std.sys.Fs.write("$app/src/main.blood", std.bytes.of_str(
+            "namespace app;\npub fn main() -> u8 { if std.helper(std.K) == 42u64 { 42u8 } else { 7u8 } }\n"
+        ))?
+
+        // Freeze `lib` so a proof miss cannot silently certify into `XDG_CACHE_HOME`.
+        let lib = query_std(mut disk, "$dir/sysroot", identity.image)?
+        let user_bundle = std_bundle("$dir/xdg-cache/blood", lib.key)
+        lib.frozen = true
+        let db = "$dir/db"
+        let inv = CliInvocation { db: db.clone(), branch: "main", format: .Json, cmd: dev_cmd }
+        let prof = qv2_test_profile()
+        QssFsGate.reset()
+        let built = provide { QssCountFs } { qv2_run(inv.clone(), app.clone(), mut lib, identity.clone(), mut prof)? }
+        let counts = QssFsGate.snapshot()
+        assert built.code == 0u8
+        let rep = std.json.decode<V2Report>(built.text.trim())?
+        assert rep.ok && rep.rebuilds == 1u64 && counts.proof_stats >= 1u64
+        assert !(std.sys.Fs.exists("$user_bundle/proofs") ?? true)
+
+        let seal = blood.query.read_index("$db/k2-cache/image", blood.query.IndexKind.Selection)?
+        assert seal.image.prefix is .Some(_) && seal.library != 0u32
+
+        let ran = std.sys.Process.run_status(std.sys.argv_command([out_bin.clone()]))?
+        assert blood.drive_core.exit_code(ran.status) == 42
+
+        // A follow-up incremental build reuses the pinned `.Selection` seal without re-certifying `std`.
+        std.sys.Fs.write("$app/src/main.blood", std.bytes.of_str(
+            "namespace app;\npub fn main() -> u8 { if std.helper(std.K) == 42u64 { 43u8 } else { 7u8 } }\n"
+        ))?
+        let prof2 = qv2_test_profile()
+        QssFsGate.reset()
+        let built2 = provide { QssCountFs } { qv2_run(inv, app, mut lib, identity, mut prof2)? }
+        assert built2.code == 0u8 && QssFsGate.snapshot().proof_stats == 0u64
+        let rep2 = std.json.decode<V2Report>(built2.text.trim())?
+        assert rep2.ok && rep2.rebuilds == 0u64
+        let ran2 = std.sys.Process.run_status(std.sys.argv_command([out_bin]))?
+        assert blood.drive_core.exit_code(ran2.status) == 43
+    }
+}

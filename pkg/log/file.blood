@@ -1,0 +1,772 @@
+/// Append-mode RFC 8259 JSONL file sink with optional size-based rotation.
+namespace log;
+
+/// Configuration for `log.File`.
+///
+/// `O_CLOEXEC` is forced by `std.os.open_bytes` on POSIX (`openat_cpath_raw`); on Windows,
+/// `win_open_ptr` passes `Option.None` (`NULL` `lpSecurityAttributes`, Win32's non-inheritable
+/// default). These `SystemFs` flags do not include `O_NOFOLLOW` or `O_NONBLOCK` for
+/// `std.sys.OpenHow.Append` or `std.sys.OpenHow.Truncate` (used during rotation when `keep == 0`),
+/// so both follow symlinks; custom `std.sys.Fs` providers determine their own behavior unless
+/// they forward to `SystemFs`, and `File` stays strictly on `std.sys.Fs` without FFI. Writes,
+/// rotation, and `File.clear` are synchronized per `File` layer instance within a process only:
+/// use one shared `File` layer per path even within a single process, and coordinate with a
+/// single writer or an external lockfile across processes.
+pub struct File.Config {
+    /// Destination path opened in append mode.
+    pub path: str,
+    /// Minimum severity recorded by this sink.
+    pub min_level: std.log.Level = .Info,
+    /// POSIX permission bits used when creating the file (default `0o600` = `384`).
+    pub mode: u32 = 384u32,
+    /// Rotate once written bytes reach `max_bytes` (`0` disables rotation).
+    pub max_bytes: u64 = 0u64,
+    /// Number of rotated backup files (`<path>.1` .. `<path>.<keep>`) to retain.
+    /// When `0`, `<path>` is truncated before a write that would reach `max_bytes` so the
+    /// triggering record survives.
+    pub keep: u8 = 0u8,
+    /// When `true`, create missing parent directories via `std.sys.Fs.create_dir_mode` with mode
+    /// `0o700` (`448`) before opening `path` (masked by umask on POSIX; ignored on Windows, where
+    /// `CreateDirectoryW` receives `Option.None` for security attributes, and by simulated or
+    /// in-memory `std.sys.Fs` providers such as `SimFs` and `MemFs`).
+    pub create_parent_dir: bool = false,
+}
+
+priv const MAX_PENDING_LINES: u64 = 1024u64;
+priv const MAX_DRAIN_PER_CALL: u64 = MAX_PENDING_LINES + 1u64;
+
+@derive(Copy)
+priv enum SpanLineTag {
+    None,
+    Begin(std.log.SpanContext),
+    End(std.log.SpanContext),
+}
+
+priv struct PendingLine {
+    line: std.bytes.Bytes,
+    tag: SpanLineTag,
+}
+
+priv enum ClearSlot {
+    Closed,
+    Acquired { fd: Option<i32>, path: str, keep: u8 },
+}
+
+priv struct FileState {
+    fd: Option<i32>,
+    closed: bool,
+    in_flight: bool,
+    priv clear_waiters: u64,
+    path: str,
+    mode: u32,
+    max_bytes: u64,
+    keep: u8,
+    written: u64,
+    dropped: u64,
+    pending: std.VecDeque<PendingLine>,
+    ids: IdGen,
+    spans: SpanTracker,
+}
+
+priv fn config_min_level(config: File.Config) -> std.log.Level { config.min_level }
+
+priv fn is_dir_sep(flavor: std.path.PathFlavor, verbatim: bool, b: u8) -> bool {
+    if verbatim { b == 92u8 } else { std.path.is_sep_in(flavor, b) }
+}
+
+priv fn ensure_parent_dirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_parent_dirs_in(std.path.host_flavor(), path)?
+}
+
+priv fn ensure_parent_dirs_in(flavor: std.path.PathFlavor, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = path.len()
+    if n == 0u64 { return }
+    if std.text.find_byte_in(path, 0u64, n, 0u8) < n { fail std.sys.io(std.sys.IoKind.Invalid, path) }
+    let is_win: bool = flavor is std.path.PathFlavor.Windows
+    let verbatim: bool = false
+    let root_end: u64 = 0u64
+    let drive_rel: bool = false
+    if is_win {
+        let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
+        verbatim = std.path.win_kind_seps_literal(wp.kind)
+        root_end = wp.root_end
+        drive_rel = wp.kind is std.path.WinPrefixKind.DriveRel
+        // Skip malformed/incomplete UNC, verbatim, device (including DOS device UNC), or bare
+        // two-separator prefixes so we never synthesize a share or device root via create_dir_mode.
+        if !std.path.win_prefix_is_complete(path, wp) {
+            return
+        }
+    } else if path.byte(0u64) == '/' {
+        root_end = 1u64
+    }
+    if is_dir_sep(flavor, verbatim, path.byte(n - 1u64)) { return }
+    if root_end >= n { return }
+    let last_sep: Option<u64> = for k in 0u64..(n - root_end) {
+        let i = n - 1u64 - k
+        if is_dir_sep(flavor, verbatim, path.byte(i)) { break .Some(i) }
+    } else { .None }
+    let .Some(end) = last_sep else { return }
+    if verbatim {
+        let has_double_bs: bool = for u in root_end..=end {
+            if path.byte(u) == 92u8 && path.byte(u - 1u64) == 92u8 { break true }
+        } else { false }
+        if has_double_bs { return }
+    }
+    let prefix: str = std.text.with_capacity(end)
+    if root_end > 0u64 {
+        let root_part: view str = path[0u64..root_end]
+        prefix.push(root_part)
+    }
+    let start: u64 = root_end
+    let i: u64 = root_end
+    while i <= end {
+        if is_dir_sep(flavor, verbatim, path.byte(i)) {
+            if i > start {
+                let comp: view str = path[start..i]
+                if prefix.len() > 0u64
+                    && !is_dir_sep(flavor, verbatim, prefix.byte(prefix.len() - 1u64))
+                    && !(drive_rel && prefix.len() == root_end)
+                {
+                    prefix.push(if path.byte(start - 1u64) == 92u8 { "\\" } else { "/" })
+                }
+                prefix.push(comp)
+                try {
+                    std.sys.Fs.create_dir_mode(prefix, 448u32)?
+                } catch {
+                    std.sys.IoError { kind, path: failed } => {
+                        if !(kind is std.sys.IoKind.Exists) {
+                            fail std.sys.io(kind, failed)
+                        }
+                    },
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn file_open(move config: File.Config) -> std.sync.Mutex<FileState> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if config.create_parent_dir {
+        ensure_parent_dirs(config.path)?
+    }
+    let os_path = std.path.OsPath.from_str(config.path)
+    let fd = std.sys.Fs.open_mode_os(os_path, .Append, config.mode)?
+    let existing: u64 = if config.max_bytes > 0 {
+        match (try std.sys.Fs.size(fd)) {
+            .Ok { value } => value,
+            .Err { error } => {
+                let _closed: bool = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+                fail error
+            },
+        }
+    } else { 0u64 }
+    let raw = std.os.into_raw(move fd)
+    let wall_ns: u64 = std.sys.Clock.wall().ns.to_u64()
+    let mono_ns: u64 = std.sys.Clock.now()
+    std.sync.Mutex.new<FileState>(FileState {
+        fd: .Some(raw),
+        closed: false,
+        in_flight: false,
+        clear_waiters: 0u64,
+        path: config.path,
+        mode: config.mode,
+        max_bytes: config.max_bytes,
+        keep: config.keep,
+        written: existing,
+        dropped: 0u64,
+        pending: std.VecDeque.new<PendingLine>(),
+        ids: id_gen_seeded(wall_ns, mono_ns),
+        spans: span_tracker_new(),
+    })
+}
+
+priv fn file_close(move m: std.sync.Mutex<FileState>) needs { std.sys.Fs } {
+    let st = std.sync.Mutex.into_inner<FileState>(move m)
+    let was_closed = st.closed
+    st.closed = true
+    if !was_closed && !st.in_flight {
+        let rem = st.pending.len()
+        for _ in 0..rem {
+            let .Some(item) = move st.pending.pop_front() else { break }
+            let tag = item.tag
+            let lease = make_lease(mut st, move item.line, tag)
+            let (next_fd, next_written, line_dropped) = flush_one(move lease)
+            st.fd = next_fd
+            st.written = next_written
+            if line_dropped { st.dropped += 1u64 }
+            if line_dropped && tag is .Begin(ctx) {
+                st.dropped += drop_pending_end(mut st.pending, ctx)
+            }
+        }
+    }
+    if st.fd is .Some(raw) {
+        let h = std.os.from_raw(raw)
+        let _closed: bool = try { std.sys.Fs.close(move h)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv struct WriteLease {
+    fd: Option<i32>,
+    path: str,
+    mode: u32,
+    max_bytes: u64,
+    keep: u8,
+    written: u64,
+    line: std.bytes.Bytes,
+    tag: SpanLineTag,
+}
+
+priv fn file_preflight(m: std.sync.Mutex<FileState>, enabled: bool, parent: Option<std.log.SpanContext>) -> BeginPreflight {
+    std.sync.Mutex.with<FileState, BeginPreflight>(m, |mut st: FileState| -> BeginPreflight {
+        span_tracker_preflight(st.spans, enabled, parent)
+    })
+}
+
+priv fn file_enter_shadow(m: std.sync.Mutex<FileState>, meta: SpanMeta, level: std.log.Level) {
+    std.sync.Mutex.with<FileState, ()>(m, |mut st: FileState| -> () {
+        span_tracker_enter_shadow(mut st.spans, meta, level)
+    })
+}
+
+priv fn make_lease(mut st: FileState, move line: std.bytes.Bytes, tag: SpanLineTag) -> WriteLease {
+    let fd = st.fd
+    st.fd = .None
+    let needs_path = (fd is .None) || (st.max_bytes > 0u64 && (st.keep > 0u8 || st.written > 0u64) && reaches_limit(st.written, line.len(), st.max_bytes))
+    let rot_path: str = if needs_path { st.path.clone() } else { "" }
+    WriteLease { fd, path: rot_path, mode: st.mode, max_bytes: st.max_bytes, keep: st.keep, written: st.written, line: move line, tag }
+}
+
+priv fn file_can_accept(st: FileState) -> bool {
+    !st.closed && st.pending.len() < MAX_PENDING_LINES + (if st.in_flight { 0u64 } else { 1u64 })
+}
+
+priv fn file_should_drain_locked(st: FileState) -> bool {
+    !st.closed && !st.in_flight && !st.pending.is_empty()
+}
+
+priv fn file_resolve_ctx(m: std.sync.Mutex<FileState>, ctx: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> {
+    match ctx {
+        .Some(c) => .Some(c),
+        .None => std.sync.Mutex.with<FileState, Option<std.log.SpanContext>>(m, |mut st: FileState| -> Option<std.log.SpanContext> {
+            span_tracker_current(st.spans)
+        }),
+    }
+}
+
+priv fn enqueue_emit(m: std.sync.Mutex<FileState>, ts_ns: i64, level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) -> (bool, Option<std.log.SpanContext>) {
+    std.sync.Mutex.with<FileState, (bool, Option<std.log.SpanContext>)>(m, |mut st: FileState| -> (bool, Option<std.log.SpanContext>) {
+        let eff_ctx = span_tracker_resolve_ctx(st.spans, ctx)
+        if !file_can_accept(st) {
+            st.dropped += 1u64
+            return (file_should_drain_locked(st), eff_ctx)
+        }
+        let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192)
+        push_jsonl_fields(mut line, .Event, level, target, ts_ns, eff_ctx, .None, msg, 0u64, .Unset, fields)
+        st.pending.push_back(PendingLine { line: move line, tag: .None })
+        (true, eff_ctx)
+    })
+}
+
+priv fn enqueue_begin(m: std.sync.Mutex<FileState>, ts_ns: i64, now_ns: u64, level: std.log.Level, target: str, eff_parent: Option<std.log.SpanContext>, inner: Option<SpanMeta>, name: str, fields: [std.log.Field]) -> (Option<SpanMeta>, bool) {
+    std.sync.Mutex.with<FileState, (Option<SpanMeta>, bool)>(m, |mut st: FileState| -> (Option<SpanMeta>, bool) {
+        let (meta, ds_opened) = resolve_span_meta(st.ids, eff_parent, inner, now_ns)
+        if span_tracker_is_full(st.spans) {
+            return if ds_opened { (.Some(meta), false) } else { (.None, false) }
+        }
+        if !file_can_accept(st) {
+            st.dropped += 1u64
+            let drain = file_should_drain_locked(st)
+            if ds_opened {
+                span_tracker_enter_shadow(mut st.spans, meta, level)
+                return (.Some(meta), drain)
+            }
+            return (.None, drain)
+        }
+        let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192)
+        push_jsonl_fields(mut line, .SpanBegin, level, target, ts_ns, .Some(meta.ctx), meta.parent_id, name, 0u64, .Unset, fields)
+        st.pending.push_back(PendingLine { line: move line, tag: .Begin(meta.ctx) })
+        let _entered: bool = span_tracker_begin_emitted(mut st.spans, meta, level, target, name, ds_opened)
+        (.Some(meta), true)
+    })
+}
+
+priv fn enqueue_end(m: std.sync.Mutex<FileState>, ts_ns: i64, now_ns: u64, meta: SpanMeta, status: std.log.SpanStatus, fields: [std.log.Field]) -> (bool, bool) {
+    std.sync.Mutex.with<FileState, (bool, bool)>(m, |mut st: FileState| -> (bool, bool) {
+        let (act_opt, forward) = span_tracker_leave_emitted(mut st.spans, meta.ctx)
+        let .Some(act) = act_opt else { return (false, forward) }
+        if !file_can_accept(st) {
+            st.dropped += 1u64
+            return (file_should_drain_locked(st), forward)
+        }
+        let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192)
+        push_jsonl_fields(mut line, .SpanEnd, act.level, act.target, ts_ns, .Some(meta.ctx), act.parent_id, act.name, span_duration(now_ns, meta.start_ns), status, fields)
+        st.pending.push_back(PendingLine { line: move line, tag: .End(meta.ctx) })
+        (true, forward)
+    })
+}
+
+priv fn backup_path(path: str, idx: u8) -> str {
+    let out = path.clone()
+    out.push(".")
+    out.push_u64(idx.to_u64())
+    out
+}
+
+priv fn try_rename(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.rename(src, dst)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn rotate_file(move fd: std.os.Fd, path: str, mode: u32, keep: u8, prev_written: u64) -> (Option<i32>, u64) needs { std.sys.Fs } {
+    let _closed: bool = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    if keep > 0u8 {
+        let i: u8 = keep
+        while i > 1u8 {
+            let src = backup_path(path, i - 1u8)
+            let dst = backup_path(path, i)
+            let has = try { std.sys.Fs.exists(src)? } catch { std.sys.IoError { .. } => false }
+            if has { let _ = try_rename(src, dst) }
+            i -= 1u8
+        }
+        let retained: bool = match (try std.sys.Fs.exists(path)) {
+            .Ok { value } => value && !try_rename(path, backup_path(path, 1u8)),
+            .Err { .. } => true,
+        }
+        let (next, next_written) = try {
+            let fresh = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, mode)?
+            let sz: u64 = if retained {
+                match (try std.sys.Fs.size(fresh)) {
+                    .Ok { value } => value,
+                    .Err { .. } => prev_written,
+                }
+            } else {
+                0u64
+            }
+            (Option<i32>.Some(std.os.into_raw(move fresh)), sz)
+        } catch { std.sys.IoError { .. } => (Option<i32>.None, 0u64) }
+        (next, next_written)
+    } else {
+        let next = try {
+            let trunc = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, mode)?
+            std.sys.Fs.close(move trunc)?
+            let fresh = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, mode)?
+            Option<i32>.Some(std.os.into_raw(move fresh))
+        } catch { std.sys.IoError { .. } => .None }
+        (next, 0u64)
+    }
+}
+
+priv fn reaches_limit(written: u64, n: u64, max_bytes: u64) -> bool {
+    n >= max_bytes || written >= max_bytes - n
+}
+
+priv fn write_lease_line(h: std.os.Fd, line: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write_all(h, line.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn drop_pending_end(mut pending: std.VecDeque<PendingLine>, ctx: std.log.SpanContext) -> u64 {
+    let n = pending.len()
+    let removed: u64 = 0u64
+    for _ in 0..n {
+        let .Some(item) = move pending.pop_front() else { break }
+        if item.tag is .End(e) && e.trace_id == ctx.trace_id && e.span_id == ctx.span_id {
+            removed += 1u64
+            continue
+        }
+        pending.push_back(move item)
+    }
+    removed
+}
+
+priv fn flush_one(move lease: WriteLease) -> (Option<i32>, u64, bool) needs { std.sys.Fs } {
+    let written: u64 = lease.written
+    let h: std.os.Fd = match lease.fd {
+        .Some(raw) => std.os.from_raw(raw),
+        .None => {
+            let os_path = std.path.OsPath.from_str(lease.path)
+            let reopened: std.os.Fd = match move (try std.sys.Fs.open_mode_os(os_path, .Append, lease.mode)) {
+                .Ok { value } => move value,
+                .Err { .. } => return (.None, 0u64, true),
+            }
+            if lease.max_bytes > 0u64 {
+                match (try std.sys.Fs.size(reopened)) {
+                    .Ok { value } => written = value,
+                    .Err { .. } => {
+                        let _closed: bool = try { std.sys.Fs.close(move reopened)?; true } catch { std.sys.IoError { .. } => false }
+                        return (.None, 0u64, true)
+                    },
+                }
+            } else {
+                written = 0u64
+            }
+            move reopened
+        },
+    }
+    let n = lease.line.len()
+    if lease.max_bytes > 0u64 && lease.keep == 0u8 {
+        if written > 0u64 && reaches_limit(written, n, lease.max_bytes) {
+            let (rfd, _) = rotate_file(move h, lease.path, lease.mode, 0u8, 0u64)
+            match rfd {
+                .Some(raw) => {
+                    let rh = std.os.from_raw(raw)
+                    let ok = write_lease_line(rh, lease.line)
+                    (.Some(std.os.into_raw(move rh)), if ok { n } else { 0u64 }, !ok)
+                },
+                .None => (.None, 0u64, true),
+            }
+        } else {
+            let ok = write_lease_line(h, lease.line)
+            (.Some(std.os.into_raw(move h)), if ok { written.saturating_add(n) } else { written }, !ok)
+        }
+    } else {
+        let ok = write_lease_line(h, lease.line)
+        if !ok {
+            (.Some(std.os.into_raw(move h)), written, true)
+        } else if lease.max_bytes > 0u64 && reaches_limit(written, n, lease.max_bytes) {
+            let (rfd, rwritten) = rotate_file(move h, lease.path, lease.mode, lease.keep, written.saturating_add(n))
+            (rfd, rwritten, false)
+        } else {
+            let next_w: u64 = if lease.max_bytes == 0u64 { 0u64 } else { written.saturating_add(n) }
+            (.Some(std.os.into_raw(move h)), next_w, false)
+        }
+    }
+}
+
+priv fn clear_take_locked(mut st: FileState) -> ClearSlot {
+    while st.pending.pop_front() is .Some(_) { }
+    let fd = st.fd
+    st.fd = .None
+    st.written = 0u64
+    st.in_flight = true
+    .Acquired { fd, path: st.path.clone(), keep: st.keep }
+}
+
+priv fn file_pop_lease(m: std.sync.Mutex<FileState>) -> (Option<WriteLease>, bool) {
+    std.sync.Mutex.with<FileState, (Option<WriteLease>, bool)>(m, |mut st: FileState| -> (Option<WriteLease>, bool) {
+        if st.closed {
+            while st.pending.pop_front() is .Some(_) { st.dropped += 1u64 }
+            st.in_flight = false
+            return (.None, false)
+        }
+        if st.clear_waiters > 0u64 {
+            st.in_flight = false
+            return (.None, false)
+        }
+        match move st.pending.pop_front() {
+            .Some(next) => {
+                st.in_flight = true
+                (.Some(make_lease(mut st, move next.line, next.tag)), false)
+            },
+            .None => {
+                st.in_flight = false
+                (.None, true)
+            },
+        }
+    })
+}
+
+priv fn flush_lease_step(
+    mut st: FileState,
+    out: (Option<i32>, u64, bool),
+    tag: SpanLineTag,
+    flushed: u64,
+) -> (Option<WriteLease>, u64, bool) {
+    let (next_fd, next_written, line_dropped) = out
+    st.fd = next_fd
+    st.written = next_written
+    if line_dropped {
+        st.dropped += 1u64
+        if tag is .Begin(ctx) {
+            span_tracker_demote_shadow(mut st.spans, ctx)
+            st.dropped += drop_pending_end(mut st.pending, ctx)
+        }
+    }
+    let next_flushed = flushed + 1u64
+    if st.closed {
+        while st.pending.pop_front() is .Some(_) { st.dropped += 1u64 }
+        st.in_flight = false
+        return (.None, next_flushed, false)
+    }
+    if st.clear_waiters > 0u64 {
+        st.in_flight = false
+        return (.None, next_flushed, false)
+    }
+    if next_flushed >= MAX_DRAIN_PER_CALL {
+        st.in_flight = false
+        return (.None, next_flushed, false)
+    }
+    match move st.pending.pop_front() {
+        .Some(next) => (.Some(make_lease(mut st, move next.line, next.tag)), next_flushed, false),
+        .None => {
+            st.in_flight = false
+            (.None, next_flushed, true)
+        },
+    }
+}
+
+priv fn flush_lease_locked(m: std.sync.Mutex<FileState>, move first: WriteLease, start_flushed: u64) -> (u64, bool) needs { std.sys.Fs } {
+    let cur: Option<WriteLease> = .Some(move first)
+    let flushed: u64 = start_flushed
+    loop {
+        let lease = match move cur {
+            .Some(l) => move l,
+            .None => return (flushed, false),
+        }
+        let tag = lease.tag
+        let out = flush_one(move lease)
+        let (next, next_flushed, recheck) = std.sync.Mutex.with<FileState, (Option<WriteLease>, u64, bool)>(m, |mut st: FileState| -> (Option<WriteLease>, u64, bool) {
+            flush_lease_step(mut st, out, tag, flushed)
+        })
+        if next is .None { return (next_flushed, recheck) }
+        cur = move next
+        flushed = next_flushed
+    }
+}
+
+priv fn file_has_work(m: std.sync.Mutex<FileState>) -> bool {
+    std.sync.Mutex.with<FileState, bool>(m, |mut st: FileState| -> bool {
+        st.clear_waiters == 0u64 && file_should_drain_locked(st)
+    })
+}
+
+priv fn file_drain_from(m: std.sync.Mutex<FileState>, io_lock: std.sync.Semaphore, clearing: std.sync.Atomic<u64>, start_flushed: u64) needs { std.sys.Fs } {
+    let flushed: u64 = start_flushed
+    loop {
+        if flushed >= MAX_DRAIN_PER_CALL { return }
+        if clearing.load(std.sync.Ordering.Acquire) > 0u64 {
+            let _ = io_lock.available_permits()
+            return
+        }
+        let step_res = io_lock.try_with_permit(1u64, || -> (u64, bool) {
+            let (first_opt, was_empty) = file_pop_lease(m)
+            match move first_opt {
+                .Some(first) => flush_lease_locked(m, move first, flushed),
+                .None => (flushed, was_empty),
+            }
+        })
+        match step_res {
+            .None => return,
+            .Some((next_flushed, recheck)) => {
+                flushed = next_flushed
+                if !recheck || flushed >= MAX_DRAIN_PER_CALL || !file_has_work(m) { return }
+            },
+        }
+    }
+}
+
+priv fn file_drain(m: std.sync.Mutex<FileState>, io_lock: std.sync.Semaphore, clearing: std.sync.Atomic<u64>) needs { std.sys.Fs } {
+    file_drain_from(m, io_lock, clearing, 0u64)
+}
+
+priv fn clear_remove_attempt(path: str) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        Option<std.sys.IoError>.None
+    } catch {
+        std.sys.IoError { kind, path: failed } => {
+            if kind is std.sys.IoKind.NotFound {
+                Option<std.sys.IoError>.None
+            } else {
+                Option<std.sys.IoError>.Some(std.sys.io(kind, failed))
+            }
+        },
+    }
+}
+
+priv fn clear_files(fd_opt: Option<i32>, path: str, keep: u8) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    let first_err: Option<std.sys.IoError> = .None
+    if fd_opt is .Some(raw) {
+        let _closed: bool = try {
+            std.sys.Fs.close(std.os.from_raw(raw))?
+            true
+        } catch {
+            std.sys.IoError { kind, path: failed } => {
+                first_err = .Some(std.sys.io(kind, failed))
+                false
+            },
+        }
+    }
+    let attempt = clear_remove_attempt(path)
+    if first_err is .None {
+        match move attempt {
+            .Some(e) => first_err = .Some(move e),
+            .None => {},
+        }
+    }
+    let keep_n: u64 = keep.to_u64()
+    let idx: u64 = 1u64
+    while idx <= keep_n {
+        let bp = backup_path(path, idx.to_u8())
+        let next_attempt = clear_remove_attempt(bp)
+        if first_err is .None {
+            match move next_attempt {
+                .Some(e) => first_err = .Some(move e),
+                .None => {},
+            }
+        }
+        idx += 1u64
+    }
+    first_err
+}
+
+priv fn file_clear_run(state: std.sync.Mutex<FileState>, io_lock: std.sync.Semaphore, clearing: std.sync.Atomic<u64>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = io_lock.available_permits()
+    let registered: bool = std.sync.Mutex.with<FileState, bool>(state, |mut st: FileState| -> bool {
+        if st.closed { return false }
+        st.clear_waiters += 1u64
+        let _ = clearing.fetch_add(1u64, std.sync.Ordering.Release)
+        true
+    })
+    if !registered { return }
+    let (first_err, drained, need_recheck) = io_lock.with_permit(1u64, || -> (Option<std.sys.IoError>, u64, bool) {
+        let slot: ClearSlot = std.sync.Mutex.with<FileState, ClearSlot>(state, |mut st: FileState| -> ClearSlot {
+            if st.closed {
+                while st.pending.pop_front() is .Some(_) { st.dropped += 1u64 }
+                st.clear_waiters -= 1u64
+                let _ = clearing.fetch_sub(1u64, std.sync.Ordering.Release)
+                st.in_flight = false
+                .Closed
+            } else {
+                clear_take_locked(mut st)
+            }
+        })
+        match move slot {
+            .Closed => (Option<std.sys.IoError>.None, 0u64, false),
+            .Acquired { fd, path, keep } => {
+                let err = clear_files(fd, path, keep)
+                let (first_lease, recheck_if_none) = std.sync.Mutex.with<FileState, (Option<WriteLease>, bool)>(state, |mut st: FileState| -> (Option<WriteLease>, bool) {
+                    st.clear_waiters -= 1u64
+                    let _ = clearing.fetch_sub(1u64, std.sync.Ordering.Release)
+                    if st.closed {
+                        while st.pending.pop_front() is .Some(_) { st.dropped += 1u64 }
+                        st.in_flight = false
+                        (.None, false)
+                    } else if st.clear_waiters > 0u64 {
+                        st.in_flight = false
+                        (.None, false)
+                    } else {
+                        match move st.pending.pop_front() {
+                            .Some(next) => (.Some(make_lease(mut st, move next.line, next.tag)), false),
+                            .None => {
+                                st.in_flight = false
+                                (.None, true)
+                            },
+                        }
+                    }
+                })
+                let (drained, recheck) = match move first_lease {
+                    .Some(lease) => flush_lease_locked(state, move lease, 0u64),
+                    .None => (0u64, recheck_if_none),
+                }
+                (move err, drained, recheck)
+            },
+        }
+    })
+    if need_recheck && drained < MAX_DRAIN_PER_CALL && file_has_work(state) {
+        file_drain_from(state, io_lock, clearing, drained)
+    }
+    match move first_err {
+        .Some(err) => fail err,
+        .None => {},
+    }
+}
+
+/// Cooperative control surface for an active `log.File` layer.
+pub shareable service File.Control {
+    /// Total number of records dropped by this sink.
+    fn dropped() -> u64;
+    /// Removes the active file and `.1`..`.<keep>` backups without changing `dropped`.
+    /// Already-queued unflushed lines are discarded without changing `dropped`.
+    /// I/O ownership is guarded by `std.sync.Semaphore.with_permit`/`try_with_permit`, so a
+    /// recoverable `@export` trap inside a custom `std.sys.Fs` poisons the guard and wakes waiting
+    /// `clear` callers instead of hanging. The file reopens lazily on the next write; readers
+    /// tailing by inode must reopen by path.
+    fn clear() fails { std.sys.IoError };
+}
+
+/// Self-wrapping append-mode JSONL file sink for `std.Log`.
+///
+/// Opening may fail `std.sys.IoError`; once active, writes are fail-open so logging never aborts
+/// business logic. Tracks at most 1,024 concurrent active spans (additional spans return `.None`
+/// without emitting `SpanBegin`). Each call drains at most `MAX_DRAIN_PER_CALL` queued lines before
+/// yielding, with any remainder flushed in order on the next operation or when `provide` exits
+/// before closing the open descriptor.
+///
+/// `O_CLOEXEC` is forced by `std.os.open_bytes` on POSIX (`openat_cpath_raw`); on Windows,
+/// `win_open_ptr` passes `Option.None` (`NULL` `lpSecurityAttributes`, Win32's non-inheritable
+/// default). These `SystemFs` flags do not include `O_NOFOLLOW` or `O_NONBLOCK` for
+/// `std.sys.OpenHow.Append` or `std.sys.OpenHow.Truncate` (used during rotation when `keep == 0`),
+/// so both follow symlinks; custom `std.sys.Fs` providers determine their own behavior unless
+/// they forward to `SystemFs`, and `File` stays strictly on `std.sys.Fs` without FFI. Writes,
+/// rotation, and `File.clear` are synchronized per `File` layer instance within a process only:
+/// use one shared `File` layer per path even within a single process, and coordinate with a
+/// single writer or an external lockfile across processes.
+pub layer File(move config: File.Config): std.Log, File.Control needs { std.Log, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let min_level: std.log.Level = config_min_level(config)
+    let state: std.sync.Mutex<FileState> = file_open(move config)?
+    defer file_close(move state)
+    let io_lock: std.sync.Semaphore = std.sync.Semaphore.new(1u64)
+    let clearing: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        level_at_least(level, min_level) || std.Log.enabled(level, target)
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let eff_ctx: Option<std.log.SpanContext> = if level_at_least(level, min_level) {
+            let ts_ns = std.sys.Clock.wall().ns
+            let (should_drain, resolved) = enqueue_emit(state, ts_ns, level, target, ctx, msg, fields)
+            if should_drain { file_drain(state, io_lock, clearing) }
+            resolved
+        } else {
+            file_resolve_ctx(state, ctx)
+        }
+        std.Log.emit(level, target, eff_ctx, msg, fields)
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        match file_preflight(state, level_at_least(level, min_level), parent) {
+            .Full => .None,
+            .Shadow(eff_parent) => match span_meta_unpack_opt(std.Log.begin_span(level, target, eff_parent, name, fields)) {
+                .Some(meta) => {
+                    file_enter_shadow(state, meta, level)
+                    .Some(span_meta_pack(meta))
+                },
+                .None => .None,
+            },
+            .Ready(eff_parent) => {
+                let inner = span_meta_unpack_opt(std.Log.begin_span(level, target, eff_parent, name, fields))
+                let ts_ns = std.sys.Clock.wall().ns
+                let now_ns = std.sys.Clock.now()
+                let (meta_opt, should_drain) = enqueue_begin(state, ts_ns, now_ns, level, target, eff_parent, inner, name, fields)
+                if should_drain { file_drain(state, io_lock, clearing) }
+                span_meta_pack_opt(meta_opt)
+            },
+        }
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let meta = span_meta_unpack(move open)
+        let ts_ns = std.sys.Clock.wall().ns
+        let now_ns = std.sys.Clock.now()
+        let (should_drain, forward) = enqueue_end(state, ts_ns, now_ns, meta, status, fields)
+        if should_drain { file_drain(state, io_lock, clearing) }
+        if forward { std.Log.end_span(span_meta_pack(meta), status, fields) }
+    }
+    fn dropped() -> u64 {
+        std.sync.Mutex.with<FileState, u64>(state, |mut st: FileState| -> u64 {
+            st.dropped
+        })
+    }
+    fn clear() fails { std.sys.IoError } {
+        file_clear_run(state, io_lock, clearing)?
+    }
+}
+
+/// Returns the number of records dropped by the active `log.File` layer.
+pub fn File.dropped() -> u64 needs { File.Control } { File.Control.dropped() }
+
+/// Removes the active `log.File` file and `.1`..`.<keep>` backups without changing `dropped`.
+/// Already-queued unflushed lines are discarded without changing `dropped`. I/O ownership is
+/// guarded by `std.sync.Semaphore.with_permit`/`try_with_permit`, so a recoverable `@export` trap
+/// inside a custom `std.sys.Fs` poisons the guard and wakes waiting `clear` callers instead of
+/// hanging. The file reopens lazily on the next write; readers tailing by inode must reopen by
+/// path.
+pub fn File.clear() needs { File.Control } fails { std.sys.IoError } { File.Control.clear()? }

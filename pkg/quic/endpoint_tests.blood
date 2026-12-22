@@ -1,0 +1,663 @@
+/// Live loopback UDP `Client` <-> `Server` interoperability and concurrency tests.
+namespace quic
+
+test "live loopback UDP IPv4 Client and Server exchange multiplexed bidi/uni streams and datagrams" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tr = TransportConfig { enable_datagrams: true, max_datagram_frame_size: 1200u64 }
+        let cli_cfg = test_client_cfg(tr.clone(), ["h3"])
+
+        let port_ready = std.sync.Atomic.new(0u64)
+        let done = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv_task = fork {
+                let bind_res = try Server.bind(std.sys.SocketAddr.localhost(0u16), test_server_cfg(tr.clone(), ["h3"]))
+                match move bind_res {
+                    .Err(_) => {
+                        port_ready.store(std.u64.MAX, .Release)
+                        (0u64, 0u64)
+                    }
+                    .Ok(s) => {
+                        defer s.close()
+                        port_ready.store(s.local_addr().port().to_u64(), .Release)
+                        let echoed: u64 = 0
+                        let dgrams_echoed: u64 = 0
+                        let stream_bufs: Map<u64, std.bytes.Bytes> = Map.new()
+                        let srv_deadline = std.sys.Clock.now() + 10_000_000_000u64
+                        while done.load(.Acquire) == 0u64 && std.sys.Clock.now() < srv_deadline {
+                            let _ = try s.drive_once(5)
+                            while s.next_event() is .Some(ev) {
+                                match ev {
+                                    .StreamReadable { conn_id, stream_id, .. } => {
+                                        let key = stream_id.raw()
+                                        let buf = match stream_bufs.remove(key) {
+                                            .Some(b) => b,
+                                            .None => std.bytes.Bytes.new(),
+                                        }
+                                        if (try s.stream_read(conn_id, stream_id, mut buf, 65_536)) is .Ok(r) {
+                                            if r.fin {
+                                                if stream_id.is_bidirectional() {
+                                                    let _ = try s.stream_write(conn_id, stream_id, buf.view_of(), true)
+                                                    echoed += 1
+                                                }
+                                            } else {
+                                                stream_bufs.insert(key, move buf)
+                                            }
+                                        }
+                                    }
+                                    .DatagramReceived { conn_id } => {
+                                        let dg = std.bytes.Bytes.new()
+                                        while (try s.recv_datagram(conn_id, mut dg)) is .Ok(.Some(n)) {
+                                            let _ = try s.send_datagram(conn_id, dg.view_of()[0..n])
+                                            dg.clear()
+                                            dgrams_echoed += 1
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            let _ = try s.flush_all()
+                        }
+                        (echoed, dgrams_echoed)
+                    }
+                }
+            }
+
+            errdefer { done.store(1u64, .Release); let _ = srv_task.join_ok() }
+            let srv_port: u64 = 0
+            while srv_port == 0 {
+                srv_port = port_ready.load(.Acquire)
+                if srv_port == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            }
+            assert srv_port != std.u64.MAX
+            let srv_addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+            let cli = Client.connect(srv_addr, cli_cfg)?
+            errdefer cli.destroy()
+            assert cli.negotiated_alpn() == .Some("h3")
+
+            // Open 8 concurrent bidi streams and verify every response
+            let streams: Vec<StreamId> = []
+            for i in 0..8u64 {
+                let sid = cli.open_bidi_stream()?
+                let msg = "stream-payload-$i"
+                cli.stream_write_all(sid, bytes_from_str(msg).view_of(), true)?
+                streams.push(sid)
+            }
+
+            for i in 0..8u64 {
+                let rx = std.bytes.Bytes.new()
+                let _ = cli.stream_read_to_end(streams[i], mut rx, 4096, 5000)?
+                assert rx.view_of().eq(bytes_from_str("stream-payload-$i").view_of())
+            }
+
+            // Unreliable datagram round-trip over live UDP
+            cli.send_datagram(b"live-dgram")?
+            let dgrx = std.bytes.Bytes.new()
+            let got_dg = false
+            for _ in 0..200 {
+                if cli.recv_datagram(mut dgrx)? is .Some(n) {
+                    assert dgrx.view_of()[0..n].eq(b"live-dgram")
+                    got_dg = true
+                    break
+                }
+                cli.drive_once(5)?
+            }
+            assert got_dg
+
+            cli.close(ERR_NO_ERROR, "done")
+            done.store(1u64, .Release)
+            let (echoed, dgrams_echoed) = srv_task.join_ok()
+            assert echoed == 8u64 && dgrams_echoed >= 1u64
+        }
+    }
+}
+
+test "live loopback Server responds with RFC 9000 Version Negotiation to unknown QUIC version" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let tr = TransportConfig {}
+        let srv = Server.bind(std.sys.SocketAddr.localhost(0u16), test_server_cfg(tr.clone(), ["h3"]))?
+        defer srv.close()
+        let srv_addr = srv.local_addr()
+
+        let probe = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move probe)
+        std.sys.Net.set_nonblocking(probe, true)?
+
+        // Craft a 1200-byte Initial with bogus version 0xfaceb002
+        let pkt = std.bytes.Bytes.with_capacity(1200)
+        pkt.push_byte(0xc0u8)
+        pkt.push_bytes(b"\xfa\xce\xb0\x02")
+        pkt.push_byte(8u8)
+        pkt.push_bytes(b"\x01\x02\x03\x04\x05\x06\x07\x08")
+        pkt.push_byte(8u8)
+        pkt.push_bytes(b"\x11\x12\x13\x14\x15\x16\x17\x18")
+        pkt.resize(1200, 0u8)
+        let _ = std.sys.Net.send_to(probe, srv_addr, pkt.view_of())?
+
+        srv.drive_once(50)?
+
+        let reply = std.bytes.Bytes.new()
+        let got_len: u64 = 0
+        for _ in 0..50 {
+            reply.clear()
+            let r: Result<std.sys.DatagramInfo, std.sys.IoError> = try {
+                .Ok(std.sys.Net.recv_from(probe, mut reply, 2048)?)
+            } catch { e => .Err(e) }
+            if r is .Ok(info) {
+                got_len = info.len
+                break
+            }
+            let _ = try srv.drive_once(10)
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert got_len > 0
+        let hdr = parse_packet_header(reply.view_of()[0..got_len], 8)?
+        assert hdr.kind == .VersionNegotiation && hdr.version == 0u32
+    }
+}
+test "live loopback UDP IPv6 Client and Server verify IPv6 SAN and exchange streams" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tr = TransportConfig {}
+        let cli_cfg = ClientConfig {
+            server_name: "::1",
+            alpn: ["h3"],
+            ca_pem: .Some(bytes_from_str(TEST_CA_PEM)),
+            verify: .VerifyPeer,
+            transport: tr.clone(),
+        }
+
+        let port_ready = std.sync.Atomic.new(0u64)
+        let done = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv_task = fork {
+                let bind_res = try Server.bind(std.sys.SocketAddr.localhost_v6(0u16), test_server_cfg(tr.clone(), ["h3"]))
+                match move bind_res {
+                    .Err(_) => {
+                        port_ready.store(std.u64.MAX, .Release)
+                        0u64
+                    }
+                    .Ok(s) => {
+                        defer s.close()
+                        port_ready.store(s.local_addr().port().to_u64(), .Release)
+                        let echoed: u64 = 0
+                        let stream_bufs: Map<u64, std.bytes.Bytes> = Map.new()
+                        let deadline = std.sys.Clock.now() + 10_000_000_000u64
+                        while done.load(.Acquire) == 0u64 && std.sys.Clock.now() < deadline {
+                            let _ = try s.drive_once(5)
+                            while s.next_event() is .Some(ev) {
+                                if ev is .StreamReadable { conn_id, stream_id, .. } {
+                                    let k = stream_id.raw()
+                                    let buf = match stream_bufs.remove(k) {
+                                        .Some(b) => b,
+                                        .None => std.bytes.Bytes.new(),
+                                    }
+                                    if (try s.stream_read(conn_id, stream_id, mut buf, 65_536)) is .Ok(r) {
+                                        if r.fin {
+                                            let _ = try s.stream_write(conn_id, stream_id, buf.view_of(), true)
+                                            echoed += 1
+                                        } else {
+                                            stream_bufs.insert(k, move buf)
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = try s.flush_all()
+                        }
+                        echoed
+                    }
+                }
+            }
+            errdefer { done.store(1u64, .Release); let _ = srv_task.join_ok() }
+
+            let srv_port: u64 = 0
+            while srv_port == 0 {
+                srv_port = port_ready.load(.Acquire)
+                if srv_port == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            }
+            assert srv_port != std.u64.MAX
+            let cli = Client.connect(std.sys.SocketAddr.localhost_v6(srv_port.to_u16()), cli_cfg)?
+            errdefer cli.destroy()
+            assert cli.negotiated_alpn() == .Some("h3")
+            let sid = cli.open_bidi_stream()?
+            cli.stream_write_all(sid, b"hello-ipv6-quic", true)?
+            let rx = std.bytes.Bytes.new()
+            let _ = cli.stream_read_to_end(sid, mut rx, 1024, 5000)?
+            assert rx.view_of().eq(b"hello-ipv6-quic")
+            cli.close(ERR_NO_ERROR, "ipv6-done")
+            done.store(1u64, .Release)
+            assert srv_task.join_ok() == 1u64
+        }
+    }
+}
+
+test "single live Server demultiplexes multiple concurrent Clients on one UDP socket" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tr = TransportConfig {}
+        let port_ready = std.sync.Atomic.new(0u64)
+        let done = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv_task = fork {
+                let bind_res = try Server.bind(std.sys.SocketAddr.localhost(0u16), test_server_cfg(tr.clone(), ["h3"]))
+                match move bind_res {
+                    .Err(_) => {
+                        port_ready.store(std.u64.MAX, .Release)
+                        0u64
+                    }
+                    .Ok(s) => {
+                        defer s.close()
+                        port_ready.store(s.local_addr().port().to_u64(), .Release)
+                        let connected: u64 = 0
+                        let stream_bufs: Map<u64, std.bytes.Bytes> = Map.new()
+                        let deadline = std.sys.Clock.now() + 10_000_000_000u64
+                        while done.load(.Acquire) == 0u64 && std.sys.Clock.now() < deadline {
+                            let _ = try s.drive_once(5)
+                            while s.next_event() is .Some(ev) {
+                                match ev {
+                                    .PeerConnected { .. } => connected += 1,
+                                    .StreamReadable { conn_id, stream_id, .. } => {
+                                        let k = (conn_id << 32u64) | stream_id.raw()
+                                        let buf = match stream_bufs.remove(k) {
+                                            .Some(b) => b,
+                                            .None => std.bytes.Bytes.new(),
+                                        }
+                                        if (try s.stream_read(conn_id, stream_id, mut buf, 65_536)) is .Ok(r) {
+                                            if r.fin {
+                                                let _ = try s.stream_write(conn_id, stream_id, buf.view_of(), true)
+                                            } else {
+                                                stream_bufs.insert(k, move buf)
+                                            }
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            let _ = try s.flush_all()
+                        }
+                        connected
+                    }
+                }
+            }
+            errdefer { done.store(1u64, .Release); let _ = srv_task.join_ok() }
+
+            let srv_port: u64 = 0
+            while srv_port == 0 {
+                srv_port = port_ready.load(.Acquire)
+                if srv_port == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            }
+            assert srv_port != std.u64.MAX
+            let addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+
+            let c1 = Client.connect(addr, test_client_cfg(tr.clone(), ["h3"]))?
+            errdefer c1.destroy()
+            let c2 = Client.connect(addr, test_client_cfg(tr.clone(), ["h3"]))?
+            errdefer c2.destroy()
+
+            let s1 = c1.open_bidi_stream()?
+            let s2 = c2.open_bidi_stream()?
+            c1.stream_write_all(s1, b"client-one-data", true)?
+            c2.stream_write_all(s2, b"client-two-data", true)?
+
+            let rx1 = std.bytes.Bytes.new()
+            let rx2 = std.bytes.Bytes.new()
+            let _ = c1.stream_read_to_end(s1, mut rx1, 1024, 5000)?
+            let _ = c2.stream_read_to_end(s2, mut rx2, 1024, 5000)?
+            assert rx1.view_of().eq(b"client-one-data")
+            assert rx2.view_of().eq(b"client-two-data")
+
+            c1.close(ERR_NO_ERROR, "c1-done")
+            c2.close(ERR_NO_ERROR, "c2-done")
+            done.store(1u64, .Release)
+            assert srv_task.join_ok() == 2u64
+        }
+    }
+}
+test "live Server emits PeerClosed for every disconnecting client across multi-wave churn" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tr = TransportConfig {}
+        let port_ready = std.sync.Atomic.new(0u64)
+        let done = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv_task = fork {
+                let bind_res = try Server.bind(std.sys.SocketAddr.localhost(0u16), test_server_cfg(tr.clone(), ["h3"]))
+                match move bind_res {
+                    .Err(_) => {
+                        port_ready.store(std.u64.MAX, .Release)
+                        (0u64, 0u64)
+                    }
+                    .Ok(s) => {
+                        defer s.close()
+                        port_ready.store(s.local_addr().port().to_u64(), .Release)
+                        let connected: u64 = 0
+                        let closed: u64 = 0
+                        let stream_bufs: Map<u64, std.bytes.Bytes> = Map.new()
+                        let deadline = std.sys.Clock.now() + 10_000_000_000u64
+                        while (done.load(.Acquire) == 0u64 || closed < connected) && std.sys.Clock.now() < deadline {
+                            let _ = try s.drive_once(5)
+                            while s.next_event() is .Some(ev) {
+                                match ev {
+                                    .PeerConnected { .. } => connected += 1,
+                                    .PeerClosed { .. } => closed += 1,
+                                    .StreamReadable { conn_id, stream_id, .. } => {
+                                        let k = (conn_id << 32u64) | stream_id.raw()
+                                        let buf = match stream_bufs.remove(k) {
+                                            .Some(b) => b,
+                                            .None => std.bytes.Bytes.new(),
+                                        }
+                                        if (try s.stream_read(conn_id, stream_id, mut buf, 4096)) is .Ok(r) {
+                                            if r.fin {
+                                                let _ = try s.stream_write(conn_id, stream_id, buf.view_of(), true)
+                                            } else {
+                                                stream_bufs.insert(k, move buf)
+                                            }
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            let _ = try s.flush_all()
+                        }
+                        (connected, closed)
+                    }
+                }
+            }
+            errdefer { done.store(1u64, .Release); let _ = srv_task.join_ok() }
+
+            let srv_port: u64 = 0
+            while srv_port == 0 {
+                srv_port = port_ready.load(.Acquire)
+                if srv_port == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            }
+            assert srv_port != std.u64.MAX
+            let addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+
+            // Two waves of 6 clients (12 total), verifying clean connect, echo, close, and PeerClosed notification
+            for wave in 0..2u64 {
+                let batch: Vec<Client> = Vec.with_capacity(6)
+                let wave_ok = true
+                for _ in 0..6u64 {
+                    let cr = try Client.connect(addr, test_client_cfg(tr.clone(), ["h3"]))
+                    match move cr {
+                        .Ok(c) => batch.push(move c),
+                        .Err(_) => { wave_ok = false; break }
+                    }
+                }
+                if wave_ok {
+                    for ci in 0..batch.len() {
+                        let r: Result<(), Error> = try {
+                            let sid = batch[ci].open_bidi_stream()?
+                            batch[ci].stream_write_all(sid, b"wave-ping", true)?
+                            let rx = std.bytes.Bytes.new()
+                            let _ = batch[ci].stream_read_to_end(sid, mut rx, 1024, 5000)?
+                            if !rx.view_of().eq(b"wave-ping") {
+                                fail Error.ProtocolError { detail: "echo mismatch" }
+                            }
+                            .Ok(())
+                        } catch { e => .Err(e) }
+                        if r is .Err(_) { wave_ok = false }
+                    }
+                }
+                std.Vec.drain_with(move batch) { move c => c.close(ERR_NO_ERROR, "wave-done") }
+                assert wave_ok
+                let _ = wave
+            }
+
+            done.store(1u64, .Release)
+            let (connected, closed) = srv_task.join_ok()
+            assert connected == 12u64 && closed == 12u64
+        }
+    }
+}
+
+test "live Server rejects max_connections 0 and drops garbage 1200B Initials without keeping peers" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live } {
+        let tr = TransportConfig {}
+        let bad_cfg = ServerConfig {
+            cert_pem: bytes_from_str(TEST_SERVER_CERT_PEM),
+            key_pem: bytes_from_str(TEST_SERVER_KEY_PEM),
+            alpn: ["h3"],
+            transport: tr.clone(),
+            max_connections: 0u64,
+        }
+        match move (try Server.bind(std.sys.SocketAddr.localhost(0u16), bad_cfg)) {
+            .Ok(s) => { s.close(); assert false }
+            .Err(e) => assert e is .InvalidConfig { .. }
+        }
+
+        let srv = Server.bind(std.sys.SocketAddr.localhost(0u16), test_server_cfg(tr.clone(), ["h3"]))?
+        defer srv.close()
+        let srv_addr = srv.local_addr()
+
+        let probe = std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))?
+        defer std.sys.Net.close_quiet(move probe)
+        std.sys.Net.set_nonblocking(probe, true)?
+
+        for i in 0u64..4u64 {
+            let pkt = std.bytes.Bytes.with_capacity(1200)
+            pkt.push_byte(0xc0u8)
+            pkt.push_bytes(b"\x00\x00\x00\x01")
+            pkt.push_byte(8u8)
+            pkt.push_byte(i.to_u8())
+            pkt.push_bytes(b"\x02\x03\x04\x05\x06\x07\x08")
+            pkt.push_byte(8u8)
+            pkt.push_bytes(b"\x11\x12\x13\x14\x15\x16\x17\x18")
+            pkt.push_byte(0u8)
+            pkt.resize(1200, 0x5au8)
+            let _ = std.sys.Net.send_to(probe, srv_addr, pkt.view_of())?
+        }
+
+        srv.drive_once(30)?
+        assert srv.peers.len() == 0u64
+        assert srv.next_event() is .None
+    }
+}
+
+test "live Server ignores spoofed short-header packets and preserves peer remote address" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tr = TransportConfig {}
+        let port_ready = std.sync.Atomic.new(0u64)
+        let spoof_done = std.sync.Atomic.new(0u64)
+        let done = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv_task = fork {
+                let bind_res = try Server.bind(std.sys.SocketAddr.localhost(0u16), test_server_cfg(tr.clone(), ["h3"]))
+                match move bind_res {
+                    .Err(_) => {
+                        port_ready.store(std.u64.MAX, .Release)
+                        false
+                    }
+                    .Ok(s) => {
+                        defer s.close()
+                        let attacker_res = try std.sys.bind_udp(std.sys.SocketAddr.localhost(0u16))
+                        match move attacker_res {
+                            .Err(_) => {
+                                port_ready.store(std.u64.MAX, .Release)
+                                false
+                            }
+                            .Ok(attacker) => {
+                                defer std.sys.Net.close_quiet(move attacker)
+                                let _ = try std.sys.Net.set_nonblocking(attacker, true)
+                                let atk_port = match (try std.sys.Net.local_port(attacker)) {
+                                    .Ok(p) => p,
+                                    .Err(_) => 59_998u16,
+                                }
+                                let atk_addr = std.sys.SocketAddr.localhost(atk_port)
+                                port_ready.store(s.local_addr().port().to_u64(), .Release)
+
+                                let tested_spoof = false
+                                let spoof_ok = false
+                                let deadline = std.sys.Clock.now() + 10_000_000_000u64
+                                while done.load(.Acquire) == 0u64 && std.sys.Clock.now() < deadline {
+                                    let _ = try s.drive_once(5)
+                                    while s.next_event() is .Some(ev) {
+                                        match ev {
+                                            .PeerConnected { .. } => {
+                                                if !tested_spoof && s.peers.len() == 1u64 {
+                                                    tested_spoof = true
+                                                    let _ = try s.flush_all()
+                                                    let orig_remote = s.peers[0].remote
+                                                    let scids = s.peers[0].conn.local_scids()
+                                                    if scids.len() > 0u64 {
+                                                        let forged = std.bytes.Bytes.with_capacity(17)
+                                                        forged.push_byte(0x40u8)
+                                                        scids[0].write_to(mut forged)
+                                                        let c_dcid = ConnectionId.empty()
+                                                        let c_slot: u64 = 0u64
+                                                        let has_c = false
+                                                        server_ingest_packet(mut s, forged.view_of(), atk_addr, std.sys.Clock.now(), mut c_dcid, mut c_slot, mut has_c)
+                                                        spoof_ok = s.peers.len() == 1u64
+                                                            && s.peers[0].remote == orig_remote
+                                                            && !s.peers[0].tx_dirty
+                                                            && !s.peers[0].events_dirty
+                                                        let _ = try std.sys.Net.send_to(attacker, s.local_addr(), forged.view_of())
+                                                    }
+                                                    spoof_done.store(1u64, .Release)
+                                                }
+                                            }
+                                            .StreamReadable { conn_id, stream_id, .. } => {
+                                                let buf = std.bytes.Bytes.new()
+                                                if (try s.stream_read(conn_id, stream_id, mut buf, 1024)) is .Ok(r) && r.fin {
+                                                    let _ = try s.stream_write(conn_id, stream_id, buf.view_of(), true)
+                                                }
+                                            }
+                                            _ => ()
+                                        }
+                                    }
+                                    let _ = try s.flush_all()
+                                }
+                                let leak = std.bytes.Bytes.new()
+                                let leak_res = try std.sys.Net.recv_from(attacker, mut leak, 2048)
+                                spoof_ok && (leak_res is .Err(_))
+                            }
+                        }
+                    }
+                }
+            }
+            errdefer { done.store(1u64, .Release); let _ = srv_task.join_ok() }
+
+            let srv_port: u64 = 0
+            while srv_port == 0 {
+                srv_port = port_ready.load(.Acquire)
+                if srv_port == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            }
+            assert srv_port != std.u64.MAX
+            let cli = Client.connect(std.sys.SocketAddr.localhost(srv_port.to_u16()), test_client_cfg(tr.clone(), ["h3"]))?
+            errdefer cli.destroy()
+
+            let wait_dl = std.sys.Clock.now() + 5_000_000_000u64
+            while spoof_done.load(.Acquire) == 0u64 && std.sys.Clock.now() < wait_dl {
+                cli.drive_once(5)?
+            }
+            assert spoof_done.load(.Acquire) == 1u64
+
+            let sid = cli.open_bidi_stream()?
+            cli.stream_write_all(sid, b"still-mine", true)?
+            let rx = std.bytes.Bytes.new()
+            let _ = cli.stream_read_to_end(sid, mut rx, 1024, 5000)?
+            assert rx.view_of().eq(b"still-mine")
+
+            cli.close(ERR_NO_ERROR, "done")
+            done.store(1u64, .Release)
+            assert srv_task.join_ok()
+        }
+    }
+}
+
+test "live Server enforces max_connections cap and accepts a new client after one closes" {
+    provide { Native, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tr = TransportConfig {}
+        let port_ready = std.sync.Atomic.new(0u64)
+        let closed_count = std.sync.Atomic.new(0u64)
+        let done = std.sync.Atomic.new(0u64)
+
+        scope {
+            let srv_task = fork {
+                let cfg = ServerConfig {
+                    cert_pem: bytes_from_str(TEST_SERVER_CERT_PEM),
+                    key_pem: bytes_from_str(TEST_SERVER_KEY_PEM),
+                    alpn: ["h3"],
+                    transport: tr.clone(),
+                    max_connections: 1u64,
+                }
+                match move (try Server.bind(std.sys.SocketAddr.localhost(0u16), cfg)) {
+                    .Err(_) => {
+                        port_ready.store(std.u64.MAX, .Release)
+                        false
+                    }
+                    .Ok(s) => {
+                        defer s.close()
+                        port_ready.store(s.local_addr().port().to_u64(), .Release)
+                        let peak_ok = true
+                        let deadline = std.sys.Clock.now() + 10_000_000_000u64
+                        while done.load(.Acquire) == 0u64 && std.sys.Clock.now() < deadline {
+                            let _ = try s.drive_once(5)
+                            if s.peers.len() > 1u64 { peak_ok = false }
+                            while s.next_event() is .Some(ev) {
+                                match ev {
+                                    .PeerClosed { .. } => { let _ = closed_count.fetch_add(1u64, .Release) }
+                                    .StreamReadable { conn_id, stream_id, .. } => {
+                                        let buf = std.bytes.Bytes.new()
+                                        if (try s.stream_read(conn_id, stream_id, mut buf, 1024)) is .Ok(r) && r.fin {
+                                            let _ = try s.stream_write(conn_id, stream_id, buf.view_of(), true)
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            let _ = try s.flush_all()
+                        }
+                        peak_ok
+                    }
+                }
+            }
+            errdefer { done.store(1u64, .Release); let _ = srv_task.join_ok() }
+
+            let srv_port: u64 = 0
+            while srv_port == 0 {
+                srv_port = port_ready.load(.Acquire)
+                if srv_port == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            }
+            assert srv_port != std.u64.MAX
+            let addr = std.sys.SocketAddr.localhost(srv_port.to_u16())
+
+            {
+                let c1 = Client.connect(addr, test_client_cfg(tr.clone(), ["h3"]))?
+                errdefer c1.destroy()
+
+                let short_tr = TransportConfig { handshake_timeout_ms: 200u64 }
+                match move (try Client.connect(addr, test_client_cfg(short_tr, ["h3"]))) {
+                    .Ok(c2) => { c2.close(ERR_NO_ERROR, "unexpected"); assert false }
+                    .Err(e) => assert e is .Timeout
+                }
+
+                let s1 = c1.open_bidi_stream()?
+                c1.stream_write_all(s1, b"first", true)?
+                let rx1 = std.bytes.Bytes.new()
+                let _ = c1.stream_read_to_end(s1, mut rx1, 1024, 5000)?
+                assert rx1.view_of().eq(b"first")
+                c1.close(ERR_NO_ERROR, "bye-1")
+            }
+
+            let close_dl = std.sys.Clock.now() + 5_000_000_000u64
+            while closed_count.load(.Acquire) == 0u64 && std.sys.Clock.now() < close_dl {
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            assert closed_count.load(.Acquire) == 1u64
+
+            let c3 = Client.connect(addr, test_client_cfg(tr.clone(), ["h3"]))?
+            errdefer c3.destroy()
+            let s3 = c3.open_bidi_stream()?
+            c3.stream_write_all(s3, b"third", true)?
+            let rx3 = std.bytes.Bytes.new()
+            let _ = c3.stream_read_to_end(s3, mut rx3, 1024, 5000)?
+            assert rx3.view_of().eq(b"third")
+            c3.close(ERR_NO_ERROR, "bye-3")
+
+            done.store(1u64, .Release)
+            assert srv_task.join_ok()
+        }
+    }
+}

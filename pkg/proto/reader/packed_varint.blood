@@ -1,0 +1,888 @@
+/// SIMD packed varint/bool decoders, `MVB_*` lookup tables, and `Reader.read_repeated_*` varint/enum methods.
+namespace proto;
+
+/// Counts terminating bytes (`< 0x80`) in a packed varint payload using SIMD masks.
+/// Unrolls 128 bytes per iteration (four 32-byte vectors) into two 64-bit popcounts.
+@overflow(wrap)
+priv fn count_varints(src: [u8]) -> u64 {
+    let n: u64 = src.len;
+    let at: u64 = 0u64;
+    let count: u64 = 0u64;
+    if n >= 128u64 {
+        let lim128: u64 = n - 128u64;
+        while at <= lim128 {
+            let m0: u64 = (std.simd.u8x32.load(src, at) < 128u8).bitmask().to_u64();
+            let m1: u64 = (std.simd.u8x32.load(src, at + 32u64) < 128u8).bitmask().to_u64();
+            let m2: u64 = (std.simd.u8x32.load(src, at + 64u64) < 128u8).bitmask().to_u64();
+            let m3: u64 = (std.simd.u8x32.load(src, at + 96u64) < 128u8).bitmask().to_u64();
+            count += (m0 | (m1 << 32u64)).popcount() + (m2 | (m3 << 32u64)).popcount();
+            at += 128u64
+        }
+    };
+    if n >= 64u64 && at <= n - 64u64 {
+        let m0: u32 = (std.simd.u8x32.load(src, at) < 128u8).bitmask();
+        let m1: u32 = (std.simd.u8x32.load(src, at + 32u64) < 128u8).bitmask();
+        count += (m0.to_u64() | (m1.to_u64() << 32u64)).popcount();
+        at += 64u64
+    };
+    if n >= 32u64 && at <= n - 32u64 {
+        count += (std.simd.u8x32.load(src, at) < 128u8).bitmask().popcount().to_u64();
+        at += 32u64
+    };
+    if n >= 16u64 && at <= n - 16u64 {
+        count += (std.simd.u8x16.load(src, at) < 128u8).bitmask().popcount().to_u64();
+        at += 16u64
+    };
+    while at < n {
+        if src[at] < 128u8 { count += 1u64 };
+        at += 1u64
+    };
+    count
+}
+
+/// Compile-time Masked-VByte shuffle table: for each 8-bit termination mask (`bit i = byte i < 0x80`),
+/// packs up to 4 complete 1..=4-byte varints from the first 8 bytes into four 32-bit lanes.
+@overflow(wrap)
+priv fn build_mvb_shuf() -> [u8; 4096] {
+    let tbl: [u8; 4096] = [0x80u8; 4096];
+    let m: u64 = 0u64;
+    while m < 256u64 {
+        let p: u64 = 0u64;
+        let lane: u64 = 0u64;
+        while lane < 4u64 && p < 8u64 {
+            let e: u64 = p;
+            while e < 8u64 && ((m >> e) & 1u64) == 0u64 { e += 1u64 };
+            if e >= 8u64 || e - p >= 4u64 { break };
+            let j: u64 = 0u64;
+            while j <= e - p {
+                tbl[(m << 4u64) + (lane << 2u64) + j] = (p + j).to_u8();
+                j += 1u64
+            };
+            p = e + 1u64;
+            lane += 1u64
+        };
+        m += 1u64
+    };
+    tbl
+}
+
+/// Companion metadata for [[MVB_SHUF]]: `(count << 4) | consumed` (`count` in `0..=4`, `consumed` in `0..=8`).
+@overflow(wrap)
+priv fn build_mvb_meta() -> [u8; 256] {
+    let tbl: [u8; 256] = [0u8; 256];
+    let m: u64 = 0u64;
+    while m < 256u64 {
+        let p: u64 = 0u64;
+        let lane: u64 = 0u64;
+        while lane < 4u64 && p < 8u64 {
+            let e: u64 = p;
+            while e < 8u64 && ((m >> e) & 1u64) == 0u64 { e += 1u64 };
+            if e >= 8u64 || e - p >= 4u64 { break };
+            p = e + 1u64;
+            lane += 1u64
+        };
+        tbl[m] = ((lane << 4u64) | p).to_u8();
+        m += 1u64
+    };
+    tbl
+}
+
+priv const MVB_SHUF: [u8; 4096] = build_mvb_shuf();
+priv const MVB_META: [u8; 256] = build_mvb_meta();
+
+@inline(always)
+priv fn u8x16_as_u32x4(v: simd<u8, 16>) -> simd<u32, 4> {
+    let tmp: [u8; 16] = [0u8; 16];
+    std.simd.u8x16.store(v, mut tmp, 0u64);
+    std.simd.u32x4.load(tmp, 0u64)
+}
+
+@inline(always)
+priv fn store_u32x4_as_i32(v: simd<u32, 4>, mut dst: [i32], at: u64) {
+    let tmp: [u8; 16] = [0u8; 16];
+    std.simd.u32x4.store(v, mut tmp, 0u64);
+    std.simd.i32x4.store_slice(std.simd.i32x4.load(tmp, 0u64), mut dst, at)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn zigzag_u32x4(u: simd<u32, 4>) -> simd<u32, 4> {
+    (u >> 1u32) ^ (std.simd.u32x4.splat(0u32) - (u & std.simd.u32x4.splat(1u32)))
+}
+
+/// Compacts up to 4 complete 1..=4-byte varints from `v` according to 8-bit termination `mask`.
+@inline(always)
+@overflow(wrap)
+priv fn mvb_shuffle_compact(v: simd<u8, 16>, mask: u64) -> simd<u32, 4> {
+    let tbl: [u8] = MVB_SHUF;
+    let u: simd<u32, 4> = u8x16_as_u32x4(std.simd.u8x16.swizzle(v, std.simd.u8x16.load(tbl, mask << 4u64)));
+    let x1: simd<u32, 4> = (u & std.simd.u32x4.splat(0x007f_007fu32)) | ((u & std.simd.u32x4.splat(0x7f00_7f00u32)) >> 1u32);
+    (x1 & std.simd.u32x4.splat(0x0000_3fffu32)) | ((x1 & std.simd.u32x4.splat(0x3fff_0000u32)) >> 2u32)
+}
+
+/// Decodes a multi-byte varint at `payload[cur]` when `first >= 128`, with an inline 2-byte path.
+@inline(always)
+@overflow(wrap)
+priv fn decode_varint_small_multi(payload: [u8], cur: u64, n: u64, first: u8) -> (u64, u64) {
+    if cur + 1u64 < n {
+        let b1: u8 = payload[cur + 1u64];
+        if b1 < 128u8 {
+            return ((first & 127u8).to_u64() | (b1.to_u64() << 7u64), 2u64)
+        }
+    };
+    decode_varint_tail(payload, cur, first)
+}
+
+@cold
+@overflow(wrap)
+priv fn read_packed_u64_bulk(payload: [u8], base: u64, count: u64, mut out: Vec<u64>) fails { Error } {
+    let n: u64 = payload.len;
+    let saved: u64 = out.items.len();
+    let used: u64 = saved;
+    let cur: u64 = 0u64;
+    if count == n {
+        if n >= 128u64 {
+            let chunk: [u64; 128] = [0u64; 128];
+            while n - cur >= 128u64 {
+                let blk: [u8] = payload[cur..cur + 128u64];
+                if blk.len == 128u64 {
+                    let j: u64 = 0u64;
+                    while j < 128u64 {
+                        chunk[j] = blk[j].to_u64(); chunk[j + 1u64] = blk[j + 1u64].to_u64();
+                        chunk[j + 2u64] = blk[j + 2u64].to_u64(); chunk[j + 3u64] = blk[j + 3u64].to_u64();
+                        chunk[j + 4u64] = blk[j + 4u64].to_u64(); chunk[j + 5u64] = blk[j + 5u64].to_u64();
+                        chunk[j + 6u64] = blk[j + 6u64].to_u64(); chunk[j + 7u64] = blk[j + 7u64].to_u64();
+                        j += 8u64
+                    }
+                };
+                let vw: [u64] = chunk;
+                std.buf.copy_from_slice<u64>(mut out.items, used, vw, 0u64, 128u64);
+                used += 128u64; cur += 128u64
+            }
+        };
+        let rem: u64 = n - cur;
+        if rem >= 16u64 && rem < 128u64 {
+            let tail: [u64; 128] = [0u64; 128];
+            for k: u64 in 0..rem { tail[k] = payload[cur + k].to_u64() };
+            let vw: [u64] = tail;
+            std.buf.copy_from_slice<u64>(mut out.items, used, vw, 0u64, rem);
+            return
+        };
+        while cur < n { out.push(payload[cur].to_u64()); cur += 1u64 };
+        return
+    };
+    let chunk: [u64; 132] = [0u64; 132];
+    let k: u64 = 0u64;
+    while n - cur >= 16u64 {
+        let v: simd<u8, 16> = std.simd.u8x16.load(payload, cur);
+        let mask: u64 = ((v < 128u8).bitmask() & 0xffu32).to_u64();
+        let meta: u64 = MVB_META[mask].to_u64();
+        if meta != 0u64 {
+            let a: [u32; 4] = std.simd.u32x4.to_array(mvb_shuffle_compact(v, mask));
+            chunk[k] = a[0u64].to_u64(); chunk[k + 1u64] = a[1u64].to_u64();
+            chunk[k + 2u64] = a[2u64].to_u64(); chunk[k + 3u64] = a[3u64].to_u64();
+            k += meta >> 4u64; cur += meta & 15u64
+        } else {
+            let (mv, ms) = decode_varint_vec_wide64(v, mask);
+            if ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+            chunk[k] = mv; k += 1u64; cur += ms
+        };
+        if k >= 128u64 {
+            let vw: [u64] = chunk;
+            std.buf.copy_from_slice<u64>(mut out.items, used, vw, 0u64, k);
+            used += k; k = 0u64
+        }
+    };
+    if k != 0u64 {
+        let vw: [u64] = chunk;
+        std.buf.copy_from_slice<u64>(mut out.items, used, vw, 0u64, k)
+    };
+    while cur < n {
+        let first: u8 = payload[cur];
+        if first < 128u8 { out.push(first.to_u64()); cur += 1u64 } else {
+            let (mv, ms) = decode_varint_small_multi(payload, cur, n, first);
+            if ms == 0u64 || ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+            out.push(mv); cur += ms
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn Reader.read_repeated_uint64(r: Reader, data: [u8], f: Field, mut out: Vec<u64>) fails { Error } {
+    let _ = r;
+    if f.wire == .LengthDelimited {
+        let base: u64 = f.value_start;
+        let payload: [u8] = checked_slice(data, base, f.value_end)?;
+        let n: u64 = payload.len;
+        if n == 0u64 { return };
+        let saved: u64 = out.len();
+        let count: u64 = if n <= 16u64 { n } else { count_varints(payload) };
+        out.reserve(count);
+        if n >= 32u64 && count >= 16u64 {
+            read_packed_u64_bulk(payload, base, count, mut out)?;
+            return
+        };
+        let cur: u64 = 0u64;
+        while cur < n {
+            let first: u8 = payload[cur];
+            if first < 128u8 { out.push(first.to_u64()); cur += 1u64 } else {
+                let (mv, ms) = decode_varint_small_multi(payload, cur, n, first);
+                if ms == 0u64 || ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+                out.push(mv); cur += ms
+            }
+        }
+    } else if f.wire == .Varint { out.push(f.varint_bits) }
+    else { fail err_unexpected_wire(f, .Varint) }
+}
+
+@cold
+@overflow(wrap)
+priv fn read_packed_u32_bulk(payload: [u8], base: u64, count: u64, mut out: Vec<u32>) fails { Error } {
+    let n: u64 = payload.len;
+    let saved: u64 = out.items.len();
+    let used: u64 = saved;
+    let cur: u64 = 0u64;
+    if count == n {
+        if n >= 256u64 {
+            let chunk: [u32; 256] = [0u32; 256];
+            while n - cur >= 256u64 {
+                let blk: [u8] = payload[cur..cur + 256u64];
+                if blk.len == 256u64 {
+                    let j: u64 = 0u64;
+                    while j < 256u64 {
+                        chunk[j] = blk[j].to_u32(); chunk[j + 1u64] = blk[j + 1u64].to_u32();
+                        chunk[j + 2u64] = blk[j + 2u64].to_u32(); chunk[j + 3u64] = blk[j + 3u64].to_u32();
+                        chunk[j + 4u64] = blk[j + 4u64].to_u32(); chunk[j + 5u64] = blk[j + 5u64].to_u32();
+                        chunk[j + 6u64] = blk[j + 6u64].to_u32(); chunk[j + 7u64] = blk[j + 7u64].to_u32();
+                        j += 8u64
+                    }
+                };
+                let vw: [u32] = chunk;
+                std.buf.copy_from_slice<u32>(mut out.items, used, vw, 0u64, 256u64);
+                used += 256u64; cur += 256u64
+            }
+        };
+        let rem: u64 = n - cur;
+        if rem >= 16u64 && rem < 256u64 {
+            let tail: [u32; 256] = [0u32; 256];
+            for k: u64 in 0..rem { tail[k] = payload[cur + k].to_u32() };
+            let vw: [u32] = tail;
+            std.buf.copy_from_slice<u32>(mut out.items, used, vw, 0u64, rem);
+            return
+        };
+        while cur < n { out.push(payload[cur].to_u32()); cur += 1u64 };
+        return
+    };
+    let chunk: [u32; 68] = [0u32; 68];
+    let k: u64 = 0u64;
+    while n - cur >= 16u64 {
+        let v: simd<u8, 16> = std.simd.u8x16.load(payload, cur);
+        let mask: u64 = ((v < 128u8).bitmask() & 0xffu32).to_u64();
+        let meta: u64 = MVB_META[mask].to_u64();
+        if meta != 0u64 {
+            std.simd.u32x4.store_slice(mvb_shuffle_compact(v, mask), mut chunk, k);
+            k += meta >> 4u64; cur += meta & 15u64
+        } else {
+            let (mv, ms) = decode_varint_vec_wide32(v, mask);
+            if ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+            chunk[k] = mv; k += 1u64; cur += ms
+        };
+        if k >= 64u64 {
+            let vw: [u32] = chunk;
+            std.buf.copy_from_slice<u32>(mut out.items, used, vw, 0u64, k);
+            used += k; k = 0u64
+        }
+    };
+    if k != 0u64 {
+        let vw: [u32] = chunk;
+        std.buf.copy_from_slice<u32>(mut out.items, used, vw, 0u64, k)
+    };
+    while cur < n {
+        let first: u8 = payload[cur];
+        if first < 128u8 { out.push(first.to_u32()); cur += 1u64 } else {
+            let (mv, ms) = decode_varint_small_multi(payload, cur, n, first);
+            if ms == 0u64 || ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+            out.push(mv.to_u32()); cur += ms
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn Reader.read_repeated_uint32(r: Reader, data: [u8], f: Field, mut out: Vec<u32>) fails { Error } {
+    let _ = r;
+    if f.wire == .LengthDelimited {
+        let base: u64 = f.value_start;
+        let payload: [u8] = checked_slice(data, base, f.value_end)?;
+        let n: u64 = payload.len;
+        if n == 0u64 { return };
+        let saved: u64 = out.len();
+        let count: u64 = if n <= 16u64 { n } else { count_varints(payload) };
+        out.reserve(count);
+        if n >= 32u64 && count >= 16u64 {
+            read_packed_u32_bulk(payload, base, count, mut out)?;
+            return
+        };
+        let cur: u64 = 0u64;
+        while cur < n {
+            let first: u8 = payload[cur];
+            if first < 128u8 { out.push(first.to_u32()); cur += 1u64 } else {
+                let (mv, ms) = decode_varint_small_multi(payload, cur, n, first);
+                if ms == 0u64 || ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+                out.push(mv.to_u32()); cur += ms
+            }
+        }
+    } else if f.wire == .Varint { out.push(f.varint_bits.to_u32()) }
+    else { fail err_unexpected_wire(f, .Varint) }
+}
+
+@cold
+@overflow(wrap)
+priv fn read_packed_i64_bulk(payload: [u8], base: u64, count: u64, mut out: Vec<i64>) fails { Error } {
+    let n: u64 = payload.len;
+    let saved: u64 = out.items.len();
+    let used: u64 = saved;
+    let cur: u64 = 0u64;
+    if count == n {
+        if n >= 128u64 {
+            let chunk: [i64; 128] = [0i64; 128];
+            while n - cur >= 128u64 {
+                let blk: [u8] = payload[cur..cur + 128u64];
+                if blk.len == 128u64 {
+                    let j: u64 = 0u64;
+                    while j < 128u64 {
+                        chunk[j] = blk[j].to_i64(); chunk[j + 1u64] = blk[j + 1u64].to_i64();
+                        chunk[j + 2u64] = blk[j + 2u64].to_i64(); chunk[j + 3u64] = blk[j + 3u64].to_i64();
+                        chunk[j + 4u64] = blk[j + 4u64].to_i64(); chunk[j + 5u64] = blk[j + 5u64].to_i64();
+                        chunk[j + 6u64] = blk[j + 6u64].to_i64(); chunk[j + 7u64] = blk[j + 7u64].to_i64();
+                        j += 8u64
+                    }
+                };
+                let vw: [i64] = chunk;
+                std.buf.copy_from_slice<i64>(mut out.items, used, vw, 0u64, 128u64);
+                used += 128u64; cur += 128u64
+            }
+        };
+        let rem: u64 = n - cur;
+        if rem >= 16u64 && rem < 128u64 {
+            let tail: [i64; 128] = [0i64; 128];
+            for k: u64 in 0..rem { tail[k] = payload[cur + k].to_i64() };
+            let vw: [i64] = tail;
+            std.buf.copy_from_slice<i64>(mut out.items, used, vw, 0u64, rem);
+            return
+        };
+        while cur < n { out.push(payload[cur].to_i64()); cur += 1u64 };
+        return
+    };
+    let chunk: [i64; 132] = [0i64; 132];
+    let k: u64 = 0u64;
+    while n - cur >= 16u64 {
+        let v: simd<u8, 16> = std.simd.u8x16.load(payload, cur);
+        let mask: u64 = ((v < 128u8).bitmask() & 0xffu32).to_u64();
+        let meta: u64 = MVB_META[mask].to_u64();
+        if meta != 0u64 {
+            let a: [u32; 4] = std.simd.u32x4.to_array(mvb_shuffle_compact(v, mask));
+            chunk[k] = a[0u64].to_i64(); chunk[k + 1u64] = a[1u64].to_i64();
+            chunk[k + 2u64] = a[2u64].to_i64(); chunk[k + 3u64] = a[3u64].to_i64();
+            k += meta >> 4u64; cur += meta & 15u64
+        } else {
+            let (mv, ms) = decode_varint_vec_wide64(v, mask);
+            if ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+            chunk[k] = mv.to_i64(); k += 1u64; cur += ms
+        };
+        if k >= 128u64 {
+            let vw: [i64] = chunk;
+            std.buf.copy_from_slice<i64>(mut out.items, used, vw, 0u64, k);
+            used += k; k = 0u64
+        }
+    };
+    if k != 0u64 {
+        let vw: [i64] = chunk;
+        std.buf.copy_from_slice<i64>(mut out.items, used, vw, 0u64, k)
+    };
+    while cur < n {
+        let first: u8 = payload[cur];
+        if first < 128u8 { out.push(first.to_i64()); cur += 1u64 } else {
+            let (mv, ms) = decode_varint_small_multi(payload, cur, n, first);
+            if ms == 0u64 || ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+            out.push(mv.to_i64()); cur += ms
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn Reader.read_repeated_int64(r: Reader, data: [u8], f: Field, mut out: Vec<i64>) fails { Error } {
+    let _ = r;
+    if f.wire == .LengthDelimited {
+        let base: u64 = f.value_start;
+        let payload: [u8] = checked_slice(data, base, f.value_end)?;
+        let n: u64 = payload.len;
+        if n == 0u64 { return };
+        let saved: u64 = out.len();
+        let count: u64 = if n <= 16u64 { n } else { count_varints(payload) };
+        out.reserve(count);
+        if n >= 32u64 && count >= 16u64 {
+            read_packed_i64_bulk(payload, base, count, mut out)?;
+            return
+        };
+        let cur: u64 = 0u64;
+        while cur < n {
+            let first: u8 = payload[cur];
+            if first < 128u8 { out.push(first.to_i64()); cur += 1u64 } else {
+                let (mv, ms) = decode_varint_small_multi(payload, cur, n, first);
+                if ms == 0u64 || ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+                out.push(mv.to_i64()); cur += ms
+            }
+        }
+    } else if f.wire == .Varint { out.push(f.varint_bits.to_i64()) }
+    else { fail err_unexpected_wire(f, .Varint) }
+}
+
+@cold
+@overflow(wrap)
+priv fn read_packed_i32_bulk(payload: [u8], base: u64, count: u64, mut out: Vec<i32>) fails { Error } {
+    let n: u64 = payload.len;
+    let saved: u64 = out.items.len();
+    let used: u64 = saved;
+    let cur: u64 = 0u64;
+    if count == n {
+        if n >= 256u64 {
+            let chunk: [i32; 256] = [0i32; 256];
+            while n - cur >= 256u64 {
+                let blk: [u8] = payload[cur..cur + 256u64];
+                if blk.len == 256u64 {
+                    let j: u64 = 0u64;
+                    while j < 256u64 {
+                        chunk[j] = blk[j].to_i32(); chunk[j + 1u64] = blk[j + 1u64].to_i32();
+                        chunk[j + 2u64] = blk[j + 2u64].to_i32(); chunk[j + 3u64] = blk[j + 3u64].to_i32();
+                        chunk[j + 4u64] = blk[j + 4u64].to_i32(); chunk[j + 5u64] = blk[j + 5u64].to_i32();
+                        chunk[j + 6u64] = blk[j + 6u64].to_i32(); chunk[j + 7u64] = blk[j + 7u64].to_i32();
+                        j += 8u64
+                    }
+                };
+                let vw: [i32] = chunk;
+                std.buf.copy_from_slice<i32>(mut out.items, used, vw, 0u64, 256u64);
+                used += 256u64; cur += 256u64
+            }
+        };
+        let rem: u64 = n - cur;
+        if rem >= 16u64 && rem < 256u64 {
+            let tail: [i32; 256] = [0i32; 256];
+            for k: u64 in 0..rem { tail[k] = payload[cur + k].to_i32() };
+            let vw: [i32] = tail;
+            std.buf.copy_from_slice<i32>(mut out.items, used, vw, 0u64, rem);
+            return
+        };
+        while cur < n { out.push(payload[cur].to_i32()); cur += 1u64 };
+        return
+    };
+    let chunk: [i32; 68] = [0i32; 68];
+    let k: u64 = 0u64;
+    while n - cur >= 16u64 {
+        let v: simd<u8, 16> = std.simd.u8x16.load(payload, cur);
+        let mask: u64 = ((v < 128u8).bitmask() & 0xffu32).to_u64();
+        let meta: u64 = MVB_META[mask].to_u64();
+        if meta != 0u64 {
+            store_u32x4_as_i32(mvb_shuffle_compact(v, mask), mut chunk, k);
+            k += meta >> 4u64; cur += meta & 15u64
+        } else if mask == 0u64 && std.simd.u8x16.lane(v, 8u64) >= 128u8 && std.simd.u8x16.lane(v, 9u64) <= 1u8 {
+            let u: simd<u32, 4> = u8x16_as_u32x4(v);
+            let lo: u32 = std.simd.u32x4.lane(u, 0u64);
+            let hi: u32 = std.simd.u32x4.lane(u, 1u64);
+            let lo1: u32 = (lo & 0x007f_007fu32) | ((lo & 0x7f00_7f00u32) >> 1u32);
+            chunk[k] = ((lo1 & 0x3fffu32) | ((lo1 & 0x3fff_0000u32) >> 2u32) | ((hi & 0x0fu32) << 28u32)).to_i32();
+            k += 1u64; cur += 10u64
+        } else {
+            let (mv, ms) = decode_varint_vec_wide32(v, mask);
+            if ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+            chunk[k] = mv.to_i32(); k += 1u64; cur += ms
+        };
+        if k >= 64u64 {
+            let vw: [i32] = chunk;
+            std.buf.copy_from_slice<i32>(mut out.items, used, vw, 0u64, k);
+            used += k; k = 0u64
+        }
+    };
+    if k != 0u64 {
+        let vw: [i32] = chunk;
+        std.buf.copy_from_slice<i32>(mut out.items, used, vw, 0u64, k)
+    };
+    while cur < n {
+        let first: u8 = payload[cur];
+        if first < 128u8 { out.push(first.to_i32()); cur += 1u64 } else {
+            let (mv, ms) = decode_varint_small_multi(payload, cur, n, first);
+            if ms == 0u64 || ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+            out.push(mv.to_u32().to_i32()); cur += ms
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn Reader.read_repeated_int32(r: Reader, data: [u8], f: Field, mut out: Vec<i32>) fails { Error } {
+    let _ = r;
+    if f.wire == .LengthDelimited {
+        let base: u64 = f.value_start;
+        let payload: [u8] = checked_slice(data, base, f.value_end)?;
+        let n: u64 = payload.len;
+        if n == 0u64 { return };
+        if n < 32u64 {
+            let chunk: [i32; 32] = [0i32; 32];
+            let k: u64 = 0u64;
+            let cur: u64 = 0u64;
+            while cur < n {
+                let first: u8 = payload[cur];
+                if first < 128u8 {
+                    chunk[k] = first.to_i32();
+                    k += 1u64; cur += 1u64
+                } else {
+                    let (mv, ms) = decode_varint_small_multi(payload, cur, n, first);
+                    if ms == 0u64 || ms > 10u64 { fail err_varint_code(base + cur, ms) };
+                    chunk[k] = mv.to_u32().to_i32();
+                    k += 1u64; cur += ms
+                }
+            };
+            let saved: u64 = out.items.len();
+            out.reserve(k);
+            let vw: [i32] = chunk;
+            std.buf.copy_from_slice<i32>(mut out.items, saved, vw, 0u64, k);
+            return
+        };
+        let count: u64 = count_varints(payload);
+        out.reserve(count);
+        read_packed_i32_bulk(payload, base, count, mut out)?;
+    } else if f.wire == .Varint { out.push(f.varint_bits.to_u32().to_i32()) }
+    else { fail err_unexpected_wire(f, .Varint) }
+}
+
+@cold
+@overflow(wrap)
+priv fn read_packed_sint32_bulk(payload: [u8], base: u64, count: u64, mut out: Vec<i32>) fails { Error } {
+    let n: u64 = payload.len;
+    let saved: u64 = out.items.len();
+    let used: u64 = saved;
+    let cur: u64 = 0u64;
+    if count == n {
+        if n >= 256u64 {
+            let chunk: [i32; 256] = [0i32; 256];
+            while n - cur >= 256u64 {
+                let blk: [u8] = payload[cur..cur + 256u64];
+                if blk.len == 256u64 {
+                    let j: u64 = 0u64;
+                    while j < 256u64 {
+                        chunk[j] = zigzag_decode32(blk[j].to_u64()); chunk[j + 1u64] = zigzag_decode32(blk[j + 1u64].to_u64());
+                        chunk[j + 2u64] = zigzag_decode32(blk[j + 2u64].to_u64()); chunk[j + 3u64] = zigzag_decode32(blk[j + 3u64].to_u64());
+                        chunk[j + 4u64] = zigzag_decode32(blk[j + 4u64].to_u64()); chunk[j + 5u64] = zigzag_decode32(blk[j + 5u64].to_u64());
+                        chunk[j + 6u64] = zigzag_decode32(blk[j + 6u64].to_u64()); chunk[j + 7u64] = zigzag_decode32(blk[j + 7u64].to_u64());
+                        j += 8u64
+                    }
+                };
+                let vw: [i32] = chunk;
+                std.buf.copy_from_slice<i32>(mut out.items, used, vw, 0u64, 256u64);
+                used += 256u64; cur += 256u64
+            }
+        };
+        let rem: u64 = n - cur;
+        if rem >= 16u64 && rem < 256u64 {
+            let tail: [i32; 256] = [0i32; 256];
+            for k: u64 in 0..rem { tail[k] = zigzag_decode32(payload[cur + k].to_u64()) };
+            let vw: [i32] = tail;
+            std.buf.copy_from_slice<i32>(mut out.items, used, vw, 0u64, rem);
+            return
+        };
+        while cur < n { out.push(zigzag_decode32(payload[cur].to_u64())); cur += 1u64 };
+        return
+    };
+    let chunk: [i32; 68] = [0i32; 68];
+    let k: u64 = 0u64;
+    while n - cur >= 16u64 {
+        let v: simd<u8, 16> = std.simd.u8x16.load(payload, cur);
+        let mask: u64 = ((v < 128u8).bitmask() & 0xffu32).to_u64();
+        let meta: u64 = MVB_META[mask].to_u64();
+        if meta != 0u64 {
+            store_u32x4_as_i32(zigzag_u32x4(mvb_shuffle_compact(v, mask)), mut chunk, k);
+            k += meta >> 4u64; cur += meta & 15u64
+        } else {
+            let (mv, ms) = decode_varint_vec_wide32(v, mask);
+            if ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+            chunk[k] = zigzag_decode32(mv.to_u64()); k += 1u64; cur += ms
+        };
+        if k >= 64u64 {
+            let vw: [i32] = chunk;
+            std.buf.copy_from_slice<i32>(mut out.items, used, vw, 0u64, k);
+            used += k; k = 0u64
+        }
+    };
+    if k != 0u64 {
+        let vw: [i32] = chunk;
+        std.buf.copy_from_slice<i32>(mut out.items, used, vw, 0u64, k)
+    };
+    while cur < n {
+        let first: u8 = payload[cur];
+        if first < 128u8 { out.push(zigzag_decode32(first.to_u64())); cur += 1u64 } else {
+            let (mv, ms) = decode_varint_small_multi(payload, cur, n, first);
+            if ms == 0u64 || ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+            out.push(zigzag_decode32(mv)); cur += ms
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn Reader.read_repeated_sint32(r: Reader, data: [u8], f: Field, mut out: Vec<i32>) fails { Error } {
+    let _ = r;
+    if f.wire == .LengthDelimited {
+        let base: u64 = f.value_start;
+        let payload: [u8] = checked_slice(data, base, f.value_end)?;
+        let n: u64 = payload.len;
+        if n == 0u64 { return };
+        let saved: u64 = out.len();
+        let count: u64 = if n <= 16u64 { n } else { count_varints(payload) };
+        out.reserve(count);
+        if n >= 32u64 && count >= 16u64 {
+            read_packed_sint32_bulk(payload, base, count, mut out)?;
+            return
+        };
+        let cur: u64 = 0u64;
+        while cur < n {
+            let first: u8 = payload[cur];
+            if first < 128u8 { out.push(zigzag_decode32(first.to_u64())); cur += 1u64 } else {
+                let (mv, ms) = decode_varint_small_multi(payload, cur, n, first);
+                if ms == 0u64 || ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+                out.push(zigzag_decode32(mv)); cur += ms
+            }
+        }
+    } else if f.wire == .Varint { out.push(zigzag_decode32(f.varint_bits)) }
+    else { fail err_unexpected_wire(f, .Varint) }
+}
+
+@cold
+@overflow(wrap)
+priv fn read_packed_sint64_bulk(payload: [u8], base: u64, count: u64, mut out: Vec<i64>) fails { Error } {
+    let n: u64 = payload.len;
+    let saved: u64 = out.items.len();
+    let used: u64 = saved;
+    let cur: u64 = 0u64;
+    if count == n {
+        if n >= 128u64 {
+            let chunk: [i64; 128] = [0i64; 128];
+            while n - cur >= 128u64 {
+                let blk: [u8] = payload[cur..cur + 128u64];
+                if blk.len == 128u64 {
+                    let j: u64 = 0u64;
+                    while j < 128u64 {
+                        chunk[j] = zigzag_decode64(blk[j].to_u64()); chunk[j + 1u64] = zigzag_decode64(blk[j + 1u64].to_u64());
+                        chunk[j + 2u64] = zigzag_decode64(blk[j + 2u64].to_u64()); chunk[j + 3u64] = zigzag_decode64(blk[j + 3u64].to_u64());
+                        chunk[j + 4u64] = zigzag_decode64(blk[j + 4u64].to_u64()); chunk[j + 5u64] = zigzag_decode64(blk[j + 5u64].to_u64());
+                        chunk[j + 6u64] = zigzag_decode64(blk[j + 6u64].to_u64()); chunk[j + 7u64] = zigzag_decode64(blk[j + 7u64].to_u64());
+                        j += 8u64
+                    }
+                };
+                let vw: [i64] = chunk;
+                std.buf.copy_from_slice<i64>(mut out.items, used, vw, 0u64, 128u64);
+                used += 128u64; cur += 128u64
+            }
+        };
+        let rem: u64 = n - cur;
+        if rem >= 16u64 && rem < 128u64 {
+            let tail: [i64; 128] = [0i64; 128];
+            for k: u64 in 0..rem { tail[k] = zigzag_decode64(payload[cur + k].to_u64()) };
+            let vw: [i64] = tail;
+            std.buf.copy_from_slice<i64>(mut out.items, used, vw, 0u64, rem);
+            return
+        };
+        while cur < n { out.push(zigzag_decode64(payload[cur].to_u64())); cur += 1u64 };
+        return
+    };
+    let chunk: [i64; 132] = [0i64; 132];
+    let k: u64 = 0u64;
+    while n - cur >= 16u64 {
+        let v: simd<u8, 16> = std.simd.u8x16.load(payload, cur);
+        let mask: u64 = ((v < 128u8).bitmask() & 0xffu32).to_u64();
+        let meta: u64 = MVB_META[mask].to_u64();
+        if meta != 0u64 {
+            // 1..=4-byte varints are < 2^28, so zigzag32 sign-extends identically to zigzag64.
+            let a: [u32; 4] = std.simd.u32x4.to_array(zigzag_u32x4(mvb_shuffle_compact(v, mask)));
+            chunk[k] = a[0u64].to_i32().to_i64(); chunk[k + 1u64] = a[1u64].to_i32().to_i64();
+            chunk[k + 2u64] = a[2u64].to_i32().to_i64(); chunk[k + 3u64] = a[3u64].to_i32().to_i64();
+            k += meta >> 4u64; cur += meta & 15u64
+        } else {
+            let (mv, ms) = decode_varint_vec_wide64(v, mask);
+            if ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+            chunk[k] = zigzag_decode64(mv); k += 1u64; cur += ms
+        };
+        if k >= 128u64 {
+            let vw: [i64] = chunk;
+            std.buf.copy_from_slice<i64>(mut out.items, used, vw, 0u64, k);
+            used += k; k = 0u64
+        }
+    };
+    if k != 0u64 {
+        let vw: [i64] = chunk;
+        std.buf.copy_from_slice<i64>(mut out.items, used, vw, 0u64, k)
+    };
+    while cur < n {
+        let first: u8 = payload[cur];
+        if first < 128u8 { out.push(zigzag_decode64(first.to_u64())); cur += 1u64 } else {
+            let (mv, ms) = decode_varint_small_multi(payload, cur, n, first);
+            if ms == 0u64 || ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+            out.push(zigzag_decode64(mv)); cur += ms
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn Reader.read_repeated_sint64(r: Reader, data: [u8], f: Field, mut out: Vec<i64>) fails { Error } {
+    let _ = r;
+    if f.wire == .LengthDelimited {
+        let base: u64 = f.value_start;
+        let payload: [u8] = checked_slice(data, base, f.value_end)?;
+        let n: u64 = payload.len;
+        if n == 0u64 { return };
+        let saved: u64 = out.len();
+        let count: u64 = if n <= 16u64 { n } else { count_varints(payload) };
+        out.reserve(count);
+        if n >= 32u64 && count >= 16u64 {
+            read_packed_sint64_bulk(payload, base, count, mut out)?;
+            return
+        };
+        let cur: u64 = 0u64;
+        while cur < n {
+            let first: u8 = payload[cur];
+            if first < 128u8 { out.push(zigzag_decode64(first.to_u64())); cur += 1u64 } else {
+                let (mv, ms) = decode_varint_small_multi(payload, cur, n, first);
+                if ms == 0u64 || ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+                out.push(zigzag_decode64(mv)); cur += ms
+            }
+        }
+    } else if f.wire == .Varint { out.push(zigzag_decode64(f.varint_bits)) }
+    else { fail err_unexpected_wire(f, .Varint) }
+}
+
+@cold
+@overflow(wrap)
+priv fn read_packed_bool_bulk(payload: [u8], base: u64, count: u64, mut out: Vec<bool>) fails { Error } {
+    let n: u64 = payload.len;
+    let saved: u64 = out.items.len();
+    let used: u64 = saved;
+    let cur: u64 = 0u64;
+    if count == n {
+        if n >= 256u64 {
+            let chunk: [bool; 256] = [false; 256];
+            let zero: simd<u8, 64> = std.simd.u8x64.splat(0u8);
+            while n - cur >= 256u64 {
+                let a0: [bool; 64] = std.simd.boolx64.to_array(std.simd.u8x64.load(payload, cur) != zero);
+                let a1: [bool; 64] = std.simd.boolx64.to_array(std.simd.u8x64.load(payload, cur + 64u64) != zero);
+                let a2: [bool; 64] = std.simd.boolx64.to_array(std.simd.u8x64.load(payload, cur + 128u64) != zero);
+                let a3: [bool; 64] = std.simd.boolx64.to_array(std.simd.u8x64.load(payload, cur + 192u64) != zero);
+                let j: u64 = 0u64;
+                while j < 64u64 {
+                    chunk[j] = a0[j]; chunk[j + 1u64] = a0[j + 1u64];
+                    chunk[j + 2u64] = a0[j + 2u64]; chunk[j + 3u64] = a0[j + 3u64];
+                    chunk[j + 64u64] = a1[j]; chunk[j + 65u64] = a1[j + 1u64];
+                    chunk[j + 66u64] = a1[j + 2u64]; chunk[j + 67u64] = a1[j + 3u64];
+                    chunk[j + 128u64] = a2[j]; chunk[j + 129u64] = a2[j + 1u64];
+                    chunk[j + 130u64] = a2[j + 2u64]; chunk[j + 131u64] = a2[j + 3u64];
+                    chunk[j + 192u64] = a3[j]; chunk[j + 193u64] = a3[j + 1u64];
+                    chunk[j + 194u64] = a3[j + 2u64]; chunk[j + 195u64] = a3[j + 3u64];
+                    j += 4u64
+                };
+                let dst: [bool] = chunk;
+                std.buf.copy_from_slice<bool>(mut out.items, used, dst, 0u64, 256u64);
+                used += 256u64; cur += 256u64
+            }
+        };
+        let rem: u64 = n - cur;
+        if rem >= 16u64 && rem < 256u64 {
+            let tail: [bool; 256] = [false; 256];
+            for k: u64 in 0..rem { tail[k] = payload[cur + k] != 0u8 };
+            let vw: [bool] = tail;
+            std.buf.copy_from_slice<bool>(mut out.items, used, vw, 0u64, rem);
+            return
+        };
+        while cur < n { out.push(payload[cur] != 0u8); cur += 1u64 };
+        return
+    };
+    let chunk: [bool; 256] = [false; 256];
+    let k: u64 = 0u64;
+    while n - cur >= 10u64 {
+        let first: u8 = payload[cur];
+        if first < 128u8 {
+            chunk[k] = first != 0u8;
+            cur += 1u64
+        } else {
+            let b1: u8 = payload[cur + 1u64];
+            if b1 < 128u8 {
+                chunk[k] = ((first & 127u8) | b1) != 0u8;
+                cur += 2u64
+            } else {
+                let w: u64 = std.bytes.load_u64_le(payload, cur);
+                let term: u64 = ~w & 0x8080_8080_8080_8080u64;
+                if term != 0u64 {
+                    let bmask: u64 = term ^ (term.wrapping_sub(1u64));
+                    chunk[k] = (w & bmask & 0x7f7f_7f7f_7f7f_7f7fu64) != 0u64;
+                    cur += (term.trailing_zeros() >> 3u64) + 1u64
+                } else {
+                    let b8: u8 = payload[cur + 8u64];
+                    if b8 < 128u8 {
+                        chunk[k] = ((w & 0x7f7f_7f7f_7f7f_7f7fu64) | b8.to_u64()) != 0u64;
+                        cur += 9u64
+                    } else {
+                        let b9: u8 = payload[cur + 9u64];
+                        if b9 > 1u8 { out.truncate(saved); fail err_varint_code(base + cur, 11u64) };
+                        chunk[k] = ((w & 0x7f7f_7f7f_7f7f_7f7fu64) | (b8 & 127u8).to_u64() | b9.to_u64()) != 0u64;
+                        cur += 10u64
+                    }
+                }
+            }
+        };
+        k += 1u64;
+        if k == 256u64 {
+            let vw: [bool] = chunk;
+            std.buf.copy_from_slice<bool>(mut out.items, used, vw, 0u64, 256u64);
+            used += 256u64; k = 0u64
+        }
+    };
+    if k != 0u64 {
+        let vw: [bool] = chunk;
+        std.buf.copy_from_slice<bool>(mut out.items, used, vw, 0u64, k)
+    };
+    while cur < n {
+        let first: u8 = payload[cur];
+        if first < 128u8 { out.push(first != 0u8); cur += 1u64 } else {
+            let (mv, ms) = decode_varint_small_multi(payload, cur, n, first);
+            if ms == 0u64 || ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+            out.push(mv != 0u64); cur += ms
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn Reader.read_repeated_bool(r: Reader, data: [u8], f: Field, mut out: Vec<bool>) fails { Error } {
+    let _ = r;
+    if f.wire == .LengthDelimited {
+        let base: u64 = f.value_start;
+        let payload: [u8] = checked_slice(data, base, f.value_end)?;
+        let n: u64 = payload.len;
+        if n == 0u64 { return };
+        let saved: u64 = out.len();
+        let count: u64 = if n <= 16u64 { n } else { count_varints(payload) };
+        out.reserve(count);
+        if n >= 32u64 && count >= 16u64 {
+            read_packed_bool_bulk(payload, base, count, mut out)?;
+            return
+        };
+        let cur: u64 = 0u64;
+        while cur < n {
+            let first: u8 = payload[cur];
+            if first < 128u8 { out.push(first != 0u8); cur += 1u64 } else {
+                let (mv, ms) = decode_varint_small_multi(payload, cur, n, first);
+                if ms == 0u64 || ms > 10u64 { out.truncate(saved); fail err_varint_code(base + cur, ms) };
+                out.push(mv != 0u64); cur += ms
+            }
+        }
+    } else if f.wire == .Varint { out.push(f.varint_bits != 0u64) }
+    else { fail err_unexpected_wire(f, .Varint) }
+}
+
+@inline(always)
+pub fn Reader.read_repeated_enum_i32(r: Reader, data: [u8], f: Field, mut out: Vec<i32>) fails { Error } {
+    r.read_repeated_int32(data, f, mut out)?
+}

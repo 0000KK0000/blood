@@ -1,0 +1,498 @@
+/// Stage timing, strobe JSON verdict parsing, PE gate, and `run_bootstrap`.
+namespace bdev;
+
+priv fn exit_code_of(status: std.sys.Exit) -> u8 {
+    match status {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => 128u8 + (number & 127u8),
+        std.sys.Exit.Unknown => 1u8,
+    }
+}
+
+priv fn is_exit_zero(status: std.sys.Exit) -> bool {
+    status is std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn elapsed_ms_between(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns > start_ns { (end_ns - start_ns) / 1_000_000u64 } else { 0u64 }
+}
+
+priv fn ns_to_ms(ns: u64) -> f64 {
+    ns.to_f64() / 1_000_000.0
+}
+
+priv fn median_u64_ms(raw: [u64]) -> f64 {
+    if raw.len == 0u64 { return 0.0 }
+    let xs: Vec<u64> = Vec.with_capacity(raw.len)
+    for v in raw { xs.push(v) }
+    xs.sort_by(|a: u64, b: u64| -> std.Ordering {
+        if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal }
+    })
+    let n: u64 = xs.len()
+    if (n & 1u64) == 1u64 {
+        ns_to_ms(xs[n / 2u64])
+    } else {
+        (ns_to_ms(xs[n / 2u64 - 1u64]) + ns_to_ms(xs[n / 2u64])) * 0.5
+    }
+}
+
+/// Parses `strobe run --json` output with `std.json.Doc` to extract
+/// `series[0].primary.verdict_kind` (or fallback `verdict_kind`) and `text`.
+/// Preserves the prior `std.json.Cursor` semantics (first-key-wins on duplicate keys, and falling
+/// back to `Cursor` when whole-document parsing rejects a trailing suffix, partial/malformed
+/// unrelated field, or nesting beyond `std.json.MAX_DEPTH`).
+pub fn parse_strobe_json_verdict(raw_json: str) -> StrobeJsonSummary {
+    let parsed: Option<std.json.Doc> = try {
+        .Some(std.json.Doc.parse(raw_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let doc: std.json.Doc = match move parsed {
+        .Some(d) => move d,
+        .None => return parse_strobe_json_verdict_cursor(raw_json),
+    }
+    let root: std.json.DocNode = doc.root()
+    let text_s: str = strobe_doc_first_str(root, "text") ?? ""
+    let verdict_s: str = strobe_doc_verdict(root)
+        ?? strobe_doc_first_str(root, "verdict_kind")
+        ?? "unknown"
+    StrobeJsonSummary {
+        verdict_kind: verdict_s,
+        text: text_s,
+    }
+}
+
+priv fn strobe_doc_first(obj: std.json.DocNode, want: str) -> Option<std.json.DocNode> from { obj } {
+    if !obj.is_object() { return .None }
+    let it: std.json.DocFields = obj.fields()
+    while it.next(obj) is .Some(f) {
+        if f.key_eq(want) { return .Some(f.value) }
+    }
+    .None
+}
+
+priv fn strobe_doc_first_str(obj: std.json.DocNode, want: str) -> Option<str> {
+    strobe_doc_first(obj, want)?.as_str()
+}
+
+priv fn strobe_doc_verdict(root: std.json.DocNode) -> Option<str> {
+    let series: std.json.DocNode = strobe_doc_first(root, "series")?
+    let s0: std.json.DocNode = series.at(0u64)?
+    let prim: std.json.DocNode = strobe_doc_first(s0, "primary")?
+    strobe_doc_first_str(prim, "verdict_kind")
+}
+
+@cold
+priv fn parse_strobe_json_verdict_cursor(bytes: [u8]) -> StrobeJsonSummary {
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let text_opt: Option<str> = (try { root.field("text")?.as_str()? }).ok()
+    let text_s: str = text_opt ?? ""
+    let verdict_s: str = try {
+        let s0: std.json.Cursor = root.field("series")?.index(0u64)?
+        let prim: std.json.Cursor = s0.field("primary")?
+        prim.field("verdict_kind")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => try {
+            root.field("verdict_kind")?.as_str()?
+        } catch {
+            std.json.Bad { .. } => "unknown",
+        },
+    }
+    StrobeJsonSummary {
+        verdict_kind: verdict_s,
+        text: text_s,
+    }
+}
+
+/// Builds a child `blood` [[std.sys.Command]] preserving `args` verbatim (so older `--seed`
+/// binaries never receive unknown CLI flags) with the caller-provided sanitized environment.
+priv fn blood_stage_command(
+    program: str,
+    args: [str],
+    cwd: str,
+    env_opt: Option<[str]>,
+) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if cwd.len > 0u64 && cwd != "." {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    cmd.env = match env_opt {
+        .Some(entries) => {
+            let owned: Vec<str> = Vec.with_capacity(entries.len)
+            for e in entries { owned.push(e.clone()) }
+            .Some(owned)
+        }
+        .None => .None,
+    }
+    cmd
+}
+
+/// Runs one compiler subprocess with explicit `args`, optional working directory `cwd`, and
+/// optional `env`, returning a timed [[StageRun]].
+priv fn run_timed_stage(
+    stage_name: str,
+    program: str,
+    args: [str],
+    cwd: str,
+    env_opt: Option<[str]>,
+) -> StageRun needs { std.sys.Process, std.sys.Clock } {
+    let cmd: std.sys.Command = blood_stage_command(program, args, cwd, env_opt)
+    let t0: u64 = std.sys.Clock.now()
+    let run_res: Result<std.sys.Output, str> = try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { kind, path } => .Err("spawn failed ($path): $kind"),
+    }
+    let elapsed_ms: u64 = elapsed_ms_between(t0, std.sys.Clock.now())
+    match run_res {
+        .Ok(out) => {
+            let ok: bool = is_exit_zero(out.status)
+            let detail: str = if ok {
+                excerpt_line(out.stdout, out.stderr)
+            } else {
+                excerpt_line(out.stderr, out.stdout)
+            }
+            StageRun {
+                name: stage_name.clone(),
+                ok,
+                exit_code: exit_code_of(out.status),
+                elapsed_ms,
+                detail,
+            }
+        },
+        .Err(msg) => StageRun {
+            name: stage_name.clone(),
+            ok: false,
+            exit_code: 127u8,
+            elapsed_ms,
+            detail: msg,
+        },
+    }
+}
+
+/// Builds `blood.drive.main` into `out_bin` from `src_dir` using `compiler_bin`, an isolated
+/// `--db <store_dir>`, and the `CleanStore` child environment (ambient `BLOOD_DB` stripped,
+/// `BLOOD_OBJ_CACHE=0` for clean uncached codegen).
+priv fn run_bootstrap_stage(
+    label: str,
+    compiler_bin: str,
+    src_dir: str,
+    store_dir: str,
+    out_bin: str,
+    target: Option<str>,
+    profile: BuildProfile,
+    mut stages: Vec<StageRun>,
+) -> (bool, u64) needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let t0: u64 = std.sys.Clock.now()
+    // `load` and `build` share one clean, store-isolated child environment.
+    let stage_env: Vec<str> = blood_env(BloodEnvKind.CleanStore)
+    let load_run: StageRun = run_timed_stage(
+        "$label-load",
+        compiler_bin,
+        ["--db", store_dir.clone(), "load", "."],
+        src_dir,
+        .Some(stage_env.view_of()),
+    )
+    let load_ok: bool = load_run.ok
+    stages.push(move load_run)
+    if !load_ok {
+        return (false, elapsed_ms_between(t0, std.sys.Clock.now()))
+    }
+
+    let build_args: Vec<str> = ["--db", store_dir.clone(), "build", "blood.drive.main"]
+    if profile is BuildProfile.Dev {
+        build_args.push("--dev")
+    }
+    if target is .Some(triple) {
+        build_args.push("--target")
+        build_args.push(triple.clone())
+    }
+    build_args.push("-o")
+    build_args.push(out_bin.clone())
+
+    let build_run: StageRun = run_timed_stage(
+        "$label-build",
+        compiler_bin,
+        build_args.view_of(),
+        src_dir,
+        .Some(stage_env.view_of()),
+    )
+    let build_ok: bool = build_run.ok
+    stages.push(move build_run)
+    (build_ok, elapsed_ms_between(t0, std.sys.Clock.now()))
+}
+
+priv fn has_path_separator(p: str) -> bool {
+    let pb: [u8] = p
+    for i in 0u64..pb.len {
+        if pb[i] == '/' || pb[i] == '\\' { return true }
+    }
+    std.path.has_win_prefix(p)
+}
+
+/// Resolves `--seed` to an absolute path when it names a filesystem path (contains a path
+/// separator / drive prefix, or exists on disk relative to `bdev`'s CWD), while leaving bare
+/// `PATH` lookup names such as `"blood"` untouched.
+pub fn resolve_seed_path(seed: str) -> str needs { std.sys.Fs } {
+    let on_disk: bool = (try { std.sys.Fs.exists(seed)? }).ok() ?? false
+    if has_path_separator(seed) || on_disk {
+        let resolved: Option<str> = (try { std.sys.Fs.resolve(seed)? }).ok()
+        resolved ?? seed.clone()
+    } else {
+        seed.clone()
+    }
+}
+
+/// Validates a Windows stage-3 executable's PE32+ header & expected COFF Machine; returns `Some(err)` on failure.
+priv fn verify_win_pe_gate(path: str, expected_machine: u64) -> Option<str> needs { std.sys.Fs } {
+    let v: PeValidation = try {
+        validate_pe32_plus_file(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => return .Some("failed reading PE32+ header ('$ep'): $kind"),
+    }
+    match v {
+        PeValidation.Valid { machine } => if machine == expected_machine {
+            .None
+        } else {
+            .Some("PE32+ COFF Machine mismatch: expected ${pe_machine_label(expected_machine)}, got ${pe_machine_label(machine)}")
+        },
+        PeValidation.Invalid { reason } => .Some("PE32+ validation failed: $reason"),
+    }
+}
+
+/// Executes 3-stage `bdev bootstrap --seed <B0> --out-dir <DIR> [--src <DIR>] [--target <TRIPLE>] [--dev] [--json]`.
+priv fn run_bootstrap(
+    seed: str,
+    src_dir: str,
+    out_dir: str,
+    target: Option<str>,
+    profile: BuildProfile,
+    fmt: OutputFormat,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
+    if !target_is_host_runnable(target) {
+        let bad_t: str = target ?? ""
+        std.sys.Stdio.eprintln("blood-dev bootstrap: --target '$bad_t' is not runnable on this host; bootstrap requires a host-runnable target to execute B1 and B2")
+        return 2u8
+    }
+
+    let t_total: u64 = std.sys.Clock.now()
+
+    // Ensure `out_dir` exists and resolve `out_dir`, `src_dir`, and path-like `seed` against
+    // `bdev`'s own CWD so child stages running in `cwd = abs_src_dir` address identical paths.
+    let resolved_res: Result<(str, str), str> = try {
+        std.sys.Fs.make_dir_all(out_dir)?
+        let r_out: str = std.sys.Fs.resolve(out_dir)?
+        let r_src: str = std.sys.Fs.resolve(src_dir)?
+        .Ok((r_out, r_src))
+    } catch {
+        std.sys.IoError { kind, path } => .Err("failed resolving '$path': $kind"),
+    }
+    let (abs_out_dir, abs_src_dir): (str, str) = match resolved_res {
+        .Ok(pair) => pair,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("blood-dev bootstrap: $msg")
+            return 2u8
+        },
+    }
+    let abs_seed: str = resolve_seed_path(seed)
+
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let exe_name: str = bootstrap_exe_name(target)
+    let stage1_dir: str = std.path.join_in(flavor, abs_out_dir, "stage1")
+    let stage2_dir: str = std.path.join_in(flavor, abs_out_dir, "stage2")
+    let stage3_dir: str = std.path.join_in(flavor, abs_out_dir, "stage3")
+    let store1: str = std.path.join_in(flavor, abs_out_dir, "store1")
+    let store2: str = std.path.join_in(flavor, abs_out_dir, "store2")
+    let store3: str = std.path.join_in(flavor, abs_out_dir, "store3")
+    let stage1_bin: str = std.path.join_in(flavor, stage1_dir, exe_name)
+    let stage2_bin: str = std.path.join_in(flavor, stage2_dir, exe_name)
+    let stage3_bin: str = std.path.join_in(flavor, stage3_dir, exe_name)
+
+    // Clean stale stores and stage outputs so every bootstrap stage starts hermetically.
+    let prep_err: Option<str> = try {
+        std.sys.Fs.remove_tree(store1)?
+        std.sys.Fs.remove_tree(store2)?
+        std.sys.Fs.remove_tree(store3)?
+        std.sys.Fs.remove_tree(stage1_dir)?
+        std.sys.Fs.remove_tree(stage2_dir)?
+        std.sys.Fs.remove_tree(stage3_dir)?
+        std.sys.Fs.make_dir_all(stage1_dir)?
+        std.sys.Fs.make_dir_all(stage2_dir)?
+        std.sys.Fs.make_dir_all(stage3_dir)?
+        .None
+    } catch {
+        std.sys.IoError { kind, path } => .Some("failed preparing '$path': $kind"),
+    }
+    if prep_err is .Some(msg) {
+        std.sys.Stdio.eprintln("blood-dev bootstrap: $msg")
+        return 2u8
+    }
+
+    let stages: Vec<StageRun> = []
+    let (stage1_ok, stage1_ms): (bool, u64) = run_bootstrap_stage(
+        "stage1",
+        abs_seed,
+        abs_src_dir,
+        store1,
+        stage1_bin,
+        target,
+        profile,
+        mut stages,
+    )
+
+    let stage2_ok: bool = false
+    let stage2_ms: u64 = 0u64
+    let stage3_ok: bool = false
+    let stage3_ms: u64 = 0u64
+    let b1_eq_b2: bool = false
+    let b1_diff_ok: bool = false
+    let reproducible: bool = false
+    let b1_vs_b2: Option<FileDiffReport> = .None
+    let b2_vs_b3: Option<FileDiffReport> = .None
+    let smoke_status: SmokeStatus = SmokeStatus.NotRun
+    let smoke_version: str = ""
+    let smoke_ms: u64 = 0u64
+
+    if stage1_ok {
+        let (s2_ok, s2_ms): (bool, u64) = run_bootstrap_stage(
+            "stage2",
+            stage1_bin,
+            abs_src_dir,
+            store2,
+            stage2_bin,
+            target,
+            profile,
+            mut stages,
+        )
+        stage2_ok = s2_ok
+        stage2_ms = s2_ms
+    }
+
+    if stage1_ok && stage2_ok {
+        let diff12_res: Result<FileDiffReport, str> = try {
+            .Ok(diff_binary_files(stage1_bin, stage2_bin)?)
+        } catch {
+            std.sys.IoError { kind, path } => .Err("failed hashing/diffing B1 vs B2 ('$path'): $kind"),
+        }
+        match diff12_res {
+            .Ok(rep) => {
+                b1_diff_ok = true
+                b1_eq_b2 = rep.identical
+                b1_vs_b2 = .Some(move rep)
+            },
+            .Err(msg) => {
+                stages.push(StageRun {
+                    name: "b1-vs-b2-diff",
+                    ok: false,
+                    exit_code: 1u8,
+                    elapsed_ms: 0u64,
+                    detail: msg,
+                })
+            },
+        }
+
+        let (s3_ok, s3_ms): (bool, u64) = run_bootstrap_stage(
+            "stage3",
+            stage2_bin,
+            abs_src_dir,
+            store3,
+            stage3_bin,
+            target,
+            profile,
+            mut stages,
+        )
+        stage3_ok = s3_ok
+        stage3_ms = s3_ms
+    }
+
+    if stage1_ok && stage2_ok && stage3_ok {
+        let diff23_res: Result<FileDiffReport, str> = try {
+            .Ok(diff_binary_files(stage2_bin, stage3_bin)?)
+        } catch {
+            std.sys.IoError { kind, path } => .Err("failed hashing/diffing B2 vs B3 ('$path'): $kind"),
+        }
+        match diff23_res {
+            .Ok(rep) => {
+                let gate_ok: bool = rep.identical && rep.len_a > 0u64
+                if rep.identical && rep.len_a == 0u64 {
+                    stages.push(StageRun {
+                        name: "b2-vs-b3-empty-check",
+                        ok: false,
+                        exit_code: 1u8,
+                        elapsed_ms: 0u64,
+                        detail: "B2 and B3 are both 0 bytes",
+                    })
+                }
+                // On Windows targets, validate PE32+ header & COFF Machine (0x8664 / 0xAA64) even
+                // when B2 == B3 bytes match so a bogus or truncated match can never pass.
+                if gate_ok && (std.os.windows() || exe_name == "blood.exe") {
+                    let want_machine: u64 = expected_win_pe_machine_for(target, std.os.host_cpu())
+                    if verify_win_pe_gate(stage3_bin, want_machine) is .Some(msg) {
+                        gate_ok = false
+                        stages.push(StageRun {
+                            name: "b2-vs-b3-pe-check",
+                            ok: false,
+                            exit_code: 1u8,
+                            elapsed_ms: 0u64,
+                            detail: msg,
+                        })
+                    }
+                }
+                reproducible = gate_ok
+                b2_vs_b3 = .Some(move rep)
+            },
+            .Err(msg) => {
+                stages.push(StageRun {
+                    name: "b2-vs-b3-diff",
+                    ok: false,
+                    exit_code: 1u8,
+                    elapsed_ms: 0u64,
+                    detail: msg,
+                })
+            },
+        }
+
+        let smoke_env: Vec<str> = blood_env(BloodEnvKind.Plain)
+        let smoke: StageRun = run_timed_stage("stage3-smoke", stage3_bin, ["--version"], "", .Some(smoke_env.view_of()))
+        smoke_status = if smoke.ok { SmokeStatus.Passed } else { SmokeStatus.Failed }
+        smoke_version = smoke.detail.clone()
+        smoke_ms = smoke.elapsed_ms
+        stages.push(move smoke)
+    }
+
+    let smoke_ok: bool = smoke_status is SmokeStatus.Passed
+    let all_ok: bool = stage1_ok && stage2_ok && b1_diff_ok && stage3_ok && reproducible && smoke_ok
+    let receipt: BootstrapReceipt = BootstrapReceipt {
+        seed: abs_seed,
+        src_dir: abs_src_dir,
+        out_dir: abs_out_dir,
+        target: target.clone(),
+        profile,
+        stage1_bin,
+        stage2_bin,
+        stage3_bin,
+        stage1_ok,
+        stage2_ok,
+        stage3_ok,
+        stage1_ms,
+        stage2_ms,
+        stage3_ms,
+        b1_eq_b2,
+        reproducible,
+        smoke_status,
+        smoke_version,
+        smoke_ms,
+        total_ms: elapsed_ms_between(t_total, std.sys.Clock.now()),
+        stages,
+        b1_vs_b2,
+        b2_vs_b3,
+    }
+    let rendered: str = match fmt {
+        OutputFormat.Json => "${std.json.encode_pretty(receipt)}\n",
+        OutputFormat.Human => render_bootstrap_human(receipt),
+    }
+    write_stdout_or_err(rendered, if all_ok { 0u8 } else { 1u8 })
+}

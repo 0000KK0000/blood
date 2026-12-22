@@ -1,0 +1,234 @@
+/// Cross-thread wake pipe for interrupting a waiting terminal loop without polling or sharing
+/// capacity with the `SIGWINCH` pipe (`std/rt/term_exit/host.blood`).
+///
+/// `HostSys` is intentionally not `shareable`, so the thread-safe wake call lives on its own
+/// `pub shareable extern service TermWakeSys`, allowing background `fork` workers and `par_map`
+/// callbacks to wake the UI thread without receiving terminal lifecycle, owned-I/O, or
+/// `std.os.Libc` authority.
+///
+/// Protocol: producers push to `std.sync.Channel` before calling `Waker.wake()`; the UI thread
+/// drains the channel after `WakeChannel.wait` returns `WAIT_WAKE`. Each successful `open` assigns
+/// a monotonic generation token so stale wakers from a closed channel (or an inactive failed open)
+/// cannot wake a later channel.
+namespace terminal
+
+/// Wait bitmask: terminal input descriptor is readable (or at EOF).
+pub const WAIT_INPUT: i32 = 1;
+/// Wait bitmask: a `SIGWINCH` window-size change arrived (already drained).
+pub const WAIT_RESIZE: i32 = 2;
+/// Wait bitmask: one or more `Waker.wake()` calls arrived (coalesced and drained).
+pub const WAIT_WAKE: i32 = 4;
+/// Wait bitmask: the caller-supplied `extra_fd` is readable (or at EOF/hangup).
+pub const WAIT_EXTRA: i32 = 8;
+/// Wait bitmask: the process resumed from `SIGTSTP`/`SIGCONT` (paired with `WAIT_RESIZE`).
+pub const WAIT_RESUMED: i32 = 16;
+
+/// Thread-safe, lock-free, 1-bit coalesced wake operation (`blood_term_wake` in
+/// `std/rt/term_exit/host.blood`). Because `TermWakeSys` is a non-`std` `extern service`, holding it
+/// grants `0` ambient capabilities under Law S1 (no escalation to `std.os.Libc` or
+/// `std.sys.Poll.Live`), and providing it outside a root costs `Cap.Ffi | Cap.Unsafe` (so
+/// `std.os.Libc` holders cannot conjure `TermWakeSys`). The `wake` op is `priv` so callers
+/// outside this package route through [[Waker.wake]] (keeping `blood_term_wake` rooted and
+/// blocking raw-`u64` calls).
+pub shareable extern service TermWakeSys {
+    @target(os: "linux", os: "macos")
+    priv fn wake(gen: u64) -> i32 = "blood_term_wake";
+}
+
+/// UI-thread owner capability token for the user-wake pipe (wait/open/close live in `std.os.term_*`).
+pub extern service TermWakeCtlSys {
+    @target(os: "linux", os: "macos")
+    priv fn _marker(gen: u64) -> i32 = "blood_term_wake";
+}
+
+/// Package-private [[std.os.TermWaitBridge]] layer backed by `std.os.term_exit_*` (`std/rt/term_exit/`).
+priv layer TermWaitBridgeLive: std.os.TermWaitBridge needs { std.os.Libc } {
+    fn take_resumed() -> i32 { std.os.term_exit_take_resumed() }
+    fn resume_err_for(fd: i32) -> i32 { std.os.term_exit_resume_err_for(fd) }
+    fn resume_err_for_wait(fd: i32, extra_fd: i32) -> i32 { std.os.term_exit_resume_err_for_wait(fd, extra_fd) }
+    fn wait_watch_tty(fd: i32, extra_fd: i32, owner_in: i32, owner_out: i32) -> i32 {
+        std.os.term_exit_wait_watch_tty(fd, extra_fd, owner_in, owner_out)
+    }
+}
+
+/// Linear token proving a `WakeChannel` is paired 1:1 with `WakeChannel.close`.
+priv linear struct WakeGuard {}
+priv fn WakeGuard.open() -> WakeGuard { WakeGuard {} }
+priv fn WakeGuard.close(move g: WakeGuard) { let WakeGuard {} = g; }
+
+/// Copyable handle given to background workers to interrupt `WakeChannel.wait`.
+/// Bound to a single channel generation; stale or inert handles are no-ops.
+@derive(std.Eq, std.Show, Copy)
+pub struct Waker {
+    priv handle: std.os.TermWakeHandle,
+}
+
+priv fn Waker.make(handle: std.os.TermWakeHandle) -> Waker { Waker { handle } }
+
+/// Wakes the matching `WakeChannel.wait` (or records one pending wake for the next wait).
+/// Returns 0 on POSIX and on inert/stale handles; coalesces redundant wakes into a single byte.
+pub fn Waker.wake(w: Waker) -> i32 needs { TermWakeSys } {
+    if std.os.target_os() >= 2u8 { return 0 }
+    // Keep `blood_term_wake` (`th_wake`) rooted when `Waker.wake` is reached without a constructor.
+    if false { let _ = std.os.TermWakeHandle.inert() }
+    if !std.os.TermWakeHandle.is_valid(w.handle) { return 0 }
+    TermWakeSys.wake(std.os.TermWakeHandle.to_u64(w.handle))
+}
+
+/// Single-owner POSIX wake channel isolated from `SIGWINCH`. Always consume via
+/// `WakeChannel.close(move ch)`.
+pub struct WakeChannel {
+    priv guard: WakeGuard,
+    priv handle: std.os.TermWakeHandle,
+    priv status: i32,
+}
+
+/// Opens the process's user-wake pipe. Returns an inactive channel (`!is_open()`) if one is
+/// already open (`-EBUSY`) or on unsupported targets (currently POSIX-only; returns `-ENOSYS`
+/// on Windows and other non-POSIX targets).
+pub fn WakeChannel.open() -> WakeChannel needs { TermWakeCtlSys, std.os.Libc } {
+    if std.os.target_os() >= 2u8 {
+        return WakeChannel { guard: WakeGuard.open(), handle: std.os.TermWakeHandle.inert(), status: -std.os.ENOSYS }
+    }
+    let (handle, err) = std.os.term_wake_open()
+    if err == 0i32 {
+        WakeChannel { guard: WakeGuard.open(), handle, status: 0 }
+    } else {
+        WakeChannel { guard: WakeGuard.open(), handle: std.os.TermWakeHandle.inert(), status: err }
+    }
+}
+
+/// Whether this channel opened the wake pipe cleanly and has not been closed.
+pub fn WakeChannel.is_open(ch: WakeChannel) -> bool { std.os.TermWakeHandle.is_valid(ch.handle) }
+
+/// Zero on open, or `-errno` (for example `-EBUSY` when another channel is already open or
+/// `-ENOSYS` on unsupported targets). Unlike `Host.status()`, which returns `0` or positive
+/// `+errno`, `WakeChannel` consistently reports negative `-errno` across `status`, `wait`, and
+/// `wait_host`.
+pub fn WakeChannel.status(ch: WakeChannel) -> i32 { ch.status }
+
+/// Returns a copyable `Waker` bound to this channel's generation (inert when `!is_open()`).
+pub fn WakeChannel.waker(ch: WakeChannel) -> Waker {
+    Waker.make(ch.handle)
+}
+
+/// Waits up to `ns` nanoseconds (`< 0` forever, `0` poll once) for input on `fd` (pass `-1` to
+/// omit), `SIGWINCH`, a `Waker.wake()`, or `extra_fd` (pass `-1` to omit). When a terminal
+/// host owns the active TTY cleanup slot, `SIGWINCH`/`WAIT_RESUMED` are watched only when `fd` or
+/// `extra_fd` matches that terminal, or both are `-1`; use [[WakeChannel.wait_host]] for an owned
+/// `Host` whose input descriptor differs. Retries `-EINTR`
+/// internally against the remaining monotonic deadline. Returns a bitmask of `WAIT_*`, `0` on
+/// timeout, `-EBADF` when closed/unopened, `-ENOSYS` on unsupported targets, or another negative
+/// `-errno` from `wait_ex` (including a sticky resume-replay failure from `std/rt/term_exit/`).
+///
+/// The `target_os` check stands in its own `if` so target pruning removes `wait_ex` on Windows.
+pub fn WakeChannel.wait(ch: WakeChannel, fd: i32, extra_fd: i32, ns: i64) -> i32 needs { TermWakeCtlSys, std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS }
+    if !std.os.TermWakeHandle.is_valid(ch.handle) { return -std.os.EBADF }
+    let deadline: u64 = if ns <= 0i64 { 0u64 } else { ti_deadline_add(std.perf.now_ns(), ns.to_u64()) }
+    loop {
+        let wait_ns: i64 = if ns <= 0i64 { ns } else { host_wait_timeout_ns(std.perf.now_ns(), deadline) }
+        let rc: i32 = provide { TermWaitBridgeLive } { std.os.term_wait_ex(fd, extra_fd, wait_ns) }
+        if rc == -std.os.EINTR { continue }
+        return rc
+    }
+}
+
+/// Waits on `h`'s terminal input descriptor, `SIGWINCH` (plus `WAIT_RESUMED` on `SIGCONT`), this
+/// wake channel, and optional `extra_fd`. Buffered resize/resume flags are held back while `h` is
+/// deferring a synthetic report (open paste, control string, or incomplete escape); when ready,
+/// they are combined with a non-blocking poll so already-ready input, wake, extra, or resume bits
+/// are never masked. Note: when `WAIT_RESIZE` is returned, `SIGWINCH` has already been drained, so
+/// the caller must query `h.size()` directly rather than expecting `Host.read` to rediscover it.
+/// Retries `-EINTR` internally against the remaining monotonic deadline. Returns a bitmask of
+/// `WAIT_*`, `0` on timeout, `-EBADF` when closed/unopened, `-ENOSYS` on unsupported targets, or
+/// another negative `-errno` from `wait_ex` (including a sticky resume-replay failure from `std/rt/term_exit/`).
+pub fn WakeChannel.wait_host(ch: WakeChannel, mut h: Host, extra_fd: i32, ns: i64) -> i32 needs { TermWakeCtlSys, std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return -std.os.ENOSYS }
+    if !std.os.TermWakeHandle.is_valid(ch.handle) { return -std.os.EBADF }
+    let fd: i32 = if h.active { h.in_fd } else { -1 }
+    let owns: bool = h.entered || h.owns_cleanup
+    let owner_in: i32 = if owns { h.in_fd } else { -1i32 }
+    let owner_out: i32 = if owns { h.out_fd } else { -1i32 }
+    let check_resume: bool = owns && owner_out >= 0i32
+    let deadline: u64 = if ns < 0i64 {
+        0u64
+    } else if ns == 0i64 {
+        1u64
+    } else {
+        ti_deadline_add(std.perf.now_ns(), ns.to_u64())
+    }
+    let ignore_cap: bool = false
+    loop {
+        if check_resume {
+            let rerr: i32 = std.os.term_exit_resume_err_for(h.out_fd)
+            if rerr != 0i32 { return -rerr }
+        }
+        if h.active && (h.pending_resize || h.pending_resume) {
+            let r0: i32 = provide { TermWaitBridgeLive } { std.os.term_wait_ex_for(fd, extra_fd, owner_in, owner_out, 0i64) }
+            if check_resume {
+                let rerr: i32 = std.os.term_exit_resume_err_for(h.out_fd)
+                if rerr != 0i32 { return -rerr }
+            }
+            if r0 >= 0i32 {
+                let f0: i32 = host_filter_wait_ready(mut h, r0)
+                if f0 != 0i32 { return f0 }
+                if ns == 0i64 { return 0i32 }
+            } else if r0 == -std.os.EINTR {
+                continue
+            } else {
+                return r0
+            }
+        }
+        let has_pending: bool = h.active && (h.pending_resize || h.pending_resume)
+        let eff_dl: u64 = if has_pending && !ignore_cap { host_effective_deadline(h, deadline) } else { deadline }
+        let wait_ns: i64 = if ns == 0i64 {
+            0i64
+        } else if eff_dl == 0u64 {
+            -1i64
+        } else {
+            host_wait_timeout_ns(std.perf.now_ns(), eff_dl)
+        }
+        let ready: i32 = provide { TermWaitBridgeLive } { std.os.term_wait_ex_for(fd, extra_fd, owner_in, owner_out, wait_ns) }
+        if check_resume {
+            let rerr: i32 = std.os.term_exit_resume_err_for(h.out_fd)
+            if rerr != 0i32 { return -rerr }
+        }
+        if ready == -std.os.EINTR { continue }
+        if ready < 0i32 { return ready }
+        if ready != 0i32 {
+            let filtered: i32 = host_filter_wait_ready(mut h, ready)
+            if filtered != 0i32 { return filtered }
+            if !has_pending { ignore_cap = false }
+            if ns == 0i64 || (deadline != 0u64 && std.perf.now_ns() >= deadline) { return 0i32 }
+            continue
+        }
+        if ns == 0i64 {
+            return host_take_pending_resize(mut h)
+        }
+        let now: u64 = std.perf.now_ns()
+        if host_continue_after_timeout_at(mut h, deadline, has_pending, now) {
+            ignore_cap = false
+            continue
+        }
+        if wait_ns != 0i64 && (eff_dl == 0u64 || now < eff_dl) {
+            continue
+        }
+        if deadline == 0u64 || now < deadline {
+            if has_pending && host_effective_deadline(h, deadline) == eff_dl { ignore_cap = true }
+            continue
+        }
+        return 0i32
+    }
+}
+
+/// Closes the wake pipe after waiting for any in-flight `Waker.wake()` calls to finish.
+pub fn WakeChannel.close(move ch: WakeChannel) needs { TermWakeCtlSys, std.os.Libc } {
+    let WakeChannel { guard, handle, status: _ } = ch
+    if std.os.target_os() < 2u8 {
+        if std.os.TermWakeHandle.is_valid(handle) {
+            let _ = std.os.term_wake_close()
+        }
+    }
+    WakeGuard.close(move guard)
+}

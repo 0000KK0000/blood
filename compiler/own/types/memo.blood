@@ -1,0 +1,901 @@
+/// `TypeMemo` slot/frame interning, nominal opening, crossing-cache packing, and basic
+/// type-property walks (`tm_walk_basic`, `tm_walk_node`, `tm_walk_nominal`) for `types.blood`.
+namespace blood.own;
+
+@inline
+priv fn tm_q_idx(q: TypeQ) -> u64 {
+    match q {
+        TypeQ.Kind => 0, TypeQ.Copy => 1, TypeQ.Linear => 2, TypeQ.Reference => 3,
+        TypeQ.HasStr => 4, TypeQ.HasParam => 5, TypeQ.Portable => 6, TypeQ.Shareable => 7,
+        TypeQ.OwnsNonText => 8, TypeQ.OwnsElements => 9, TypeQ.ImplicitCopy => 10, TypeQ.Scoped => 11,
+        TypeQ.InlineCell => 12, TypeQ.Packet => 13, TypeQ.OwnsStr => 14,
+        TypeQ.HasClosure => 15,
+    }
+}
+
+pub fn type_memo_new() -> TypeMemo {
+    let root = FrameKey { table: TypeTable.Body, scope: VariantScope.Any, args: [] }
+    let ids: Map<FrameKey, u32> = Map.new()
+    ids.insert(root.clone(), 0u32)
+    TypeMemo {
+        keys: [root],
+        ids,
+        opened: Map.new(),
+        frame_base: [std.u32.MAX],
+        frame_len: [0u32],
+        ans: [],
+        cell_enums: Map.new(),
+        crossing_spans: [],
+        crossing_bounds: [],
+        crossing_expansions: 0u64,
+        shared_cell_hits: 0u64,
+    }
+}
+
+priv fn tm_intern_insert(mut m: TypeMemo, move key: FrameKey) -> u32 {
+    let id = m.keys.len().to_u32()
+    m.ids.insert(key.clone(), id)
+    m.keys.push(move key)
+    m.frame_base.push(std.u32.MAX)
+    m.frame_len.push(0u32)
+    id
+}
+
+priv fn tm_intern_owned(mut m: TypeMemo, move key: FrameKey) -> u32 {
+    if m.ids.get_cloned(key) is Option.Some(value) { value } else { tm_intern_insert(mut m, move key) }
+}
+
+priv fn tm_intern(mut m: TypeMemo, key: FrameKey) -> u32 {
+    if m.ids.get_cloned(key) is Option.Some(value) { value } else { tm_intern_insert(mut m, key.clone()) }
+}
+
+priv fn tm_row(dh: blood.Hash, env: blood.Sigs, node: u32, home: TypeTable, p: blood.SlotPath) -> u32 fails { blood.Unsupported } {
+    let start: u32 = match home { TypeTable.Body => std.u32.MAX, TypeTable.Sig { row } => row }
+    match blood.row_from(env, start, p) {
+        Option.Some(value) => if value.to_u64() < env.sig_count() { value } else { fail own_malformed(dh, node) }
+        Option.None => fail own_gap(dh, node, blood.Feature.Ownership)
+    }
+}
+
+@inline
+priv fn tm_node(dh: blood.Hash, types: blood.Types, env: blood.Sigs, node: u32, m: TypeMemo, id: u32, t: blood.TyId) -> blood.TyNode fails { blood.Unsupported } {
+    let i = blood.Ordinal.index(t)
+    match m.keys[id.to_u64()].table {
+        TypeTable.Body => if i < types.nodes.len() { types.nodes[i].clone() } else { fail own_malformed(dh, node) }
+        TypeTable.Sig { row } => {
+            let r = row.to_u64()
+            let sig = env.sig_view(r)
+            if i < sig.types.nodes.len() { sig.types.nodes[i].clone() } else { fail own_malformed(dh, node) }
+        }
+    }
+}
+
+/// Read on every walk step, memo hits included, so it looks at the node in place (no copy).
+@inline
+priv fn tm_arg(dh: blood.Hash, types: blood.Types, env: blood.Sigs, node: u32, m: TypeMemo, id: u32, t: blood.TyId) -> ArgKey fails { blood.Unsupported } {
+    // Read in place: binding `m.keys[k]` or a sig's node table would copy it.
+    let k = id.to_u64()
+    let i = blood.Ordinal.index(t)
+    let param: Option<Option<u32>> = match m.keys[k].table {
+        TypeTable.Body => tm_param_of(types.nodes, i)
+        TypeTable.Sig { row } => { let sig = env.sig_view(row.to_u64()); tm_param_of(sig.types.nodes, i) }
+    }
+    match param ?? fail own_malformed(dh, node) {
+        Option.Some(index) =>
+            if index.to_u64() < m.keys[k].args.len() { m.keys[k].args[index.to_u64()] }
+            else if m.keys[k].table is TypeTable.Body { ArgKey { home: id, ty: t } }
+            else { fail own_gap(dh, node, blood.Feature.Generics) }
+        Option.None => ArgKey { home: id, ty: t }
+    }
+}
+
+/// Node `i`'s parameter index if it is a `Param`; `None` when `i` is out of the table.
+@inline
+priv fn tm_param_of(nodes: Vec<blood.TyNode>, i: u64) -> Option<Option<u32>> {
+    if i >= nodes.len() { return Option.None }
+    Option.Some(if nodes[i] is blood.TyNode.Param { index } { Option<u32>.Some(index) } else { Option<u32>.None })
+}
+
+/// Element `item` of a `Tuple` node at `i`, reading the node table in place.
+@inline(always)
+priv fn tm_tuple_item_in(nodes: Vec<blood.TyNode>, i: u64, item: u64) -> Option<blood.TyId> {
+    if i >= nodes.len() { return Option.None }
+    if nodes[i] is blood.TyNode.Tuple { items } && item < items.len() { Option.Some(items[item]) } else { Option.None }
+}
+
+@inline(always)
+priv fn tm_tuple_item(types: blood.Types, env: blood.Sigs, table: TypeTable, i: u64, item: u64) -> Option<blood.TyId> {
+    match table {
+        TypeTable.Body => tm_tuple_item_in(types.nodes, i, item)
+        TypeTable.Sig { row } => { let sig = env.sig_view(row.to_u64()); tm_tuple_item_in(sig.types.nodes, i, item) }
+    }
+}
+
+@derive(Copy)
+priv enum ShapeNode { Missing, Closure, Elem { elem: blood.TyId }, Tuple { len: u64 }, Nominal, Other }
+
+@inline(always)
+priv fn tm_shape_node(nodes: Vec<blood.TyNode>, i: u64) -> ShapeNode {
+    if i >= nodes.len() { return ShapeNode.Missing }
+    match nodes[i] {
+        blood.TyNode.Closure => ShapeNode.Closure
+        blood.TyNode.View { elem } | blood.TyNode.Mut { elem } | blood.TyNode.Slice { elem } | blood.TyNode.Buf { elem } | blood.TyNode.Array { elem, .. } => ShapeNode.Elem { elem }
+        blood.TyNode.Tuple { items } => ShapeNode.Tuple { len: items.len() }
+        blood.TyNode.Named | blood.TyNode.Variant => ShapeNode.Nominal
+        _ => ShapeNode.Other
+    }
+}
+
+@inline(always)
+priv fn tm_shape_at(types: blood.Types, env: blood.Sigs, table: TypeTable, i: u64) -> ShapeNode {
+    match table {
+        TypeTable.Body => tm_shape_node(types.nodes, i)
+        TypeTable.Sig { row } => { let sig = env.sig_view(row.to_u64()); tm_shape_node(sig.types.nodes, i) }
+    }
+}
+
+priv fn tm_open(dh: blood.Hash, types: blood.Types, env: blood.Sigs, node: u32, mut m: TypeMemo, a: ArgKey) -> u32 fails { blood.Unsupported } {
+    if m.opened.get_cloned(a) is Option.Some(value) { return value }
+    let home = m.keys[a.home.to_u64()].table
+    let i = blood.Ordinal.index(a.ty)
+    let opt = match home {
+        TypeTable.Body => tm_open_in(dh, types, env, node, mut m, a.home, home, types.nodes, i)?
+        TypeTable.Sig { row } => { let sig = env.sig_view(row.to_u64()); tm_open_in(dh, types, env, node, mut m, a.home, home, sig.types.nodes, i)? }
+    }
+    let id = opt ?? fail own_gap(dh, node, blood.Feature.Ownership)
+    m.opened.insert(a, id)
+    id
+}
+
+priv fn tm_open_in(dh: blood.Hash, types: blood.Types, env: blood.Sigs, node: u32, mut m: TypeMemo, aid: u32, home: TypeTable, nodes: Vec<blood.TyNode>, i: u64) -> Option<u32> fails { blood.Unsupported } {
+    if i >= nodes.len() { fail own_malformed(dh, node) }
+    match nodes[i] {
+        blood.TyNode.Named { slot, args } => {
+            // Non-generic canonical Sig frames (args: [], scope: .Any) already equal the target
+            // FrameKey, so only parameterized or variant-scoped frames need closed-arg canonicalization.
+            let needs_canonical = m.keys[aid.to_u64()].args.len() != 0 || !(m.keys[aid.to_u64()].scope is .Any)
+            let actuals: Vec<ArgKey> = Vec.with_capacity(args.len())
+            for arg in args {
+                let a = tm_arg(dh, types, env, node, m, aid, arg)?
+                // A closed argument belongs to its signature, even across a mutual
+                // recursion like A<T> -> B<u64> -> A<u64>. A fresh home per visit
+                // would prevent the cycle check from seeing the same frame twice.
+                if needs_canonical && home is .Sig { row } && a.home == aid &&
+                    { let sig = env.sig_view(row.to_u64()); !sg_ty_has_param(sig.types, arg, sig.node is .Trait) } {
+                    a.home = tm_intern_owned(mut m, move FrameKey { table: home, scope: .Any, args: [] })
+                }
+                actuals.push(a)
+            }
+            let row = tm_row(dh, env, node, home, slot)?
+            Option.Some(tm_intern_owned(mut m, move FrameKey { table: TypeTable.Sig { row }, scope: VariantScope.Any, args: move actuals }))
+        }
+        blood.TyNode.Variant { slot, variant } => {
+            let row = tm_row(dh, env, node, home, slot)?
+            Option.Some(tm_intern_owned(mut m, move FrameKey { table: TypeTable.Sig { row }, scope: VariantScope.One { index: variant.to_u64() }, args: [] }))
+        }
+        _ => Option.None
+    }
+}
+
+@derive(Copy)
+priv enum FrameCheck { Cycle { low: u64 }, Open { row: u64, scope: VariantScope } }
+
+priv fn tm_fields(dh: blood.Hash, env: blood.Sigs, node: u32, m: TypeMemo, stack: Vec<StackFrame>, id: u32, q: CrossingQ, guards: u32) -> FrameCheck fails { blood.Unsupported } {
+    if stack_index_of(stack, id, q) is Option.Some(si) {
+        if guards > stack[si].guards { return FrameCheck.Cycle { low: si } }
+        fail own_gap(dh, node, blood.Feature.Ownership)
+    }
+    let ki = id.to_u64()
+    let row = match m.keys[ki].table { TypeTable.Sig { row } => row.to_u64(), TypeTable.Body => fail own_malformed(dh, node) }
+    let scope = m.keys[ki].scope
+    let sig = env.sig_view(row)
+    if m.keys[ki].args.len() != sig.generics.len() { fail own_gap(dh, node, blood.Feature.Generics) }
+    match sig.node {
+        blood.SigNode.Struct | blood.SigNode.Refined => if scope is VariantScope.One { fail own_malformed(dh, node) }
+        blood.SigNode.Enum { variants, .. } => if scope is VariantScope.One { index: v } { if v >= variants.len() { fail own_malformed(dh, node) } }
+        _ => fail own_gap(dh, node, blood.Feature.Ownership)
+    }
+    FrameCheck.Open { row, scope }
+}
+
+
+@inline
+priv fn ans_slot_index(m: TypeMemo, q: TypeQ, a: ArgKey) -> Option<u64> {
+    let k = a.home.to_u64()
+    let base = m.frame_base[k]
+    let ti = blood.Ordinal.index(a.ty)
+    if base == std.u32.MAX || ti >= m.frame_len[k].to_u64() { return Option<u64>.None }
+    Option<u64>.Some(base.to_u64() + ti * TYPE_Q_COUNT + tm_q_idx(q))
+}
+
+@inline
+priv fn ans_pack(span_id: u32, height: u32, value: u8) -> u32 {
+    (span_id << TM_SPAN_SHIFT) | (((height + 1u32) & TM_HEIGHT_MASK) << 2u32) | (value.to_u32() & 3u32)
+}
+
+@inline
+priv fn ans_height(raw: u32) -> u32 { ((raw >> 2u32) & TM_HEIGHT_MASK) - 1u32 }
+
+@inline
+priv fn ans_value(raw: u32) -> u8 { (raw & 3u32).to_u8() }
+
+@inline
+priv fn ans_span_id(raw: u32) -> u32 { raw >> TM_SPAN_SHIFT }
+
+@inline
+priv fn ans_raw(m: TypeMemo, q: TypeQ, a: ArgKey) -> Option<u32> {
+    let slot = ans_slot_index(m, q, a) ?? return Option<u32>.None
+    Option<u32>.Some(m.ans[slot])
+}
+
+@inline
+priv fn tm_find(m: TypeMemo, q: TypeQ, a: ArgKey, depth: u32) -> Option<Walked> {
+    let raw = ans_raw(m, q, a) ?? return Option<Walked>.None
+    if raw == 0 { return Option<Walked>.None }
+    let height = ans_height(raw)
+    if depth + height < MAX_TYPE_DEPTH {
+        Option<Walked>.Some(Walked { value: ans_value(raw), low: std.u64.MAX, high: depth + height })
+    } else { Option<Walked>.None }
+}
+
+priv fn tm_ensure_slot(mut m: TypeMemo, types: blood.Types, env: blood.Sigs, q: TypeQ, a: ArgKey) -> Option<u64> {
+    let k = a.home.to_u64()
+    let ti = blood.Ordinal.index(a.ty)
+    if m.frame_base[k] == std.u32.MAX || ti >= m.frame_len[k].to_u64() {
+        let n = match m.keys[k].table { TypeTable.Body => types.nodes.len(), TypeTable.Sig { row } => { let sig = env.sig_view(row.to_u64()); sig.types.nodes.len() } }
+        if ti >= n { return Option<u64>.None }
+        let old_base = m.frame_base[k]
+        let old_n = m.frame_len[k].to_u64() * TYPE_Q_COUNT
+        let nb = m.ans.len().to_u32()
+        let need = n * TYPE_Q_COUNT
+        m.ans.reserve(need)
+        let copy_n = if old_base != std.u32.MAX && old_n < need { old_n } else if old_base != std.u32.MAX { need } else { 0u64 }
+        for j in 0..copy_n { m.ans.push(m.ans[old_base.to_u64() + j]) }
+        for _ in copy_n..need { m.ans.push(0u32) }
+        m.frame_base[k] = nb
+        m.frame_len[k] = n.to_u32()
+    }
+    Option<u64>.Some(m.frame_base[k].to_u64() + ti * TYPE_Q_COUNT + tm_q_idx(q))
+}
+
+priv fn tm_keep(mut m: TypeMemo, types: blood.Types, env: blood.Sigs, q: TypeQ, a: ArgKey, depth: u32, size: u64, w: Walked) {
+    if w.low < size { return }
+    let height = w.high - depth
+    if height >= TM_HEIGHT_MASK { return }
+    let Option.Some(slot) = tm_ensure_slot(mut m, types, env, q, a) else { return }
+    m.ans[slot] = ans_pack(0u32, height, w.value)
+}
+
+@inline
+priv fn tm_crossing_find(m: TypeMemo, q: TypeQ, a: ArgKey, depth: u32, mut bounds: Vec<blood.SlotBound>) -> Option<Walked> {
+    let raw = ans_raw(m, q, a) ?? return Option<Walked>.None
+    if raw == 0 { return Option<Walked>.None }
+    let height = ans_height(raw)
+    if depth + height >= MAX_TYPE_DEPTH { return Option<Walked>.None }
+    let span_id = ans_span_id(raw)
+    if span_id != 0u32 {
+        let span = m.crossing_spans[(span_id - 1u32).to_u64()]
+        if bounds.len() == 0 {
+            for j in span.start.to_u64()..span.end.to_u64() { bounds.push(m.crossing_bounds[j]) }
+        } else {
+            for j in span.start.to_u64()..span.end.to_u64() { note_slot_bound(mut bounds, m.crossing_bounds[j]) }
+        }
+    }
+    Option<Walked>.Some(Walked { value: ans_value(raw), low: std.u64.MAX, high: depth + height })
+}
+
+priv fn tm_crossing_keep(mut m: TypeMemo, types: blood.Types, env: blood.Sigs, q: TypeQ, a: ArgKey, depth: u32, size: u64, w: Walked, no_shared_cell: bool, entry_bounds: Vec<blood.SlotBound>) {
+    // Only cache entries independent of active stack frames: `w.low < size` depends on an ancestor,
+    // `w.value != 0` with finite `w.low` may have short-circuited before reaching an enclosing frame
+    // in the same SCC, and `w.low == size` is only order-independent when the closed cycle did not
+    // enter `SharedCell` (whose cycle edge returns `1` instead of `0`, so entry order matters).
+    if w.low != std.u64.MAX && !(w.value == 0u8 && (w.low > size || (w.low == size && no_shared_cell))) { return }
+    let height = w.high - depth
+    if height >= TM_HEIGHT_MASK { return }
+    if ans_slot_index(m, q, a) is Option.Some(existing) {
+        let prev = m.ans[existing]
+        if prev != 0u32 {
+            if w.value == ans_value(prev) && height < ans_height(prev) {
+                m.ans[existing] = ans_pack(ans_span_id(prev), height, ans_value(prev))
+            }
+            return
+        }
+    }
+    let need_span = entry_bounds.len() != 0
+    if need_span {
+        let end = m.crossing_bounds.len() + entry_bounds.len()
+        if end > std.u32.MAX.to_u64() || m.crossing_spans.len() >= TM_MAX_SPAN_ID { return }
+    }
+    let Option.Some(slot) = tm_ensure_slot(mut m, types, env, q, a) else { return }
+    let span_id = 0u32
+    if need_span {
+        let start = m.crossing_bounds.len().to_u32()
+        for b in entry_bounds { m.crossing_bounds.push(b) }
+        let end = m.crossing_bounds.len().to_u32()
+        m.crossing_spans.push(CrossingSpan { start, end })
+        span_id = m.crossing_spans.len().to_u32()
+    }
+    m.ans[slot] = ans_pack(span_id, height, w.value)
+}
+
+@inline
+priv fn walked_at(value: u8, depth: u32) -> Walked { Walked { value, low: std.u64.MAX, high: depth } }
+
+@inline
+priv fn walked_join(a: Walked, value: u8, b: Walked) -> Walked {
+    Walked { value, low: if b.low < a.low { b.low } else { a.low }, high: if b.high > a.high { b.high } else { a.high } }
+}
+
+@inline
+pub fn copy_kind_of(c: u8) -> CopyKind { if c == 0 { CopyKind.Bits } else if c == 1 { CopyKind.Owner } else { CopyKind.MoveOnly } }
+
+@inline
+priv fn tm_prim_fast(nodes: Vec<blood.TyNode>, i: u64, q: TypeQ) -> u8 {
+    if i >= nodes.len() { return 255u8 }
+    match nodes[i] {
+        blood.TyNode.Never => 0u8
+        blood.TyNode.Unit | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float => if q is TypeQ.Packet { 1u8 } else { 0u8 }
+        blood.TyNode.Str => match q {
+            TypeQ.Kind | TypeQ.HasStr | TypeQ.OwnsStr | TypeQ.ImplicitCopy => 1u8
+            _ => 0u8
+        }
+        blood.TyNode.Param => 254u8
+        _ => 253u8
+    }
+}
+
+/// Read-only query inputs and early-stop bound shared across `tm_walk_node`,
+/// `tm_walk_nominal`, `tm_walk_fields`, and `tm_walk_parts`.
+@derive(Copy)
+priv struct BasicWalkCtx {
+    priv g: view TypeGrants
+    priv types: view blood.Types
+    priv env: view blood.Sigs
+    priv node: u32
+    priv q: TypeQ
+    priv stop: u8
+}
+
+/// Guard and recursion-depth counters threaded through basic type-property walks.
+@derive(Copy)
+priv struct BasicWalkPos {
+    priv guards: u32
+    priv depth: u32
+}
+
+/// 128-bit set of active `stack` indices reached by a cached open walk (`TypeQ.Kind`,
+/// `TypeQ.Reference`, or `TypeQ.HasClosure`; `MAX_TYPE_DEPTH = 64` keeps normal stacks within
+/// `0..=64`; `overflow` disables open-cache insertion if exceeded).
+@derive(Copy)
+priv struct AncMask {
+    priv lo: u64
+    priv hi: u64
+    priv overflow: bool
+}
+
+@inline
+priv fn anc_empty() -> AncMask { AncMask { lo: 0u64, hi: 0u64, overflow: false } }
+
+@inline
+priv fn anc_single(si: u64) -> AncMask {
+    if si < 64u64 { AncMask { lo: 1u64 << si, hi: 0u64, overflow: false } }
+    else if si < 128u64 { AncMask { lo: 0u64, hi: 1u64 << (si - 64u64), overflow: false } }
+    else { AncMask { lo: 0u64, hi: 0u64, overflow: true } }
+}
+
+@inline
+priv fn anc_or(a: AncMask, b: AncMask) -> AncMask {
+    AncMask { lo: a.lo | b.lo, hi: a.hi | b.hi, overflow: a.overflow || b.overflow }
+}
+
+@inline
+priv fn anc_clear(a: AncMask, si: u64) -> AncMask {
+    if si < 64u64 { AncMask { lo: a.lo & ~(1u64 << si), hi: a.hi, overflow: a.overflow } }
+    else if si < 128u64 { AncMask { lo: a.lo, hi: a.hi & ~(1u64 << (si - 64u64)), overflow: a.overflow } }
+    else { a }
+}
+
+@inline
+priv fn anc_is_empty(a: AncMask) -> bool { a.lo == 0u64 && a.hi == 0u64 && !a.overflow }
+
+/// Highest set bit index in a non-empty `AncMask` (caller checks `!a.overflow && !anc_is_empty(a)`).
+@inline
+priv fn anc_highest(a: AncMask) -> u64 {
+    if a.hi != 0u64 { 127u64 - a.hi.leading_zeros() } else { 63u64 - a.lo.leading_zeros() }
+}
+
+/// Call-local cache for `TypeQ.Kind` / `TypeQ.Reference` / `TypeQ.HasClosure` results that depend
+/// on active `stack` frames (`w.low < size` skips `tm_keep`). Never written into `TypeMemo.ans`;
+/// discarded when the outer walk returns, and `tm_walk_basic` allocates a fresh cache per query
+/// so queries never share one.
+@derive(Copy)
+priv struct OpenKindEntry {
+    priv value: u8
+    priv low: u64
+    priv height: u32
+    priv guards: u32
+    priv owner: u64
+    priv anc: AncMask
+}
+
+@derive(Eq, std.Hash, Copy)
+priv enum OpenKindKey {
+    Node { key: ArgKey }
+    Frame { id: u32 }
+}
+
+/// Maximum `walk_basic_in` visits per outer `TypeQ.Kind` / `TypeQ.Reference` /
+/// `TypeQ.HasClosure` query (mirrors `MAX_CELL_CANON_STEPS`). Bounds exact stack-sensitive
+/// `MAX_TYPE_DEPTH` exploration on cyclic graphs whose back-edges target distinct sibling
+/// wrappers (so branch pops must evict
+/// `OpenKindCache`), failing closed with `Feature.Budget` rather than hanging or masking an
+/// unresolved walk behind another refusal.
+priv const MAX_KIND_WALK_STEPS: u64 = 65536u64
+
+/// Queries that reuse the call-local `OpenKindCache` and `MAX_KIND_WALK_STEPS` budget.
+/// `TypeQ.Kind`, `TypeQ.Reference`, and `TypeQ.HasClosure` are pure monotone max walks
+/// without early stop (`stop > max value`), so cached open entries never skip a later field's
+/// value or `Unsupported` refusal.
+@inline
+priv fn uses_open_cache(q: TypeQ) -> bool { q is TypeQ.Kind || q is TypeQ.HasClosure || q is TypeQ.Reference }
+
+/// Owner-ordered Pareto-undominated entries on `(owner, guards, height)` per `OpenKindKey`.
+/// Each `buckets[owner]` is a superset of the keys currently holding an entry owned by that stack
+/// frame: it may retain stale or duplicate registrations when a shallower dominating put drops all
+/// `owner` entries before a later incomparable `owner` insert. `open_kind_evict` safely trims
+/// `owner >= saved` and skips missing or already-trimmed keys when frame `owner` pops; total bucket
+/// pushes are bounded by `2 * MAX_KIND_WALK_STEPS`, because a single uncached
+/// `TyNode.Named`/`TyNode.Variant` visit depending on an active ancestor calls `open_kind_put` at
+/// most twice (once for `OpenKindKey.Frame` in `tm_walk_nominal` and once for `OpenKindKey.Node`
+/// in `walk_basic_in`).
+priv struct OpenKindCache {
+    priv entries: Map<OpenKindKey, Vec<OpenKindEntry>>
+    priv buckets: Vec<Vec<OpenKindKey>>
+    priv cur_anc: AncMask
+    priv steps: u64
+}
+
+priv fn open_kind_new() -> OpenKindCache {
+    OpenKindCache { entries: Map.new(), buckets: [], cur_anc: anc_empty(), steps: 0u64 }
+}
+
+priv fn open_kind_evict(mut open: OpenKindCache, saved: u64) {
+    if saved < open.buckets.len() {
+        let n = open.buckets[saved].len()
+        for i in 0..n {
+            let k = open.buckets[saved][i]
+            if open.entries.remove(k) is .Some(list) {
+                let keep = list.len()
+                while keep > 0u64 && list[keep - 1u64].owner >= saved {
+                    keep = keep - 1u64
+                }
+                if keep < list.len() { list.truncate(keep) }
+                if list.len() > 0u64 {
+                    open.entries.insert(k, move list)
+                }
+            }
+        }
+        open.buckets[saved].clear()
+    }
+}
+
+priv fn open_kind_get(mut open: OpenKindCache, key: OpenKindKey, guards: u32, depth: u32) -> Option<Walked> {
+    if open.entries.len() == 0u64 { return Option.None }
+    let matched: Option<OpenKindEntry> = Option.None
+    if open.entries.get_view(key) is .Some(list) {
+        let n = list.len()
+        for i in 0..n {
+            let e = list[i]
+            if e.guards <= guards
+                && e.height < MAX_TYPE_DEPTH
+                && depth < MAX_TYPE_DEPTH - e.height {
+                matched = Option.Some(e)
+                break
+            }
+        }
+    }
+    if matched is .Some(e) {
+        open.cur_anc = anc_or(open.cur_anc, e.anc)
+        return Option.Some(Walked { value: e.value, low: e.low, high: depth + e.height })
+    }
+    Option.None
+}
+
+priv fn open_kind_put(mut open: OpenKindCache, key: OpenKindKey, depth: u32, size: u64, guards: u32, w: Walked, anc: AncMask) {
+    if w.low >= size || anc.overflow || anc_is_empty(anc) { return }
+    let owner = anc_highest(anc)
+    if owner >= size || w.high < depth { return }
+    let height = w.high - depth
+    let next = OpenKindEntry { value: w.value, low: w.low, height, guards, owner, anc }
+    let dominated = false
+    let had_owner = false
+    if open.entries.get_view(key) is .Some(list) {
+        let n = list.len()
+        for i in 0..n {
+            let e = list[i]
+            if e.owner <= owner && e.guards <= guards && e.height <= height {
+                dominated = true
+                break
+            }
+            if e.owner == owner { had_owner = true }
+        }
+    }
+    if dominated { return }
+    let push_bucket = !had_owner
+    if open.entries.remove(key) is .Some(list) {
+        let n = list.len()
+        let kept: Vec<OpenKindEntry> = Vec.with_capacity(n + 1u64)
+        let inserted = false
+        for i in 0..n {
+            let e = list[i]
+            if !(owner <= e.owner && guards <= e.guards && height <= e.height) {
+                if !inserted && (e.owner > owner || (e.owner == owner && e.height >= height)) {
+                    kept.push(next)
+                    inserted = true
+                }
+                kept.push(e)
+            }
+        }
+        if !inserted { kept.push(next) }
+        open.entries.insert(key, move kept)
+    } else {
+        open.entries.insert(key, [next])
+    }
+    if push_bucket {
+        while open.buckets.len() <= owner {
+            let empty: Vec<OpenKindKey> = []
+            open.buckets.push(move empty)
+        }
+        open.buckets[owner].push(key)
+    }
+}
+
+/// Internal recursive walk for `tm_walk_basic`; `q` must not be a crossing query (`Portable`, `Shareable`, `Scoped`).
+priv fn walk_basic_in(g: TypeGrants, types: blood.Types, env: blood.Sigs, node: u32, q: TypeQ, mut m: TypeMemo, mut stack: Vec<StackFrame>, mut open: OpenKindCache, home: u32, t: blood.TyId, guards: u32, depth: u32) -> Walked fails { blood.Unsupported } {
+    if depth >= MAX_TYPE_DEPTH { fail own_gap(g.def_hash, node, if q is TypeQ.Reference { blood.Feature.Region } else { blood.Feature.Budget }) }
+    if uses_open_cache(q) {
+        if open.steps >= MAX_KIND_WALK_STEPS { fail own_gap(g.def_hash, node, blood.Feature.Budget) }
+        open.steps += 1u64
+    }
+    let ti = blood.Ordinal.index(t)
+    let tag: u8 = match m.keys[home.to_u64()].table {
+        TypeTable.Body => tm_prim_fast(types.nodes, ti, q)
+        TypeTable.Sig { row } => { let sig = env.sig_view(row.to_u64()); tm_prim_fast(sig.types.nodes, ti, q) }
+    }
+    if tag <= 1u8 { return walked_at(tag, depth) }
+    if tag == 255u8 { fail own_malformed(g.def_hash, node) }
+    let a = if tag == 254u8 { tm_arg(g.def_hash, types, env, node, m, home, t)? } else { ArgKey { home, ty: t } }
+    if tm_find(m, q, a, depth) is Option.Some(value) { return value }
+    if uses_open_cache(q) {
+        if open_kind_get(mut open, OpenKindKey.Node { key: a }, guards, depth) is Option.Some(hit) { return hit }
+    }
+    let i = blood.Ordinal.index(a.ty)
+    let stop: u8 = match q { TypeQ.Kind => 3, TypeQ.Packet | TypeQ.HasClosure | TypeQ.Reference => 2, _ => 1 }
+    let ctx = BasicWalkCtx { g, types, env, node, q, stop }
+    let pos = BasicWalkPos { guards, depth }
+    let prev_anc = open.cur_anc
+    open.cur_anc = anc_empty()
+    let w = match m.keys[a.home.to_u64()].table {
+        TypeTable.Body => tm_walk_node(ctx, mut m, mut stack, mut open, a, pos, types.nodes, i)?
+        TypeTable.Sig { row } => { let sig = env.sig_view(row.to_u64()); tm_walk_node(ctx, mut m, mut stack, mut open, a, pos, sig.types.nodes, i)? }
+    }
+    let child_anc = open.cur_anc
+    open.cur_anc = anc_or(prev_anc, child_anc)
+    tm_keep(mut m, types, env, q, a, depth, stack.len(), w)
+    if uses_open_cache(q) {
+        open_kind_put(mut open, OpenKindKey.Node { key: a }, depth, stack.len(), guards, w, child_anc)
+    }
+    w
+}
+
+/// Walks a non-crossing `TypeQ` query from `(home, t)`. Crossing queries (`Portable`,
+/// `Shareable`, `Scoped`) require `tm_walk_crossing` (with `CrossingSpan` tracking) and are
+/// rejected with `own_malformed` before consulting or populating `TypeMemo`.
+priv fn tm_walk_basic(g: TypeGrants, types: blood.Types, env: blood.Sigs, node: u32, q: TypeQ, mut m: TypeMemo, mut stack: Vec<StackFrame>, home: u32, t: blood.TyId, guards: u32, depth: u32) -> Walked fails { blood.Unsupported } {
+    if q is TypeQ.Portable | TypeQ.Shareable | TypeQ.Scoped { fail own_malformed(g.def_hash, node) }
+    let open = open_kind_new()
+    let w = walk_basic_in(g, types, env, node, q, mut m, mut stack, mut open, home, t, guards, depth)?
+    w
+}
+
+@inline
+priv fn reset_query_root(mut stack: Vec<StackFrame>) {
+    if stack.len() != 1 { stack.truncate(1) }
+    if stack.len() == 0 {
+        stack.push(StackFrame { id: 0u32, q: CrossingQ.Portable, guards: 0u32 })
+    } else {
+        stack[0] = StackFrame { id: 0u32, q: CrossingQ.Portable, guards: 0u32 }
+    }
+}
+
+@inline
+priv fn query_basic_in(grants: TypeGrants, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, mut stack: Vec<StackFrame>, query: TypeQ, ty: blood.TyId) -> u8 fails { blood.Unsupported } {
+    if stack.len() != 1 || stack[0].id != 0u32 || !(stack[0].q is CrossingQ.Portable) || stack[0].guards != 0u32 { reset_query_root(mut stack) }
+    try { tm_walk_basic(grants, types, env, 0u32, query, mut memo, mut stack, 0u32, ty, 0u32, 0u32)?.value }
+    catch { blood.Unsupported { feature, site } => { reset_query_root(mut stack); fail blood.Unsupported { feature, site } } }
+}
+
+pub fn TypeQuery.new() -> TypeQuery {
+    TypeQuery { memo: type_memo_new(), stack: [StackFrame { id: 0u32, q: CrossingQ.Portable, guards: 0u32 }] }
+}
+
+/// Non-crossing query; crossing variants (`Portable`, `Shareable`, `Scoped`) fail with `Construct.Malformed` (use `tm_walk_crossing` instead).
+pub fn TypeQuery.basic(mut q: TypeQuery, grants: TypeGrants, types: blood.Types, env: blood.Sigs, query: TypeQ, ty: blood.TyId) -> u8 fails { blood.Unsupported } {
+    query_basic_in(grants, types, env, mut q.memo, mut q.stack, query, ty)?
+}
+
+pub fn TypeQuery.may_borrow_in(grants: TypeGrants, types: blood.Types, env: blood.Sigs, mut memo: TypeMemo, mut stack: Vec<StackFrame>, ty: blood.TyId) -> bool {
+    try { query_basic_in(grants, types, env, mut memo, mut stack, TypeQ.Reference, ty)? != 0u8 }
+    catch { blood.Unsupported { .. } => true }
+}
+
+pub fn TypeQuery.may_borrow(mut q: TypeQuery, grants: TypeGrants, types: blood.Types, env: blood.Sigs, ty: blood.TyId) -> bool {
+    TypeQuery.may_borrow_in(grants, types, env, mut q.memo, mut q.stack, ty)
+}
+
+pub fn TypeQuery.is_plain_bits(mut q: TypeQuery, grants: TypeGrants, types: blood.Types, env: blood.Sigs, ty: blood.TyId) -> bool {
+    match TypeQuery.copy_facts(mut q, grants, types, env, ty) {
+        Option.Some(facts) => facts.kind is CopyKind.Bits && facts.implicit_copy && !TypeQuery.may_borrow(mut q, grants, types, env, ty)
+        Option.None => false
+    }
+}
+
+priv fn tm_walk_node(ctx: BasicWalkCtx, mut m: TypeMemo, mut stack: Vec<StackFrame>, mut open: OpenKindCache, a: ArgKey, pos: BasicWalkPos, nodes: Vec<blood.TyNode>, i: u64) -> Walked fails { blood.Unsupported } {
+    if i >= nodes.len() { fail own_malformed(ctx.g.def_hash, ctx.node) }
+    let q = ctx.q
+    let guards = pos.guards
+    let depth = pos.depth
+    if q is TypeQ.Packet {
+        // Unlike InlineCell, the ABI's has_interior_mut follows handles, too. A
+        // handle contributes its own bytes, never the size of its pointee.
+        match nodes[i] {
+            blood.TyNode.View { elem } | blood.TyNode.Slice { elem } | blood.TyNode.Mut { elem } | blood.TyNode.Buf { elem } => {
+                let e = walk_basic_in(ctx.g, ctx.types, ctx.env, ctx.node, q, mut m, mut stack, mut open, a.home, elem, guards + 1, depth + 1)?
+                return walked_join(walked_at(1, depth), if e.value == 2 { 2 } else { 1 }, e)
+            }
+            blood.TyNode.Array { len: 0, elem } => {
+                let e = walk_basic_in(ctx.g, ctx.types, ctx.env, ctx.node, q, mut m, mut stack, mut open, a.home, elem, guards, depth + 1)?
+                return walked_join(walked_at(0, depth), if e.value == 2 { 2 } else { 0 }, e)
+            }
+            blood.TyNode.Param | blood.TyNode.Variant => return walked_at(2, depth)
+            blood.TyNode.Unit | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float => return walked_at(1, depth)
+            _ => ()
+        }
+    }
+    match nodes[i] {
+        blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int | blood.TyNode.Float => walked_at(0, depth)
+        blood.TyNode.Str => match q {
+            TypeQ.Kind | TypeQ.HasStr | TypeQ.OwnsStr | TypeQ.ImplicitCopy => walked_at(1, depth)
+            _ => walked_at(0, depth)
+        }
+        blood.TyNode.Mut { elem } => match q {
+            TypeQ.HasStr => walk_basic_in(ctx.g, ctx.types, ctx.env, ctx.node, q, mut m, mut stack, mut open, a.home, elem, guards + 1, depth + 1)?
+            TypeQ.Kind => walked_at(2, depth)
+            TypeQ.Copy | TypeQ.Reference | TypeQ.ImplicitCopy => walked_at(1, depth)
+            _ => walked_at(0, depth)
+        }
+        blood.TyNode.View { elem } => match q {
+            TypeQ.HasStr => walk_basic_in(ctx.g, ctx.types, ctx.env, ctx.node, q, mut m, mut stack, mut open, a.home, elem, guards + 1, depth + 1)?
+            TypeQ.Reference => walked_at(1, depth)
+            _ => walked_at(0, depth)
+        }
+        blood.TyNode.Slice { elem } => match q {
+            TypeQ.HasStr => walk_basic_in(ctx.g, ctx.types, ctx.env, ctx.node, q, mut m, mut stack, mut open, a.home, elem, guards + 1, depth + 1)?
+            TypeQ.Copy => walked_at(0, depth)
+            TypeQ.Reference => walked_at(1, depth)
+            _ => walked_at(0, depth)
+        }
+        blood.TyNode.Fn => match q {
+            // Capture-free fn pointers own no storage, so TypeQ.Kind falls through to Bits (0).
+            TypeQ.Reference => walked_at(1, depth)
+            _ => walked_at(0, depth)
+        }
+        blood.TyNode.Closure => match q {
+            TypeQ.Copy => fail own_gap(ctx.g.def_hash, ctx.node, blood.Feature.Closure)
+            TypeQ.Reference | TypeQ.ImplicitCopy | TypeQ.HasClosure => walked_at(1, depth)
+            _ => walked_at(0, depth)
+        }
+        blood.TyNode.Param { index } => match q {
+            TypeQ.Kind => walked_at(2, depth)
+            TypeQ.OwnsNonText => walked_at(1, depth)
+            TypeQ.Copy => walked_at(if tg_clone(ctx.g, index) { 0 } else { 1 }, depth)
+            TypeQ.ImplicitCopy => walked_at(if tg_copy(ctx.g, index) { 0 } else { 1 }, depth)
+            TypeQ.Linear => walked_at(if tg_linear(ctx.g, index) { 1 } else { 0 }, depth)
+            TypeQ.HasParam => walked_at(1, depth)
+            _ => walked_at(0, depth)
+        }
+        blood.TyNode.Buf { elem } => if q is TypeQ.InlineCell { walked_at(0, depth) }
+        else if q is TypeQ.OwnsElements {
+            let k = tm_walk_basic(ctx.g, ctx.types, ctx.env, ctx.node, TypeQ.Kind, mut m, mut stack, a.home, elem, guards + 1, depth + 1)?
+            if k.value > 0 {
+                walked_join(walked_at(0, depth), 1, k)
+            } else {
+                let hc = tm_walk_basic(ctx.g, ctx.types, ctx.env, ctx.node, TypeQ.HasClosure, mut m, mut stack, a.home, elem, guards + 1, depth + 1)?
+                let joined = walked_join(k, if hc.value > 0 { 1 } else { 0 }, hc)
+                walked_join(walked_at(0, depth), joined.value, joined)
+            }
+        } else if q is TypeQ.ImplicitCopy { walked_at(1, depth) } else {
+            let e = walk_basic_in(ctx.g, ctx.types, ctx.env, ctx.node, q, mut m, mut stack, mut open, a.home, elem, guards + 1, depth + 1)?
+            let floor: u8 = if q is TypeQ.Kind || q is TypeQ.OwnsNonText { 1 } else { 0 }
+            walked_join(walked_at(0, depth), if e.value > floor { e.value } else { floor }, e)
+        }
+        blood.TyNode.Array { elem, .. } => walk_basic_in(ctx.g, ctx.types, ctx.env, ctx.node, q, mut m, mut stack, mut open, a.home, elem, guards, depth + 1)?
+        blood.TyNode.Simd { lane, .. } => walk_basic_in(ctx.g, ctx.types, ctx.env, ctx.node, q, mut m, mut stack, mut open, a.home, lane, guards, depth + 1)?
+        blood.TyNode.Tuple { items } => tm_walk_parts(ctx, mut m, mut stack, mut open, a.home, items, pos, walked_at(0, depth))?
+        blood.TyNode.Named | blood.TyNode.Variant => tm_walk_nominal(ctx, mut m, mut stack, mut open, a, pos)?
+        blood.TyNode.Infer => fail own_malformed(ctx.g.def_hash, ctx.node)
+    }
+}
+
+@inline
+pub fn is_scope_ref_origin(origin: blood.NominalOrigin) -> bool {
+    origin == blood.STD_TASKS_CANCEL_TOKEN_ORIGIN || origin == blood.STD_TASKS_SCOPE_FRAME_ORIGIN || origin == blood.STD_TASKS_TASK_ORIGIN || origin == STD_OS_BORROWED_FD_ORIGIN
+}
+
+@inline
+priv fn tm_decl_val(q: TypeQ, lin: bool, cp: bool) -> u8 {
+    match q { TypeQ.Kind => if lin { 2 } else { 0 }, TypeQ.Copy | TypeQ.Linear => if lin { 1 } else { 0 }, TypeQ.ImplicitCopy => if cp { 0 } else { 1 }, _ => 0 }
+}
+
+priv fn tm_walk_fields(ctx: BasicWalkCtx, mut m: TypeMemo, mut stack: Vec<StackFrame>, mut open: OpenKindCache, id: u32, fields: Vec<blood.SigField>, pos: BasicWalkPos, start: Walked) -> Walked fails { blood.Unsupported } {
+    let found = start
+    if found.value < ctx.stop {
+        for fi in 0..fields.len() {
+            let e = walk_basic_in(ctx.g, ctx.types, ctx.env, ctx.node, ctx.q, mut m, mut stack, mut open, id, fields[fi].ty, pos.guards, pos.depth + 1)?
+            found = walked_join(found, if e.value > found.value { e.value } else { found.value }, e)
+            if found.value >= ctx.stop { break }
+        }
+    }
+    found
+}
+
+priv fn tm_walk_nominal(ctx: BasicWalkCtx, mut m: TypeMemo, mut stack: Vec<StackFrame>, mut open: OpenKindCache, a: ArgKey, pos: BasicWalkPos) -> Walked fails { blood.Unsupported } {
+    let q = ctx.q
+    let guards = pos.guards
+    let depth = pos.depth
+    let id = tm_open(ctx.g.def_hash, ctx.types, ctx.env, ctx.node, mut m, a)?
+    let (r, scope) = match tm_fields(ctx.g.def_hash, ctx.env, ctx.node, m, stack, id, CrossingQ.Portable, guards)? {
+        FrameCheck.Cycle { low } => {
+            // A guarded recursive enum cycle owns non-text heap cells, so report 1 for
+            // TypeQ.OwnsNonText; a sibling `TyNode.Mut` field's `TypeQ.Kind = MoveOnly` must not mask it.
+            if uses_open_cache(q) { open.cur_anc = anc_or(open.cur_anc, anc_single(low)) }
+            return Walked { value: if q is TypeQ.Packet { 2 } else if q is TypeQ.Kind || q is TypeQ.ImplicitCopy || q is TypeQ.OwnsNonText { 1 } else { 0 }, low, high: depth }
+        }
+        FrameCheck.Open { row, scope } => (row, scope)
+    }
+    // Only closed, path-free values carry a certificate. Keep tm_open and
+    // tm_fields above: even a shell must validate the application and scope.
+    if ctx.env.shell(r) is .Some(facts) {
+        if scope is .One || !shell_within_depth(depth, facts) {
+            fail own_gap(ctx.g.def_hash, ctx.node, if q is .Reference { blood.Feature.Region } else { blood.Feature.Budget })
+        }
+        let high = depth + facts.height()
+        let value: u8 = match q {
+            .Kind => facts.kind()
+            .HasClosure => 0
+            .Copy => facts.test(blood.SHELL_NOT_CLONE)
+            .Linear => facts.test(blood.SHELL_LINEAR)
+            .Reference => facts.test(blood.SHELL_HOLDS_REF)
+            .HasStr => facts.test(blood.SHELL_HAS_STR)
+            // Shells carry only path-free nominals (no `view`/`mut`/slice), so any `str` is owned.
+            .OwnsStr => facts.test(blood.SHELL_HAS_STR)
+            .HasParam => 0
+            .Portable | .Shareable | .Scoped => fail own_malformed(ctx.g.def_hash, ctx.node)
+            .OwnsNonText => facts.test(blood.SHELL_OWNS_NON_TEXT)
+            .OwnsElements => facts.test(blood.SHELL_OWNS_ELEMENTS)
+            .ImplicitCopy => facts.test(blood.SHELL_NOT_IMPLICIT)
+            .InlineCell => facts.test(blood.SHELL_INLINE_CELL)
+            .Packet => facts.packet & 3u8
+        }
+        return walked_at(value, high)
+    }
+    if uses_open_cache(q) {
+        if open_kind_get(mut open, OpenKindKey.Frame { id }, guards, depth) is Option.Some(hit) { return hit }
+    }
+    let prev_anc = open.cur_anc
+    if uses_open_cache(q) { open.cur_anc = anc_empty() }
+    let saved = stack.len(); stack.push(StackFrame { id, q: CrossingQ.Portable, guards })
+    let out = try {
+        let sig = ctx.env.sig_view(r)
+        match sig.node {
+            blood.SigNode.Struct { origin, fields, ownership, interior_mut } => {
+                if interior_mut && q is TypeQ.Packet { walked_at(2, depth) }
+                else if (q is TypeQ.Reference && is_scope_ref_origin(origin)) || (interior_mut && (q is TypeQ.InlineCell | TypeQ.Copy | TypeQ.ImplicitCopy)) {
+                    walked_at(1, depth)
+                } else {
+                    tm_walk_fields(ctx, mut m, mut stack, mut open, id, fields, pos, walked_at(tm_decl_val(q, ownership.is_linear(), ownership is blood.DeclOwnership.Copy), depth))?
+                }
+            }
+            blood.SigNode.Enum { variants, ownership } => {
+                let found = walked_at(if q is TypeQ.Packet && variants.len() > 0 { 1 } else { tm_decl_val(q, ownership.is_linear(), ownership is blood.DeclOwnership.Copy) }, depth)
+                for vi in 0..variants.len() {
+                    if found.value >= ctx.stop { break }
+                    if scope is VariantScope.Any || (scope is VariantScope.One { index: v } && v == vi) {
+                        found = tm_walk_fields(ctx, mut m, mut stack, mut open, id, variants[vi].fields, BasicWalkPos { guards: guards + 1, depth }, found)?
+                    }
+                }
+                found
+            }
+            blood.SigNode.Refined { base: rb } => {
+                let s = walked_at(tm_decl_val(q, false, true), depth)
+                if s.value >= ctx.stop { s } else { let e = walk_basic_in(ctx.g, ctx.types, ctx.env, ctx.node, q, mut m, mut stack, mut open, id, rb, guards, depth + 1)?; walked_join(s, if e.value > s.value { e.value } else { s.value }, e) }
+            }
+            _ => fail own_malformed(ctx.g.def_hash, ctx.node)
+        }
+    } catch { blood.Unsupported { feature, site } => { stack.truncate(saved); fail blood.Unsupported { feature, site } } }
+    stack.truncate(saved)
+    if uses_open_cache(q) {
+        let nom_anc = anc_clear(open.cur_anc, saved)
+        open.cur_anc = anc_or(prev_anc, nom_anc)
+        open_kind_evict(mut open, saved)
+        open_kind_put(mut open, OpenKindKey.Frame { id }, depth, saved, guards, out, nom_anc)
+    }
+    out
+}
+
+@inline
+priv fn tm_is_or(g: TypeGrants, types: blood.Types, env: blood.Sigs, mut m: TypeMemo, q: TypeQ, mut stack: Vec<StackFrame>, home: u32, ty: blood.TyId, want: u8, on_refused: bool) -> bool {
+    try { tm_walk_basic(g, types, env, 0, q, mut m, mut stack, home, ty, 0, 0)?.value == want } catch { blood.Unsupported { .. } => on_refused }
+}
+
+priv fn tm_walk_parts(ctx: BasicWalkCtx, mut m: TypeMemo, mut stack: Vec<StackFrame>, mut open: OpenKindCache, home: u32, parts: Vec<blood.TyId>, pos: BasicWalkPos, start: Walked) -> Walked fails { blood.Unsupported } {
+    let found = start
+    if found.value < ctx.stop {
+        for part in parts {
+            let e = walk_basic_in(ctx.g, ctx.types, ctx.env, ctx.node, ctx.q, mut m, mut stack, mut open, home, part, pos.guards, pos.depth + 1)?
+            found = walked_join(found, if e.value > found.value { e.value } else { found.value }, e)
+            if found.value >= ctx.stop { break }
+        }
+    }
+    found
+}
+
+/// 4-state slot for closed-component reachability memos (`OriginMemo`, `FoldsOpenMemo`):
+/// `Found` (permanent witness, used by `OriginMemo`), `Absent` (permanent closed witness-free
+/// subgraph at every depth), or `Visiting` (active walk, committed to `Absent` on a closed miss
+/// or rolled back to `Unknown` otherwise so cuts and non-witness siblings are never poisoned).
+@derive(Copy, Eq)
+priv enum ClosedState { Unknown, Found, Absent, Visiting }
+
+@inline
+priv fn closed_memo_get_node<K: Eq + std.Hash + Copy>(nodes: Map<K, ClosedState>, key: K) -> ClosedState {
+    if nodes.len() == 0u64 { return ClosedState.Unknown }
+    match nodes.get_cloned(key) {
+        Option.Some(value) => value
+        Option.None => ClosedState.Unknown
+    }
+}
+
+@inline
+priv fn closed_memo_write_frame(mut frames: Vec<ClosedState>, fk: u64, st: ClosedState) {
+    compiler.grow_to(mut frames, fk + 1u64, ClosedState.Unknown)
+    frames[fk] = st
+}
+
+/// Commit every active frame in `local_frames` to `ClosedState.Absent` when `commit` is true, or
+/// roll back any still-`Visiting` entry to `ClosedState.Unknown` (leaving `Found` intact),
+/// then clear `local_frames`.
+priv fn closed_memo_finish_frames(mut frames: Vec<ClosedState>, mut local_frames: Vec<u64>, commit: bool) {
+    if commit {
+        for fk in local_frames { frames[fk] = ClosedState.Absent }
+    } else {
+        for fk in local_frames {
+            if frames[fk] is ClosedState.Visiting { frames[fk] = ClosedState.Unknown }
+        }
+    }
+    local_frames.truncate(0u64)
+}
+
+/// Commit every active node in `local_nodes` to `ClosedState.Absent` when `commit` is true, or
+/// roll back any still-`Visiting` entry to `ClosedState.Unknown` (leaving `Found` intact),
+/// then clear `local_nodes`.
+priv fn closed_memo_finish_nodes<K: Eq + std.Hash + Copy>(mut nodes: Map<K, ClosedState>, mut local_nodes: Vec<K>, commit: bool) {
+    if commit {
+        for nk in local_nodes { nodes.insert(nk.clone(), ClosedState.Absent) }
+    } else {
+        for nk in local_nodes {
+            if closed_memo_get_node(nodes, nk.clone()) is ClosedState.Visiting { nodes.insert(nk.clone(), ClosedState.Unknown) }
+        }
+    }
+    local_nodes.truncate(0u64)
+}

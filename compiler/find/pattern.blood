@@ -1,0 +1,449 @@
+/// `find` patterns: Blood's expression syntax with holes, parsed by the quote grammar and
+/// compiled into a typed tree whose names resolve to K2 `DefId`s through a `NameSpace`, so a
+/// match compares stored definitions, never text. No V1 lineage, store view or path-salted key
+/// participates.
+///
+///   `$x`            any one expression; a second `$x` must print the same
+///   `$x: T`         one expression whose stated type is `T` (a literal's suffix, a
+///                   constructor's type, a called fn's declared return)
+///   `..$xs`         the rest of an argument or tuple list
+///                   Tuple rest syntax is not yet emitted by the surface parser; call arguments are the live path.
+///   `a; b; c`       consecutive statements of one block
+///   `$x.copy()`     the builtin copy of one expression
+///   `T.f(mut $t, ..$a)` and `$t.f(..$a)` both match `t.f(x)` and `T.f(mut t, x)`: a stored
+///   call has one form whichever way it was written, and an open dot call matches by its candidates.
+namespace blood.find;
+
+/// A node's place in `Pattern.nodes`.
+@derive(Copy)
+pub struct PatId { raw: u32 }
+
+/// One target a pattern names: its K2 id, which a followed open dot candidate's lineage handle
+/// carries, and its definition stem, which only a pinned candidate carries.
+@derive(Eq, Copy)
+pub struct RefTarget { id: blood_core.DefId, stem: blood.Hash }
+
+/// A call argument: a written `mut` or `move` must match the call's, a bare one matches any.
+@derive(Copy)
+pub struct PatArg { access: Option<std.meta.Convention>, pat: PatId }
+
+/// One pattern node; children are ids into the same `Pattern`.
+pub enum Pat {
+    /// `$x`, or `$x: T` with the names `T` may print as (empty for any type).
+    Hole { name: str, ty: Vec<str> }
+    /// `..$xs`: the items between a list's fixed ones.
+    Rest { name: str }
+    /// A literal, as the printer spells it (`255u8`).
+    Lit { text: str }
+    /// A definition named outright (a constant, a function value).
+    Ref { targets: Vec<RefTarget> }
+    /// A call whose resolved callee is one of `targets`, or an open `.member` dot call with one
+    /// of them among its candidates. A method spelling's receiver is the first argument
+    /// (`recv_dot` when the pattern wrote it as `$t.member(..)`).
+    Call { targets: Vec<RefTarget>, member: str, args: Vec<PatArg>, recv_dot: bool }
+    Field { base: PatId, name: str }
+    Assign { place: PatId, value: PatId }
+    Propagate { operand: PatId }
+    /// `operand.copy()`: the reserved builtin, which no definition is named.
+    Copy { operand: PatId }
+    /// `provide { Arena } { body }`: single-service Arena region.
+    Region { body: PatId }
+    Tuple { items: Vec<PatArg> }
+    /// `a; b; c`: consecutive statements (the block's tail counts as its last).
+    Run { stmts: Vec<PatId> }
+}
+
+pub struct Pattern { nodes: Vec<Pat>, root: PatId }
+
+/// One declaration the pattern may name: display name, K2 id, and definition stem.
+pub struct NameEntry { display: str, id: blood_core.DefId, stem: blood.Hash, member_op: bool = false }
+
+/// The complete name table a pattern compiles against. It is built once from the pinned catalog.
+pub struct NameSpace {
+    entries: Vec<NameEntry>
+    exact: Map<str, Vec<u64>> = Map.new()
+    by_leaf: Map<str, Vec<u64>> = Map.new()
+}
+
+fn leaf_of(name: str) -> str {
+    try { let p = std.text.rfind(name, ".")?; name[(p + 1)..name.len].clone() }
+    catch { NotFound {} => name.clone() }
+}
+
+pub fn NameSpace.of(entries: Vec<NameEntry>) -> NameSpace {
+    let ns = NameSpace { entries: entries.clone() }
+    for i in 0..entries.len() {
+        ns.exact.push_entry<str, u64>(entries[i].display.clone(), i)
+        ns.by_leaf.push_entry<str, u64>(leaf_of(entries[i].display.clone()), i)
+    }
+    ns
+}
+
+/// Why a pattern does not compile, at a byte offset into it.
+pub enum PatWhy {
+    Syntax { at: u32 }
+    Unbound { name: str }
+    Shape { at: u32 }
+    Unfilled { name: str }
+}
+
+pub struct PatFault { why: PatWhy }
+
+pub fn PatWhy.text(w: PatWhy) -> str {
+    match w {
+        PatWhy.Syntax { at } => "pattern syntax error at byte $at"
+        PatWhy.Unbound { name } => "no definition is named `$name`"
+        PatWhy.Shape { at } => "patterns do not take the form at byte $at yet"
+        PatWhy.Unfilled { name } => "the pattern has no hole `$$$name` for the template to take"
+    }
+}
+
+/// `text` parsed with quote holes as the statements of a block: the tree, and each statement
+/// (the tail last). Spans are offsets into `stmts_source(text)`.
+pub fn parse_stmts(text: str) -> (blood.Surface, Vec<blood.SurfaceExprId>) fails { PatFault } {
+    let tree = blood.Surface { ns: "", items: [], exprs: [], types: [], pats: [] }
+    let c = blood.ParseCursor { tokens: try { blood.parse_lex(stmts_source(text))? } catch { blood.Rejected { diags } => fail syntax(diags) }, pos: 0, quote_depth: 1, pattern: true }
+    if blood.empty_body(c) { blood.skip_token(mut c); fail PatFault { why: PatWhy.Syntax { at: blood.peek_lo(c) } } }
+    let block = try { blood.parse_braces(mut c, mut tree)? } catch { blood.Rejected { diags } => fail syntax(diags) }
+    if !(blood.peek_kind(c) is blood.Tok.End) { fail PatFault { why: PatWhy.Syntax { at: blood.peek_token(c).span.lo } } }
+    let blood.SurfaceExprKind.Block { stmts, tail } = tree.exprs[block.index()].kind else { fail shape(0) }
+    let items: Vec<blood.SurfaceExprId> = stmts.clone()
+    if tail is Option.Some(value) { items.push(value) }
+    (tree, items)
+}
+
+/// The block `parse_stmts` reads `text` as.
+pub fn stmts_source(text: str) -> str { "{\n$text\n}" }
+
+/// Compile `text` against `ns`'s names.
+pub fn Pattern.parse_with(text: str, ns: NameSpace) -> Pattern fails { PatFault } {
+    let (tree, items) = parse_stmts(text)?
+    let p = Pattern { nodes: [], root: PatId { raw: 0 } }
+    p.root = if items.len() == 1 { lower(mut p, tree, items[0], ns, 0u64)? } else {
+        let run: Vec<PatId> = []
+        for e in items { run.push(lower(mut p, tree, e, ns, 0u64)?) }
+        push(mut p, Pat.Run { stmts: run })
+    }
+    p
+}
+
+fn syntax(diags: Vec<blood.Diag>) -> PatFault { PatFault { why: PatWhy.Syntax { at: if diags.len() > 0 { blood.parse_offset(diags[0]) } else { 0u32 } } } }
+
+pub fn shape(at: u32) -> PatFault { PatFault { why: PatWhy.Shape { at } } }
+
+fn push(mut p: Pattern, move n: Pat) -> PatId {
+    p.nodes.push(n)
+    PatId { raw: (p.nodes.len() - 1).to_u32() }
+}
+
+/// Maximum nesting depth for pattern lowering and dotted-path chains (matches `blood.MAX_PARSE_DEPTH`).
+priv const MAX_PATTERN_DEPTH: u64 = 128
+
+/// Bounds-checked access to `s.exprs`, returning `None` for an out-of-range id.
+priv fn surf_expr_at(s: blood.Surface, e: blood.SurfaceExprId) -> Option<blood.SurfaceExpr> {
+    if e.index() < s.exprs.len() { Option.Some(s.exprs[e.index()].clone()) } else { Option.None }
+}
+
+/// Bounds-checked access to `s.types`, returning `None` for an out-of-range id.
+priv fn surf_ty_at(s: blood.Surface, t: blood.SurfaceTyId) -> Option<blood.SurfaceType> {
+    if t.index() < s.types.len() { Option.Some(s.types[t.index()].clone()) } else { Option.None }
+}
+
+/// `a.b.c` when `e` is a path or a chain of up to `MAX_PATTERN_DEPTH` fields on one.
+fn dotted(s: blood.Surface, e: blood.SurfaceExprId) -> Option<str> {
+    let .Some(root) = surf_expr_at(s, e) else { return Option<str>.None }
+    if root.kind is blood.SurfaceExprKind.Path { name } {
+        return Option<str>.Some(name.clone())
+    }
+    let segs: Vec<str> = []
+    loop (cur: blood.SurfaceExprId = e) {
+        let .Some(ce) = surf_expr_at(s, cur) else { break Option<str>.None }
+        match ce.kind {
+            blood.SurfaceExprKind.Path { name } => {
+                segs.push(name.clone())
+                segs.reverse()
+                break Option<str>.Some(std.text.join(segs, "."))
+            }
+            blood.SurfaceExprKind.Field { base, name } => {
+                if segs.len() >= MAX_PATTERN_DEPTH { break Option<str>.None }
+                segs.push(name.clone())
+                continue(base)
+            }
+            _ => break Option<str>.None
+        }
+    }
+}
+
+fn push_bound_target(mut out: Vec<RefTarget>, t: RefTarget) {
+    if !out.contains(t) { out.push(t) }
+}
+
+/// Hashable mirror of `RefTarget` for deduplicating large candidate sets without changing `RefTarget`.
+@derive(Eq, std.Hash, Copy)
+priv struct TargetKey { priv id: blood_core.DefId, priv stem: blood.Hash }
+
+/// Promote small linear dedup lists to a hash set once this many distinct entries accumulate.
+priv const DEDUP_SET_THRESHOLD: u64 = 16u64
+
+priv fn push_bound_target_dedup(mut out: Vec<RefTarget>, mut seen: Set<TargetKey>, t: RefTarget) {
+    if seen.len() > 0u64 {
+        if seen.insert(TargetKey { id: t.id, stem: t.stem }) { out.push(t) }
+        return
+    }
+    if out.len() < DEDUP_SET_THRESHOLD {
+        push_bound_target(mut out, t)
+        return
+    }
+    if out.contains(t) { return }
+    seen.reserve(out.len() + 1u64)
+    for prev in out {
+        let _ = seen.insert(TargetKey { id: prev.id, stem: prev.stem })
+    }
+    let _ = seen.insert(TargetKey { id: t.id, stem: t.stem })
+    out.push(t)
+}
+
+priv fn push_unique_name(mut out: Vec<str>, mut seen: Set<str>, name: str) {
+    if seen.len() > 0u64 {
+        if seen.insert_str_view(name) { out.push(name.clone()) }
+        return
+    }
+    if out.contains(name) { return }
+    if out.len() >= DEDUP_SET_THRESHOLD {
+        seen.reserve(out.len() + 1u64)
+        for prev in out {
+            let _ = seen.insert_str_view(prev)
+        }
+        let _ = seen.insert_str_view(name)
+    }
+    out.push(name.clone())
+}
+
+fn bound_targets_mode(ns: NameSpace, name: str, allow_ops: bool) -> Vec<RefTarget> {
+    let out: Vec<RefTarget> = []
+    let seen = Set.new<TargetKey>()
+    if ns.exact.index_of_str_opt(name) is Option.Some(ei) {
+        for i in ns.exact.values[ei] {
+            if i >= ns.entries.len() { continue }
+            let e = ns.entries[i]
+            if !allow_ops && e.member_op { continue }
+            push_bound_target_dedup(mut out, mut seen, RefTarget { id: e.id, stem: e.stem })
+        }
+        if out.len() > 0 { return out }
+    }
+    let leaf = leaf_of(name)
+    if ns.by_leaf.index_of_str_opt(leaf) is Option.Some(bi) {
+        let tail = ".$name"
+        for i in ns.by_leaf.values[bi] {
+            if i >= ns.entries.len() { continue }
+            let e = ns.entries[i]
+            if !allow_ops && e.member_op { continue }
+            if e.display.ends_with(tail) {
+                push_bound_target_dedup(mut out, mut seen, RefTarget { id: e.id, stem: e.stem })
+            }
+        }
+    }
+    out
+}
+
+fn bound_some_mode(ns: NameSpace, name: str, allow_ops: bool) -> Vec<RefTarget> fails { PatFault } {
+    let got = bound_targets_mode(ns, name, allow_ops)
+    if got.len() == 0 { fail PatFault { why: PatWhy.Unbound { name: name.clone() } } }
+    got
+}
+
+/// Whether `name` spells a builtin type recognized by `lit_ty` / `ty_name` and the resolver's
+/// `builtin_type` rule (numeric scalars via `blood.type_scalar`, `str`, and `bool`).
+fn is_builtin_type_name(name: str) -> bool {
+    blood.type_scalar(name) is .Some(_) || name == "str" || name == "bool"
+}
+
+fn type_names(s: blood.Surface, t: blood.SurfaceTyId, ns: NameSpace) -> Vec<str> fails { PatFault } {
+    let .Some(ty) = surf_ty_at(s, t) else { fail shape(0u32) }
+    let at = ty.span.lo
+    let blood.SurfaceTypeKind.Path { name, args } = ty.kind else { fail shape(at) }
+    if args.len() > 0u64 { fail shape(at) }
+    if is_builtin_type_name(name) { return [name.clone()] }
+    let targets = bound_some_mode(ns, name, false)?
+    let out: Vec<str> = []
+    let seen = Set.new<str>()
+    if targets.len() == 1u64 {
+        let want_id = targets[0].id
+        for e in ns.entries {
+            if !e.member_op && e.id == want_id { push_unique_name(mut out, mut seen, e.display) }
+        }
+        return out
+    }
+    // Group matching catalog entries in one scan, keyed by distinct `DefId` in first-seen target order.
+    let by_id = Map.with_capacity<blood_core.DefId, Vec<u64>>(targets.len())
+    for target in targets {
+        let _ = by_id.ensure_default<blood_core.DefId, Vec<u64>>(target.id)
+    }
+    for i in 0u64..ns.entries.len() {
+        let e = ns.entries[i]
+        if e.member_op { continue }
+        if by_id.index_of_opt(e.id) is Option.Some(slot) {
+            by_id.push_at<blood_core.DefId, u64>(slot, i)
+        }
+    }
+    for slot in 0u64..by_id.len() {
+        for i in by_id.values[slot] {
+            push_unique_name(mut out, mut seen, ns.entries[i].display)
+        }
+    }
+    out
+}
+
+pub fn hole_name(s: blood.Surface, e: blood.SurfaceExprId) -> str fails { PatFault } {
+    if e.index() >= s.exprs.len() { fail shape(0u32) }
+    match s.exprs[e.index()].kind { blood.SurfaceExprKind.Path { name } => name.clone(), _ => fail shape(s.exprs[e.index()].span.lo) }
+}
+
+fn lower_args(mut p: Pattern, s: blood.Surface, args: Vec<blood.SurfaceArg>, ns: NameSpace, depth: u64) -> Vec<PatArg> fails { PatFault } {
+    let out: Vec<PatArg> = []
+    let seen_rest = false
+    for a in args {
+        let .Some(ae) = surf_expr_at(s, a.value) else { fail shape(0u32) }
+        let is_rest = ae.kind is blood.SurfaceExprKind.SpliceList
+        if is_rest {
+            if seen_rest { fail shape(ae.span.lo) }
+            seen_rest = true
+        }
+        let access: Option<std.meta.Convention> = match a.binder {
+            blood.Binder.Mut => Option<std.meta.Convention>.Some(std.meta.Convention.Inout)
+            blood.Binder.Move => Option<std.meta.Convention>.Some(std.meta.Convention.Move)
+            blood.Binder.View => Option<std.meta.Convention>.None
+        }
+        out.push(PatArg { access, pat: lower_inner(mut p, s, a.value, ns, depth, true)? })
+    }
+    out
+}
+
+/// Lower a `Field` chain iteratively so deep chains stop at `MAX_PATTERN_DEPTH` and `Path`-rooted
+/// chains resolve their longest bound prefix in one pass without re-walking `dotted` per link.
+priv fn lower_field(mut p: Pattern, s: blood.Surface, e: blood.SurfaceExprId, ns: NameSpace, depth: u64) -> Pat fails { PatFault } {
+    let .Some(root) = surf_expr_at(s, e) else { fail shape(0u32) }
+    let at = root.span.lo
+    let segs: Vec<str> = []
+    let head: blood.SurfaceExprId = loop (cur: blood.SurfaceExprId = e) {
+        let .Some(ce) = surf_expr_at(s, cur) else { fail shape(at) }
+        match ce.kind {
+            blood.SurfaceExprKind.Field { base, name } => {
+                if depth + segs.len() >= MAX_PATTERN_DEPTH { fail shape(at) }
+                segs.push(name.clone())
+                continue(base)
+            }
+            _ => break cur
+        }
+    }
+    let .Some(head_expr) = surf_expr_at(s, head) else { fail shape(at) }
+    match head_expr.kind {
+        blood.SurfaceExprKind.Path { name } => {
+            segs.push(name.clone())
+            segs.reverse()
+            let n = segs.len()
+            let full = std.text.join(segs, ".")
+            let k: u64 = n
+            let end: u64 = full.len
+            let start: u64 = 1u64
+            let targets: Vec<RefTarget> = []
+            while k >= 2u64 {
+                let got = bound_targets_mode(ns, full[0u64..end], false)
+                if got.len() > 0 {
+                    start = k
+                    targets = got
+                    break
+                }
+                end = end - segs[k - 1u64].len - 1u64
+                k = k - 1u64
+            }
+            if targets.len() == 0 { targets = bound_some_mode(ns, segs[0], false)? }
+            if start == n {
+                Pat.Ref { targets }
+            } else {
+                let acc = push(mut p, Pat.Ref { targets })
+                for i in start..(n - 1u64) {
+                    acc = push(mut p, Pat.Field { base: acc, name: segs[i].clone() })
+                }
+                Pat.Field { base: acc, name: segs[n - 1u64].clone() }
+            }
+        }
+        _ => {
+            let acc = lower(mut p, s, head, ns, depth + segs.len())?
+            segs.reverse()
+            let n = segs.len()
+            for i in 0u64..(n - 1u64) {
+                acc = push(mut p, Pat.Field { base: acc, name: segs[i].clone() })
+            }
+            Pat.Field { base: acc, name: segs[n - 1u64].clone() }
+        }
+    }
+}
+
+fn lower(mut p: Pattern, s: blood.Surface, e: blood.SurfaceExprId, ns: NameSpace, depth: u64) -> PatId fails { PatFault } {
+    lower_inner(mut p, s, e, ns, depth, false)?
+}
+
+priv fn lower_inner(mut p: Pattern, s: blood.Surface, e: blood.SurfaceExprId, ns: NameSpace, depth: u64, allow_rest: bool) -> PatId fails { PatFault } {
+    let .Some(root) = surf_expr_at(s, e) else { fail shape(0u32) }
+    let at = root.span.lo
+    if depth > MAX_PATTERN_DEPTH { fail shape(at) }
+    let node: Pat = match root.kind {
+        blood.SurfaceExprKind.Splice { expr } => Pat.Hole { name: hole_name(s, expr)?, ty: [] }
+        blood.SurfaceExprKind.Hole { name, ty } => Pat.Hole { name: name.clone(), ty: match ty { Option.Some(value) => type_names(s, value, ns)?, Option.None => [] } }
+        blood.SurfaceExprKind.SpliceList { expr } => {
+            if !allow_rest { fail shape(at) }
+            Pat.Rest { name: hole_name(s, expr)? }
+        }
+        blood.SurfaceExprKind.Lit { spelling } => Pat.Lit { text: spelling.clone() }
+        blood.SurfaceExprKind.Path { name } => Pat.Ref { targets: bound_some_mode(ns, name, false)? }
+        blood.SurfaceExprKind.Field { .. } => lower_field(mut p, s, e, ns, depth)?
+        blood.SurfaceExprKind.Call { callee, type_args, args } => {
+            if type_args.len() > 0 { fail shape(at) }
+            let Option.Some(name) = dotted(s, callee) else { fail shape(at) }
+            let parts = name.split(".")
+            let leaf = parts[parts.len() - 1].clone()
+            Pat.Call { targets: bound_some_mode(ns, name, true)?, member: leaf, args: lower_args(mut p, s, args, ns, depth + 1u64)?, recv_dot: false }
+        }
+        blood.SurfaceExprKind.DotCall { recv, member, type_args, args, .. } => {
+            if type_args.len() > 0 { fail shape(at) }
+            let stat: Vec<RefTarget> = match dotted(s, recv) { Option.Some(value) => bound_targets_mode(ns, "$value.$member", true), Option.None => [] }
+            if stat.len() > 0 {
+                Pat.Call { targets: stat, member: member.clone(), args: lower_args(mut p, s, args, ns, depth + 1u64)?, recv_dot: false }
+            } else if blood.builtin_copy_member(member) && args.len() == 0 {
+                Pat.Copy { operand: lower(mut p, s, recv, ns, depth + 1u64)? }
+            } else {
+                let all: Vec<PatArg> = [PatArg { access: Option<std.meta.Convention>.None, pat: lower(mut p, s, recv, ns, depth + 1u64)? }]
+                for a in lower_args(mut p, s, args, ns, depth + 1u64)? { all.push(a) }
+                Pat.Call { targets: bound_some_mode(ns, member, true)?, member: member.clone(), args: all, recv_dot: true }
+            }
+        }
+        blood.SurfaceExprKind.Assign { place, value } => Pat.Assign { place: lower(mut p, s, place, ns, depth + 1u64)?, value: lower(mut p, s, value, ns, depth + 1u64)? }
+        blood.SurfaceExprKind.Propagate { operand } => Pat.Propagate { operand: lower(mut p, s, operand, ns, depth + 1u64)? }
+        blood.SurfaceExprKind.Provide { items, body } => {
+            if items.len() != 1 || !(items[0].binder is blood.Binder.View) { fail shape(at) }
+            let Option.Some(name) = dotted(s, items[0].value) else { fail shape(at) }
+            if name != "Arena" && name != "std.mem.Arena" { fail shape(at) }
+            let inner: blood.SurfaceExprId = match surf_expr_at(s, body) {
+                Option.Some(be) => if be.kind is blood.SurfaceExprKind.Block { stmts, tail: Option.Some(value) } && stmts.len() == 0 { value } else { body }
+                Option.None => fail shape(at)
+            }
+            Pat.Region { body: lower(mut p, s, inner, ns, depth + 1u64)? }
+        }
+        blood.SurfaceExprKind.Tuple { items } => {
+            let out: Vec<PatArg> = []
+            let seen_rest = false
+            for x in items {
+                let .Some(xe) = surf_expr_at(s, x) else { fail shape(at) }
+                if xe.kind is blood.SurfaceExprKind.SpliceList {
+                    if seen_rest { fail shape(xe.span.lo) }
+                    seen_rest = true
+                }
+                out.push(PatArg { access: Option<std.meta.Convention>.None, pat: lower_inner(mut p, s, x, ns, depth + 1u64, true)? })
+            }
+            Pat.Tuple { items: out }
+        }
+        _ => fail shape(at)
+    }
+    push(mut p, node)
+}

@@ -1,0 +1,27 @@
+# log
+
+Standard-library-only structured logging and tracing sinks and combinators for `std.Log` (`Ring`, `Stderr`, `File`, `Filter`, `Filter.By`, `With`), with no external dependencies, capabilities, or FFI (`caps: []`).
+
+The optional async-batched OTLP/HTTP Protobuf exporter lives in the separate [`pkg/log/otlp`](otlp/) child package (`log.otlp`), which carries `caps: [.Net]` for its `http` dependency (alongside `log`, `proto`, and `schedule`) so this root package stays `caps: []` and dependency-free.
+
+## Public types and layers
+
+- `Ring` / `Ring.Buffer` — bounded in-memory sink and its embeddable buffer handle (`new`, `with_min_level`, `len`, `cap`, `dropped`, `clear`, `snapshot`, `drain`, `close`)
+- `Stderr` / `Stderr.Config` / `Stderr.Format` / `Stderr.Control` — stderr sink, its configuration, line format, and `Stderr.dropped()` control surface
+- `File` / `File.Config` / `File.Control` — append-mode JSONL file sink with rotation, `create_parent_dir`, `File.dropped()`, and `File.clear()`
+- `Filter`, `Filter.Spec`, `Filter.Rule`, `Filter.By` — minimum-level and prefix filtering layers plus `Filter.Spec.with_rule` / `Filter.Spec.from_env`
+- `With` — prepends static contextual fields to inner events and spans
+- `Record.Kind`, `OwnedRecord`, `OwnedField`, `OwnedValue` — owned record model
+
+## Files
+
+- `record.blood`, `format.blood` — structured log records and formatting
+- `ring.blood`, `stderr.blood`, `file.blood` — in-memory ring, stderr, and JSONL file sinks
+- `filter.blood`, `with.blood` — filtering and contextual field combinators
+
+## Tests
+
+```sh
+blood check pkg/log/
+blood test pkg/log/
+```

@@ -1,0 +1,758 @@
+/// Demand resolution and snapshot prepare/admit paths.
+namespace blood.store_v2;
+
+priv enum SidecarState {
+    Inactive
+    Active {
+        backing_admitted_len: u64
+        verified_backing_at: Option<(u64, blood_core.SnapshotId)>
+        saved_versions: Map<blood_core.SnapshotId, blood_core.Snapshot>
+    }
+}
+
+/// Opaque token returned by [[Session.lend_sidecar]] and consumed by [[Session.restore_sidecar]]
+/// or [[Session.abort_sidecar]] to keep per-session backing bookkeeping scoped to the lifetime
+/// of the disposable sidecar.
+pub struct SidecarMark {
+    priv state: SidecarState = .Inactive
+}
+
+pub fn SidecarMark.none() -> SidecarMark { SidecarMark {} }
+pub fn SidecarMark.is_active(m: SidecarMark) -> bool { m.state is .Active { .. } }
+
+/// Whether `s` can safely pair its lent image with a cursor-matched empty sidecar while workers
+/// read the lent image. Requires a published snapshot (`generation >= 1`, `durable_count > 1`,
+/// non-empty `dir`), no uncommitted staged objects (`mark() == 0`), no mounted backing pack
+/// (`!mounted()`, covering both `std_prefix` and full `backing`), and an enabled `backing.idx`
+/// lookup path (preventing repeated full-pack scans and 2x RAM duplication).
+pub fn Session.can_sidecar(s: Session) -> bool {
+    s.anchor.fence.generation.value != 0
+        && s.durable_count > 1
+        && s.dir != ""
+        && s.store.pages.mark() == 0
+        && !s.store.pages.mounted()
+        && !s.backing_index_disabled
+}
+
+priv fn empty_sentinel(a: blood_core.ContentDigest, b: blood_core.ContentDigest, c: blood_core.ContentDigest) -> Store {
+    for w in 0u64..4u64 {
+        let s = Store.new(w, "")
+        if s.scope != a && s.scope != b && s.scope != c { return move s }
+    }
+    Store.new(4u64, "")
+}
+
+/// Swap `s`'s `Store` out for lending to read-only workers, installing a cursor-matched
+/// `Store.sidecar` when [[Session.can_sidecar]] holds or a distinct-fence empty sentinel
+/// otherwise. While lent, only read/admission (`fetch_input`, `admit_input`, `admit_inputs`,
+/// `view`, `owner`) may be called; `audit`, `admit_history`, and mutating methods require the
+/// image to be returned first (matching [[Session.swap_view]]). Pair with
+/// [[Session.restore_sidecar]], or [[Session.abort_sidecar]] if the lent `Store` cannot be
+/// recovered.
+pub fn Session.lend_sidecar(mut s: Session) -> (Store, SidecarMark) {
+    let fence = s.store.fence()
+    if !s.can_sidecar() {
+        let sentinel = empty_sentinel(fence.scope, s.anchor.fence.scope, fence.scope)
+        let image = s.swap_view(move sentinel)
+        return (move image, SidecarMark.none())
+    }
+    let mark = SidecarMark {
+        state: .Active {
+            backing_admitted_len: s.backing_admitted.len()
+            verified_backing_at: s.verified_backing_at
+            saved_versions: std.mem.take(mut s.store.versions)
+        }
+    }
+    s.store.versions.insert(s.store.tip_id, s.store.tip)
+    s.verified_backing_at = .None
+    let side = s.store.sidecar()
+    let image = s.swap_view(move side)
+    (move image, mark)
+}
+
+/// Restore `image` returned from [[Session.lend_sidecar]], dropping the disposable sidecar and
+/// truncating `backing_admitted` back to its pre-lend length so digests loaded only into the
+/// discarded sidecar can never be evicted from a later locally staged pending object on a failed
+/// `audit()`. If a sidecar miss fell back to a full verified `$dir/backing` scan while lent,
+/// transfers the verified pack onto `image` (and leaves `verified_backing_at` cleared) instead
+/// of discarding it and forcing a second full scan.
+pub fn Session.restore_sidecar(mut s: Session, move image: Store, move mark: SidecarMark) {
+    let prev = move s.store
+    s.store = move image
+    if mark.state is .Active { backing_admitted_len, verified_backing_at, saved_versions } {
+        s.store.versions = move saved_versions
+        while s.backing_admitted.len() > backing_admitted_len {
+            let _ = s.backing_admitted.pop() ?? break
+        }
+        if !s.store.pages.mounted() && prev.pages.std_prefix is .None && prev.pages.backing.len() != 0 {
+            s.store.pages.attach(std.mem.take(mut prev.pages.backing), std.mem.take(mut prev.pages.ranges))
+            s.store.prepare_routing()
+            s.verified_backing_at = .None
+        } else {
+            s.verified_backing_at = verified_backing_at
+        }
+    }
+}
+
+/// Clean up sidecar state when the lent `Store` cannot be unwrapped: installs an empty sentinel
+/// whose scope differs from `lent_scope`, the current store scope, and `anchor.fence.scope`,
+/// truncates sidecar-only `backing_admitted` entries, and leaves `verified_backing_at` cleared.
+pub fn Session.abort_sidecar(mut s: Session, mark: SidecarMark, lent_scope: blood_core.ContentDigest) {
+    let cur_scope = s.store.fence().scope
+    let anchor_scope = s.anchor.fence.scope
+    s.store = empty_sentinel(cur_scope, lent_scope, anchor_scope)
+    if mark.state is .Active { backing_admitted_len, .. } {
+        while s.backing_admitted.len() > backing_admitted_len {
+            let _ = s.backing_admitted.pop() ?? break
+        }
+    }
+    s.verified_backing_at = .None
+}
+
+fn Session.satisfy(mut s: Session, file: std.os.Fd, mut bfd: Option<std.os.Fd>, miss: Demand) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if miss.damaged || miss.address.is_zero() || s.store.pages.has(miss.address) { fail DiskFault.Corrupt }
+    if miss.bulk {
+        clear_backing_fd(mut bfd)
+        s.audit()?
+        if !s.store.pages.has(miss.address) { fail DiskFault.Corrupt }
+    } else {
+        s.load_page(file, mut bfd, miss.address)?
+    }
+}
+
+@derive(Eq, Hash, Copy)
+priv struct TreeSlot { root: blood_core.ContentDigest, route: u64 }
+
+priv struct PrepareAdmit {
+    seen_slots: Set<TreeSlot>
+    seen_paths: Set<str>
+    seen_refs: Set<blood_core.DefId>
+    seen_buckets: Set<blood_core.ContentDigest>
+    dirs: Map<blood_core.ContentDigest, Vec<Link>>
+}
+
+priv fn prepare_admit_new() -> PrepareAdmit {
+    PrepareAdmit { seen_slots: [], seen_paths: [], seen_refs: [], seen_buckets: [], dirs: [] }
+}
+
+/// Load `h` if missing. `DiskFault.Corrupt` returns `false` so pre-admission stops
+/// early and lets `commit_batch` surface the exact conflict or corruption order.
+priv fn admit_page_soft(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, h: blood_core.ContentDigest) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    try {
+        s.load_page(fd, mut bfd, h)?
+        true
+    } catch {
+        DiskFault.Corrupt => false
+        err => fail err
+    }
+}
+
+priv fn admit_dir_slot(mut s: Session, mut pa: PrepareAdmit, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, dir: blood_core.ContentDigest, slot: u64) -> Option<blood_core.ContentDigest> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if !pa.dirs.contains(dir) {
+        if !(admit_page_soft(mut s, fd, mut bfd, dir)?) { return .None }
+        let links = forest_links(s.store.pages, dir) ?? return .None
+        pa.dirs.insert(dir, move links)
+    }
+    if pa.dirs.get_view(dir) is .Some(links) {
+        for link in links.view_of() {
+            if link.slot == slot { return .Some(link.address) }
+        }
+    }
+    .Some(blood_core.ContentDigest.zero())
+}
+
+priv fn admit_tree_key(mut s: Session, mut pa: PrepareAdmit, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, root: blood_core.ContentDigest, key: [u8]) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if root.is_zero() { return true }
+    let r = route(key)
+    if !pa.seen_slots.insert(TreeSlot { root, route: r }) { return true }
+    let mid_opt = admit_dir_slot(mut s, mut pa, fd, mut bfd, root, r / 64)?
+    let .Some(mid) = mid_opt else { return false }
+    if mid.is_zero() { return true }
+    let leaf_opt = admit_dir_slot(mut s, mut pa, fd, mut bfd, mid, r % 64)?
+    let .Some(leaf) = leaf_opt else { return false }
+    if leaf.is_zero() { return true }
+    admit_page_soft(mut s, fd, mut bfd, leaf)?
+}
+
+priv fn admit_path_claims(mut s: Session, mut pa: PrepareAdmit, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, root: blood_core.ContentDigest, path: blood_core.WorkspacePath) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if root.is_zero() { return true }
+    let text = path.text()
+    if pa.seen_paths.contains_str(text) { return true }
+    let owned = text.to_owned()
+    let tk = blood_core.packed(owned)
+    let _ = pa.seen_paths.insert(move owned)
+    for i in 0..text.len {
+        if text.byte(i) == '/' {
+            let pv: view str = text[0..i]
+            if !pa.seen_paths.contains_str(pv) {
+                let prefix = pv.to_owned()
+                let pk = blood_core.packed(prefix)
+                let _ = pa.seen_paths.insert(move prefix)
+                if !(admit_tree_key(mut s, mut pa, fd, mut bfd, root, pk.view_of())?) { return false }
+            }
+        }
+    }
+    admit_tree_key(mut s, mut pa, fd, mut bfd, root, tk.view_of())?
+}
+
+priv fn admit_name(mut s: Session, mut pa: PrepareAdmit, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, ix: Indexes, name: blood_core.DefName) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let nk = blood_core.packed(name_id(name))
+    if !(admit_tree_key(mut s, mut pa, fd, mut bfd, ix.names, nk.view_of())?) { return false }
+    if (try source_path(name)).ok() is .Some(sp) {
+        if !(admit_path_claims(mut s, mut pa, fd, mut bfd, ix.asset_paths, sp)?) { return false }
+    }
+    true
+}
+
+priv fn admit_buckets(mut s: Session, mut pa: PrepareAdmit, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, root: blood_core.ContentDigest, form: [u8]) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if root.is_zero() { return true }
+    let (_, buckets) = form_buckets(form) ?? return true
+    for bucket in buckets {
+        if pa.seen_buckets.insert(bucket) {
+            let bk = blood_core.packed(bucket)
+            if !(admit_tree_key(mut s, mut pa, fd, mut bfd, root, bk.view_of())?) { return false }
+        }
+    }
+    true
+}
+
+priv fn admit_ref(mut s: Session, mut pa: PrepareAdmit, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, tip: blood_core.Snapshot, ix: Indexes, target: blood_core.DefId) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if !pa.seen_refs.insert(target) { return true }
+    let tk = blood_core.packed(target)
+    if !(admit_tree_key(mut s, mut pa, fd, mut bfd, ix.references, tk.view_of())?) { return false }
+    admit_tree_key(mut s, mut pa, fd, mut bfd, tip.image.definitions, tk.view_of())?
+}
+
+priv fn admit_def_entry(mut s: Session, mut pa: PrepareAdmit, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, snap: blood_core.Snapshot, id: blood_core.DefId) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let key = blood_core.packed(id)
+    if !(admit_tree_key(mut s, mut pa, fd, mut bfd, snap.image.definitions, key.view_of())?) { return false }
+    admit_tree_key(mut s, mut pa, fd, mut bfd, snap.image.bindings, key.view_of())?
+}
+
+priv fn admit_def_tip(mut s: Session, mut pa: PrepareAdmit, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, tip: blood_core.Snapshot, ix: Indexes, id: blood_core.DefId, need_name: bool, need_body: bool) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if !(admit_def_entry(mut s, mut pa, fd, mut bfd, tip, id)?) { return false }
+    if !need_name && !need_body { return true }
+    let found = s.store.pages.definition(tip, id) ?? return false
+    let .Some(row) = found else { return true }
+    if need_name {
+        if !(admit_name(mut s, mut pa, fd, mut bfd, ix, row.name)?) { return false }
+    }
+    if need_body {
+        if !(admit_page_soft(mut s, fd, mut bfd, row.content.blob)?) { return false }
+        let body = s.store.pages.body(row) ?? return false
+        if !(admit_buckets(mut s, mut pa, fd, mut bfd, ix.candidates, body.form.view_of())?) { return false }
+        for target in body.slots {
+            if !(admit_ref(mut s, mut pa, fd, mut bfd, tip, ix, target)?) { return false }
+        }
+    }
+    true
+}
+
+priv fn admit_draft_refs(mut s: Session, mut pa: PrepareAdmit, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, base: blood_core.Snapshot, tip: blood_core.Snapshot, ix: Indexes, rebasing: bool, body: blood_core.DefDraft, mut has_local: bool) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if !(admit_buckets(mut s, mut pa, fd, mut bfd, ix.candidates, body.form.view_of())?) { return false }
+    for slot in body.slots {
+        match slot {
+            .Bound(target) => {
+                if !(admit_ref(mut s, mut pa, fd, mut bfd, tip, ix, target)?) { return false }
+                if rebasing {
+                    let tk = blood_core.packed(target)
+                    if !(admit_tree_key(mut s, mut pa, fd, mut bfd, base.image.definitions, tk.view_of())?) { return false }
+                }
+            }
+            .Local(_) => has_local = true
+        }
+    }
+    true
+}
+
+/// Pre-admit every radix page and body blob referenced by `edits` before invoking
+/// `commit_batch`, avoiding a quadratic full-batch restart per cold `Demand` fault.
+/// Only caches verified immutable pages; never mutates `pending`, `tip`, or `issued`.
+priv fn prepare_admit(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, base: blood_core.Snapshot, edits: [blood_core.EditOp]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if !s.store.knows(base) || s.store.serial == std.u64.MAX { return }
+    let tip = s.current()
+    let rebasing = base != tip
+    if rebasing {
+        let chain = ancestors(s.store, tip) ?? return
+        if !chain.contains(base.id()) { return }
+    }
+    if !(admit_page_soft(mut s, fd, mut bfd, tip.indexes)?) { return }
+    let ix = s.store.pages.indexes(tip) ?? return
+    let pa = prepare_admit_new()
+    let fresh_count = 0u64
+    let has_local = false
+    for e in edits {
+        match e {
+            .CreateDef { birth, name, body } => {
+                if birth is .Fresh(_) { fresh_count += 1 }
+                else { return }
+                if !(admit_name(mut s, mut pa, fd, mut bfd, ix, name)?) { return }
+                if !(admit_draft_refs(mut s, mut pa, fd, mut bfd, base, tip, ix, rebasing, body, mut has_local)?) { return }
+            }
+            .UpdateDef { id, body } => {
+                if rebasing {
+                    if !(admit_def_entry(mut s, mut pa, fd, mut bfd, base, id)?) { return }
+                }
+                if !(admit_def_tip(mut s, mut pa, fd, mut bfd, tip, ix, id, false, true)?) { return }
+                if !(admit_draft_refs(mut s, mut pa, fd, mut bfd, base, tip, ix, rebasing, body, mut has_local)?) { return }
+            }
+            .RenameDef { id, name } => {
+                if rebasing {
+                    if !(admit_def_entry(mut s, mut pa, fd, mut bfd, base, id)?) { return }
+                }
+                if !(admit_def_tip(mut s, mut pa, fd, mut bfd, tip, ix, id, true, false)?) { return }
+                if !(admit_name(mut s, mut pa, fd, mut bfd, ix, name)?) { return }
+            }
+            .DeleteDef(id) => {
+                if rebasing {
+                    if !(admit_def_entry(mut s, mut pa, fd, mut bfd, base, id)?) { return }
+                }
+                if !(admit_def_tip(mut s, mut pa, fd, mut bfd, tip, ix, id, true, true)?) { return }
+                let key = blood_core.packed(id)
+                if !(admit_tree_key(mut s, mut pa, fd, mut bfd, ix.references, key.view_of())?) { return }
+                if !(admit_tree_key(mut s, mut pa, fd, mut bfd, ix.retired, key.view_of())?) { return }
+            }
+            .PutAsset { spec, .. } => {
+                let pk = blood_core.packed(path_id(spec.path))
+                if rebasing {
+                    if !(admit_tree_key(mut s, mut pa, fd, mut bfd, base.image.assets, pk.view_of())?) { return }
+                }
+                if !(admit_tree_key(mut s, mut pa, fd, mut bfd, tip.image.assets, pk.view_of())?) { return }
+                let old = s.store.pages.asset(tip, spec.path) ?? return
+                if old is .Some(row) {
+                    if rebasing && (spec.kind is .Text || row.spec.kind is .Text) {
+                        if !(admit_page_soft(mut s, fd, mut bfd, row.blob)?) { return }
+                    }
+                } else {
+                    if !(admit_path_claims(mut s, mut pa, fd, mut bfd, ix.asset_paths, spec.path)?) { return }
+                    if !(admit_tree_key(mut s, mut pa, fd, mut bfd, ix.members, pk.view_of())?) { return }
+                }
+            }
+            .DeleteAsset(path) => {
+                let pk = blood_core.packed(path_id(path))
+                if rebasing {
+                    if !(admit_tree_key(mut s, mut pa, fd, mut bfd, base.image.assets, pk.view_of())?) { return }
+                }
+                if !(admit_tree_key(mut s, mut pa, fd, mut bfd, tip.image.assets, pk.view_of())?) { return }
+                if !(admit_path_claims(mut s, mut pa, fd, mut bfd, ix.asset_paths, path)?) { return }
+                if !(admit_tree_key(mut s, mut pa, fd, mut bfd, ix.members, pk.view_of())?) { return }
+            }
+        }
+    }
+    if fresh_count > std.u64.MAX - s.store.issued { return }
+    let issued = s.store.issued
+    let writer = s.store.writer
+    for i in 0..fresh_count {
+        let id = blood_core.DefId { hi: writer, lo: issued + 1 + i }
+        if rebasing {
+            if !(admit_def_entry(mut s, mut pa, fd, mut bfd, base, id)?) { return }
+        }
+        if !(admit_def_entry(mut s, mut pa, fd, mut bfd, tip, id)?) { return }
+        let key = blood_core.packed(id)
+        if !(admit_tree_key(mut s, mut pa, fd, mut bfd, ix.retired, key.view_of())?) { return }
+        if has_local {
+            if !(admit_tree_key(mut s, mut pa, fd, mut bfd, ix.references, key.view_of())?) { return }
+        }
+    }
+}
+
+priv fn prepare_counted(mut s: Session, base: blood_core.Snapshot, move edits: Vec<blood_core.EditOp>) -> (Result<blood_core.Snapshot, blood_core.Conflict>, u64) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    errdefer { s.store.cancel_retry() }
+    let fd = read_part(s.dir, s.anchor.format, "objects")?
+    defer std.sys.close_quiet(move fd)
+    let bfd: Option<std.os.Fd> = .None
+    defer close_backing_fd(move bfd)
+    if s.sparse && (!s.latest || s.current() != base) { admit_history_with(mut s, fd)? }
+    prepare_admit(mut s, fd, mut bfd, base, edits.view_of())?
+    let attempts = 0u64
+    let result = loop (ops: Vec<blood_core.EditOp> = move edits) {
+        attempts += 1
+        let outcome = blood_core.BloodStore.commit_batch(mut s.store, base, move ops)
+        if s.store.missing() is .Some(miss) {
+            s.satisfy(fd, mut bfd, miss)?
+            continue(s.store.interrupted()?)
+        }
+        break outcome
+    }
+    if result is .Ok(_) { s.clear_backing_genesis_table() }
+    (result, attempts)
+}
+
+/// Cold candidates pre-admit the pages and bodies referenced by `edits` before
+/// calling `commit_batch`, keeping the replay loop only as a fallback.
+/// Neither a rejected intent nor an incomplete admission can move the cursor.
+pub fn Session.prepare(mut s: Session, base: blood_core.Snapshot, move edits: Vec<blood_core.EditOp>) -> Result<blood_core.Snapshot, blood_core.Conflict> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let (result, _) = prepare_counted(mut s, base, move edits)?
+    result
+}
+
+/// A staged library prefix and its seal belong to the cursor that staged them:
+/// a moved cursor must never pin pages for a tree it no longer heads.
+pub fn Session.checkout(mut s: Session, at: blood_core.Snapshot) needs { std.sys.Fs } fails { blood_core.SourceFault, DiskFault, std.sys.IoError } {
+    s.admit_history()?
+    s.store.select(at)?
+    s.prefix = 0
+    s.seal = .None
+    s.clear_backing_genesis_table()
+}
+
+pub fn Session.admit_delta(mut s: Session, base: blood_core.SnapshotId) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if s.durable_count == 0 { fail DiskFault.Corrupt }
+    if !s.sparse && s.store.version(base) is .None { fail DiskFault.Unavailable }
+    let fd = read_part(s.dir, s.anchor.format, "objects")?
+    defer std.sys.close_quiet(move fd)
+    let bfd: Option<std.os.Fd> = .None
+    defer close_backing_fd(move bfd)
+    if s.sparse && s.store.version(base) is .None { admit_history_with(mut s, fd)? }
+    let .Some(at) = s.store.version(base) else { fail DiskFault.Unavailable }
+    let _ = s.admit_delta_between(fd, mut bfd, at)?
+}
+
+/// Admit the endpoint diff's pages, candidates, and names, then return the changes from `base` to the tip.
+fn Session.admit_delta_between(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, base: blood_core.Snapshot) -> Changes needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let tip = s.current()
+    // Admit every page the endpoint diff visits before walking it. Satisfying one demand at a
+    // time restarts the walk from its roots per cold page, which is quadratic from genesis.
+    s.admit_diff(fd, mut bfd, base.image.definitions, tip.image.definitions)?
+    s.admit_diff(fd, mut bfd, base.image.bindings, tip.image.bindings)?
+    s.admit_diff(fd, mut bfd, base.image.assets, tip.image.assets)?
+    s.load_page(fd, mut bfd, base.indexes)?
+    s.load_page(fd, mut bfd, tip.indexes)?
+    let old = s.store.pages.indexes(base) ?? fail DiskFault.Corrupt
+    let new = s.store.pages.indexes(tip) ?? fail DiskFault.Corrupt
+    s.admit_diff(fd, mut bfd, old.names, new.names)?
+    s.admit_diff(fd, mut bfd, old.candidates, new.candidates)?
+    let delta = loop {
+        match (try s.store.pages.changes(base, tip)) {
+            .Ok(delta) => break delta
+            .Err(d) => {
+                s.satisfy(fd, mut bfd, d)?
+                continue
+            }
+        }
+    }
+    move delta
+}
+
+/// Admit both sides of one endpoint diff a level at a time, descending only where the two trees
+/// differ, so the diff that follows reads resident pages only.
+fn Session.admit_diff(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, a: blood_core.ContentDigest, b: blood_core.ContentDigest) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let level: Vec<(blood_core.ContentDigest, blood_core.ContentDigest)> = [(a, b)]
+    for depth in 0..TREE_DEPTH + 1 {
+        let next: Vec<(blood_core.ContentDigest, blood_core.ContentDigest)> = []
+        for (x, y) in level {
+            if x == y { continue }
+            s.reads.delta_nodes += 1
+            s.load_page(fd, mut bfd, x)?
+            s.load_page(fd, mut bfd, y)?
+            if depth == TREE_DEPTH { continue }
+            let pairs = s.store.pages.child_pairs(x, y) ?? fail DiskFault.Corrupt
+            for pair in pairs { next.push(pair) }
+        }
+        level = move next
+    }
+}
+
+priv fn input_demand(s: Session, key: blood_core.InputKey) -> Option<blood_core.ContentDigest> fails { DiskFault, blood_core.SourceFault } {
+    let miss: Option<blood_core.ContentDigest> = try {
+        let _ = s.store.pages.read(s.current(), key)?
+        Option<blood_core.ContentDigest>.None
+    } catch {
+        Demand { address, damaged, bulk } => {
+            if damaged || bulk || address.is_zero() || s.store.pages.has(address) { fail DiskFault.Corrupt }
+            Option<blood_core.ContentDigest>.Some(address)
+        }
+        _ => ?
+    }
+    miss
+}
+
+priv fn admit_input_with(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, key: blood_core.InputKey) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
+    loop {
+        let .Some(address) = input_demand(s, key)? else { break }
+        s.load_page(fd, mut bfd, address)?
+    }
+}
+
+/// Admit `key`'s missing pages into `s`. Opens `objects` at most once (zero times
+/// when already resident) and closes it before returning: `Session` is not linear
+/// and holds no open descriptors between calls, avoiding leaks and pinned packs.
+pub fn Session.admit_input(mut s: Session, key: blood_core.InputKey) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
+    let .Some(address) = input_demand(s, key)? else { return }
+    let fd = read_part(s.dir, s.anchor.format, "objects")?
+    defer std.sys.close_quiet(move fd)
+    let bfd: Option<std.os.Fd> = .None
+    defer close_backing_fd(move bfd)
+    s.load_page(fd, mut bfd, address)?
+    admit_input_with(mut s, fd, mut bfd, key)?
+}
+
+/// Admit every missing page across `keys` while holding at most one scoped
+/// `objects` descriptor (zero opens when every key is already resident).
+/// Preserves `DiskFault.Superseded` via `read_part` when the incarnation retired.
+pub fn Session.admit_inputs(mut s: Session, keys: [blood_core.InputKey]) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError, blood_core.SourceFault } {
+    for i in 0..keys.len {
+        let .Some(address) = input_demand(s, keys[i])? else { continue }
+        let fd = read_part(s.dir, s.anchor.format, "objects")?
+        defer std.sys.close_quiet(move fd)
+        let bfd: Option<std.os.Fd> = .None
+        defer close_backing_fd(move bfd)
+        s.load_page(fd, mut bfd, address)?
+        admit_input_with(mut s, fd, mut bfd, keys[i])?
+        for j in i + 1..keys.len {
+            admit_input_with(mut s, fd, mut bfd, keys[j])?
+        }
+        return
+    }
+}
+
+priv fn admit_tree(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, root: blood_core.ContentDigest) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    if root.is_zero() { return }
+    let level: Vec<blood_core.ContentDigest> = [root]
+    for depth in 0..TREE_DEPTH + 1 {
+        let next: Vec<blood_core.ContentDigest> = []
+        for node in level {
+            if node.is_zero() { continue }
+            s.load_page(fd, mut bfd, node)?
+            if depth == TREE_DEPTH { continue }
+            let kids = s.store.pages.children(node) ?? fail DiskFault.Corrupt
+            for kid in kids { next.push(kid) }
+        }
+        level = move next
+    }
+}
+
+/// Cold catalog admission: only the head's definitions and bindings trees, one
+/// level at a time, never the history `audit` scrubs. A row still missing after
+/// admission is authoritative damage.
+pub fn Session.admit_catalog(mut s: Session) -> Vec<blood_core.DefEntry> needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    let head = s.current()
+    let fd = read_part(s.dir, s.anchor.format, "objects")?
+    defer std.sys.close_quiet(move fd)
+    let bfd: Option<std.os.Fd> = .None
+    defer close_backing_fd(move bfd)
+    for root in [head.image.definitions, head.image.bindings] {
+        admit_tree(mut s, fd, mut bfd, root)?
+    }
+    s.store.pages.entries(head) ?? fail DiskFault.Corrupt
+}
+
+/// Load `h` if missing for speculative pre-admission. Demand-driven `fetch_input` surfaces the
+/// exact fault in canonical order only for demanded keys so `width >= 2` matches `width == 1`.
+priv fn try_load_page(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, h: blood_core.ContentDigest) -> bool needs { std.sys.Fs } {
+    try {
+        s.load_page(fd, mut bfd, h)?
+        true
+    } catch {
+        DiskFault.Corrupt | DiskFault.Superseded | DiskFault.Interrupted | DiskFault.Limit | DiskFault.Unavailable => false
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn admit_tree_soft(mut s: Session, fd: std.os.Fd, mut bfd: Option<std.os.Fd>, root: blood_core.ContentDigest) -> bool needs { std.sys.Fs } {
+    if root.is_zero() { return true }
+    let level: Vec<blood_core.ContentDigest> = [root]
+    for depth in 0..TREE_DEPTH + 1 {
+        let next: Vec<blood_core.ContentDigest> = []
+        for node in level {
+            if node.is_zero() { continue }
+            if !try_load_page(mut s, fd, mut bfd, node) { return false }
+            if depth == TREE_DEPTH { continue }
+            match (try s.store.pages.children(node)) {
+                .Ok { value: kids } => for kid in kids { next.push(kid) }
+                .Err(_) => return false
+            }
+        }
+        level = move next
+    }
+    true
+}
+
+/// Best-effort cold image pre-admission: loads the head's index and the radix trees a cold DAG
+/// wave needs, plus every definition form blob, returning `false` on the first unreadable or
+/// damaged page instead of raising. Genesis (`durable_count <= 1`, `gen == 0`) and empty-dir
+/// sessions are already resident and return `true` without opening `objects`.
+pub fn Session.admit_image(mut s: Session) -> bool needs { std.sys.Fs } {
+    if s.durable_count <= 1 || s.anchor.fence.generation.value == 0 || s.dir == "" { return true }
+    let opened: Option<std.os.Fd> = try read_part(s.dir, s.anchor.format, "objects")
+    let .Some(fd) = opened else { return false }
+    defer std.sys.close_quiet(move fd)
+    let bfd: Option<std.os.Fd> = .None
+    defer close_backing_fd(move bfd)
+    let head = s.current()
+    if !try_load_page(mut s, fd, mut bfd, head.indexes) { return false }
+    let ix = match (try s.store.pages.indexes(head)) {
+        .Ok { value } => value
+        .Err(_) => return false
+    }
+    for root in [head.image.definitions, head.image.bindings, ix.names, ix.candidates] {
+        if !admit_tree_soft(mut s, fd, mut bfd, root) { return false }
+    }
+    if !try_load_page(mut s, fd, mut bfd, ix.members) { return false }
+    if !try_load_page(mut s, fd, mut bfd, head.image.assets) { return false }
+    let rows = match (try s.store.pages.entries(head)) {
+        .Ok { value } => move value
+        .Err(_) => return false
+    }
+    for row in rows {
+        if !row.content.blob.is_zero() && !try_load_page(mut s, fd, mut bfd, row.content.blob) { return false }
+    }
+    true
+}
+
+/// A consumer holding answers must revalidate the same owner, including ABA.
+pub fn Session.current_on_disk(s: Session) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
+    disk_anchor(s.dir)?.fence == s.owner()
+}
+
+/// Session-level sidecar leases scope backing_admitted and verified_backing_at to the disposable
+/// sidecar, transfer a lazily verified backing pack back on restore, reset cleanly on abort, and
+/// keep image admission best-effort on damaged objects.
+test "b2724 Session sidecar scopes backing_admitted, verified_backing_at, mounted pack, and abort" {
+    provide { std.sim.SimDisk } {
+        provide { std.sys.SimFs, std.sys.Process.Test } {
+            let cuts = Cuts {}
+            initialize("/b2724adm", 0, "", mut cuts)?
+
+            // Clean genesis initialized with (0, "") never pairs a sidecar or opens objects.
+            let gen0 = recover_tip("/b2724adm")?
+            gen0.reads.pages = 0
+            assert !gen0.can_sidecar()
+            assert gen0.admit_image()
+            assert gen0.reads.pages == 0
+            let fence0 = gen0.view().fence()
+            let (img0, mark0) = gen0.lend_sidecar()
+            assert !mark0.is_active()
+            assert gen0.view().fence() != fence0
+            gen0.restore_sidecar(move img0, move mark0)
+            assert gen0.view().fence() == fence0
+
+            // release_heap leaves durable_count == 0: no sidecar and admission is a no-op.
+            let heap = recover_tip("/b2724adm")?
+            heap.release_heap()
+            assert heap.durable_count == 0
+            assert !heap.can_sidecar()
+            assert heap.admit_image()
+
+            // Publish two defs so the store has a real durable image at generation >= 1.
+            let seed = recover_tip("/b2724adm")?
+            let ops: Vec<blood_core.EditOp> = [
+                .CreateDef {
+                    birth: blood_core.Birth.Fresh(blood_core.DraftId { index: 0 })
+                    name: named("main", "sample", "admit_a")
+                    body: blood_core.DefDraft { form: std.bytes.of_str("admit_keep_a"), slots: [] }
+                }
+                .CreateDef {
+                    birth: blood_core.Birth.Fresh(blood_core.DraftId { index: 1 })
+                    name: named("main", "sample", "admit_b")
+                    body: blood_core.DefDraft { form: std.bytes.of_str("admit_flip_b"), slots: [] }
+                }
+            ]
+            let .Ok(_) = seed.prepare(seed.current(), move ops)? else { fail DiskFault.Corrupt }
+            seed.publish(mut cuts)?
+            let a_id = blood_core.DefId { hi: 0, lo: 1 }
+            let b_id = blood_core.DefId { hi: 0, lo: 2 }
+
+            let s = recover_tip("/b2724adm")?
+            assert s.durable_count == 2 && s.anchor.fence.generation.value >= 1
+            assert s.can_sidecar()
+
+            let keep_bytes = std.bytes.of_str("b2724adm_keep")
+            let side_bytes = std.bytes.of_str("b2724adm_side")
+            let h_keep = blood_core.blob_id(keep_bytes.view_of())
+            let h_side = blood_core.blob_id(side_bytes.view_of())
+            let h_side2 = blood_core.blob_id(b"b2724adm_side2")
+            let h_side3 = blood_core.blob_id(b"b2724adm_side3")
+
+            // Lend swaps in a tip-only sidecar and clears verified_backing_at; restore truncates
+            // sidecar-only backing admissions and restores the authorization stamp.
+            s.backing_admitted = [h_keep]
+            let verified: Option<(u64, blood_core.SnapshotId)> = .Some((s.store.serial, s.store.tip_id))
+            s.verified_backing_at = verified
+            let (img1, mark1) = s.lend_sidecar()
+            assert mark1.is_active()
+            assert img1.versions.len() == 1
+            assert s.store.versions.len() == 1
+            assert s.verified_backing_at is .None
+            s.backing_admitted.push(h_side)
+            s.restore_sidecar(move img1, move mark1)
+            assert s.backing_admitted.len() == 1 && s.backing_admitted[0] == h_keep
+            assert s.verified_backing_at == verified
+
+            // Evicting backing-admitted pages must not drop the sidecar-only digest from objects
+            // (it survives on the restored session only because backing_admitted was truncated).
+            s.store.pages.objects.insert(h_keep, move keep_bytes)
+            s.store.pages.objects.insert(h_side, move side_bytes)
+            let evicted = std.mem.take(mut s.backing_admitted)
+            for h in evicted {
+                let _ = s.store.pages.objects.remove(h)
+            }
+            assert !s.store.pages.objects.contains(h_keep)
+            assert s.store.pages.objects.contains(h_side)
+
+            // A sidecar miss that mounted a full backing pack transfers it back on restore and
+            // disables further sidecar pairing.
+            let (img2, mark2) = s.lend_sidecar()
+            assert mark2.is_active()
+            s.store.pages.attach([1u8, 2u8], [])
+            s.backing_admitted.push(h_side2)
+            s.restore_sidecar(move img2, move mark2)
+            assert s.store.pages.mounted()
+            assert s.backing_admitted.len() == 0
+            assert s.verified_backing_at is .None
+            assert !s.can_sidecar()
+
+            // Disabled backing.idx lookup also prevents sidecar pairing on a fresh session.
+            let disabled = recover_tip("/b2724adm")?
+            assert disabled.can_sidecar()
+            disabled.backing_index_disabled = true
+            assert !disabled.can_sidecar()
+
+            // Aborting a lent image installs a distinct-scope sentinel and unwinds sidecar state.
+            let aborted = recover_tip("/b2724adm")?
+            let afence = aborted.view().fence()
+            aborted.verified_backing_at = .Some((aborted.store.serial, aborted.store.tip_id))
+            assert aborted.can_sidecar()
+            let (_, mark3) = aborted.lend_sidecar()
+            assert mark3.is_active()
+            aborted.backing_admitted.push(h_side3)
+            aborted.abort_sidecar(mark3, afence.scope)
+            assert aborted.view().fence() != afence
+            assert aborted.view().fence().scope != afence.scope
+            assert aborted.backing_admitted.len() == 0
+            assert aborted.verified_backing_at is .None
+
+            // Flip one payload byte of def b on disk: admission stays best-effort (false, no
+            // fault), def a still fetches, and def b faults DiskFault.Corrupt on demand.
+            let dir = "/b2724adm"
+            let obj_path = "${dir}/objects"
+            for entry in std.sys.Fs.list(dir)? {
+                if entry.name.starts_with("objects") {
+                    obj_path = "${dir}/${entry.name}"
+                    break
+                }
+            }
+            let raw = std.sys.Fs.read(obj_path)?
+            let needle = std.bytes.of_str("admit_flip_b")
+            let at = std.bytes.rfind(raw.view_of(), needle.view_of()) ?? fail DiskFault.Corrupt
+            raw[at + 2u64] ^= 1u8
+            std.sys.Fs.write(obj_path, raw)?
+
+            let damaged = recover_tip("/b2724adm")?
+            assert !damaged.admit_image()
+            let dfence = damaged.view().fence()
+            let good = damaged.fetch_input(dfence, member(a_id, .Form))?
+            let .Some(raw_a) = good.bytes else { fail DiskFault.Corrupt }
+            let body_a = blood_core.unpacked<blood_core.DefContent>(raw_a.view_of())?
+            assert body_a.form == b"admit_keep_a"
+            let bad_fault = try {
+                let _ = damaged.fetch_input(dfence, member(b_id, .Form))?
+                false
+            } catch {
+                DiskFault.Corrupt => true
+                _ => ?
+            }
+            assert bad_fault
+        }
+    }
+}

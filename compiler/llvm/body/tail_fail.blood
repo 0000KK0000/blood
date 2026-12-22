@@ -1,0 +1,233 @@
+/// Transparent fallible tail-call forwarding (b1176). When a block ends with a fallible call,
+/// extracts its result-enum tag, and switches to two-instruction arms that unwrap a variant and
+/// re-wrap it into an identical `fails` result enum before returning, the call can return straight
+/// to the caller instead of materializing the callee's enum and re-wrapping it. The direct call
+/// returns through `%__sret` for `RetAbi.Sret`, or yields `%callw_`/`%callb_` directly for
+/// `RetAbi.Coerced`/`Scalar`, so LLVM can keep the call as a tail jump (`jmp callee`).
+namespace compiler;
+
+priv struct TailFailPlan {
+    active: bool = false,
+    tail_blocks: Vec<bool> = Vec.new(),
+    skip_blocks: Vec<bool> = Vec.new(),
+}
+
+/// Block index of `id` in `f.blocks`, with an O(1) fast path when block ids are dense.
+priv fn tf_block_idx(f: BirFunction, id: u32) -> Option<u64> {
+    let nb = f.blocks.len()
+    let at = id.to_u64()
+    if at < nb && f.blocks[at].id == id { return Option<u64>.Some(at) }
+    for b in 0..nb { if f.blocks[b].id == id { return Option<u64>.Some(b) } }
+    Option<u64>.None
+}
+
+/// Whether `dead_uses` names only `reg` (or nothing): a tail-fail arm may not kill any other register.
+priv fn tf_only_reg(dead_uses: Vec<u32>, reg: u32) -> bool {
+    for r in dead_uses { if r != reg { return false } }
+    true
+}
+
+priv fn tf_same_scalar_payload(a: ScalarPayload, b: ScalarPayload) -> bool {
+    match (a, b) {
+        (ScalarPayload.Int, ScalarPayload.Int) => true
+        (ScalarPayload.Bool, ScalarPayload.Bool) => true
+        (ScalarPayload.Record, ScalarPayload.Record) => true
+        _ => false
+    }
+}
+
+priv fn tf_same_enum_kind(a: EnumAbiKind, b: EnumAbiKind) -> bool {
+    match (a, b) {
+        (EnumAbiKind.Fieldless { tag_scalar: s1 }, EnumAbiKind.Fieldless { tag_scalar: s2 }) => s1 == s2
+        (EnumAbiKind.Scalar { scalar: s1, payload: p1 }, EnumAbiKind.Scalar { scalar: s2, payload: p2 }) => s1 == s2 && tf_same_scalar_payload(p1, p2)
+        (EnumAbiKind.NicheWords { size: z1, align: a1 }, EnumAbiKind.NicheWords { size: z2, align: a2 }) => z1 == z2 && a1 == a2
+        (EnumAbiKind.CellPtr, EnumAbiKind.CellPtr) => true
+        (EnumAbiKind.WordPair { size: z1, align: a1 }, EnumAbiKind.WordPair { size: z2, align: a2 }) => z1 == z2 && a1 == a2
+        (EnumAbiKind.LargeAggregate { size: z1, align: a1 }, EnumAbiKind.LargeAggregate { size: z2, align: a2 }) => z1 == z2 && a1 == a2
+        _ => false
+    }
+}
+
+priv fn tf_same_ret_abi(a: RetAbi, b: RetAbi) -> bool {
+    match (a, b) {
+        (RetAbi.Sret { size: s1, align: a1, .. }, RetAbi.Sret { size: s2, align: a2, .. }) => s1 == s2 && a1 == a2
+        (RetAbi.Coerced, RetAbi.Coerced) => true
+        (RetAbi.Scalar { value: v1 }, RetAbi.Scalar { value: v2 }) => llvm_value_ty(v1) == llvm_value_ty(v2)
+        _ => false
+    }
+}
+
+priv fn tf_same_result_enum(m: BirModule, mut abi: AbiMemo, ce: u32, caller_def: u32, caller_enum: BirEnumDef, caller_layout: EnumLayout, caller_kind: EnumAbiKind) -> bool {
+    if ce == caller_def { return true }
+    let Option.Some(ce_ei) = memo_enum_row(abi, ce) else { return false }
+    let ce_enum = m.enums[ce_ei.to_u64()]
+    if !(ce_enum.repr is BirRepr.Default) || ce_enum.align != 0u32 { return false }
+    let nv = caller_enum.variants.len()
+    if ce_enum.variants.len() != nv { return false }
+    let Option.Some(ce_layout) = enum_layout(m, mut abi, ce) else { return false }
+    if caller_layout != ce_layout { return false }
+    let Option.Some(ce_kind) = enum_abi_kind(m, mut abi, ce) else { return false }
+    if !tf_same_enum_kind(caller_kind, ce_kind) { return false }
+    for i in 0..nv {
+        let cv = caller_enum.variants[i]
+        let ev = ce_enum.variants[i]
+        if cv.fields.len() != 1u64 || ev.fields.len() != 1u64 { return false }
+        if is_cell(ce_enum, m, i.to_u32()) != is_cell(caller_enum, m, i.to_u32()) { return false }
+        if cv.fields[0].align != ev.fields[0].align { return false }
+        if !same_bir_ty(m, ev.fields[0].ty, cv.fields[0].ty) { return false }
+    }
+    true
+}
+
+/// Identify blocks that are transparent fallible tail-call forwards and their skipped arm blocks.
+priv fn plan_tail_fail_calls(m: BirModule, mut abi: AbiMemo, c: FnCtx, ops: Vec<BirOp>, ret: RetEmit, disabled: bool) -> TailFailPlan {
+    let empty = TailFailPlan { active: false, tail_blocks: Vec.new(), skip_blocks: Vec.new() }
+    if disabled { return empty }
+    if !(ret.plan is RetEpilogue.Inline) { return empty }
+    let Option.Some(fen) = c.f.fails else { return empty }
+    let f = c.f
+    if f.return_type.to_u64() >= m.types.len() { return empty }
+    let caller_def: u32 = match m.types[f.return_type.to_u64()] {
+        BirTypeNode.Enum { def } => def
+        _ => return empty
+    }
+    if caller_def != fen.def { return empty }
+    let nb = f.blocks.len()
+    if nb < 3u64 || c.ownership.blocks.len() != nb { return empty }
+    let Option.Some(caller_ei) = memo_enum_row(abi, caller_def) else { return empty }
+    let caller_enum = m.enums[caller_ei.to_u64()]
+    if !(caller_enum.repr is BirRepr.Default) || caller_enum.align != 0u32 { return empty }
+    let nv = caller_enum.variants.len()
+    if nv < 2u64 { return empty }
+    for i in 0..nv { if caller_enum.variants[i].fields.len() != 1u64 { return empty } }
+    let Option.Some(caller_layout) = enum_layout(m, mut abi, caller_def) else { return empty }
+    let Option.Some(caller_kind) = enum_abi_kind(m, mut abi, caller_def) else { return empty }
+    let block_starts: Vec<u64> = Vec.with_capacity(nb)
+    let total: u64 = 0u64
+    for b in 0..nb {
+        let bl = f.blocks[b]
+        if c.ownership.blocks[b].insts.len() != bl.insts.len() { return empty }
+        block_starts.push(total)
+        total = total + bl.insts.len()
+    }
+    if total != ops.len() { return empty }
+    let preds: Vec<u64> = Vec.filled(nb, 0u64)
+    preds[0] = 1u64
+    for b in 0..nb {
+        let term = f.blocks[b].term
+        match term {
+            BirTerminator.Jump { target } => {
+                let Option.Some(ti) = tf_block_idx(f, target) else { return empty }
+                preds[ti] = preds[ti] + 1u64
+            }
+            BirTerminator.Branch { then_bb, else_bb, .. } => {
+                let Option.Some(t1) = tf_block_idx(f, then_bb) else { return empty }
+                let Option.Some(t2) = tf_block_idx(f, else_bb) else { return empty }
+                preds[t1] = preds[t1] + 1u64
+                preds[t2] = preds[t2] + 1u64
+            }
+            BirTerminator.Switch { cases, default_bb, .. } => {
+                for k in 0..cases.len() {
+                    let Option.Some(ti) = tf_block_idx(f, cases[k].block) else { return empty }
+                    preds[ti] = preds[ti] + 1u64
+                }
+                let Option.Some(di) = tf_block_idx(f, default_bb) else { return empty }
+                preds[di] = preds[di] + 1u64
+            }
+            BirTerminator.Return { .. } | BirTerminator.Trap { .. } | BirTerminator.Interrupt { .. } => ()
+        }
+    }
+    let tail_blocks: Vec<bool> = Vec.filled(nb, false)
+    let skip_blocks: Vec<bool> = Vec.filled(nb, false)
+    let active = false
+    for b in 0..nb {
+        if skip_blocks[b] { continue }
+        let bl = f.blocks[b]
+        let ninst = bl.insts.len()
+        if ninst < 2u64 { continue }
+        let j_call = ninst - 2u64
+        let j_tag = ninst - 1u64
+        let op_call = block_starts[b] + j_call
+        let op_tag = block_starts[b] + j_tag
+        if !(bl.insts[j_call].ownership is Option.None) || !(bl.insts[j_tag].ownership is Option.None) { continue }
+        let BirOp.Call { dst: r_call, callee, .. } = ops[op_call] else { continue }
+        let BirOp.ExtractEnumTag { dst: r_tag, enum_hash: ce, src } = ops[op_tag] else { continue }
+        if src != r_call { continue }
+        let tag_own = c.ownership.blocks[b].insts[j_tag]
+        if tag_own.changes.len() != 0 || tag_own.dead_uses.len() != 0 || !(tag_own.unused_def is Option.None) { continue }
+        if !(c.ownership.blocks[b].insts[j_call].unused_def is Option.None) { continue }
+        let rci = r_call.to_u64()
+        if rci >= f.reg_types.len() { continue }
+        let call_ty = f.reg_types[rci]
+        if call_ty.to_u64() >= m.types.len() { continue }
+        let ce_def: u32 = match m.types[call_ty.to_u64()] {
+            BirTypeNode.Enum { def } => def
+            _ => continue
+        }
+        if ce_def != ce { continue }
+        let Option.Some(ti) = fn_row(abi.functions, callee) else { continue }
+        let cf = m.functions[ti].function
+        let Option.Some(cfen) = cf.fails else { continue }
+        if cf.return_type.to_u64() >= m.types.len() { continue }
+        let cret_def: u32 = match m.types[cf.return_type.to_u64()] {
+            BirTypeNode.Enum { def } => def
+            _ => continue
+        }
+        if cret_def != cfen.def { continue }
+        if !same_bir_ty(m, cf.return_type, call_ty) { continue }
+        let cabi = callee_abi(m, mut abi, callee, cf)
+        if !tf_same_ret_abi(cabi.ret, c.abi.ret) { continue }
+        if !tf_same_result_enum(m, mut abi, ce, caller_def, caller_enum, caller_layout, caller_kind) { continue }
+        let BirTerminator.Switch { discr, cases, default_bb } = bl.term else { continue }
+        if discr != r_tag { continue }
+        let arm_idx: Vec<u64> = Vec.filled(nv, std.u64.MAX)
+        let mapped: u64 = 0u64
+        let bad_cases = for k in 0..cases.len() {
+            let cse = cases[k]
+            let tag = cse.case
+            if tag >= nv || arm_idx[tag] != std.u64.MAX { break true }
+            let Option.Some(kb) = tf_block_idx(f, cse.block) else { break true }
+            arm_idx[tag] = kb
+            mapped = mapped + 1u64
+        } else { false }
+        if bad_cases { continue }
+        let Option.Some(def_idx) = tf_block_idx(f, default_bb) else { continue }
+        let skip_def = false
+        if mapped + 1u64 == nv {
+            let mi: u64 = for i in 0..nv { if arm_idx[i] == std.u64.MAX { break i } } else { std.u64.MAX }
+            if mi == std.u64.MAX { continue }
+            arm_idx[mi] = def_idx
+        } else if mapped == nv {
+            let dblk = f.blocks[def_idx]
+            if !(dblk.insts.len() == 0u64 && dblk.term is BirTerminator.Trap { .. }) { continue }
+            if preds[def_idx] == 1u64 && def_idx != 0u64 && def_idx != b && !tail_blocks[def_idx] && !skip_blocks[def_idx] { skip_def = true }
+        } else {
+            continue
+        }
+        let arms_ok = for i in 0..nv {
+            let ab = arm_idx[i]
+            if ab == 0u64 || ab == b || preds[ab] != 1u64 || tail_blocks[ab] || skip_blocks[ab] { break false }
+            let abl = f.blocks[ab]
+            if abl.insts.len() != 2u64 { break false }
+            if !(abl.insts[0].ownership is Option.None) || !(abl.insts[1].ownership is Option.None) { break false }
+            if c.ownership.blocks[ab].dead_on_entry.len() != 0 { break false }
+            let a_ops = block_starts[ab]
+            let BirOp.ExtractEnumField { dst: r_val, enum_hash: eh0, variant_idx: vi0, field_idx: fi0, src: s0 } = ops[a_ops] else { break false }
+            if eh0 != ce || vi0.to_u64() != i || fi0 != 0u64 || s0 != r_call { break false }
+            let BirOp.MakeEnum { dst: r_ret, enum_hash: eh1, variant_idx: vi1, fields } = ops[a_ops + 1u64] else { break false }
+            if eh1 != caller_def || vi1.to_u64() != i || fields.len() != 1u64 || fields[0] != r_val { break false }
+            let BirTerminator.Return { value: rv, .. } = abl.term else { break false }
+            if rv != r_ret { break false }
+            let own0 = c.ownership.blocks[ab].insts[0]
+            if own0.changes.len() != 0 || !(own0.unused_def is Option.None) || !tf_only_reg(own0.dead_uses, r_call) { break false }
+            let own1 = c.ownership.blocks[ab].insts[1]
+            if own1.changes.len() != 0 || !(own1.unused_def is Option.None) || !tf_only_reg(own1.dead_uses, r_val) { break false }
+        } else { true }
+        if !arms_ok { continue }
+        tail_blocks[b] = true
+        for i in 0..nv { skip_blocks[arm_idx[i]] = true }
+        if skip_def { skip_blocks[def_idx] = true }
+        active = true
+    }
+    TailFailPlan { active, tail_blocks, skip_blocks }
+}

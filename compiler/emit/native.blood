@@ -1,0 +1,527 @@
+/// Native C and Objective-C compilation for the link seam. Every `.c`/`.m` a package's
+/// `Link` names becomes one `c<blake3>.o` beside the LLVM emitter's `o<hex>.o`, keyed by the
+/// compiler, the deployment target, the flags, the source bytes and every header it may read,
+/// so an ordinary warm build spawns no `clang`: a `#b2-hdr3:` receipt (`native_probe.blood`) proves
+/// the headers unchanged, and only a miss re-runs one bounded `clang -E -MD` probe.
+namespace blood.emit;
+
+/// One native source a package links: its path, and the flags only it needs (`-fobjc-arc` for a
+/// `.m`, where a sibling `.c` must not read it).
+pub struct NativeSource { path: str, flags: Vec<str> = [], external: bool = false, pkg: str = "", confine_root: str = "" }
+
+/// What one native compile needs: which `cc` builds it, what it is built for, the flags and
+/// include dirs its package declares, and the `objs/` its objects land in.
+pub struct NativePlan {
+    objs_dir: str
+    cc_path: str
+    cc: CcIdentity
+    target_flag: str = ""
+    c_flags: Vec<str> = []
+    include_dirs: Vec<str> = []
+    sources: Vec<NativeSource> = []
+    probe_timeout_ns: u64 = NATIVE_PROBE_TIMEOUT_NS
+}
+
+/// What a native compile answered: one object per source in plan order, and how many `clang`
+/// processes it started (zero on a warm cache).
+pub struct NativeReceipt { objects: Vec<str> = [], spawned: u64 = 0 }
+
+/// Why native compilation refused: `clang` could not start, ran and answered nonzero, or an
+/// object could not be written.
+pub enum NativeFault { Spawn { at: str, path: str }, Cc { at: str, exit: u32, stderr: str }, Io { code: i32 } }
+
+/// One object still to build: what clang compiles, where it lands, and the flags it is built with.
+/// `key` names its content, so a link keys bytes and never the checkout path it lands on.
+/// `date_time` records that its probe saw `__DATE__`, `__TIME__` or `__TIMESTAMP__`.
+pub struct NativeJob { src: str, obj: str, dep_cache: str, flags: Vec<str>, key: blood.Hash, force: bool = false, uncertain: bool = false, date_time: bool = false, external: bool = false, pkg: str = "", confine_root: str = "" }
+
+/// The plan a `NativeLinkSpec` compiles through: every `c_sources` entry becomes one
+/// `NativeSource` (per-source flags are a caller's to add), `c_flags` gets the default `-O3`
+/// (`Release`) or `-O0` (`Dev`/`Test`) when `spec.c_flags` names no `-O...` flag plus any
+/// `-march=` / `-mcpu=` flag from `cc.flags` when `spec.c_flags` names none, and on WebAssembly
+/// targets default `-m*` feature flags from `cc.flags` are placed before `spec.c_flags` (matching
+/// `native_opt_flags`, omitting duplicates and skipped when `spec.c_flags` sets `-march=` /
+/// `-mcpu=`) so programmatic `NativeLinkSpec.c_flags` (and any future allowlisted manifest flag)
+/// are not overridden by trailing target defaults. Package manifests (`pkg_link_ok` in
+/// `compiler/drive_core/manifest_parse.blood`) still intentionally reject `-m*` flags as
+/// `ManifestError.UnsafeLink`. Compiled objects land in `objs_dir` under `cc`.
+pub fn NativePlan.for_spec(spec: NativeLinkSpec, objs_dir: str, cc_path: str, cc: CcIdentity, target_flag: str, purpose: blood.drive_core.EmitPurpose) -> NativePlan {
+    if spec.units.len() > 0 {
+        if spec.c_sources.len() == 0u64 {
+            return NativePlan { objs_dir: objs_dir.clone(), cc_path: cc_path.clone(), cc: cc.clone(), target_flag: target_flag.clone(), sources: [] }
+        }
+        let by_src = native_unit_index_by_source(spec.units)
+        let unit_flags: Vec<Option<Vec<str>>> = Vec.filled(spec.units.len(), Option<Vec<str>>.None)
+        let flat_flags: Option<Vec<str>> = Option<Vec<str>>.None
+        let sources: Vec<NativeSource> = Vec.with_capacity(spec.c_sources.len())
+        for p in spec.c_sources {
+            sources.push(native_source_for(spec, p, cc, purpose, by_src, mut unit_flags, mut flat_flags))
+        }
+        return NativePlan {
+            objs_dir: objs_dir.clone()
+            cc_path: cc_path.clone()
+            cc: cc.clone()
+            target_flag: target_flag.clone()
+            sources
+        }
+    }
+    NativePlan {
+        objs_dir: objs_dir.clone()
+        cc_path: cc_path.clone()
+        cc: cc.clone()
+        target_flag: target_flag.clone()
+        c_flags: native_plan_flags(purpose, cc, spec.c_flags)
+        include_dirs: [if d == "" || np_path_has_dotdot_seg(d) { d.clone() } else { np_lexical_abs_preserve_case(d) } for d in spec.include_dirs]
+        sources: [NativeSource { path: p.clone() } for p in spec.c_sources]
+    }
+}
+
+/// Map each claimed source path to its winning unit index, preferring the first external unit
+/// when multiple units claim the same source, otherwise the first claiming unit.
+priv fn native_unit_index_by_source(units: Vec<blood.drive_core.NativeUnitGroup>) -> Map<str, u64> {
+    let by_src = Map.new<str, u64>()
+    for ui in 0u64..units.len() {
+        let ext = units[ui].is_external
+        for s in units[ui].sources {
+            match by_src.get_cloned(s) {
+                .None => by_src.insert(s.clone(), ui)
+                .Some(prev) => if ext && !units[prev].is_external { by_src.insert(s.clone(), ui) }
+            }
+        }
+    }
+    by_src
+}
+
+priv fn native_compile_flags(purpose: blood.drive_core.EmitPurpose, cc: CcIdentity, flags: Vec<str>, dirs: Vec<str>) -> Vec<str> {
+    let all = flags.clone()
+    if native_flags_hazard(flags) is .None {
+        for d in dirs { if d != "" { all.push("-I$d") } }
+    }
+    native_plan_flags(purpose, cc, all)
+}
+
+/// One `NativeSource` when `spec` scopes flags per package: the `c_flags` and `include_dirs` of
+/// the unit that claims it (preferring an external unit if two somehow claim one source), plus its
+/// external confinement metadata. A source no unit claims keeps the spec's flat lists.
+priv fn native_source_for(
+    spec: NativeLinkSpec,
+    src: str,
+    cc: CcIdentity,
+    purpose: blood.drive_core.EmitPurpose,
+    by_src: Map<str, u64>,
+    mut unit_flags: Vec<Option<Vec<str>>>,
+    mut flat_flags: Option<Vec<str>>,
+) -> NativeSource {
+    if by_src.get_cloned(src) is .Some(ui) {
+        let u = spec.units[ui]
+        if unit_flags[ui] is .None {
+            unit_flags[ui] = .Some(native_compile_flags(purpose, cc, u.c_flags, u.include_dirs))
+        }
+        let flags = unit_flags[ui].clone() ?? []
+        let pkg = if u.name != "" { u.name.clone() } else { u.pkg.clone() }
+        return NativeSource { path: src.clone(), flags, external: u.is_external, pkg, confine_root: u.root.clone() }
+    }
+    if flat_flags is .None {
+        flat_flags = .Some(native_compile_flags(purpose, cc, spec.c_flags, spec.include_dirs))
+    }
+    NativeSource { path: src.clone(), flags: flat_flags.clone() ?? [], external: false, pkg: "", confine_root: "" }
+}
+
+/// Whether `path` starts with `@`: Clang expands `@file` response files on raw `argv` before
+/// option parsing, so even placing `--` ahead of `path` does not stop it from treating `path` as
+/// a response file. Callers that want a file named `@foo.c` must pass `./@foo.c` or an absolute
+/// path.
+priv fn native_source_path_hazard(path: str) -> bool {
+    path.starts_with("@")
+}
+
+/// The first flat or per-package source path in `spec` that starts with `@`.
+priv fn native_spec_source_hazard(spec: NativeLinkSpec) -> Option<str> {
+    for p in spec.c_sources {
+        if native_source_path_hazard(p) { return .Some(p.clone()) }
+    }
+    for u in spec.units {
+        for p in u.sources {
+            if native_source_path_hazard(p) { return .Some(p.clone()) }
+        }
+    }
+    .None
+}
+
+/// Whether `f` is a Clang driver option that loads extra arguments from a configuration file or
+/// configuration-file directory outside the build key (`--config`, `--config=`,
+/// `--config-system-dir=`, `--config-user-dir=`).
+priv fn native_is_config_flag(f: str) -> bool {
+    f == "--config"
+        || f.starts_with("--config=")
+        || f.starts_with("--config-system-dir=")
+        || f.starts_with("--config-user-dir=")
+}
+
+/// The first source path or flag a native compile of `spec` refuses: any flat or per-package
+/// source starting with `@`, or any flat or per-package `c_flags` entry or include dir the
+/// resolved `c_flag_allowed` rejects, past the closed set of compile flags the compiler itself
+/// adds for a `CDylib` (`cc_cdylib_c_flags`). `None` is a spec whose sources are not response
+/// files and whose flags all come from a manifest's allowlist or from the compiler.
+pub fn native_spec_refused(spec: NativeLinkSpec) -> Option<str> {
+    if native_spec_source_hazard(spec) is .Some(bad) { return .Some(bad) }
+    let flags: Vec<str> = spec.c_flags.clone()
+    for d in spec.include_dirs { flags.push("-I$d") }
+    for u in spec.units {
+        for f in u.c_flags { flags.push(f.clone()) }
+        for d in u.include_dirs { flags.push("-I$d") }
+    }
+    for f in flags {
+        if f == "-fvisibility=hidden" || f == "-mtls-dialect=gnu2" { continue }
+        if !blood.drive_core.c_flag_allowed(f, true) { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// The flag that would let `clang` read another argument list than the one the build keys: an
+/// `@file` response file (Clang expands it before it parses a single flag, forwarded operand or
+/// not), a driver config-file option (`--config`, `--config=`, `--config-system-dir=`,
+/// `--config-user-dir=`), or a flag that takes the next argument left last, which would swallow
+/// the `-I`, `-o` or source the build appends after it. `c_flags_refused` never admits any of
+/// these; this backstops every plan before a probe, compile, or IR export starts.
+priv fn native_flags_hazard(flags: Vec<str>) -> Option<str> {
+    for f in flags {
+        if f.starts_with("@") { return .Some(f.clone()) }
+    }
+    let i: u64 = 0
+    while i < flags.len() {
+        let f = flags[i]
+        if native_is_config_flag(f) { return .Some(f.clone()) }
+        if np_flag_takes_next_arg(f) {
+            if i + 1 >= flags.len() { return .Some(f.clone()) }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn dep_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Whether `text[i]` (`':'`) is a Windows drive prefix (`C:\...` or `C:/...`), never the
+/// Makefile rule target separator.
+priv fn dep_is_drive_colon(text: str, i: u64) -> bool {
+    if i == 0 || i + 1 >= text.len { return false }
+    if !blood.drive_core.ascii_is_alpha(text.byte(i - 1)) { return false }
+    if i >= 2 && !dep_is_ws(text.byte(i - 2)) { return false }
+    let nxt = text.byte(i + 1)
+    nxt == '\\' || nxt == '/'
+}
+
+/// Parse a Makefile depfile (`clang -MD -MF`) into sorted, unique prerequisite paths.
+priv fn native_parse_depfile(text: str) -> Vec<str> {
+    let n = text.len; let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '\\' && i + 1 < n { i = i + 2; continue }
+        if text.byte(i) == ':' && !dep_is_drive_colon(text, i) { i = i + 1; break }
+        i = i + 1
+    }
+    let seen = Set.new<str>(); let raw: Vec<str> = []; let cur = std.bytes.Bytes.new()
+    while i < n {
+        let b = text.byte(i)
+        if b == '\\' && i + 1 < n {
+            let nxt = text.byte(i + 1)
+            if nxt == '\n' { i = i + 2; continue }
+            if nxt == '\r' && i + 2 < n && text.byte(i + 2) == '\n' { i = i + 3; continue }
+            if nxt == ' ' || nxt == '\t' || nxt == '\\' || nxt == '#' || nxt == ':' { cur.push_byte(nxt); i = i + 2; continue }
+        }
+        if b == '$' && i + 1 < n && text.byte(i + 1) == '$' { cur.push_byte('$'); i = i + 2; continue }
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if cur.len() > 0 {
+                if (try std.bytes.to_str(cur.view_of())).ok() is Option.Some(tok) && tok != "" && seen.insert(tok.clone()) { raw.push(tok) }
+                cur = std.bytes.Bytes.new()
+            }
+            i = i + 1; continue
+        }
+        cur.push_byte(b); i = i + 1
+    }
+    if cur.len() > 0 && (try std.bytes.to_str(cur.view_of())).ok() is Option.Some(tok) && tok != "" && seen.insert(tok.clone()) { raw.push(tok) }
+    raw.sort()
+    raw
+}
+
+/// A generated header can make an existing dangling link usable without
+/// changing the directory entry. Follow only links, and record the target
+/// kind or lookup error; the depfile handles the selected header's bytes.
+priv fn native_search_entry(dir: str, e: std.sys.DirEntry) -> str needs { std.os.Libc } {
+    if !(e.kind is .Symlink) { return "${e.kind}:${e.name}" }
+    let path = std.bytes.of_str(blood.drive_core.path_join_sep(dir, e.name))
+    let target = try {
+        let st = std.sys.stat_meta(std.os.stat_bytes(path.view_of())?)
+        "${st.kind}"
+    } catch { std.os.Errno { code } => "errno=$code" }
+    "${e.kind}:$target:${e.name}"
+}
+
+/// The environment a native compile still reads for its headers: `SDKROOT` picks the Apple SDK and
+/// `INCLUDE` the MSVC headers. The scrubbed include-path and option-override variables are never
+/// among them (`NATIVE_SCRUBBED_ENV`).
+const NATIVE_INCLUDE_ENV: [str; 2] = ["SDKROOT", "INCLUDE"]
+
+/// Include-path and option-override variables Clang would read from the caller's environment.
+/// Every `clang` a native compile or probe starts runs without them (`native_cc_command`), so a
+/// package's sources see only the flags, `include_dirs`, and `-I` its manifest declares.
+pub const NATIVE_SCRUBBED_ENV: [str; 6] = ["CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH", "OBJCPLUS_INCLUDE_PATH", "CCC_OVERRIDE_OPTIONS"]
+
+/// The inherited environment without `NATIVE_SCRUBBED_ENV` (names matched ASCII
+/// case-insensitively, as Windows reads them).
+pub fn native_cc_env() -> Vec<str> needs { std.os.Libc } {
+    let inherited = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    let out: Vec<str> = []
+    for e in inherited {
+        let scrubbed = for name in NATIVE_SCRUBBED_ENV { if blood.drive_core.ascii_starts_with_ignore_case(e, "$name=") { break true } } else { false }
+        if !scrubbed { out.push(e.clone()) }
+    }
+    out
+}
+
+/// `argv` as the `Command` a native compile or probe runs: stderr captured, stdout dropped, and
+/// `env` (`native_cc_env`) in place of the inherited environment.
+priv fn native_cc_command(argv: Vec<str>, env: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.argv_command(argv)
+    cmd.env = Option.Some(env.clone())
+    cmd
+}
+
+/// Shared ordered compiler-identity prefix for `native_dep_cache_path` and `native_job_key`:
+/// `cc.version`, `cc.target`, optional `cdrv:<c_driver_id>`, `cc.flags`, `target_flag`, and
+/// per-unit `flags`. Preserves exact `native_field` framing for both digest domains.
+priv fn native_push_identity_fields(mut m: std.bytes.Bytes, cc: CcIdentity, c_driver_id: str, target_flag: str, flags: Vec<str>) {
+    native_field(mut m, cc.version)
+    native_field(mut m, cc.target)
+    if c_driver_id != "" { native_field(mut m, "cdrv:$c_driver_id") }
+    for f in cc.flags { native_field(mut m, f) }
+    native_field(mut m, target_flag)
+    for f in flags { native_field(mut m, f) }
+}
+
+priv fn native_dep_cache_path(plan: NativePlan, src_path: str, c_driver_id: str, flags: Vec<str>, src: [u8]) -> str needs { std.os.Libc } {
+    let m = std.bytes.Bytes.new()
+    native_push_identity_fields(mut m, plan.cc, c_driver_id, plan.target_flag, flags)
+    for d in plan.include_dirs { native_field(mut m, d) }
+    // Clang inherits additional include roots. The old depfile can still be
+    // perfectly readable after the search order changes. Preserve order, raw
+    // path bytes and the distinction between an empty value and an unset one.
+    provide { std.sys.SystemEnv } {
+        for name in NATIVE_INCLUDE_ENV {
+            match std.sys.Env.var_bytes(name) {
+                .Some(value) => { m.push_byte(1); native_field_bytes(mut m, value.view_of()) }
+                .None => m.push_byte(0)
+            }
+        }
+    }
+    native_field(mut m, src_path); native_field_bytes(mut m, src)
+    "${plan.objs_dir}/c${blood.digest("blood.native.dep.v4", m.view_of()).hex()}.d"
+}
+
+/// One key field: its byte length, a newline, then its bytes, so no two field lists can spell one
+/// material and a field whose bytes move a boundary makes a different object.
+priv fn native_field(mut m: std.bytes.Bytes, text: str) {
+    m.push_str("${text.len}\n")
+    m.push_str(text)
+}
+
+/// One key field from raw bytes (`native_field`), for a source or a header.
+priv fn native_field_bytes(mut m: std.bytes.Bytes, bytes: [u8]) {
+    m.push_str("${bytes.len}\n")
+    m.push_bytes(bytes)
+}
+
+/// Clang expands date and time macros from SOURCE_DATE_EPOCH, even in
+/// include directives. Bind the epoch to the digest checked on depfile
+/// hits and used in object keys. An empty value is distinct from unset.
+priv fn native_preprocessor_digest(headers: blood.Hash, epoch: Option<std.bytes.Bytes>) -> blood.Hash {
+    let m = std.bytes.Bytes.new()
+    m.push_bytes(blood.hash_to_bytes(headers))
+    if epoch is .Some(value) { native_field_bytes(mut m, value.view_of()) }
+    blood.digest("b2.native.cpp.v1", m.view_of())
+}
+
+/// The digest of the selected paths, their contents and the reproducible build epoch.
+priv fn native_header_digest(mut disk: blood.drive_core.Disk, headers: Vec<str>) -> blood.Hash needs { std.os.Libc } fails { NotFound, blood.drive_core.IoFailed } {
+    let memo = NativeProbeMemo.new()
+    let (digest, _) = np_headers_digest(mut disk, mut memo, headers, false)?
+    digest
+}
+
+/// One native object's key: `BLAKE3("blood.native.obj.v2", …)` over the compiler identity, the
+/// deployment target, the flags, the ordered `include_dirs` and ordered `NATIVE_INCLUDE_ENV`
+/// roots (when non-empty, so `#include_next` order flips `[A, B]` vs `[B, A]` or `CPATH=A:B` vs
+/// `CPATH=B:A` never collide even when the sorted depfile set matches), the source bytes and the
+/// header digest.
+priv fn native_job_key(
+    cc: CcIdentity,
+    target_flag: str,
+    flags: Vec<str>,
+    include_dirs: Vec<str>,
+    env_inc: Vec<(str, std.bytes.Bytes)>,
+    src_path: str,
+    c_driver_id: str,
+    src: [u8],
+    headers: blood.Hash,
+) -> blood.Hash {
+    let m = std.bytes.Bytes.new()
+    native_push_identity_fields(mut m, cc, c_driver_id, target_flag, flags)
+    if include_dirs.len() > 0 {
+        native_field(mut m, "incdirs:${include_dirs.len()}")
+        for d in include_dirs { native_field(mut m, d) }
+    }
+    if env_inc.len() > 0 {
+        native_field(mut m, "incenv:${env_inc.len()}")
+        for (ename, eval_bytes) in env_inc {
+            native_field(mut m, ename)
+            native_field_bytes(mut m, eval_bytes.view_of())
+        }
+    }
+    if src_path != "" {
+        native_field(mut m, "srcpath:$src_path")
+    }
+    native_field_bytes(mut m, src)
+    native_field(mut m, headers.hex())
+    blood.digest("blood.native.obj.v2", m.view_of())
+}
+
+priv fn native_obj_key(cc: CcIdentity, target_flag: str, flags: Vec<str>, src: [u8], headers: blood.Hash) -> blood.Hash {
+    native_job_key(cc, target_flag, flags, [], [], "", "", src, headers)
+}
+
+/// One native object's place in `objs_dir`: `c<hex>.o`, beside the LLVM emitters' `o<hex>.o` so a
+/// cache reader tells a C object from a `.ll` one by its name alone.
+pub fn native_obj_path(objs_dir: str, key: blood.Hash) -> str { "$objs_dir/c${key.hex()}.o" }
+
+/// Target library filename dialect for `native_lib_cands`.
+@derive(Copy)
+priv enum NativeLibOs { Apple, Windows, Elf }
+
+/// Candidate filenames a linker searches for `-l<name>`.
+priv fn native_lib_cands(l: str, os: NativeLibOs) -> Vec<str> {
+    if l.starts_with(":") {
+        return if l.len > 1 { [l[1u64..l.len].clone()] } else { [] }
+    }
+    match os {
+        NativeLibOs.Apple => {
+            let ext = compiler.target_profile(compiler.LlvmTarget.Aarch64MacOs).dylib_ext()
+            ["lib$l$ext", "lib$l.tbd", "lib$l.a"]
+        }
+        NativeLibOs.Windows => if blood.drive_core.ascii_ends_with_ignore_case(l, ".lib") {
+            [l.clone()]
+        } else {
+            ["$l.lib", "lib$l.lib", "lib$l.a"]
+        }
+        NativeLibOs.Elf => {
+            let ext = compiler.target_profile(compiler.LlvmTarget.X86_64Linux).dylib_ext()
+            ["lib$l$ext", "lib$l.a"]
+        }
+    }
+}
+
+/// The **last** Apple linker sysroot in `list`: a compiler `-isysroot` / `--sysroot` (the driver
+/// hands it to `ld`), `-syslibroot`, or `-syslibroot,<dir>` inside any `-Wl,` flag (including a
+/// trailing `-syslibroot` paired with the first element of the immediately following `-Wl,` flag,
+/// e.g. `-Wl,-syslibroot -Wl,/sdk`). A flag forwarded to the linker counts exactly when its `-Wl,`
+/// spelling does: `-Xlinker -syslibroot -Xlinker X` names `X`, while `-Xlinker --sysroot=X` names
+/// nothing.
+priv fn np_last_link_sysroot_in(list: Vec<str>) -> Option<str> {
+    let found: Option<str> = .None
+    let pending_wl_sysroot = false
+    let i: u64 = 0
+    while i < list.len() {
+        let f = list[i]
+        let expect_wl_val = pending_wl_sysroot
+        pending_wl_sysroot = false
+        if (f == "-isysroot" || f == "-syslibroot" || f == "--sysroot") && i + 1 < list.len() {
+            let v = list[i + 1].trim()
+            if v != "" { found = .Some(blood.drive_core.path_to_slashes(v)) }
+            i += 2
+            continue
+        }
+        if f == "-Xlinker" && i + 3 < list.len() && list[i + 1] == "-syslibroot" && list[i + 2] == "-Xlinker" {
+            let v = list[i + 3].trim()
+            if v != "" { found = .Some(blood.drive_core.path_to_slashes(v)) }
+            i += 4
+            continue
+        }
+        if np_flag_takes_next_arg(f) && i + 1 < list.len() {
+            i += 2
+            continue
+        }
+        if f.starts_with("-isysroot") && f.len() > 9 {
+            let v = f[9..f.len()].trim()
+            if v != "" { found = .Some(blood.drive_core.path_to_slashes(v)) }
+        } else if f.starts_with("--sysroot=") && f.len() > 10 {
+            let v = f[10..f.len()].trim()
+            if v != "" { found = .Some(blood.drive_core.path_to_slashes(v)) }
+        } else if f.starts_with("-Wl,") && f.len() > 4 {
+            // Clang forwards nothing for bare `-Wl,`, yet `pending_wl_sysroot` is cleared above;
+            // bare `-Wl,` and intervening `-O2`/`-Xlinker` between `-Wl,-syslibroot` and `-Wl,/sdk`
+            // are intentionally not paired across here (known narrowing matching prior behavior).
+            let parts = f.split(",")
+            let j: u64 = 1
+            if expect_wl_val && j < parts.len() {
+                let v = parts[j].trim()
+                if v != "" { found = .Some(blood.drive_core.path_to_slashes(v)) }
+                j = 2
+            }
+            while j < parts.len() {
+                if parts[j] == "-syslibroot" {
+                    if j + 1 < parts.len() {
+                        let v = parts[j + 1].trim()
+                        if v != "" { found = .Some(blood.drive_core.path_to_slashes(v)) }
+                        j += 2
+                    } else {
+                        pending_wl_sysroot = true
+                        j += 1
+                    }
+                } else {
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+/// Zero-spawn lookup of the active host `MacOSX.sdk` directory (`DEVELOPER_DIR`, Xcode.app, or CLT).
+pub fn np_default_macos_sdk_dir() -> Option<str> needs { std.os.Libc } {
+    if !std.os.macos() { return .None }
+    let cands: Vec<str> = []
+    if provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("DEVELOPER_DIR") } is .Some(raw) {
+        if (try std.bytes.to_str(raw.view_of())).ok() is .Some(dev) {
+            let d = blood.drive_core.path_to_slashes(dev.trim())
+            if d != "" {
+                cands.push("$d/$NP_XCODE_MACOS_SDKS_REL/MacOSX.sdk")
+                cands.push("$d/SDKs/MacOSX.sdk")
+            }
+        }
+    }
+    cands.push("$NP_XCODE_DEV_DIR/$NP_XCODE_MACOS_SDKS_REL/MacOSX.sdk")
+    cands.push("$NP_CLT_DEV_DIR/SDKs/MacOSX.sdk")
+    for p in cands {
+        let ok = try { std.os.exists(p)? } catch { std.os.Errno { .. } => false }
+        if ok { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Extract an active Apple **linker** sysroot from `cc_flags`, `ld_flags` (last flag wins, never
+/// reading C-only `c_flags`), or `SDKROOT`.
+pub fn native_apple_link_sysroot(cc_flags: Vec<str>, ld_flags: Vec<str>) -> Option<str> needs { std.os.Libc } {
+    if np_last_link_sysroot_in(ld_flags) is .Some(sr) { return .Some(sr) }
+    if np_last_link_sysroot_in(cc_flags) is .Some(sr) { return .Some(sr) }
+    if provide { std.sys.SystemEnv } { std.sys.Env.var_bytes("SDKROOT") } is .Some(raw) {
+        if (try std.bytes.to_str(raw.view_of())).ok() is .Some(sdk) {
+            let trimmed = sdk.trim()
+            if trimmed != "" { return .Some(blood.drive_core.path_to_slashes(trimmed)) }
+        }
+    }
+    .None
+}

@@ -1,0 +1,584 @@
+/// Git revision specifier parsing (`rev_parse`), commit DAG traversal (`Walk`), and
+/// `merge_base` computation. Pure Blood (`needs { std.sys.Fs }`, zero shell-outs).
+namespace git.rev
+
+/// Maximum commits visited in a single traversal or merge-base search by default.
+pub const DEFAULT_MAX_VISITED: u64 = 1_000_000u64
+
+/// Ordering of commits returned by [[Walk.walk]].
+@derive(Eq, Show, Copy)
+pub enum SortOrder {
+    /// Descending committer timestamp (default `git log` / `git rev-list` order).
+    CommitDate
+    /// Topological order: every child appears before all of its parents, with committer timestamp
+    /// tie-breaking (`git rev-list --topo-order`).
+    Topo
+}
+
+/// Configuration for a [[Walk]].
+@derive(Eq, Show, Copy)
+pub struct WalkOptions {
+    pub order: SortOrder = SortOrder.CommitDate
+    /// Follow only the first parent of merge commits (`git log --first-parent`).
+    pub first_parent: bool = false
+    /// Maximum number of commits to return (`0` = unlimited).
+    pub max_count: u64 = 0u64
+    /// Safety ceiling on total commits inspected during traversal.
+    pub max_visited: u64 = DEFAULT_MAX_VISITED
+}
+
+pub fn WalkOptions.default() -> WalkOptions { WalkOptions {} }
+
+/// One commit yielded by [[Walk.walk]].
+pub struct Entry {
+    pub oid: git.Oid
+    pub commit: git.object.Commit
+}
+
+// ---------------------------------------------------------------------------------------------
+// Revision specifier parsing (gitrevisions(7))
+// ---------------------------------------------------------------------------------------------
+
+/// Resolves a Git revision specifier to its target OID:
+/// - `@` (alias for `HEAD`)
+/// - Full or abbreviated ref names (Git's 6-rule lookup: `<r>`, `refs/<r>`, `refs/tags/<r>`,
+///   `refs/heads/<r>`, `refs/remotes/<r>`, `refs/remotes/<r>/HEAD`)
+/// - Full or abbreviated hex OID (>= 4 hex chars)
+/// - Chained ancestry & peel suffixes: `~`, `~N`, `^`, `^N`, `^{commit}`, `^{tree}`, `^{tag}`,
+///   `^{blob}`, `^{}`
+/// - Tree path lookups: `<rev>:<path>`
+pub fn rev_parse(
+    repo: git.Repo, mut store: git.object.Store, spec: str,
+) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if spec.len() == 0u64 { fail git.Error.BadRevSpec }
+    // Check for `<rev>:<path>` where `:` is not inside `^{...}`
+    let colon: Option<u64> = find_path_colon(spec)
+    if colon is .Some(ci) {
+        let rev_part: str = spec[0u64..ci].clone()
+        let path_part: str = spec[ci + 1u64..spec.len()].clone()
+        if rev_part.len() == 0u64 || path_part.len() == 0u64 { fail git.Error.BadRevSpec }
+        let base_oid: git.Oid = rev_parse_expr(repo, mut store, rev_part)?
+        let tree_oid: git.Oid = store.peel_to_tree(base_oid)?
+        let ent: git.object.TreeEntry = store.read_tree_path(tree_oid, path_part)?
+        return ent.oid
+    }
+    rev_parse_expr(repo, mut store, spec)?
+}
+
+/// Finds the first `:` in `spec` outside `{...}` braces.
+priv fn find_path_colon(spec: str) -> Option<u64> {
+    let depth: u64 = 0u64
+    for i in 0u64..spec.len() {
+        let c: u8 = spec.byte(i)
+        if c == '{' { depth += 1u64 }
+        else if c == '}' && depth > 0u64 { depth -= 1u64 }
+        else if c == ':' && depth == 0u64 { return .Some(i) }
+    }
+    .None
+}
+
+/// Resolves a revision expression without `:<path>`.
+priv fn rev_parse_expr(
+    repo: git.Repo, mut store: git.object.Store, spec: str,
+) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let n: u64 = spec.len()
+    let split: u64 = 0u64
+    while split < n && spec.byte(split) != '^' && spec.byte(split) != '~' {
+        split += 1u64
+    }
+    if split == 0u64 { fail git.Error.BadRevSpec }
+    let base_name: str = spec[0u64..split].clone()
+    let cur: git.Oid = resolve_base(repo, store, base_name)?
+    let i: u64 = split
+    while i < n {
+        let c: u8 = spec.byte(i)
+        if c == '~' {
+            i += 1u64
+            let steps: u64 = 1u64
+            if i < n && spec.byte(i) >= '0' && spec.byte(i) <= '9' {
+                steps = parse_rev_num(spec, mut i)?
+            }
+            let (cid, commit0): (git.Oid, git.object.Commit) = store.peel_to_commit(cur)?
+            cur = cid
+            let commit: git.object.Commit = commit0
+            for _ in 0u64..steps {
+                if commit.parents.len() == 0u64 { fail git.Error.BadRevSpec }
+                cur = commit.parents[0u64]
+                commit = store.read_commit(cur)?
+            }
+        } else if c == '^' {
+            i += 1u64
+            if i < n && spec.byte(i) == '{' {
+                let close: u64 = std.bytes.find_byte(spec, i + 1u64, n, '}')
+                if close >= n { fail git.Error.BadRevSpec }
+                let kind_str: str = spec[i + 1u64..close].clone()
+                i = close + 1u64
+                if kind_str == "" {
+                    let (peeled, _): (git.Oid, git.ObjectKind) = store.peel_non_tag(cur)?
+                    cur = peeled
+                } else if kind_str == "commit" {
+                    let (cid, _): (git.Oid, git.object.Commit) = store.peel_to_commit(cur)?
+                    cur = cid
+                } else if kind_str == "tree" {
+                    cur = store.peel_to_tree(cur)?
+                } else if kind_str == "tag" {
+                    let hdr: git.object.Header = store.read_header(cur)?
+                    if !(hdr.kind is git.ObjectKind.Tag) { fail git.Error.BadRevSpec }
+                } else if kind_str == "blob" {
+                    let (peeled, k): (git.Oid, git.ObjectKind) = store.peel_non_tag(cur)?
+                    if !(k is git.ObjectKind.Blob) { fail git.Error.BadRevSpec }
+                    cur = peeled
+                } else {
+                    fail git.Error.BadRevSpec
+                }
+            } else {
+                let parent_idx: u64 = 1u64
+                if i < n && spec.byte(i) >= '0' && spec.byte(i) <= '9' {
+                    parent_idx = parse_rev_num(spec, mut i)?
+                }
+                let (cid, commit): (git.Oid, git.object.Commit) = store.peel_to_commit(cur)?
+                if parent_idx == 0u64 {
+                    cur = cid
+                } else if parent_idx <= commit.parents.len() {
+                    cur = commit.parents[parent_idx - 1u64]
+                } else {
+                    fail git.Error.BadRevSpec
+                }
+            }
+        } else {
+            fail git.Error.BadRevSpec
+        }
+    }
+    cur
+}
+
+/// Parses an ASCII non-negative integer for `~N` / `^N` (bounded to 1_000_000).
+priv fn parse_rev_num(spec: str, mut i: u64) -> u64 fails { git.Error } {
+    let val: u64 = 0u64
+    let n: u64 = spec.len()
+    while i < n && spec.byte(i) >= '0' && spec.byte(i) <= '9' {
+        let d: u64 = (spec.byte(i) - '0').to_u64()
+        if val > 1_000_000u64 { fail git.Error.BadRevSpec }
+        val = val * 10u64 + d
+        i += 1u64
+    }
+    val
+}
+
+/// Resolves a base revision name (`@`, 6-rule ref lookup, or full/abbreviated hex OID).
+priv fn resolve_base(
+    repo: git.Repo, store: git.object.Store, raw_name: str,
+) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let name: str = if raw_name == "@" { "HEAD" } else { raw_name.clone() }
+    // Try Git's 6-rule ref lookup when the name is a valid ref token
+    if git.refs.is_safe_ref_name(name) {
+        let candidates: Vec<str> = [
+            name.clone(),
+            "refs/${name}",
+            "refs/tags/${name}",
+            "refs/heads/${name}",
+            "refs/remotes/${name}",
+            "refs/remotes/${name}/HEAD",
+        ]
+        for cand in candidates {
+            let hit: Option<git.Oid> = try { .Some(git.refs.resolve_ref_fmt(repo, store.format, cand)?) } catch {
+                git.Error.RefNotFound | git.Error.BadRef => .None,
+                e => fail e,
+            }
+            if hit is .Some(id) { return id }
+        }
+    }
+    // Fall back to hex OID / abbreviated prefix
+    try { store.resolve_prefix(name)? } catch {
+        git.Error.InvalidOid => fail git.Error.BadRevSpec,
+        e => fail e,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commit DAG traversal (Walk) & merge-base
+// ---------------------------------------------------------------------------------------------
+
+/// Priority queue item for descending committer timestamp traversal.
+@derive(Copy)
+priv struct HeapItem {
+    priv timestamp: i64
+    priv seq: u64
+    priv oid: git.Oid
+}
+
+/// Binary max-heap ordered by `(timestamp DESC, seq ASC)`.
+priv fn heap_higher(a: HeapItem, b: HeapItem) -> bool {
+    if a.timestamp != b.timestamp { return a.timestamp > b.timestamp }
+    a.seq < b.seq
+}
+
+priv fn heap_push(mut h: Vec<HeapItem>, item: HeapItem) {
+    h.push(item)
+    let i: u64 = h.len() - 1u64
+    while i > 0u64 {
+        let p: u64 = (i - 1u64) >> 1u64
+        if heap_higher(h[i], h[p]) {
+            let tmp: HeapItem = h[p]
+            h[p] = h[i]
+            h[i] = tmp
+            i = p
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut h: Vec<HeapItem>) -> Option<HeapItem> {
+    let n: u64 = h.len()
+    if n == 0u64 { return .None }
+    let top: HeapItem = h[0u64]
+    let last: HeapItem = h[n - 1u64]
+    h.truncate(n - 1u64)
+    let m: u64 = n - 1u64
+    if m > 0u64 {
+        h[0u64] = last
+        let i: u64 = 0u64
+        while true {
+            let l: u64 = i * 2u64 + 1u64
+            let r: u64 = l + 1u64
+            let best: u64 = i
+            if l < m && heap_higher(h[l], h[best]) { best = l }
+            if r < m && heap_higher(h[r], h[best]) { best = r }
+            if best == i { break }
+            let tmp: HeapItem = h[i]
+            h[i] = h[best]
+            h[best] = tmp
+            i = best
+        }
+    }
+    .Some(top)
+}
+
+/// Stateful commit graph walker supporting `push`, `hide`, `A..B` / `A...B` ranges,
+/// `CommitDate` and `Topo` ordering, and `--first-parent`.
+pub struct Walk {
+    pub options: WalkOptions
+    priv include: Vec<git.Oid>
+    priv exclude: Vec<git.Oid>
+}
+
+pub fn Walk.new(options: WalkOptions) -> Walk {
+    Walk { options: options, include: [], exclude: [] }
+}
+
+/// Adds a starting commit (or tag peeling to commit) to include.
+pub fn Walk.push(mut w: Walk, oid: git.Oid) {
+    w.include.push(oid)
+}
+
+/// Marks a commit and all its ancestors as excluded (`^oid`).
+pub fn Walk.hide(mut w: Walk, oid: git.Oid) {
+    w.exclude.push(oid)
+}
+
+/// Parses a single rev, `^rev`, `A..B`, or `A...B` expression and updates `w`.
+pub fn Walk.push_range(
+    mut w: Walk, repo: git.Repo, mut store: git.object.Store, expr: str,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if expr.len() == 0u64 { fail git.Error.BadRevSpec }
+    // Check `...` first, then `..`
+    if find_dots(expr, 3u64) is .Some(at) {
+        let left_s: str = if at == 0u64 { "HEAD" } else { expr[0u64..at].clone() }
+        let right_s: str = if at + 3u64 >= expr.len() { "HEAD" } else { expr[at + 3u64..expr.len()].clone() }
+        let a: git.Oid = rev_parse(repo, mut store, left_s)?
+        let b: git.Oid = rev_parse(repo, mut store, right_s)?
+        w.push(a)
+        w.push(b)
+        let bases: Vec<git.Oid> = merge_bases(mut store, a, b)?
+        for mb in bases { w.hide(mb) }
+        return
+    }
+    if find_dots(expr, 2u64) is .Some(at) {
+        let left_s: str = if at == 0u64 { "HEAD" } else { expr[0u64..at].clone() }
+        let right_s: str = if at + 2u64 >= expr.len() { "HEAD" } else { expr[at + 2u64..expr.len()].clone() }
+        let a: git.Oid = rev_parse(repo, mut store, left_s)?
+        let b: git.Oid = rev_parse(repo, mut store, right_s)?
+        w.hide(a)
+        w.push(b)
+        return
+    }
+    if expr.byte(0u64) == '^' {
+        let target: git.Oid = rev_parse(repo, mut store, expr[1u64..expr.len()].clone())?
+        w.hide(target)
+        return
+    }
+    let target: git.Oid = rev_parse(repo, mut store, expr)?
+    w.push(target)
+}
+
+/// Finds `count` consecutive `.` bytes in `s` (2 for `..`, 3 for `...`).
+priv fn find_dots(s: str, count: u64) -> Option<u64> {
+    let n: u64 = s.len()
+    if n < count { return .None }
+    let i: u64 = 0u64
+    while i + count <= n {
+        let ok: bool = for k in 0u64..count {
+            if s.byte(i + k) != '.' { break false }
+        } else { true }
+        if ok {
+            // Ensure `..` doesn't match the prefix of `...`
+            if count == 2u64 && i + 2u64 < n && s.byte(i + 2u64) == '.' {
+                i += 3u64
+                continue
+            }
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Flag bits on visited commits during `Walk`:
+/// bit 0 (1): queued/seen; bit 1 (2): uninteresting (excluded); bit 2 (4): emitted.
+priv const FLAG_SEEN: u8 = 1u8
+priv const FLAG_UNINTERESTING: u8 = 2u8
+priv const FLAG_EMITTED: u8 = 4u8
+
+/// Executes the configured commit traversal and returns the commits in the requested order.
+pub fn Walk.walk(w: Walk, mut store: git.object.Store) -> Vec<Entry> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let flags: std.Map<git.Oid, u8> = std.Map.new()
+    let commits: std.Map<git.Oid, git.object.Commit> = std.Map.new()
+    let heap: Vec<HeapItem> = []
+    let seq: u64 = 0u64
+    let interesting_in_heap: u64 = 0u64
+
+    // Seed excluded roots first
+    for raw_id in w.exclude {
+        let (cid, c): (git.Oid, git.object.Commit) = store.peel_to_commit(raw_id)?
+        let prev: u8 = flags.get_cloned(cid) ?? 0u8
+        if (prev & FLAG_SEEN) == 0u8 {
+            flags.insert(cid, FLAG_SEEN | FLAG_UNINTERESTING)
+            let ts: i64 = c.committer.timestamp
+            commits.insert(cid, c)
+            heap_push(mut heap, HeapItem { timestamp: ts, seq: seq, oid: cid })
+            seq += 1u64
+        } else if (prev & FLAG_UNINTERESTING) == 0u8 {
+            flags.insert(cid, prev | FLAG_UNINTERESTING)
+        }
+    }
+
+    // Seed included roots
+    for raw_id in w.include {
+        let (cid, c): (git.Oid, git.object.Commit) = store.peel_to_commit(raw_id)?
+        let prev: u8 = flags.get_cloned(cid) ?? 0u8
+        if (prev & FLAG_SEEN) == 0u8 {
+            flags.insert(cid, FLAG_SEEN)
+            let ts: i64 = c.committer.timestamp
+            commits.insert(cid, c)
+            heap_push(mut heap, HeapItem { timestamp: ts, seq: seq, oid: cid })
+            seq += 1u64
+            interesting_in_heap += 1u64
+        }
+    }
+
+    let collected: Vec<git.Oid> = []
+    let visited: u64 = 0u64
+    let is_topo: bool = w.options.order is SortOrder.Topo
+
+    while interesting_in_heap > 0u64 && visited < w.options.max_visited {
+        let .Some(item) = heap_pop(mut heap) else { break }
+        visited += 1u64
+        let f: u8 = flags.get_cloned(item.oid) ?? 0u8
+        let unint: bool = (f & FLAG_UNINTERESTING) != 0u8
+        if !unint {
+            if interesting_in_heap > 0u64 { interesting_in_heap -= 1u64 }
+        }
+        if (f & FLAG_EMITTED) != 0u8 { continue }
+        flags.insert(item.oid, f | FLAG_EMITTED)
+        let .Some(c) = commits.get_cloned(item.oid) else { continue }
+        if !unint {
+            collected.push(item.oid)
+            if !is_topo && w.options.max_count > 0u64 && collected.len() >= w.options.max_count {
+                break
+            }
+        }
+        if store.is_shallow(item.oid) { continue }
+        let parent_limit: u64 = if w.options.first_parent && !unint && c.parents.len() > 1u64 { 1u64 } else { c.parents.len() }
+        for pi in 0u64..parent_limit {
+            let pid: git.Oid = c.parents[pi]
+            let pf: u8 = flags.get_cloned(pid) ?? 0u8
+            if unint {
+                if (pf & FLAG_UNINTERESTING) == 0u8 {
+                    let was_queued_int: bool = (pf & FLAG_SEEN) != 0u8 && (pf & FLAG_EMITTED) == 0u8
+                    if was_queued_int && interesting_in_heap > 0u64 { interesting_in_heap -= 1u64 }
+                    flags.insert(pid, pf | FLAG_SEEN | FLAG_UNINTERESTING)
+                    if (pf & FLAG_SEEN) == 0u8 {
+                        let pc: git.object.Commit = store.read_commit(pid)?
+                        let pts: i64 = pc.committer.timestamp
+                        commits.insert(pid, pc)
+                        heap_push(mut heap, HeapItem { timestamp: pts, seq: seq, oid: pid })
+                        seq += 1u64
+                    }
+                }
+            } else if (pf & FLAG_SEEN) == 0u8 {
+                let pc: git.object.Commit = store.read_commit(pid)?
+                let pts: i64 = pc.committer.timestamp
+                flags.insert(pid, FLAG_SEEN)
+                commits.insert(pid, pc)
+                heap_push(mut heap, HeapItem { timestamp: pts, seq: seq, oid: pid })
+                seq += 1u64
+                interesting_in_heap += 1u64
+            }
+        }
+    }
+
+    if is_topo {
+        return topo_order_entries(collected, commits, w.options.first_parent, w.options.max_count)
+    }
+
+    let out: Vec<Entry> = Vec.with_capacity<Entry>(collected.len())
+    for oid in collected {
+        if commits.get_cloned(oid) is .Some(c) {
+            out.push(Entry { oid: oid, commit: c })
+        }
+    }
+    out
+}
+
+/// Kahn's topological sort over `collected` with committer-timestamp descending tie-breaking.
+priv fn topo_order_entries(
+    collected: Vec<git.Oid>,
+    commits: std.Map<git.Oid, git.object.Commit>,
+    first_parent: bool,
+    max_count: u64,
+) -> Vec<Entry> {
+    let in_deg: std.Map<git.Oid, u64> = std.Map.new()
+    for oid in collected { in_deg.insert(oid, 0u64) }
+    for oid in collected {
+        if commits.get_view(oid) is .Some(c) {
+            let plim: u64 = if first_parent && c.parents.len() > 1u64 { 1u64 } else { c.parents.len() }
+            for pi in 0u64..plim {
+                let pid: git.Oid = c.parents[pi]
+                if in_deg.get_cloned(pid) is .Some(d) {
+                    in_deg.insert(pid, d + 1u64)
+                }
+            }
+        }
+    }
+    let ready: Vec<HeapItem> = []
+    let seq: u64 = 0u64
+    for oid in collected {
+        if (in_deg.get_cloned(oid) ?? 1u64) == 0u64 {
+            if commits.get_view(oid) is .Some(c) {
+                heap_push(mut ready, HeapItem { timestamp: c.committer.timestamp, seq: seq, oid: oid })
+                seq += 1u64
+            }
+        }
+    }
+    let out: Vec<Entry> = Vec.with_capacity<Entry>(collected.len())
+    while heap_pop(mut ready) is .Some(item) {
+        if commits.get_cloned(item.oid) is .Some(c) {
+            let plim: u64 = if first_parent && c.parents.len() > 1u64 { 1u64 } else { c.parents.len() }
+            let parents: Vec<git.Oid> = []
+            for pi in 0u64..plim { parents.push(c.parents[pi]) }
+            out.push(Entry { oid: item.oid, commit: c })
+            if max_count > 0u64 && out.len() >= max_count { break }
+            for pid in parents {
+                if in_deg.get_cloned(pid) is .Some(d) {
+                    let nd: u64 = if d > 0u64 { d - 1u64 } else { 0u64 }
+                    in_deg.insert(pid, nd)
+                    if nd == 0u64 {
+                        if commits.get_view(pid) is .Some(pc) {
+                            heap_push(mut ready, HeapItem { timestamp: pc.committer.timestamp, seq: seq, oid: pid })
+                            seq += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Computes the lowest common ancestor(s) (merge bases) of commits `a` and `b`, matching
+/// `git merge-base --all a b`.
+pub fn merge_bases(
+    mut store: git.object.Store, a_raw: git.Oid, b_raw: git.Oid,
+) -> Vec<git.Oid> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let (a, ca): (git.Oid, git.object.Commit) = store.peel_to_commit(a_raw)?
+    let (b, cb): (git.Oid, git.object.Commit) = store.peel_to_commit(b_raw)?
+    if a == b { return [a] }
+
+    // bit 0 = reachable from A, bit 1 = reachable from B, bit 2 = stale (ancestor of a common ancestor)
+    let marks: std.Map<git.Oid, u8> = std.Map.new()
+    let commits: std.Map<git.Oid, git.object.Commit> = std.Map.new()
+    let heap: Vec<HeapItem> = []
+    let seq: u64 = 0u64
+
+    marks.insert(a, 1u8)
+    let tsa: i64 = ca.committer.timestamp
+    commits.insert(a, ca)
+    heap_push(mut heap, HeapItem { timestamp: tsa, seq: seq, oid: a }); seq += 1u64
+
+    marks.insert(b, 2u8)
+    let tsb: i64 = cb.committer.timestamp
+    commits.insert(b, cb)
+    heap_push(mut heap, HeapItem { timestamp: tsb, seq: seq, oid: b }); seq += 1u64
+
+    let active_non_stale: u64 = 2u64
+    let candidates: Vec<git.Oid> = []
+    let visited: u64 = 0u64
+
+    while active_non_stale > 0u64 && visited < DEFAULT_MAX_VISITED {
+        let .Some(item) = heap_pop(mut heap) else { break }
+        visited += 1u64
+        let m: u8 = marks.get_cloned(item.oid) ?? 0u8
+        if (m & 4u8) == 0u8 && active_non_stale > 0u64 { active_non_stale -= 1u64 }
+        let prop: u8 = if m == 3u8 {
+            candidates.push(item.oid)
+            7u8
+        } else {
+            m
+        }
+        if store.is_shallow(item.oid) { continue }
+        let .Some(c) = commits.get_cloned(item.oid) else { continue }
+        for pid in c.parents {
+            let pm: u8 = marks.get_cloned(pid) ?? 0u8
+            let nm: u8 = pm | prop
+            if nm != pm {
+                let was_non_stale: bool = pm != 0u8 && (pm & 4u8) == 0u8
+                let now_non_stale: bool = (nm & 4u8) == 0u8
+                marks.insert(pid, nm)
+                if pm == 0u8 {
+                    let pc: git.object.Commit = store.read_commit(pid)?
+                    let pts: i64 = pc.committer.timestamp
+                    commits.insert(pid, pc)
+                    heap_push(mut heap, HeapItem { timestamp: pts, seq: seq, oid: pid }); seq += 1u64
+                    if now_non_stale { active_non_stale += 1u64 }
+                } else {
+                    if was_non_stale && !now_non_stale && active_non_stale > 0u64 {
+                        active_non_stale -= 1u64
+                    }
+                    // Re-queue to propagate newly acquired bits (especially stale bit 4)
+                    if commits.get_view(pid) is .Some(pc) {
+                        heap_push(mut heap, HeapItem { timestamp: pc.committer.timestamp, seq: seq, oid: pid }); seq += 1u64
+                        if now_non_stale { active_non_stale += 1u64 }
+                    }
+                }
+            }
+        }
+    }
+
+    let out: Vec<git.Oid> = []
+    for cid in candidates {
+        if ((marks.get_cloned(cid) ?? 0u8) & 4u8) == 0u8 {
+            let dup: bool = for e in out { if e == cid { break true } } else { false }
+            if !dup { out.push(cid) }
+        }
+    }
+    out
+}
+
+/// Returns the primary merge base of commits `a` and `b`, or `.None` for disjoint histories.
+pub fn merge_base(
+    mut store: git.object.Store, a: git.Oid, b: git.Oid,
+) -> Option<git.Oid> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let all: Vec<git.Oid> = merge_bases(mut store, a, b)?
+    if all.len() == 0u64 { .None } else { .Some(all[0u64]) }
+}

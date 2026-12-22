@@ -1,0 +1,392 @@
+/// Pure-Blood 32-bit Windows `.res` binary emitter for PE executables and DLLs.
+///
+/// Emits deterministic `RT_VERSION` (`VS_VERSION_INFO`) for every Windows PE image and
+/// `RT_MANIFEST` (Type 24, ID 1) for executables (`Executable` / `HostExport`) only, with
+/// zero external resource tools (`rc.exe`, `mt.exe`, `llvm-rc`, `cvtres`) and zero `unsafe`.
+/// Both `clang.exe -fuse-ld=lld` and direct `lld-link.exe` consume `.res` files natively via `@rsp`.
+namespace blood.drive_core;
+
+/// Windows PE image category for resource generation: executables embed `RT_MANIFEST` +
+/// `RT_VERSION` (`VFT_APP`); DLLs embed `RT_VERSION` (`VFT_DLL`) only and never `RT_MANIFEST`.
+@derive(Eq, Copy)
+pub enum WinResKind { Executable, Dll }
+
+/// DPI awareness mode embedded into the executable's `RT_MANIFEST` `<windowsSettings>`.
+@derive(Eq, Copy)
+pub enum WinDpiMode { Default, PerMonitorV2 }
+
+/// Four-part numeric PE version (`major.minor.patch.build`) packed into `VS_FIXEDFILEINFO`.
+@derive(Eq, Copy)
+pub struct WinVersionQuad {
+    major: u16 = blood.BLOOD_VERSION_MAJOR
+    minor: u16 = blood.BLOOD_VERSION_MINOR
+    patch: u16 = blood.BLOOD_VERSION_PATCH
+    build: u16 = blood.BLOOD_VERSION_BUILD
+}
+
+/// Complete specification for a deterministic 32-bit Windows `.res` resource stream.
+@derive(Eq)
+pub struct WinResSpec {
+    kind: WinResKind = WinResKind.Executable
+    dpi: WinDpiMode = WinDpiMode.Default
+    version: WinVersionQuad = WinVersionQuad {}
+    original_filename: str = ""
+    internal_name: str = ""
+    file_description: str = ""
+    product_name: str = "Blood"
+    file_version: str = blood.BLOOD_VERSION_QUAD
+    product_version: str = blood.BLOOD_VERSION_QUAD
+}
+
+pub const WIN_RES_HEADER_SIZE: u32 = 32u32
+pub const WIN_RES_ORDINAL_MARKER: u16 = 0xFFFFu16
+pub const WIN_RES_TYPE_VERSION: u16 = 16u16
+pub const WIN_RES_TYPE_MANIFEST: u16 = 24u16
+pub const WIN_RES_ID_PRIMARY: u16 = 1u16
+pub const WIN_RES_MEM_FLAGS: u16 = 0x0030u16
+pub const WIN_RES_LANG_EN_US: u16 = 0x0409u16
+pub const WIN_RES_CP_UNICODE: u16 = 0x04B0u16
+
+pub const WIN_VS_FFI_SIGNATURE: u32 = 0xFEEF_04BDu32
+pub const WIN_VS_FFI_STRUC_VERSION: u32 = 0x0001_0000u32
+pub const WIN_VS_FFI_FILEFLAGSMASK: u32 = 0x0000_003Fu32
+pub const WIN_VS_FIXEDFILEINFO_SIZE: u16 = 52u16
+pub const WIN_VOS_NT_WINDOWS32: u32 = 0x0004_0004u32
+pub const WIN_VFT_APP: u32 = 0x0000_0001u32
+pub const WIN_VFT_DLL: u32 = 0x0000_0002u32
+
+priv const WIN_RES_MAX_STR_WCHARS: u64 = 512u64
+
+/// Strip an optional ASCII case-insensitive `.exe` or `.dll` suffix matching `kind` for `InternalName`.
+priv fn win_res_internal_stem(basename: str, kind: WinResKind) -> str {
+    let suffix = match kind {
+        WinResKind.Executable => ".exe"
+        WinResKind.Dll => ".dll"
+    }
+    if ascii_ends_with_ignore_case(basename, suffix) && basename.len() > suffix.len() {
+        basename[0u64..(basename.len() - suffix.len())].clone()
+    } else {
+        basename.clone()
+    }
+}
+
+/// Derive a deterministic `WinResSpec` strictly from `path_basename(out_path)` (never a scratch
+/// or `.tmp` path) so repeated links from different temp directories produce identical PE bytes.
+pub fn WinResSpec.for_link(out_path: str, kind: LinkKind, dpi: WinDpiMode) -> WinResSpec {
+    let res_kind = if link_is_shared(kind) { WinResKind.Dll } else { WinResKind.Executable }
+    let raw_base = path_basename(out_path)
+    let original_filename = if raw_base != "" {
+        raw_base
+    } else if res_kind is WinResKind.Dll {
+        "blood.dll"
+    } else {
+        "blood.exe"
+    }
+    let internal_name = win_res_internal_stem(original_filename, res_kind)
+    let file_description = internal_name.clone()
+    WinResSpec {
+        kind: res_kind,
+        dpi,
+        original_filename,
+        internal_name,
+        file_description,
+    }
+}
+
+/// Normalize a linker library name or path (`-luser32`, `:gdi32.lib`, `C:\...\D3D12.LIB`) to its
+/// lowercase stem without `.lib`.
+priv fn win_res_lib_stem_lower(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("-l") && s.len() > 2 {
+        s = s[2u64..s.len()].clone()
+    }
+    if s.starts_with(":") && s.len() > 1 {
+        s = s[1u64..s.len()].clone()
+    }
+    let base = path_basename(s)
+    let stem = if ascii_ends_with_ignore_case(base, ".lib") && base.len() > 4 {
+        base[0u64..(base.len() - 4u64)].clone()
+    } else {
+        base
+    }
+    ascii_lower(stem)
+}
+
+priv fn win_res_is_gui_lib(raw: str) -> bool {
+    let stem = win_res_lib_stem_lower(raw)
+    stem == "user32" || stem == "d3d12" || stem == "gdi32"
+}
+
+priv fn win_res_token_is_gui_flag(tok: str) -> bool {
+    if ascii_starts_with_ignore_case(tok, "/subsystem:windows")
+        || ascii_starts_with_ignore_case(tok, "-subsystem:windows")
+        || ascii_starts_with_ignore_case(tok, "-subsystem,windows")
+        || ascii_starts_with_ignore_case(tok, "--subsystem,windows")
+        || ascii_eq_ignore_case(tok, "-mwindows") {
+        return true
+    }
+    if ascii_starts_with_ignore_case(tok, "/defaultlib:") && tok.len > 12 {
+        return win_res_is_gui_lib(tok[12u64..tok.len])
+    }
+    if ascii_starts_with_ignore_case(tok, "-defaultlib:") && tok.len > 12 {
+        return win_res_is_gui_lib(tok[12u64..tok.len])
+    }
+    if tok.starts_with("-l") && tok.len > 2 {
+        return win_res_is_gui_lib(tok)
+    }
+    if ascii_ends_with_ignore_case(tok, ".lib") {
+        return win_res_is_gui_lib(tok)
+    }
+    false
+}
+
+/// Auto-detect GUI DPI awareness from `inputs.libs` and `inputs.ld_flags`: any reference to
+/// `user32`, `d3d12`, `gdi32`, or `/SUBSYSTEM:WINDOWS` (case-insensitive) enables `PerMonitorV2`.
+pub fn win_res_detect_dpi_mode(inputs: LinkInputs) -> WinDpiMode {
+    for lib in inputs.libs {
+        if link_optional_lib_name(lib) is .None && win_res_is_gui_lib(lib) {
+            return WinDpiMode.PerMonitorV2
+        }
+    }
+    let i: u64 = 0
+    while i < inputs.ld_flags.len() {
+        let f = inputs.ld_flags[i]
+        if f == "-l" && i + 1u64 < inputs.ld_flags.len() {
+            if win_res_is_gui_lib(inputs.ld_flags[i + 1u64]) {
+                return WinDpiMode.PerMonitorV2
+            }
+            i = i + 2u64
+            continue
+        }
+        if f.starts_with("-Wl,") && f.len > 4 {
+            let rest = f[4u64..f.len].clone()
+            let parts = rest.split(",")
+            let j: u64 = 0
+            while j < parts.len() {
+                let part = parts[j]
+                if win_res_token_is_gui_flag(part) {
+                    return WinDpiMode.PerMonitorV2
+                }
+                if (ascii_eq_ignore_case(part, "-subsystem") || ascii_eq_ignore_case(part, "--subsystem"))
+                    && j + 1u64 < parts.len()
+                    && ascii_starts_with_ignore_case(parts[j + 1u64], "windows") {
+                    return WinDpiMode.PerMonitorV2
+                }
+                j = j + 1u64
+            }
+        } else if win_res_token_is_gui_flag(f) {
+            return WinDpiMode.PerMonitorV2
+        }
+        i = i + 1u64
+    }
+    WinDpiMode.Default
+}
+
+priv fn win_res_token_opts_out(tok: str) -> bool {
+    ascii_eq_ignore_case(tok, "/manifest")
+        || ascii_eq_ignore_case(tok, "-manifest")
+        || ascii_starts_with_ignore_case(tok, "/manifest:")
+        || ascii_starts_with_ignore_case(tok, "-manifest:")
+        || ascii_ends_with_ignore_case(tok, ".res")
+}
+
+/// Whether the Windows link should synthesize and embed Blood's deterministic `.res` and pass
+/// `/MANIFEST:NO`. Opts out whenever the target is non-Windows, any `.res` object is already
+/// supplied, or `inputs.ld_flags` passes exact `/MANIFEST`, `/MANIFEST:`, `-MANIFEST`, or
+/// `-MANIFEST:` (case-insensitive; `/MANIFESTDEPENDENCY:` and paths like `/manifest/foo.lib`
+/// do not opt out).
+pub fn win_res_should_embed(plan: LinkPlan, inputs: LinkInputs) -> bool {
+    if !(plan.target.obj_format() is compiler.ObjFormat.Coff) { return false }
+    for obj in plan.objects {
+        if ascii_ends_with_ignore_case(obj, ".res") { return false }
+    }
+    for obj in inputs.native_objs {
+        if ascii_ends_with_ignore_case(obj, ".res") { return false }
+    }
+    !win_ld_flags_any(inputs.ld_flags, |tok| win_res_token_opts_out(tok))
+}
+
+/// Deterministic UTF-8 Windows application manifest XML (`RT_MANIFEST`, Type 24, ID 1):
+/// `asInvoker` UAC (prevents Win32 error 740 on `*patch*`/`*update*`/`*setup*` names), Windows
+/// 10/11 compatibility GUID, UTF-8 `activeCodePage`, `longPathAware`, and optional `PerMonitorV2`
+/// DPI awareness for GUI executables.
+pub fn win_manifest_xml(dpi: WinDpiMode) -> str {
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+    out.push("<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n")
+    out.push("  <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n")
+    out.push("    <security>\n")
+    out.push("      <requestedPrivileges>\n")
+    out.push("        <requestedExecutionLevel level=\"asInvoker\" uiAccess=\"false\"/>\n")
+    out.push("      </requestedPrivileges>\n")
+    out.push("    </security>\n")
+    out.push("  </trustInfo>\n")
+    out.push("  <compatibility xmlns=\"urn:schemas-microsoft-com:compatibility.v1\">\n")
+    out.push("    <application>\n")
+    out.push("      <supportedOS Id=\"{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}\"/>\n")
+    out.push("    </application>\n")
+    out.push("  </compatibility>\n")
+    out.push("  <application xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n")
+    out.push("    <windowsSettings>\n")
+    out.push("      <activeCodePage xmlns=\"http://schemas.microsoft.com/SMI/2019/WindowsSettings\">UTF-8</activeCodePage>\n")
+    out.push("      <longPathAware xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">true</longPathAware>\n")
+    if dpi is WinDpiMode.PerMonitorV2 {
+        out.push("      <dpiAware xmlns=\"http://schemas.microsoft.com/SMI/2005/WindowsSettings\">true/pm</dpiAware>\n")
+        out.push("      <dpiAwareness xmlns=\"http://schemas.microsoft.com/SMI/2016/WindowsSettings\">PerMonitorV2</dpiAwareness>\n")
+    }
+    out.push("    </windowsSettings>\n")
+    out.push("  </application>\n")
+    out.push("</assembly>\n")
+    out
+}
+
+priv fn win_res_pad4(mut out: std.bytes.Bytes, base: u64) {
+    let rem: u64 = (out.len() - base) % 4u64
+    if rem != 0u64 {
+        let pad: u64 = 4u64 - rem
+        for _i in 0u64..pad {
+            out.push_byte(0u8)
+        }
+    }
+}
+
+/// Push `s` as NUL-terminated UTF-16LE, returning the number of `WCHAR` code units written
+/// (including the trailing `0u16` NUL). Clamps safely on a scalar boundary to prevent `u16`
+/// `wLength` overflow.
+priv fn win_res_push_utf16_nul(mut out: std.bytes.Bytes, s: str) -> u16 {
+    let units: Vec<u16> = std.sys.utf8_to_utf16_nul(s)
+    let body_len: u64 = if units.len() > 0u64 { units.len() - 1u64 } else { 0u64 }
+    if body_len > WIN_RES_MAX_STR_WCHARS {
+        body_len = WIN_RES_MAX_STR_WCHARS
+        let last = units[body_len - 1u64]
+        if last >= 0xD800u16 && last <= 0xDBFFu16 {
+            body_len = body_len - 1u64
+        }
+    }
+    for i in 0u64..body_len {
+        out.push_u16_le(units[i])
+    }
+    out.push_u16_le(0u16)
+    (body_len + 1u64).to_u16()
+}
+
+/// Append one UTF-16LE `String` child (`wType = 1`, `wValueLength` in `WCHAR`s including NUL)
+/// with 4-byte child alignment accounting for the 6-byte (`3 x u16`) node header.
+priv fn win_ver_begin_node(mut out: std.bytes.Bytes, key: str, val_len: u16, w_type: u16) -> u64 {
+    win_res_pad4(mut out, 0u64)
+    let start = out.len()
+    out.push_u16_le(0u16)
+    out.push_u16_le(val_len)
+    out.push_u16_le(w_type)
+    let _ = win_res_push_utf16_nul(mut out, key)
+    win_res_pad4(mut out, 0u64)
+    start
+}
+
+priv fn win_ver_end_node(mut out: std.bytes.Bytes, start: u64) {
+    let len: u16 = (out.len() - start).to_u16()
+    out.put_u16_le(start, len)
+}
+
+priv fn win_ver_push_string(mut out: std.bytes.Bytes, key: str, value: str) {
+    let start = win_ver_begin_node(mut out, key, 0u16, 1u16)
+    let val_wchars: u16 = win_res_push_utf16_nul(mut out, value)
+    win_ver_end_node(mut out, start)
+    out.put_u16_le(start + 2u64, val_wchars)
+}
+
+/// Encode the `RT_VERSION` (`VS_VERSION_INFO`) binary payload for `spec`, including deterministic
+/// `VS_FIXEDFILEINFO`, `StringFileInfo`/`040904B0`, and `VarFileInfo`/`Translation`.
+pub fn win_version_info_bytes(spec: WinResSpec) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    let root_start = win_ver_begin_node(mut out, "VS_VERSION_INFO", WIN_VS_FIXEDFILEINFO_SIZE, 0u16)
+
+    let ver_ms: u32 = (spec.version.major.to_u32() << 16u32) | spec.version.minor.to_u32()
+    let ver_ls: u32 = (spec.version.patch.to_u32() << 16u32) | spec.version.build.to_u32()
+    let file_type: u32 = match spec.kind {
+        WinResKind.Executable => WIN_VFT_APP
+        WinResKind.Dll => WIN_VFT_DLL
+    }
+    out.push_u32_le(WIN_VS_FFI_SIGNATURE)
+    out.push_u32_le(WIN_VS_FFI_STRUC_VERSION)
+    out.push_u32_le(ver_ms)
+    out.push_u32_le(ver_ls)
+    out.push_u32_le(ver_ms)
+    out.push_u32_le(ver_ls)
+    out.push_u32_le(WIN_VS_FFI_FILEFLAGSMASK)
+    out.push_u32_le(0u32)
+    out.push_u32_le(WIN_VOS_NT_WINDOWS32)
+    out.push_u32_le(file_type)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+
+    let sfi_start = win_ver_begin_node(mut out, "StringFileInfo", 0u16, 1u16)
+    let st_start = win_ver_begin_node(mut out, "040904B0", 0u16, 1u16)
+
+    win_ver_push_string(mut out, "FileDescription", spec.file_description)
+    win_ver_push_string(mut out, "FileVersion", spec.file_version)
+    win_ver_push_string(mut out, "InternalName", spec.internal_name)
+    win_ver_push_string(mut out, "OriginalFilename", spec.original_filename)
+    win_ver_push_string(mut out, "ProductName", spec.product_name)
+    win_ver_push_string(mut out, "ProductVersion", spec.product_version)
+
+    win_ver_end_node(mut out, st_start)
+    win_ver_end_node(mut out, sfi_start)
+
+    let vfi_start = win_ver_begin_node(mut out, "VarFileInfo", 0u16, 1u16)
+    let var_start = win_ver_begin_node(mut out, "Translation", 4u16, 0u16)
+    out.push_u16_le(WIN_RES_LANG_EN_US)
+    out.push_u16_le(WIN_RES_CP_UNICODE)
+
+    win_ver_end_node(mut out, var_start)
+    win_ver_end_node(mut out, vfi_start)
+    win_ver_end_node(mut out, root_start)
+    out
+}
+
+priv fn win_res_push_null_header(mut out: std.bytes.Bytes) {
+    out.push_u32_le(0u32)
+    out.push_u32_le(WIN_RES_HEADER_SIZE)
+    out.push_u16_le(WIN_RES_ORDINAL_MARKER)
+    out.push_u16_le(0u16)
+    out.push_u16_le(WIN_RES_ORDINAL_MARKER)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+}
+
+priv fn win_res_push_entry(mut out: std.bytes.Bytes, res_type: u16, res_id: u16, lang: u16, data: [u8]) {
+    win_res_pad4(mut out, 0u64)
+    out.push_u32_le(data.len().to_u32())
+    out.push_u32_le(WIN_RES_HEADER_SIZE)
+    out.push_u16_le(WIN_RES_ORDINAL_MARKER)
+    out.push_u16_le(res_type)
+    out.push_u16_le(WIN_RES_ORDINAL_MARKER)
+    out.push_u16_le(res_id)
+    out.push_u32_le(0u32)
+    out.push_u16_le(WIN_RES_MEM_FLAGS)
+    out.push_u16_le(lang)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_bytes(data)
+    win_res_pad4(mut out, 0u64)
+}
+
+/// Encode a complete 32-bit Windows `.res` file for `spec`: 32-byte null header, `RT_VERSION`
+/// (Type 16, ID 1), and — for `WinResKind.Executable` only — `RT_MANIFEST` (Type 24, ID 1).
+pub fn win_res_encode(spec: WinResSpec) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    win_res_push_null_header(mut out)
+    let is_exe = spec.kind is WinResKind.Executable
+    let dpi = spec.dpi
+    let ver = win_version_info_bytes(spec)
+    win_res_push_entry(mut out, WIN_RES_TYPE_VERSION, WIN_RES_ID_PRIMARY, WIN_RES_LANG_EN_US, ver.view_of())
+    if is_exe {
+        let xml = win_manifest_xml(dpi)
+        win_res_push_entry(mut out, WIN_RES_TYPE_MANIFEST, WIN_RES_ID_PRIMARY, WIN_RES_LANG_EN_US, xml)
+    }
+    out
+}

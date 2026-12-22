@@ -1,0 +1,635 @@
+namespace blood.drive_core;
+
+/// Whether `at` is absent or a real directory. A symlink standing where a package mount is made
+/// would carry the mount's writes outside the checkout, so a link (or a plain file) fails closed.
+priv fn pkg_mount_safe(at: str) -> bool needs { std.os.Libc } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    let code: i32 = std.os.lstat_code(at, mut st)
+    if code == std.os.ENOENT { return true }
+    if code != 0 { return false }
+    std.sys.stat_meta(st).kind is std.sys.FileKind.Dir
+}
+
+/// Refuse a mount whose parent (`.blood` or `.blood/pkgs`) is a symlink: materializing under it
+/// would write a package tree outside the checkout.
+priv fn pkg_mount_check(clean: str) needs { std.os.Libc } fails { WorkspaceFault } {
+    if !pkg_mount_safe(join_root_rel(clean, ".blood")) || !pkg_mount_safe(join_root_rel(clean, ".blood/pkgs")) { fail WorkspaceFault.Malformed { path: ".blood/pkgs", at: "package mount escapes the checkout through a symlink" } }
+}
+
+/// One pathspec a locked package writes as the merged load reads it: a workspace member inside a
+/// fetched Git repository spells its batches and `unloaded` from the repository root
+/// (`pkg/alpha/*.blood`), while its cached tree stands alone under `<dir>`, so the selected
+/// `path` drops before `dir` prefixes it. Leading `./` (and repeated `./` or `/` after `sub/`)
+/// is normalized via [[pkg_rel_prefix_start]] so mounted and read-only selections agree, and an
+/// empty remainder (`spec == sub` or `spec == "./"`) becomes `*` at the package root (`dir == "."`)
+/// so read-only and mounted plans select identical files.
+priv fn pkg_locked_spec(dir: str, sub: str, spec: str) -> str {
+    let rel: str = if sub != "" && spec == sub {
+        ""
+    } else if sub != "" && spec.starts_with("$sub/") {
+        spec[pkg_rel_prefix_start(spec, sub.len() + 1u64)..spec.len()].clone()
+    } else if spec.starts_with("./") {
+        spec[pkg_rel_prefix_start(spec, 2u64)..spec.len()].clone()
+    } else {
+        spec.clone()
+    }
+    if rel == "" {
+        if pkg_at_root(dir) { "*" } else { dir.clone() }
+    } else if pkg_at_root(dir) {
+        rel
+    } else {
+        "$dir/$rel"
+    }
+}
+
+priv fn pkg_rewrite_locked_manifest(mut manifest: PackageManifest, dir: str, sub: str) {
+    manifest.unloaded = [pkg_locked_spec(dir, sub, p) for p in manifest.unloaded]
+    for i in 0..manifest.batches.len() {
+        manifest.batches[i].include = [pkg_locked_spec(dir, sub, p) for p in manifest.batches[i].include]
+        manifest.batches[i].exclude = [pkg_locked_spec(dir, sub, p) for p in manifest.batches[i].exclude]
+    }
+}
+
+priv fn pkg_is_declared_dep(root: PackageManifest, name: view str) -> bool {
+    for e in root.deps { if e.name == name { return true } }
+    false
+}
+
+/// Whether capability `c` forwarded by locked `parent` to `child_name` is directly approved by a
+/// root `Grant` matching `child_name` along final hop `parent.name -> child_name`
+/// without requiring `parent` itself to hold `c`.
+priv fn pkg_locked_grant_covers_cap(
+    prod_root: PackageManifest,
+    test_root: PackageManifest,
+    lock: PackageLock,
+    root_own: u32,
+    parent: LockedDep,
+    child_name: view str,
+    c: Cap,
+) -> bool {
+    if (root_own & pkg_cap_bit(c)) == 0u32 { return false }
+    for held in lock.deps {
+        if held.name != child_name { continue }
+        if !parent.test_only && held.test_only { return false }
+        let grant_root = if held.test_only { test_root } else { prod_root }
+        let Option.Some(g) = root_grant_for(grant_root, held) else { return false }
+        return g.via.len() >= 2 && g.via[g.via.len() - 2u64] == parent.name && g.caps.contains(c)
+    }
+    false
+}
+
+/// Format a locked dependency as `name (hash)` (or `name` when `hash` is empty) for lock errors.
+priv fn pkg_dep_label(d: LockedDep) -> str {
+    if d.hash == "" { d.name.clone() } else { "${d.name} (${d.hash})" }
+}
+
+/// Format a per-dependency fetch or cache fault with its locked label for `package.lock`.
+priv fn pkg_dep_fetch_at(d: LockedDep, why: str) -> str {
+    "${pkg_dep_label(d)}: $why; run blood pkg fetch"
+}
+
+/// One structured authority deficit reported during dependency resolution or cached-package
+/// verification so the CLI emits an exit-3 approval prompt without matching error text.
+pub struct PkgAuthorityDeficit {
+    dep: str
+    via: Vec<str> = []
+    caps: Vec<Cap> = []
+    allow_ffi: bool = false
+    callbacks: Vec<str> = []
+    test_only: bool = false
+    escalation: bool = false
+}
+
+/// Outcome of `pkg_check_cached_detailed`: either verified mounted packages or structured
+/// authority deficits (plus the exact underlying refusal text in `why`) requiring approval in
+/// `package.blood` or `workspace.blood`.
+pub enum PkgCachedCheck {
+    Ok { found: Vec<PkgFound> }
+    Authority { deficits: Vec<PkgAuthorityDeficit>, why: str }
+}
+
+priv struct PkgAuthFault {
+    priv deficit: PkgAuthorityDeficit
+    priv path: str
+    priv at: str
+}
+
+/// Locked transitive packages receive no ambient powers: only a direct root declaration, or a root
+/// `Grant` along a `via` chain its parents really write, grants caps
+/// or FFI. Verify source policy, provenance and bytes before reading even package.blood.
+pub fn pkg_check_cached(mut disk: Disk, clean: str, root: PackageManifest, lock: PackageLock) -> Vec<PkgFound> needs { std.os.Libc } fails { WorkspaceFault } {
+    pkg_check_cached_with(mut disk, clean, root, lock, blood.drive.pkg_locked_symbols_cache())?
+}
+
+/// Map a manifest refusal to the workspace fault the locked cache check reports. Refusals
+/// without an offending manifest attribute their fault to `default_path` (normally
+/// `package.lock`; local-graph edits pass the edited package manifest).
+priv fn pkg_refusal_to_workspace_fault(err: blood.drive.ManifestRefusal, default_path: str = "package.lock") -> WorkspaceFault {
+    let path = match err {
+        blood.drive.ManifestRefusal.ManifestMissing { path } => return WorkspaceFault.Missing { path: path.clone() }
+        blood.drive.ManifestRefusal.ManifestIo { path } => return WorkspaceFault.Unreadable { path: path.clone() }
+        blood.drive.ManifestRefusal.NamesNothing { manifest, .. } => manifest.clone()
+        blood.drive.ManifestRefusal.NamesOutsidePackage { manifest, .. } => manifest.clone()
+        blood.drive.ManifestRefusal.CapEscalation { manifest, .. } => manifest.clone()
+        blood.drive.ManifestRefusal.ClaimedTwice { .. }
+        | blood.drive.ManifestRefusal.DuplicatePackage { .. }
+        | blood.drive.ManifestRefusal.StoreAhead { .. } => default_path.clone()
+    }
+    WorkspaceFault.Malformed { path: path, at: pkg_manifest_refusal_text(err) }
+}
+
+/// Like `pkg_check_cached`, returning typed authority deficits (and the exact underlying refusal
+/// text in `why`) instead of collapsing capability or FFI refusals into the generic `package.lock`
+/// error message. When `materialize` is `false`, any mount already standing under `.blood/pkgs` is
+/// verified read-only (without sealing or modifying it) and absent mounts are verified directly in
+/// the global cache without creating mounts or writing FFI symbol cache entries.
+pub fn pkg_check_cached_detailed(mut disk: Disk, clean: str, root: PackageManifest, lock: PackageLock, materialize: bool) -> PkgCachedCheck needs { std.os.Libc } fails { WorkspaceFault } {
+    let symbols: Option<(str, blood.Hash)> = if materialize { blood.drive.pkg_locked_symbols_cache() } else { Option.None }
+    try {
+        let found = pkg_check_cached_inner(mut disk, clean, root, lock, symbols, materialize)?
+        PkgCachedCheck.Ok { found }
+    } catch {
+        PkgAuthFault { deficit, path, at } => PkgCachedCheck.Authority { deficits: [deficit], why: "$path: $at" }
+        blood.drive.ManifestRefusal.CapEscalation { manifest, dep, word } => {
+            if manifest_parse_cap(word) is Result.Ok(cap) {
+                let root_own = pkg_caps_declared(".", root.caps)
+                let in_prod = for e in root.deps { if e.name == dep { break true } } else { false }
+                let in_test = for e in root.test_deps { if e.name == dep { break true } } else { false }
+                let dep_test_only = in_test && !in_prod
+                let root_ceil = if dep_test_only { root_own | pkg_test_caps_declared(".", root.test_caps) } else { root_own }
+                if manifest == "package.blood" && (root_ceil & pkg_cap_bit(cap)) == 0u32 {
+                    let ceiling = if dep_test_only { "caps/test_caps" } else { "caps" }
+                    fail WorkspaceFault.Malformed {
+                        path: manifest,
+                        at: "cannot grant '$dep' capability '.$word': package '${root.name}' own $ceiling ceiling does not include '.$word'",
+                    }
+                }
+                // When an external package's own `caps` lacks `cap` on a two-hop `caller -> dep -> inner`
+                // check in `pkg_caps_gate_edges`, attribute the deficit to `caller` rather than `dep`
+                // (which may already hold `cap` via a root `Grant`).
+                let target_dep = dep.clone()
+                let caller_name = ""
+                if manifest.starts_with(".blood/pkgs/") && manifest.ends_with("/package.blood") && manifest.len() > 26u64 {
+                    let caller_pin = "blake3:${manifest[12u64..manifest.len() - 14u64]}"
+                    for d in lock.deps {
+                        if d.hash == caller_pin {
+                            caller_name = d.name.clone()
+                            if !d.caps.contains(cap) {
+                                target_dep = d.name.clone()
+                            }
+                            break
+                        }
+                    }
+                }
+                let is_test = for d in lock.deps { if d.name == target_dep { break d.test_only } } else { false }
+                let why = if caller_name != "" {
+                    "package '$caller_name' ($manifest) hands '$dep' the capability '.$word' it may not reach"
+                } else {
+                    pkg_manifest_refusal_text(blood.drive.ManifestRefusal.CapEscalation { manifest, dep, word })
+                }
+                return PkgCachedCheck.Authority {
+                    deficits: [PkgAuthorityDeficit { dep: target_dep, caps: [cap], test_only: is_test }],
+                    why,
+                }
+            }
+            fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.CapEscalation { manifest, dep, word })
+        }
+        blood.drive.ManifestRefusal.NamesNothing { manifest, line, spec } => fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.NamesNothing { manifest, line, spec })
+        blood.drive.ManifestRefusal.ClaimedTwice { path, first, second } => fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.ClaimedTwice { path, first, second })
+        blood.drive.ManifestRefusal.ManifestMissing { path } => fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.ManifestMissing { path })
+        blood.drive.ManifestRefusal.ManifestIo { path } => fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.ManifestIo { path })
+        blood.drive.ManifestRefusal.NamesOutsidePackage { manifest, spec } => fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.NamesOutsidePackage { manifest, spec })
+        blood.drive.ManifestRefusal.DuplicatePackage { first, second } => fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.DuplicatePackage { first, second })
+        blood.drive.ManifestRefusal.StoreAhead { branch, head, checkout, disk: d_files, store } => fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.StoreAhead { branch, head, checkout, disk: d_files, store })
+        WorkspaceFault.Malformed { path, at } => fail WorkspaceFault.Malformed { path, at }
+        WorkspaceFault.Missing { path } => fail WorkspaceFault.Missing { path }
+        WorkspaceFault.Unreadable { path } => fail WorkspaceFault.Unreadable { path }
+        std.sys.IoError { kind, path } => fail WorkspaceFault.Malformed { path, at: "I/O error: $kind" }
+        err => fail WorkspaceFault.Malformed { path: "package.lock", at: pkg_error_plain(err) }
+    }
+}
+
+priv fn pkg_git_has_selector(source: DepSource) -> bool {
+    source is DepSource.Blood || (source is DepSource.Git { tag, branch, .. } && (tag != "" || branch != ""))
+}
+
+priv fn pkg_git_has_rev_pin(source: DepSource) -> bool {
+    source is DepSource.Git { rev, tag, branch, .. } && rev != "" && tag == "" && branch == ""
+}
+
+priv fn pkg_git_rev_matches(source: DepSource, held_rev: str) -> bool {
+    source is DepSource.Git { rev, tag, branch, .. } && rev != "" && tag == "" && branch == "" && rev == held_rev
+}
+
+/// Whether two locked entries carry the same effective commit: explicit 40-char `commit` when
+/// recorded, else `rev` (so entries without `commit` on the same `rev` match, while a recorded
+/// `commit` never matches a different or unrecorded one on a symbolic `rev`).
+priv fn pkg_same_commit(a: LockedDep, b: LockedDep) -> bool {
+    if a.commit != "" {
+        a.commit == b.commit || (b.commit == "" && a.commit == b.rev)
+    } else if b.commit != "" {
+        a.rev == b.commit
+    } else {
+        a.rev == b.rev
+    }
+}
+
+@derive(Copy)
+priv enum PkgRefEdgeKind { RefOwned, RevOwned, PendingRef, StrippedSelector }
+
+priv struct PkgRefEdge { priv parent: str, priv child: str, priv kind: PkgRefEdgeKind }
+
+/// Verify a package mount already standing under `pkgs` without sealing or modifying the
+/// filesystem. Delegates to `blood.drive.pkg_mount_hit_with` with sealing disabled so dry-run
+/// and hypothetical replay reject tampered or non-directory mounts and fall back to the global
+/// cache when no mount (or a legacy symlink) stands there.
+priv fn pkg_mount_hit_readonly(hash: str, pkgs: str) -> Option<str> needs { std.os.Libc } fails { blood.drive.PkgFault } {
+    blood.drive.pkg_mount_hit_with(hash, pkgs, false)?
+}
+
+/// `pkg_check_cached` with the FFI summary cache `symbols` its gate reads, materializing package
+/// mounts under `.blood/pkgs` when `materialize` is true and verifying them read-only otherwise.
+priv fn pkg_check_cached_mode(mut disk: Disk, clean: str, root: PackageManifest, lock: PackageLock, symbols: Option<(str, blood.Hash)>, materialize: bool) -> Vec<PkgFound> needs { std.os.Libc } fails { WorkspaceFault } {
+    try {
+        pkg_check_cached_inner(mut disk, clean, root, lock, symbols, materialize)?
+    } catch {
+        WorkspaceFault.Malformed { path, at } => fail WorkspaceFault.Malformed { path, at }
+        WorkspaceFault.Missing { path } => fail WorkspaceFault.Missing { path }
+        WorkspaceFault.Unreadable { path } => fail WorkspaceFault.Unreadable { path }
+        PkgAuthFault { path, at, .. } => fail WorkspaceFault.Malformed { path, at }
+        blood.drive.ManifestRefusal.NamesNothing { manifest, line, spec } => fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.NamesNothing { manifest, line, spec })
+        blood.drive.ManifestRefusal.ClaimedTwice { path, first, second } => fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.ClaimedTwice { path, first, second })
+        blood.drive.ManifestRefusal.ManifestMissing { path } => fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.ManifestMissing { path })
+        blood.drive.ManifestRefusal.ManifestIo { path } => fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.ManifestIo { path })
+        blood.drive.ManifestRefusal.NamesOutsidePackage { manifest, spec } => fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.NamesOutsidePackage { manifest, spec })
+        blood.drive.ManifestRefusal.DuplicatePackage { first, second } => fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.DuplicatePackage { first, second })
+        blood.drive.ManifestRefusal.CapEscalation { manifest, dep, word } => fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.CapEscalation { manifest, dep, word })
+        blood.drive.ManifestRefusal.StoreAhead { branch, head, checkout, disk: d_files, store } => fail pkg_refusal_to_workspace_fault(blood.drive.ManifestRefusal.StoreAhead { branch, head, checkout, disk: d_files, store })
+        ManifestError.ExpectedTag { .. } | ManifestError.MissingField { .. } | ManifestError.UnknownField { .. } | ManifestError.WrongShape { .. } | ManifestError.Interpolated { .. } | ManifestError.DuplicateKey { .. } | ManifestError.UnknownWord { .. } | ManifestError.BadNumber { .. } | ManifestError.UnsafeLink { .. } | ManifestError.LockRefused { .. } | ManifestError.PinConflict { .. } =>
+            fail WorkspaceFault.Malformed { path: "package.lock", at: "dependency pins, capabilities or FFI rejected; run blood pkg fetch" }
+        std.sys.IoError { kind, path } => fail WorkspaceFault.Malformed { path, at: "I/O error: $kind" }
+    }
+}
+
+/// `pkg_check_cached` with the FFI summary cache `symbols` its gate reads.
+priv fn pkg_check_cached_with(mut disk: Disk, clean: str, root: PackageManifest, lock: PackageLock, symbols: Option<(str, blood.Hash)>) -> Vec<PkgFound> needs { std.os.Libc } fails { WorkspaceFault } {
+    pkg_check_cached_mode(mut disk, clean, root, lock, symbols, true)?
+}
+
+/// Like `pkg_check_cached`, returning the same `WorkspaceFault` mapping while keeping the
+/// workspace read-only: verifies existing mounts under `.blood/pkgs` without sealing or
+/// modifying them, reads absent mounts directly from the global cache without materializing
+/// `.blood/pkgs`, and writes no FFI symbol cache entries.
+pub fn pkg_check_cached_readonly(mut disk: Disk, clean: str, root: PackageManifest, lock: PackageLock) -> Vec<PkgFound> needs { std.os.Libc } fails { WorkspaceFault } {
+    pkg_check_cached_mode(mut disk, clean, root, lock, Option.None, false)?
+}
+
+/// Verify a fetched `DepSource.Blood` edge names the repository workspace sibling `dep.name`
+/// recorded in its on-disk `.ws-*` provenance receipt via
+/// `pkg_recorded_workspace_sibling_status(cache, dep, dep.name)`; reads recorded receipts only
+/// without invoking Git or writing cache files, failing under `err_path` when it cannot be
+/// verified with a remediation matching the typed lookup outcome.
+priv fn pkg_verify_official_dep(cache: str, dep: LockedDep, err_path: str) needs { std.os.Libc } fails { WorkspaceFault, ManifestError } {
+    let expected_path: str = match blood.drive.pkg_recorded_workspace_sibling_status(cache, dep, dep.name) {
+        blood.drive.PkgWsLookup.Member { path } => path
+        blood.drive.PkgWsLookup.MissingCommit => fail WorkspaceFault.Malformed { path: err_path.clone(), at: "official dependency ${dep.name} path cannot be verified against repository workspace.blood; run blood pkg lock" }
+        blood.drive.PkgWsLookup.MissingReceipt => fail WorkspaceFault.Malformed { path: err_path.clone(), at: "official dependency ${dep.name} path cannot be verified against repository workspace.blood; run blood pkg fetch" }
+        blood.drive.PkgWsLookup.Absent | blood.drive.PkgWsLookup.InvalidEdge => fail WorkspaceFault.Malformed { path: err_path.clone(), at: "official dependency ${dep.name} path cannot be verified against repository workspace.blood" }
+    }
+    if dep.path != expected_path {
+        fail ManifestError.LockRefused { dep: dep.name.clone(), what: "the path" }
+    }
+}
+
+/// First dot-separated words a fetched package's name may not use: reserved compiler roots,
+/// namespaces `std` ships beside `std` itself, built-in types whose companions a plain name
+/// reaches (`u64.MAX`, `str.from_utf8`), and primitive/reserved words.
+priv const PKG_BUILTIN_HEADS: [str; 35] = [
+    "std", "core", "blood", "compiler", "cli", "bind", "ws",
+    "bool", "str", "char", "never", "unit", "void", "buf", "simd", "dyn",
+    "self", "super", "true", "false",
+    "u8", "u16", "u32", "u64", "u128", "usize",
+    "i8", "i16", "i32", "i64", "i128", "isize",
+    "f16", "f32", "f64",
+]
+
+/// Whether `name` lies strictly under `owner` (`ui.app` under `ui`).
+priv fn pkg_name_under(name: str, owner: str) -> bool {
+    owner.len() != 0 && name.len() > owner.len() && name.starts_with(owner) && name.byte(owner.len()) == '.'
+}
+
+priv fn pkg_name_word_ok(word: str) -> bool {
+    if word.len() == 0 || word.byte(0) < 'a' || word.byte(0) > 'z' { return false }
+    for i in 1..word.len() {
+        let b = word.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') { return false }
+    }
+    true
+}
+
+/// Whether a fetched package name starts with a reserved compiler, std, or built-in head.
+priv fn pkg_reserved_external_head(name: str) -> Option<str> {
+    let words = std.text.split(name, ".")
+    if words.len() == 0 { return Option.None }
+    for r in PKG_BUILTIN_HEADS {
+        if words[0] == r { return Option.Some(r.clone()) }
+    }
+    Option.None
+}
+
+/// Validate a single fetched package name: dot-separated ASCII lower-case identifier words, and
+/// not starting with a reserved compiler, std, or built-in word.
+pub fn pkg_external_name_refusal(name: str) -> Option<str> {
+    let words = std.text.split(name, ".")
+    for w in words {
+        if !pkg_name_word_ok(w) {
+            return Option.Some("a fetched package cannot be called '$name': its name must be lower-case ASCII words, like 'url' or 'url.parse'")
+        }
+    }
+    if pkg_reserved_external_head(name) is Option.Some(r) {
+        return Option.Some("a fetched package cannot be called '$name': '$r' is reserved")
+    }
+    Option.None
+}
+
+/// Reject fetched package names that collide with types, built-ins, or reserved roots, and allow
+/// a fetched package to sit under another fetched package's name only when both share one
+/// non-empty repository URL (`ui` and `ui.app`).
+priv fn pkg_locked_names_ok(lock: PackageLock) fails { WorkspaceFault } {
+    for d in lock.deps {
+        if pkg_external_name_refusal(d.name) is Option.Some(at) {
+            fail WorkspaceFault.Malformed { path: "package.lock", at }
+        }
+        for e in lock.deps {
+            if pkg_name_under(d.name, e.name) && (d.url == "" || d.url != e.url) {
+                fail WorkspaceFault.Malformed { path: "package.lock", at: "'${d.name}' sits under '${e.name}': names under '${e.name}.' must share one repository URL" }
+            }
+        }
+    }
+}
+
+priv fn pkg_check_cached_inner(mut disk: Disk, clean: str, root: PackageManifest, lock: PackageLock, symbols: Option<(str, blood.Hash)>, materialize: bool) -> Vec<PkgFound> needs { std.os.Libc } fails { WorkspaceFault, ManifestError, blood.drive.ManifestRefusal, PkgAuthFault, std.sys.IoError } {
+    pkg_validate_lock(root, lock)?
+    pkg_locked_names_ok(lock)?
+        let prod_root = pkg_root_for(root, false)
+        let test_root = pkg_root_for(root, true)
+        let root_own = pkg_caps_declared(".", root.caps)
+        let ref_owned = Set.new<str>()
+        let rev_owned = Set.new<str>()
+        for e in prod_root.deps {
+            if pkg_git_has_selector(e.source) { let _ = ref_owned.insert_str_view(e.name) }
+            else if pkg_git_has_rev_pin(e.source) { let _ = rev_owned.insert_str_view(e.name) }
+        }
+        for e in test_root.deps {
+            if pkg_git_has_selector(e.source) { let _ = ref_owned.insert_str_view(e.name) }
+            else if pkg_git_has_rev_pin(e.source) { let _ = rev_owned.insert_str_view(e.name) }
+        }
+        let pending_refs = Set.new<str>()
+        let had_stripped_selector = Set.new<str>()
+        let ref_edges: Vec<PkgRefEdge> = []
+        let found: Vec<PkgFound> = []
+        let tree_paths: Vec<str> = []
+        let sym_manifests: Vec<PackageManifest> = []
+        let cache = blood.drive.pkg_cache_root()
+        let pkgs = join_root_rel(clean, ".blood/pkgs")
+        for d in lock.deps {
+            let receipt_root = if d.test_only { test_root } else { prod_root }
+            for e in receipt_root.deps {
+                if e.name == d.name && e.source is DepSource.Blood {
+                    pkg_verify_official_dep(cache, d, "package.lock")?
+                    break
+                }
+            }
+            let tree = try { blood.drive.pkg_verify_receipt(cache, receipt_root, d)? } catch {
+                blood.drive.PkgFault { why } => fail WorkspaceFault.Malformed { path: "package.lock", at: pkg_dep_fetch_at(d, why) }
+            }
+            // Bytes before even package.blood: a mount already standing must hash to the pin, and
+            // only a load with none yet hashes the cache tree it is about to copy from.
+            pkg_mount_check(clean)?
+            let mounted: Option<str> = try {
+                if materialize {
+                    blood.drive.pkg_mount_hit(d.hash, pkgs)?
+                } else {
+                    pkg_mount_hit_readonly(d.hash, pkgs)?
+                }
+            } catch {
+                blood.drive.PkgFault { why } => fail WorkspaceFault.Malformed { path: "package.lock", at: pkg_dep_fetch_at(d, why) }
+            }
+            let path: str = match mounted {
+                Option.Some(value) => value.clone()
+                Option.None => try { blood.drive.pkg_cached(cache, d.hash)? } catch {
+                    blood.drive.PkgFault { why } => fail WorkspaceFault.Malformed { path: "package.lock", at: pkg_dep_fetch_at(d, why) }
+                }
+            }
+            let manifest = pkg_read_package(mut disk, join_root_rel(path, "package.blood"))?
+            if manifest.name != d.name || (d.version != "" && d.version != manifest.version) { fail WorkspaceFault.Malformed { path: path.clone(), at: "locked name/version mismatch for ${pkg_dep_label(d)}" } }
+            manifest.trust = blood.PackageTrust.User
+            // Model B: the edge's `caps` grant is an external package's whole ceiling. Its own
+            // manifest may write `caps` only to narrow that grant, never to widen it.
+            let effective: Vec<Cap> = match manifest.caps {
+                Option.Some(claimed) => {
+                    for c in claimed {
+                        if !d.caps.contains(c) {
+                            let at = "CapEscalation: ${pkg_cap_word(c)} in ${pkg_dep_label(d)}"
+                            if !pkg_is_declared_dep(receipt_root, d.name) && pkg_pin_hash_ok(d.hash) {
+                                let via = lock_find_via(receipt_root, lock, d.name)
+                                let need: Vec<Cap> = d.caps.clone()
+                                for cc in claimed { if !need.contains(cc) { need.push(cc) } }
+                                let hint = lock_grant_hint(d.name, need, d.allow_ffi, d.allow_callbacks, via)
+                                at = "$at; add to grants: $hint"
+                            }
+                            let missing = [cc for cc in claimed if !d.caps.contains(cc)]
+                            fail PkgAuthFault {
+                                deficit: PkgAuthorityDeficit { dep: d.name.clone(), caps: missing, test_only: d.test_only },
+                                path: path.clone(),
+                                at,
+                            }
+                        }
+                    }
+                    claimed
+                }
+                Option.None => d.caps.clone(),
+            }
+            manifest.caps = Option<Vec<Cap>>.Some(effective)
+            for child in manifest.deps {
+                for c in child.caps {
+                    if !d.caps.contains(c) && !pkg_locked_grant_covers_cap(prod_root, test_root, lock, root_own, d, child.name, c) {
+                        fail PkgAuthFault {
+                            deficit: PkgAuthorityDeficit { dep: d.name.clone(), caps: [c], test_only: d.test_only },
+                            path: path.clone(),
+                            at: "CapEscalation through ${child.name} in ${pkg_dep_label(d)}",
+                        }
+                    }
+                }
+                if child.source is DepSource.Path { .. } { fail WorkspaceFault.Malformed { path: path.clone(), at: "external package dependencies must use locked names, not paths: ${child.name} in ${pkg_dep_label(d)}" } }
+                let matched: bool = false
+                for held in lock.deps {
+                    if held.name != child.name { continue }
+                    if !d.test_only && held.test_only {
+                        fail WorkspaceFault.Malformed { path: path.clone(), at: "production dependency ${pkg_dep_label(d)} requires ${held.name}, which is marked test_only in package.lock" }
+                    }
+                    matched = true
+                    let edge = child.clone()
+                    let is_ws = child.source is DepSource.Workspace
+                    let had_selector = !is_ws && pkg_git_has_selector(edge.source)
+                    let matches_orig_rev = !is_ws && pkg_git_rev_matches(child.source, held.rev)
+                    // A workspace sibling of the fetched package is the same repository at its
+                    // sibling path, so its locked entry is that Git edge; the lock still has to
+                    // name the same url, rev, effective commit and confined path. A non-empty
+                    // `held.ref` is deferred until every entry's validated `tag`/`branch` edges
+                    // have populated `ref_owned`.
+                    let checked_held = if is_ws {
+                        if d.url != "" && d.path != "" && !pkg_same_commit(d, held) {
+                            fail ManifestError.LockRefused { dep: held.name.clone(), what: "the commit pin" }
+                        }
+                        let src: DepSource = match blood.drive.pkg_recorded_workspace_sibling_status(cache, d, child.name) {
+                            blood.drive.PkgWsLookup.Member { path: expected } => DepSource.Git { url: d.url.clone(), rev: d.rev.clone(), version: "", hash: "", path: expected }
+                            blood.drive.PkgWsLookup.MissingCommit => fail WorkspaceFault.Malformed { path: path.clone(), at: "workspace dependency ${child.name} is not a sibling inside a fetched monorepo for ${pkg_dep_label(d)}; run blood pkg lock" }
+                            blood.drive.PkgWsLookup.MissingReceipt => fail WorkspaceFault.Malformed { path: path.clone(), at: "workspace dependency ${child.name} is not a sibling inside a fetched monorepo for ${pkg_dep_label(d)}; run blood pkg fetch" }
+                            blood.drive.PkgWsLookup.Absent | blood.drive.PkgWsLookup.InvalidEdge => fail WorkspaceFault.Malformed { path: path.clone(), at: "workspace dependency ${child.name} is not a sibling inside a fetched monorepo for ${pkg_dep_label(d)}" }
+                        }
+                        edge.source = src
+                        if held.ref != "" {
+                            LockedDep { ref: "", ..held.clone() }
+                        } else {
+                            held.clone()
+                        }
+                    } else if child.source is DepSource.Blood {
+                        if !blood.drive.pkg_is_official_url(held.url) {
+                            fail ManifestError.LockRefused { dep: held.name.clone(), what: "the url" }
+                        }
+                        pkg_verify_official_dep(cache, held, path)?
+                        held.clone()
+                    } else {
+                        held.clone()
+                    }
+                    let new_src: Option<DepSource> = match edge.source {
+                        DepSource.Git { url, version, rev, tag, branch, path, .. } if version != "" && held.version != version => {
+                            let keep_tag = if rev == "" && tag != "" && branch == "" && held.ref == "refs/tags/${tag}" { tag.clone() } else { "" }
+                            let keep_branch = if rev == "" && branch != "" && tag == "" && held.ref == "refs/heads/${branch}" { branch.clone() } else { "" }
+                            Option.Some(DepSource.Git { url: url.clone(), version: version.clone(), rev: "", tag: keep_tag, branch: keep_branch, hash: "", path: path.clone() })
+                        }
+                        _ => Option.None
+                    }
+                    let rewritten = false
+                    if new_src is Option.Some(src) {
+                        edge.source = src
+                        rewritten = true
+                    }
+                    let keeps_ref = !is_ws && pkg_git_has_selector(edge.source)
+                    validate_locked_deps(PackageManifest { name: "", deps: [edge] }, PackageLock { deps: [checked_held] })?
+                    if keeps_ref {
+                        ref_edges.push(PkgRefEdge { parent: d.name.clone(), child: held.name.clone(), kind: PkgRefEdgeKind.RefOwned })
+                    } else {
+                        if is_ws || matches_orig_rev {
+                            ref_edges.push(PkgRefEdge { parent: d.name.clone(), child: held.name.clone(), kind: PkgRefEdgeKind.RevOwned })
+                        }
+                        if is_ws && held.ref != "" {
+                            ref_edges.push(PkgRefEdge { parent: d.name.clone(), child: held.name.clone(), kind: PkgRefEdgeKind.PendingRef })
+                        }
+                        if !is_ws && rewritten {
+                            if held.ref != "" {
+                                ref_edges.push(PkgRefEdge { parent: d.name.clone(), child: held.name.clone(), kind: PkgRefEdgeKind.PendingRef })
+                            }
+                            if had_selector {
+                                ref_edges.push(PkgRefEdge { parent: d.name.clone(), child: held.name.clone(), kind: PkgRefEdgeKind.StrippedSelector })
+                            }
+                        }
+                    }
+                }
+                if !matched { fail WorkspaceFault.Malformed { path: path.clone(), at: "missing transitive lock entry ${child.name} required by ${pkg_dep_label(d)}" } }
+            }
+            if manifest.ffi is Option.Some(ffi) && !d.allow_ffi {
+                let at = "ungranted allow_ffi for ${pkg_dep_label(d)}"
+                if !pkg_is_declared_dep(receipt_root, d.name) && pkg_pin_hash_ok(d.hash) {
+                    let via = lock_find_via(receipt_root, lock, d.name)
+                    let hint = lock_grant_hint(d.name, d.caps, true, d.allow_callbacks, via)
+                    at = "$at (${pkg_ffi_summary(ffi)}); add to grants: $hint"
+                }
+                fail PkgAuthFault {
+                    deficit: PkgAuthorityDeficit { dep: d.name.clone(), allow_ffi: true, test_only: d.test_only },
+                    path: path.clone(),
+                    at,
+                }
+            }
+            if !pkg_pin_hash_ok(d.hash) { fail WorkspaceFault.Malformed { path: "package.lock", at: "invalid locked hash for ${pkg_dep_label(d)}" } }
+            let dir = ".blood/pkgs/${d.hash[7..d.hash.len()]}"
+            if materialize && mounted is Option.None {
+                provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(pkgs)? }
+                let _ = try { blood.drive.pkg_mount(tree, d.hash, pkgs)? } catch {
+                    blood.drive.PkgFault { why } => fail WorkspaceFault.Malformed { path: "package.lock", at: pkg_dep_fetch_at(d, why) }
+                }
+            }
+            if !materialize {
+                let sym_manifest = manifest.clone()
+                pkg_rewrite_locked_manifest(mut sym_manifest, ".", d.path)
+                tree_paths.push(path)
+                sym_manifests.push(sym_manifest)
+            }
+            pkg_rewrite_locked_manifest(mut manifest, dir, d.path)
+            found.push(PkgFound { dir, manifest })
+        }
+        if ref_edges.len() != 0 {
+            let all_root = pkg_all_grant(root)
+            let reachable = blood.drive.pkg_reachable_locked(cache, all_root.deps, lock, found)
+            for edge in ref_edges {
+                if !reachable.contains_str(edge.parent) { continue }
+                match edge.kind {
+                    PkgRefEdgeKind.RefOwned => { let _ = ref_owned.insert_str_view(edge.child) }
+                    PkgRefEdgeKind.RevOwned => { let _ = rev_owned.insert_str_view(edge.child) }
+                    PkgRefEdgeKind.PendingRef => { let _ = pending_refs.insert_str_view(edge.child) }
+                    PkgRefEdgeKind.StrippedSelector => { let _ = had_stripped_selector.insert_str_view(edge.child) }
+                }
+            }
+        }
+        // Reject any checked dependency whose non-empty `ref` is not owned by a validated direct or
+        // reachable transitive `DepSource.Git` `tag`/`branch` edge, or whose stripped reachable
+        // transitive `tag`/`branch` selector lacks any owning `tag`/`branch`, `rev`, or
+        // workspace-sibling edge.
+        for d in lock.deps {
+            if pending_refs.contains_str(d.name) && !ref_owned.contains_str(d.name) {
+                fail ManifestError.LockRefused { dep: d.name.clone(), what: "unexpected ref on rev-pinned dep" }
+            }
+            if had_stripped_selector.contains_str(d.name) && !ref_owned.contains_str(d.name) && !rev_owned.contains_str(d.name) {
+                fail ManifestError.LockRefused { dep: d.name.clone(), what: "the ref pin" }
+            }
+        }
+        // A grant that approves a locked tree must name the chain its request really travels.
+        for g in root.grants {
+            if g.via.len() == 0 { continue }
+            let target = g.via[g.via.len() - 1]
+            let approved: Option<bool> = for d in lock.deps { if d.name == target { break Option.Some(d.test_only) } } else { Option.None }
+            if approved is Option.Some(is_test_only) {
+                let grant_root = if is_test_only { test_root } else { prod_root }
+                if !pkg_grant_via_ok(grant_root, found, g.via) {
+                    let ws_path = join_root_rel(clean, "workspace.blood")
+                    let from_ws = if pkg_has_file(mut disk, ws_path)? {
+                        let ws = pkg_read_workspace(mut disk, ws_path)?
+                        for wg in ws.grants { if wg.via == g.via { break true } } else { false }
+                    } else { false }
+                    let grant_path = if from_ws { "workspace.blood" } else { "package.blood" }
+                    fail WorkspaceFault.Malformed { path: grant_path, at: "grant for ${target}: via ${std.text.join(g.via, " -> ")} is not a dependency chain the locked packages write" }
+                }
+            }
+        }
+        // `root` is the flattened workspace grant, merging every member's deps under the root package's
+        // name. Keep only external edges and clear the name: a member's `Dep { name: "<root>" }` would
+        // otherwise resolve back to `all[0]` as a bogus self-edge and demand the root grant capabilities
+        // the sibling asked for itself. Local member edges are gated against their real manifests in
+        // `pkg_table` / `manifest_validate_local_graph`.
+        let ext_deps: Vec<DepSpec> = [d.clone() for d in root.deps if d.source.is_external()]
+        let ext_test_deps: Vec<DepSpec> = [d.clone() for d in root.test_deps if d.source.is_external()]
+        let gate_root = PackageManifest { name: "", deps: ext_deps, test_deps: ext_test_deps, ..root.clone() }
+        let all: Vec<PkgFound> = [PkgFound { dir: ".", manifest: gate_root }]
+        all.append_move(move found.clone())
+        pkg_caps_gate_with(all, root.grants, root_own)?
+        for i in 0..found.len() {
+            if materialize {
+                pkg_symbols_gate_inner(mut disk, found, clean, i, false, blood.PackageTrust.User, symbols, Option.Some(lock.deps[i].allow_callbacks.clone()), lock.deps[i].test_only, LoadPurpose.Ordinary)?
+            } else {
+                let single: Vec<PkgFound> = [PkgFound { dir: ".", manifest: std.mem.replace(mut sym_manifests[i], PackageManifest { name: "" }) }]
+                pkg_symbols_gate_inner(mut disk, single, pkg_clean(tree_paths[i]), 0u64, true, blood.PackageTrust.User, Option.None, Option.Some(lock.deps[i].allow_callbacks.clone()), lock.deps[i].test_only, LoadPurpose.Ordinary)?
+            }
+        }
+        found
+}

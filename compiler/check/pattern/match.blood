@@ -1,0 +1,371 @@
+/// A match expression: its arms checked in order, a bare literal arm waiting for a typed one,
+/// then coverage checked, the decision tree emitted, and the arm values joined into the match's type.
+namespace blood.check;
+
+/// An arm checked so far: its guard, its body's block, and the body's value and end once it is
+/// checked (a bare literal arm waits for a typed one).
+/// `defer_start..defer_end` are the defer templates its body opened (their blocks hang off no arm
+/// block, so the detached-copy check walks them on their own).
+/// `binds` are its bindings the detached-copy check watches (match_pat_judge).
+pub struct ArmDraft { pub plan: PatPlan, pub pattern: Pattern, pub scope: Vec<Binding>, pub guard: Option<ArmGuard>, pub block: blood.cfg.BlockId, pub end: Option<VArmEnd>, pub defer_start: u64 = 0, pub defer_end: u64 = 0, pub binds: Vec<MatchCopyBind> = [] }
+/// An arm's guard: its PatGuard id and the view bindings it reads in place of the arm's own.
+pub struct ArmGuard { pub id: u32, pub views: Vec<PatBind> }
+
+pub struct PatTrail { pub ids: Vec<u64> }
+
+pub fn PatTrail.fresh(trail: PatTrail, p: std.meta.Pat, pats: Vec<std.meta.PatNode>) -> Option<PatTrail> {
+    if p.id >= pats.len() || trail.ids.contains(p.id) { .None } else {
+        let next: Vec<u64> = Vec.with_capacity(trail.ids.len() + 1)
+        next.append_copy(trail.ids)
+        next.push(p.id)
+        .Some(PatTrail { ids: next })
+    }
+}
+
+/// Concrete live type joined so far, or `None` while only diverging or open arms have run.
+priv fn join_live_ty(mut s: State, join: blood.TyId) -> Option<blood.TyId> fails { blood.Unsupported } {
+    let t = if ty_open(mut s, join) { elab_try_zonk(mut s, join)? ?? join } else { join }
+    if ty_open(mut s, t) || ty_is_never(s.b.g.types, t) { .None } else { .Some(t) }
+}
+
+priv fn match_body(env: Env, mut s: State, req: Request, subject: PatSubject, bindings: Vec<PatBind>, mode: Mode, discard_match: bool, mut discard_all: bool, mut join: blood.TyId) -> VArmEnd fails { blood.Rejected, blood.Unsupported } {
+    let locals = pat_locals(subject.holders[0].local, bindings)
+    for i in 1..subject.holders.len() { locals.push(blood.Ordinal.of(subject.holders[i].local.to_u64())) }
+    let n = pat_arm_expr(env, mut s, req, locals)?
+    if discard_match && !flow_dead(s, n) {
+        if ty_open(mut s, join) {
+            if elab_try_zonk(mut s, join)? is .Some(closed) { join = closed }
+        }
+        if !discard_all {
+            let join_live = ty_open(mut s, join) || !ty_is_never(s.b.g.types, join)
+            let arm_ty = node_ty(mut s, n)?
+            if join_live && elab_discard_differs(env, mut s, join, arm_ty, site(req.expr))? {
+                discard_all = true
+            } else {
+                elab_join_arm(env, mut s, mut join, n, mode, site(req.expr))?
+            }
+        }
+    } else {
+        elab_join_arm(env, mut s, mut join, n, mode, site(req.expr))?
+    }
+    let end = v_arm_end(mut s, n)
+    end.locals = locals
+    end
+}
+
+pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejected, blood.Unsupported } {
+    let at = site(r.expr)
+    match env.d.exprs[r.expr.id] {
+        std.meta.ExprNode.Match { scrutinee, arms } => {
+            let subject = pat_subject(env, mut s, r, scrutinee, arms)?
+            let t = subject.t
+            let scrut_ty = pat_node(s.b.g.types, t, site(scrutinee))?
+            if scrut_ty is blood.TyNode.Never { fail missing(site(scrutinee), blood.Construct.MatchOnNever) }
+            let root = subject.holders[0].local
+            // The scrutinee is bound once, where it stands; the tree is written there once every arm is.
+            // Each holder's mark is where its staging read ends (match_copy_queue).
+            let marks: Vec<MatchStageMark> = Vec.with_capacity(subject.holders.len())
+            for h in subject.holders {
+                if !h.staged && !s.b.is_dead() {
+                    let hty = s.b.g.locals.rows[h.local.to_u64()].ty
+                    if h.input is PatInput.View && ref_linear(env, mut s, hty, site(scrutinee))? {
+                        let _ = v_bind_view(env, mut s, h.local, h.value)?
+                    } else {
+                        let _ = v_bind(env, mut s, h.local, h.value)?
+                    }
+                }
+                marks.push(match_stage_mark(s))
+            }
+            let dispatch = s.b.at
+            let guards_from = s.pat_guards.len()
+            let place = PatPlace { path: [], t, input: subject.input }
+            let borrow = subject.columns.len() == 0 && subject.input is PatInput.View && pat_peel_has_linear(env, mut s, t, site(scrutinee))?
+            let has_col_borrow = for c in subject.columns { if c.borrow { break true } } else { false }
+            let has_view = for h in subject.holders { if h.input is PatInput.View { break true } } else { false }
+            let checked: Vec<Arm> = Vec.with_capacity(arms.len())
+            let sites: Vec<blood.Site> = Vec.with_capacity(arms.len())
+            let rows: Vec<DecisionRow> = Vec.with_capacity(arms.len())
+            let join = ty(mut s, blood.TyNode.Never, at)?
+            let discard_match = r.ctx.value is ValueUse.Discard && r.ctx.elab is Mode.Synth
+            let discard_all = false
+            let some_typed = for arm in arms { if !sibling_typed(env, arm.body) { break true } } else { false }
+            let drafts: Vec<ArmDraft> = Vec.with_capacity(arms.len())
+            for arm in arms {
+                let plan = pat_walk_cols(env, mut s, arm.pat, place, subject.columns, at, PatTrail { ids: [] })?
+                let p = pat_scope(mut s, plan, blood.Binder.Move)
+                if borrow || has_col_borrow { pat_downgrade_borrowed_linear_views(env, mut s, plan, borrow, mut p.bindings, at)? }
+                // Judged before the arm is written, so a `match` in it over a binding knows what the binding owns.
+                let binds: Vec<MatchCopyBind> = if has_view { match_pat_judge_in(env, mut s, r, scrutinee, t, plan, p.bindings, marks, subject.columns)? } else { [] }
+                let scope = pat_bind_scope(r.scope, p.bindings)
+                // Each arm is written into blocks of its own: its guard's, then its body's.
+                let block = s.b.new_block()
+                let guard: Option<ArmGuard> = if arm.has_guard { .Some(pat_arm_guard(env, mut s, r, plan, arm.guard)?) } else { .None }
+                let defers_from = s.b.defers.len()
+                let live_ty = join_live_ty(mut s, join)?
+                let bare = r.ctx.elab is Mode.Synth && sibling_typed(env, arm.body)
+                let (end, saved_scope): (Option<VArmEnd>, Vec<Binding>) = if bare && live_ty is .None && some_typed {
+                    (Option<VArmEnd>.None, scope)
+                } else {
+                    let arm_mode: Mode = if bare && live_ty is .Some(lt) {
+                        Mode.Check { expected: lt, origin: ExpectOrigin.Branch { site: site(arm.body) } }
+                    } else { r.ctx.elab }
+                    s.b.at = Option.Some(block)
+                    let req = child_scoped(r, arm.body, move scope, arm_mode)
+                    if !(r.ctx.value is ValueUse.Read) && arm_mode is Mode.Synth { req.ctx.value = r.ctx.value }
+                    (Option.Some(match_body(env, mut s, req, subject, p.bindings, r.ctx.elab, discard_match, mut discard_all, mut join)?), [])
+                }
+                drafts.push(ArmDraft { plan, pattern: p, scope: saved_scope, guard, block, end, defer_start: defers_from, defer_end: s.b.defers.len(), binds })
+            }
+            let ends: Vec<VArmEnd> = Vec.with_capacity(arms.len())
+            for i in 0..arms.len() {
+                let late_from = s.b.defers.len()
+                let was_deferred = drafts[i].end is .None
+                let end: VArmEnd = match std.mem.take(mut drafts[i].end) {
+                    .Some(value) => value
+                    .None => {
+                        let hint: Option<blood.TyId> = join_live_ty(mut s, join)?
+                        s.b.at = Option.Some(drafts[i].block)
+                        let deferred_mode = Mode.from_hint(hint, ExpectOrigin.Slot { site: site(arms[i].body) })
+                        let req = child_scoped(r, arms[i].body, std.mem.take(mut drafts[i].scope), deferred_mode)
+                        if !(r.ctx.value is ValueUse.Read) && deferred_mode is Mode.Synth { req.ctx.value = r.ctx.value }
+                        match_body(env, mut s, req, subject, drafts[i].pattern.bindings, r.ctx.elab, discard_match, mut discard_all, mut join)?
+                    }
+                }
+                if was_deferred {
+                    drafts[i].defer_start = late_from
+                    drafts[i].defer_end = s.b.defers.len()
+                }
+                ends.push(end)
+                sites.push(site(arms[i].body))
+                checked.push(Arm { pattern: std.mem.replace(mut drafts[i].pattern.normalized, Pat.Wild), guarded: arms[i].has_guard })
+                for ri in 0..drafts[i].plan.rows.len() {
+                    let guard: Option<RowGuard> = match drafts[i].guard {
+                        .Some(g) => .Some(RowGuard { id: g.id, views: pat_leaf(drafts[i].plan.rows[ri], g.views, s.pat_guards[g.id.to_u64()].entry, at)? })
+                        .None => .None
+                    }
+                    let leaf = pat_leaf(drafts[i].plan.rows[ri], drafts[i].pattern.bindings, drafts[i].block, at)?
+                    rows.push(DecisionRow { tests: std.mem.take(mut drafts[i].plan.rows[ri].tests), leaf, guard })
+                }
+            }
+            let col = column_for_arms(env, mut s, t, mut checked, at)?
+            match_coverage(env, s, t, col, move checked, sites, at)?
+            let d = DecisionEnv { root, origin: r.expr, columns: subject.columns, borrow }
+            // The tree takes about one step per row (a failed test or guard goes on in a loop),
+            // so its budget grows with the rows rather than capping a long match.
+            let fuel: u64 = 8192 + 4 * rows.len()
+            s.b.at = dispatch
+            pat_tree_rows(env, mut s, d, move rows, [], mut fuel)?
+            s.b.at = Option.None
+            pat_close_guards(env, mut s, guards_from, r.expr)?
+            s.pat_guards.truncate(guards_from)
+            if discard_all {
+                for i in 0..ends.len() {
+                    if ends[i].at is Option.Some && !flow_dead(s, ends[i].n) {
+                        s.b.at = ends[i].at
+                        ends[i].n = discard_value(env, mut s, ends[i].n, arms[i].body)?
+                        ends[i].at = s.b.at
+                        s.b.at = Option.None
+                    }
+                }
+                join = ty(mut s, blood.TyNode.Unit, at)?
+            }
+            let joined = v_join_ends(env, mut s, ends, join, r.expr)?
+            // Checked once every dot, call and local type in the arms settles (match_copy_drain).
+            if has_view { match_copy_queue(mut s, scrutinee, move drafts, arms) }
+            joined
+        }
+        _ => fail missing(at, blood.Construct.Malformed)
+    }
+}
+
+
+
+priv const MATCH_COPY_MUT_MSG: str = "pattern binding in `match` holds a copy of the scrutinee, so mutating it in place does not update the matched value — bind an explicit local copy (`let x = binding`), `match move` the scrutinee, or reconstruct and assign back to the scrutinee"
+
+/// Whether a match scrutinee is a `move` (or a non-empty tuple of them), or with `fresh` a fresh
+/// value (`move`, a fresh tuple item, or `pat_fresh`).
+priv fn match_scrutinee_raw(d: blood.Def, e: std.meta.Expr, fresh: bool) -> bool {
+    if e.id >= d.exprs.len() { return false }
+    match d.exprs[e.id] {
+        std.meta.ExprNode.Move => true,
+        std.meta.ExprNode.Tuple { items } => {
+            items.len() > 0 && (for it in items { if !match_scrutinee_raw(d, it, fresh) { break false } } else { true })
+        },
+        _ => if fresh { pat_fresh(d, e) } else { false },
+    }
+}
+
+/// A `match` over a view whose arm bindings are detached copies, waiting for its arms' dots, calls
+/// and local types to settle (match_copy_drain). `body` is the body its arms were written into,
+/// `base_block` its first arm's block and `join_block` where the arms meet.
+pub struct MatchCopyCheck { pub body: u32, pub base_block: u64, pub join_block: Option<blood.cfg.BlockId>, pub at: blood.Site, pub arms: Vec<MatchCopyArm> }
+/// One arm: its body's block, the defer templates it opened, and the bindings to watch.
+pub struct MatchCopyArm { pub block: blood.cfg.BlockId, pub defer_start: u64, pub defer_end: u64, pub body_site: blood.Site, pub binds: Vec<MatchCopyBind> }
+/// A binding and whether the part of the scrutinee it reads is owned: an owned non-bits payload is
+/// the binding's own, so mutating it in place is no detached copy. An owned part read from a local
+/// or parameter is the binding's only once the match consumes it: `sources` are those, each checked
+/// dead past the match (match_sources_dead).
+pub struct MatchCopyBind { pub local: u32, pub owned: bool, pub sources: Vec<MatchCopySource> = [] }
+/// A local or parameter a binding's owned part is read from: its staging read ends at op
+/// `op_after` in block `block` of the match's body (`live`: the builder was not dead there), and
+/// `defers` are the defer templates open over it there, and `scopes` the frames of the task scopes
+/// open around the match (conc_scope_frames).
+pub struct MatchCopySource { pub local: u32, pub op_after: u64, pub block: u64, pub live: bool, pub defers: Vec<u64> = [], pub scopes: Vec<u32> = [] }
+/// Where one scrutinee holder's staging read ends: its body's op count and the block it was
+/// written in (`live`: the builder was not dead there).
+@derive(Copy)
+pub struct MatchStageMark { pub ops: u64, pub block: u64, pub live: bool }
+
+/// Where the builder stands now, as the end of a staging read.
+priv fn match_stage_mark(s: State) -> MatchStageMark {
+    let staged: u64 = match s.b.at {
+        .Some(value) => blood.Ordinal.index(value),
+        .None => 0,
+    }
+    MatchStageMark { ops: s.b.g.ops.rows.len(), block: staged, live: s.b.at is Option.Some }
+}
+/// What one alternative's slot for a binding reads: a `move`d operand, given away whole, or an
+/// owned part (from `sources` when that is a local or parameter: it, and the sources a pattern
+/// binding it names hinges on).
+priv struct MatchRowSource { priv is_move: bool, priv owned: bool, priv sources: Vec<MatchCopySource> = [] }
+/// A tuple literal's item that path step `step` opens: the item, its type and its index.
+@derive(Copy)
+priv struct MatchTupleItem { priv e: std.meta.Expr, priv t: blood.TyId, priv index: u64 }
+
+priv fn match_tuple_item(d: blood.Def, e: std.meta.Expr, step: VStep) -> Option<MatchTupleItem> {
+    if e.id >= d.exprs.len() { return .None }
+    if d.exprs[e.id] is std.meta.ExprNode.Tuple { items } {
+        if step is VStep.Field { index, ty } {
+            if index.to_u64() < items.len() { return .Some(MatchTupleItem { e: std.meta.Expr { id: items[index.to_u64()].id }, t: ty, index: index.to_u64() }) }
+        }
+    }
+    .None
+}
+
+priv fn match_step_ty(step: VStep) -> blood.TyId {
+    match step {
+        VStep.Field { ty, .. } | VStep.UnionField { ty, .. } | VStep.VariantField { ty, .. } | VStep.Index { ty, .. } => ty,
+    }
+}
+
+priv fn match_ty_is_view(types: blood.Types, t: blood.TyId) -> bool {
+    blood.Ordinal.index(t) < types.nodes.len() && types.nodes[blood.Ordinal.index(t)] is blood.TyNode.View
+}
+
+/// What slot place `place` reads: the scrutinee operand it starts in (peeling nested tuple
+/// literals), judged move or owned. A `[...]` item is extracted by borrow into a local of its own,
+/// and a path through a `view` reads shared memory: neither is the binding's own.
+priv fn match_row_source(env: Env, s: State, r: Request, scrutinee: std.meta.Expr, t: blood.TyId, place: PatPlace, marks: Vec<MatchStageMark>, columns: Vec<PatColumn>) -> MatchRowSource fails { blood.Rejected, blood.Unsupported } {
+    let none = MatchRowSource { is_move: false, owned: false }
+    if place.local is Option.Some { return none }
+    let from = scrutinee
+    let from_ty = t
+    let depth: u64 = 0
+    let holder: u64 = if columns.len() != 0 { pat_find_col(columns, place.path, false) ?? return none } else { 0 }
+    let peeling = true
+    while peeling && depth < place.path.len() {
+        match match_tuple_item(env.d, from, place.path[depth]) {
+            .Some(it) => {
+                if columns.len() == 0 && depth == 0 { holder = it.index }
+                from = it.e
+                from_ty = it.t
+                depth += 1
+            },
+            .None => peeling = false,
+        }
+    }
+    if match_ty_is_view(s.b.g.types, from_ty) { return none }
+    if place.path.len() > depth + 1 {
+        for k in depth..(place.path.len() - 1) {
+            if match_ty_is_view(s.b.g.types, match_step_ty(place.path[k])) { return none }
+        }
+    }
+    if match_scrutinee_raw(env.d, from, false) { return MatchRowSource { is_move: true, owned: true } }
+    if match_scrutinee_raw(env.d, from, true) { return MatchRowSource { is_move: false, owned: true } }
+    if !pat_expr_owned(env, s, r, from)? { return none }
+    let src: u32 = match env.d.exprs[from.id] {
+        std.meta.ExprNode.Param { index } => index,
+        std.meta.ExprNode.Local { name } => binding(r.scope, name, site(from))?.local,
+        _ => return none,
+    }
+    // A defer, an enclosing loop or another body may read the source after this match: it is
+    // only consumed here when it is this body's own and declared inside every loop around the match.
+    if s.in_defer { return none }
+    let lidx = src.to_u64()
+    let lid: blood.LocalId = blood.Ordinal.of(lidx)
+    if s.cur != 0 && s.cur.to_u64() < s.bodies.len() {
+        if lidx < s.bodies[s.cur.to_u64()].boundary || s.bodies[s.cur.to_u64()].outer.contains(lid) { return none }
+    }
+    let scope_at: u64 = 0
+    for k in 0..s.b.unwinds.len() {
+        if (s.b.unwinds[k] is UnwindItem.Scope { locals } && locals.contains(lid)) { scope_at = k + 1 }
+    }
+    let defers: Vec<u64> = []
+    for k in scope_at..s.b.unwinds.len() {
+        match s.b.unwinds[k] {
+            UnwindItem.Loop { .. } => return none,
+            UnwindItem.Defer { id } => defers.push(id.raw.to_u64()),
+            _ => (),
+        }
+    }
+    // A binding an earlier pattern over a view made owns only what match_pat_judge found it owns.
+    let sources: Vec<MatchCopySource> = []
+    for pb in s.match_pat_binds {
+        if pb.local == src {
+            if !pb.owned { return none }
+            sources.append_cloned(pb.sources)
+        }
+    }
+    let mark = if marks.len() > 1 && holder < marks.len() { marks[holder] } else { marks[0] }
+    sources.push(MatchCopySource { local: src, op_after: mark.ops, block: mark.block, live: mark.live, defers, scopes: conc_scope_frames(r.scope) })
+    MatchRowSource { is_move: false, owned: true, sources }
+}
+
+/// Judges each binding a pattern over a view makes against the operand its slot reads in every
+/// alternative (match_row_source; a `move`d one gives its payload away whole, and such a binding is
+/// left out), and remembers the judgement in `s.match_pat_binds` for a later `match` over the
+/// binding: one bound from a copy owns nothing, and one bound from an owned part owns it only while
+/// the sources that part hinges on are dead. `marks` are where each holder's staging read ends.
+pub fn match_pat_judge(env: Env, mut s: State, r: Request, scrutinee: std.meta.Expr, t: blood.TyId, plan: PatPlan, bindings: Vec<PatBind>, marks: Vec<MatchStageMark>) -> Vec<MatchCopyBind> fails { blood.Rejected, blood.Unsupported } {
+    match_pat_judge_in(env, mut s, r, scrutinee, t, plan, bindings, marks, [])?
+}
+
+priv fn match_pat_judge_in(env: Env, mut s: State, r: Request, scrutinee: std.meta.Expr, t: blood.TyId, plan: PatPlan, bindings: Vec<PatBind>, marks: Vec<MatchStageMark>, columns: Vec<PatColumn>) -> Vec<MatchCopyBind> fails { blood.Rejected, blood.Unsupported } {
+    if marks.len() == 0 { return [] }
+    let out: Vec<MatchCopyBind> = Vec.with_capacity(bindings.len())
+    for pb in bindings {
+        // An or-pattern binds the name in every alternative: it is given away whole only when
+        // each reads a `move`d or consumed operand, and owned only when each reads an owned part.
+        let all_move = true
+        let all_owned = true
+        let sources: Vec<MatchCopySource> = []
+        for row in plan.rows {
+            let found = MatchRowSource { is_move: false, owned: false }
+            for slot in row.slots {
+                if slot.name == pb.binding.name {
+                    found = if slot.place.input is PatInput.Consume {
+                        MatchRowSource { is_move: true, owned: true }
+                    } else {
+                        match_row_source(env, s, r, scrutinee, t, slot.place, marks, columns)?
+                    }
+                    break
+                }
+            }
+            if !found.is_move { all_move = false }
+            if !found.owned { all_owned = false }
+            sources.append_move(move found.sources)
+        }
+        if all_move { continue }
+        let judged = MatchCopyBind { local: pb.binding.local, owned: all_owned, sources }
+        s.match_pat_binds.push(judged.clone())
+        out.push(judged)
+    }
+    out
+}
+
+/// A refutable pattern's (`is`, `let ... else`) bindings over a view, judged from where its
+/// scrutinee's staging read ends (match_pat_judge): a `match` over one owns only what it does.
+pub fn match_pat_judge_at(env: Env, mut s: State, r: Request, scrutinee: std.meta.Expr, t: blood.TyId, plan: PatPlan, bindings: Vec<PatBind>, mark: MatchStageMark) fails { blood.Rejected, blood.Unsupported } {
+    let _ = match_pat_judge(env, mut s, r, scrutinee, t, plan, bindings, [mark])?
+}
+

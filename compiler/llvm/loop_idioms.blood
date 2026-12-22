@@ -1,0 +1,802 @@
+/// Guarded single-latch loop-idiom detection (byte-copy `memcpy` and little-endian wide
+/// reads) for LLVM emission, paired with `push_loop_idiom_precheck` in `body/terminators.blood`.
+namespace compiler;
+
+priv const IDIOM_MAX_BLOCKS: u64 = 8u64
+priv const IDIOM_MAX_OPS: u64 = 64u64
+priv const IDIOM_MAX_DEPTH: u32 = 16u32
+priv const IDIOM_NO_PARAM: u64 = 0xFFFFFFFFFFFFFFFFu64
+priv const IDIOM_MAX_PRED_SCAN: u64 = 4096u64
+
+@derive(Copy)
+pub enum IdiomScalar {
+    Const { val: u64 }
+    Slot { slot: u32 }
+}
+
+@derive(Copy)
+pub enum IdiomBufKind {
+    Array { len: u32 }
+    Slice
+    Buf
+}
+
+pub struct ByteCopyIdiom {
+    idx_slot: u32
+    dst_slot: u32
+    dst_kind: IdiomBufKind
+    src_slot: u32
+    src_kind: IdiomBufKind
+    d0: IdiomScalar
+    s0: IdiomScalar
+    take: IdiomScalar
+}
+
+@derive(Copy)
+pub struct ReadLeIdiom {
+    idx_slot: u32
+    idx_init_zero: bool
+    acc_slot: u32
+    acc_bits: u64
+    width: u64
+    src_slot: u32
+    src_kind: IdiomBufKind
+    base: IdiomScalar
+}
+
+pub enum LoopIdiomKind {
+    ByteCopy { copy: ByteCopyIdiom }
+    ReadLe { read: ReadLeIdiom }
+}
+
+pub struct LoopIdiom {
+    header: u32
+    exit_bb: u32
+    body: Vec<u32>
+    kind: LoopIdiomKind
+}
+
+@derive(Copy)
+priv enum IdiomResolved {
+    Const { scalar: BirScalar, bits: u64 }
+    InLoop { pos: u64 }
+    Outside
+}
+
+@derive(Copy, std.SoA)
+priv struct IdiomStep {
+    flat: u64
+    blk: u64
+    idx: u64
+}
+
+priv struct IdiomSeq {
+    priv steps: IdiomStep.SoA
+    priv hdr_end: u64
+    priv latch: u64
+}
+
+@derive(Copy)
+priv struct IdiomRead {
+    priv slot: u32
+    priv kind: IdiomBufKind
+    priv idx_reg: u32
+}
+
+@derive(Copy)
+priv struct IdiomWrite {
+    priv slot: u32
+    priv kind: IdiomBufKind
+    priv idx_reg: u32
+    priv val_reg: u32
+}
+
+@derive(Copy)
+priv struct IdiomOffset {
+    priv base: IdiomScalar
+    priv add_flat: Option<u64>
+}
+
+@derive(Copy)
+priv enum IdiomCastMode { Forbid, Allow }
+
+/// Shared read-only loop-idiom matcher context borrowed from the active `plan_loop_idioms` run.
+priv struct IdiomCtx {
+    priv m: view BirModule
+    priv f: view BirFunction
+    priv ops: view Vec<BirOp>
+    priv defs: view Vec<Option<CounterDef>>
+    priv seq: view IdiomSeq
+    priv temps: view Vec<u32>
+    priv temp_wpos: view Vec<u64>
+    priv plain_kind: view buf<u8>
+    priv body_mark: view StampBuf
+    priv h_gen: u32
+}
+
+@derive(Copy)
+priv struct IdiomCfg {
+    priv f: view BirFunction
+    priv entry_reach: view buf<u8>
+    priv pred_off: view buf<u64>
+    priv pred_from: view buf<u32>
+    priv h_latches: view buf<u32>
+}
+
+priv struct IdiomScratch {
+    priv body_mark: StampBuf
+    priv entry_mark: StampBuf
+    priv chain_mark: StampBuf
+    priv body_list: Vec<u64>
+    priv entry_preds: Vec<u64>
+}
+
+priv struct IdiomLoopCfg {
+    priv cond: u32
+    priv else_bb: u32
+    priv h_gen: u32
+    priv seq: IdiomSeq
+}
+
+@derive(Copy)
+priv struct IdiomHeader {
+    priv cond_pos: u64
+    priv cmp_rhs: u32
+    priv idx_slot: u32
+}
+
+@derive(Copy)
+priv struct IdiomSlotEnv {
+    priv frame: view ValueFrame
+    priv slot_homes: view Vec<SlotHome>
+    priv param_of: view buf<u64>
+}
+
+priv struct IdiomBody {
+    priv idx_slot: u32
+    priv iw_pos: u64
+    priv sread: IdiomRead
+    priv sr_pos: u64
+    priv dst_write: Option<IdiomWrite>
+    priv dst_write_pos: Option<u64>
+    priv write_count: u64
+    priv temps: Vec<u32>
+    priv temp_wpos: Vec<u64>
+    priv carried: Vec<u32>
+    priv carried_wpos: Vec<u64>
+    priv written_all: Vec<u32>
+}
+
+/// Exhaustive little-endian check over `TargetArch` so adding a big-endian target forces a choice.
+priv fn target_is_little_endian(target: LlvmTarget) -> bool {
+    match target_profile(target).arch {
+        TargetArch.Aarch64 | TargetArch.X86_64 | TargetArch.Wasm32 => true
+    }
+}
+
+priv fn idiom_is_u8_ty(m: BirModule, ty: u32) -> bool {
+    ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U8 }
+}
+
+priv fn idiom_is_u64_ty(m: BirModule, ty: u32) -> bool {
+    ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U64 }
+}
+
+priv fn idiom_is_unit_bool_scalar(m: BirModule, ty: u32) -> bool {
+    ty.to_u64() < m.types.len() && m.types[ty.to_u64()] is BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. }
+}
+
+priv fn idiom_acc_bits(m: BirModule, ty: u32) -> u64 {
+    if ty.to_u64() >= m.types.len() { return 0u64 }
+    match m.types[ty.to_u64()] {
+        BirTypeNode.Scalar { scalar: BirScalar.U16 } => 16u64
+        BirTypeNode.Scalar { scalar: BirScalar.U32 } => 32u64
+        BirTypeNode.Scalar { scalar: BirScalar.U64 } => 64u64
+        _ => 0u64
+    }
+}
+
+priv fn idiom_is_add(op: BirBinOp) -> bool {
+    op is BirBinOp.IntAddChecked | BirBinOp.IntAddNoWrap | BirBinOp.IntAddWrap
+}
+
+priv fn idiom_is_mul(op: BirBinOp) -> bool {
+    op is BirBinOp.IntMulChecked | BirBinOp.IntMulNoWrap | BirBinOp.IntMulWrap
+}
+
+priv fn idiom_is_shl(op: BirBinOp) -> bool {
+    op is BirBinOp.ShlChecked | BirBinOp.ShlInRange | BirBinOp.ShlWrap
+}
+
+priv fn idiom_reg_needs_drop(m: BirModule, c: FnCtx, reg: u32) -> bool {
+    let ru = reg.to_u64()
+    if ru >= c.ownership.regs.len() || ru >= c.f.reg_types.len() { return true }
+    let flags = c.ownership.regs[ru]
+    !flags.borrowed && (flags.needs_zero || !idiom_is_unit_bool_scalar(m, c.f.reg_types[ru]))
+}
+
+priv fn idiom_ownership_clean(m: BirModule, c: FnCtx, seq: IdiomSeq, body_blocks: Vec<u32>, header: u64, lifetimes: Vec<LifetimeMark>, watch_slots: Vec<u32>) -> bool {
+    for bid in body_blocks {
+        let bu = bid.to_u64()
+        if bu >= c.ownership.blocks.len() { return false }
+        let bo = c.ownership.blocks[bu]
+        if bo.dead_on_entry.len() != 0u64 || bo.insts.len() != c.f.blocks[bu].insts.len() { return false }
+    }
+    for pos: u64 in 0u64..seq.steps.len() {
+        let io = c.ownership.blocks[seq.steps.blk[pos]].insts[seq.steps.idx[pos]]
+        for r in io.dead_uses { if idiom_reg_needs_drop(m, c, r) { return false } }
+        if io.unused_def is Option.Some(r) && idiom_reg_needs_drop(m, c, r) { return false }
+    }
+    let entry = c.ownership.blocks[header].entry
+    for s in watch_slots {
+        let su = s.to_u64()
+        if su >= c.f.slots.len() || c.f.slots[su].guarded { return false }
+        if su < entry.len() && entry[su] is SlotState.Uninit { return false }
+    }
+    for mark in lifetimes {
+        if idiom_seq_pos(seq.steps.flat, mark.inst) is Option.Some {
+            match mark.target {
+                LifetimeTarget.Slot { id } => if watch_slots.contains(id) { return false }
+                LifetimeTarget.Reg { .. } => return false
+            }
+        }
+    }
+    true
+}
+
+priv fn idiom_reg_marked(marked: StampBuf, gen: u32, reg: u32) -> bool {
+    let ru = reg.to_u64()
+    ru < marked.len() && marked.get(ru) == gen
+}
+
+priv fn idiom_projs_reads_marked(projs: Vec<BirProj>, marked: StampBuf, gen: u32) -> bool {
+    for p in projs {
+        if p is BirProj.Index { index, .. } && idiom_reg_marked(marked, gen, index) { return true }
+    }
+    false
+}
+
+priv fn idiom_mem_reads_marked(access: BirMem, marked: StampBuf, gen: u32) -> bool {
+    match access {
+        BirMem.Root { at } => idiom_projs_reads_marked(at.projections, marked, gen)
+        BirMem.Through { at, path, .. } => idiom_projs_reads_marked(at.projections, marked, gen) || idiom_projs_reads_marked(path, marked, gen)
+    }
+}
+
+priv fn idiom_own_reads_marked(own: OwnershipOp, marked: StampBuf, gen: u32) -> bool {
+    match own {
+        OwnershipOp.Read { access, .. } | OwnershipOp.Take { access, .. } | OwnershipOp.Copy { access, .. }
+        | OwnershipOp.Lend { access, .. } | OwnershipOp.Drop { access, .. } | OwnershipOp.BeginEdit { access, .. } =>
+            idiom_mem_reads_marked(access, marked, gen)
+        OwnershipOp.CopyReg { src, .. } | OwnershipOp.DropValue { src } =>
+            idiom_reg_marked(marked, gen, operand_reg(src))
+        OwnershipOp.LendValue { src, .. } => idiom_reg_marked(marked, gen, src)
+        OwnershipOp.Fill { access, src } | OwnershipOp.Replace { access, src } | OwnershipOp.CommitEdit { access, src, .. } =>
+            idiom_mem_reads_marked(access, marked, gen) || idiom_reg_marked(marked, gen, operand_reg(src))
+        OwnershipOp.End { .. } | OwnershipOp.ScopeEnd { .. } => false
+    }
+}
+
+/// Whether a literal emits inline with no SSA definition instruction (floating-point literals
+/// lower to `bitcast` instructions in the defining block and must never bypass SSA dominance).
+priv fn idiom_is_imm_const(value: BirLiteral) -> bool {
+    match value {
+        BirLiteral.Bool { .. } | BirLiteral.Unit => true
+        BirLiteral.Scalar { scalar, .. } => !is_float(scalar)
+    }
+}
+
+priv fn idiom_no_escaped_defs(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, seq: IdiomSeq, body_mark: StampBuf, h_gen: u32, mut def_mark: StampBuf) -> bool {
+    let nr = f.reg_types.len()
+    let def_gen = def_mark.alloc(nr, 1u64, nr)
+    for flat in seq.steps.flat {
+        let op = ops[flat]
+        if op is BirOp.Const { value, .. } && idiom_is_imm_const(value) { continue }
+        let (d0, d1) = op_defs(op)
+        if d0 is .Some(r) && r.to_u64() < def_mark.len() { def_mark.set(r.to_u64(), def_gen) }
+        if d1 is .Some(r) && r.to_u64() < def_mark.len() { def_mark.set(r.to_u64(), def_gen) }
+    }
+    let sc_defs: Vec<u32> = Vec.new()
+    let sc_reads: Vec<u32> = Vec.new()
+    let sc_slots: Vec<u32> = Vec.new()
+    for b: u64 in 0u64..f.blocks.len() {
+        if body_mark.get(b) == h_gen { continue }
+        if term_read(f.blocks[b].term) is Option.Some(r) && idiom_reg_marked(def_mark, def_gen, r) { return false }
+        let base = start.get(b)
+        for j: u64 in 0u64..f.blocks[b].insts.len() {
+            sc_defs.clear(); sc_reads.clear(); sc_slots.clear()
+            home_push_operands(ops[base + j], mut sc_defs, mut sc_reads, mut sc_slots)
+            for r in sc_reads { if idiom_reg_marked(def_mark, def_gen, r) { return false } }
+            if f.blocks[b].insts[j].ownership is Option.Some(own) && idiom_own_reads_marked(own, def_mark, def_gen) { return false }
+        }
+    }
+    true
+}
+
+priv fn idiom_temps_unused_outside(f: BirFunction, ops: Vec<BirOp>, start: buf<u64>, body_mark: StampBuf, h_gen: u32, temps: Vec<u32>) -> bool {
+    if temps.len() == 0u64 { return true }
+    for b: u64 in 0u64..f.blocks.len() {
+        if body_mark.get(b) == h_gen { continue }
+        let base = start.get(b)
+        for j: u64 in 0u64..f.blocks[b].insts.len() {
+            if ops[base + j] is BirOp.LoadPlace { place, .. } && place.projections.len() == 0u64 && temps.contains(place.root) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn idiom_header_clean(ctx: IdiomCtx, cond_pos: u64) -> bool {
+    for pos: u64 in 0u64..ctx.seq.hdr_end {
+        let inst = ctx.f.blocks[ctx.seq.steps.blk[pos]].insts[ctx.seq.steps.idx[pos]]
+        if pos == cond_pos {
+            if !(inst.ownership is Option.None) { return false }
+            continue
+        }
+        let op = ctx.ops[ctx.seq.steps.flat[pos]]
+        let ok = match op {
+            BirOp.Const { value, .. } => inst.ownership is Option.None && idiom_is_imm_const(value)
+            BirOp.Copy { dst, src } => idiom_copy_own_ok(inst, dst, src) && dst.to_u64() < ctx.f.reg_types.len() && idiom_is_unit_bool_scalar(ctx.m, ctx.f.reg_types[dst.to_u64()])
+            BirOp.LoadPlace { dst, place } if place.projections.len() == 0u64 => {
+                let su = place.root.to_u64()
+                su < ctx.plain_kind.len() && ctx.plain_kind.get(su) != 0u8 && idiom_is_u64_ty(ctx.m, ctx.f.slots[su].ty) && idiom_load_own_ok(inst, dst, place)
+            }
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn idiom_path_clean(ctx: IdiomCtx, casts: IdiomCastMode, dst_pos: Option<u64>, src_pos: u64, idx_slot: u32, acc_slot: Option<u32>, allowed_flats: Vec<u64>) -> bool {
+    let allow_casts = casts is IdiomCastMode.Allow
+    for pos: u64 in ctx.seq.hdr_end..ctx.seq.steps.len() {
+        if pos == src_pos { continue }
+        match dst_pos {
+            .Some(dp) if pos == dp => continue
+            _ => ()
+        }
+        let flat = ctx.seq.steps.flat[pos]
+        let inst = ctx.f.blocks[ctx.seq.steps.blk[pos]].insts[ctx.seq.steps.idx[pos]]
+        let op = ctx.ops[flat]
+        let ok = match op {
+            BirOp.Const { value, .. } => inst.ownership is Option.None && idiom_is_imm_const(value)
+            BirOp.Copy { dst, src } => idiom_copy_own_ok(inst, dst, src) && dst.to_u64() < ctx.f.reg_types.len() && idiom_is_unit_bool_scalar(ctx.m, ctx.f.reg_types[dst.to_u64()])
+            BirOp.LoadPlace { dst, place } if place.projections.len() == 0u64 => {
+                let su = place.root.to_u64()
+                su < ctx.plain_kind.len() && ctx.plain_kind.get(su) != 0u8 && idiom_load_own_ok(inst, dst, place)
+            }
+            BirOp.StorePlace { place, src } if place.projections.len() == 0u64 => {
+                let s = place.root
+                let is_acc = match acc_slot { .Some(a) => s == a, .None => false }
+                (s == idx_slot || is_acc || ctx.temps.contains(s)) && idiom_store_own_ok(inst, place, src)
+            }
+            BirOp.Binary { .. } => inst.ownership is Option.None && allowed_flats.contains(flat)
+            BirOp.Cast { .. } => allow_casts && inst.ownership is Option.None && allowed_flats.contains(flat)
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn idiom_push_scalar_slot(mut watch: Vec<u32>, v: IdiomScalar) {
+    match v {
+        IdiomScalar.Slot { slot } => if !watch.contains(slot) { watch.push(slot) }
+        IdiomScalar.Const { .. } => ()
+    }
+}
+
+/// Whether `place` ends in a `u8` `BirProj.Index` (`[i]`, or `(*p)[i]` when `allow_deref`).
+priv fn idiom_is_u8_index_place(m: BirModule, place: BirPlace, allow_deref: bool) -> bool {
+    let n = place.projections.len()
+    if n == 1u64 {
+        place.projections[0] is BirProj.Index { elem_ty, .. } && idiom_is_u8_ty(m, elem_ty)
+    } else if allow_deref && n == 2u64 {
+        place.projections[0] is BirProj.Deref { .. } && place.projections[1] is BirProj.Index { elem_ty, .. } && idiom_is_u8_ty(m, elem_ty)
+    } else { false }
+}
+
+/// Whether `place` names a whole `buf<u8>` slot in `f`.
+priv fn idiom_is_u8_buf_place(m: BirModule, f: BirFunction, place: BirPlace) -> bool {
+    if place.projections.len() != 0u64 { return false }
+    let ru = place.root.to_u64()
+    if ru >= f.slots.len() { return false }
+    let rty = f.slots[ru].ty.to_u64()
+    rty < m.types.len() && m.types[rty] is BirTypeNode.Buf { elem } && idiom_is_u8_ty(m, elem)
+}
+
+priv fn idiom_fn_starts(c: FnCtx, m: BirModule, ops: Vec<BirOp>, blocks: Vec<DebugBlock>, frame: ValueFrame, slot_homes: Vec<SlotHome>) -> Option<buf<u64>> {
+    let f = c.f
+    let nb = blocks.len()
+    let nr = f.reg_types.len()
+    let ns = f.slots.len()
+    if nb < 4u64 || nb > COUNTER_MAX_BLOCKS || nb != f.blocks.len() || nb != c.ownership.blocks.len() || nr == 0u64 || ns < 2u64 || ns != frame.slots.len() || ns != slot_homes.len() || ops.len() > COUNTER_MAX_OPS || !(block_id_map(f.blocks) is BlockIdMap.Identity) {
+        return Option<buf<u64>>.None
+    }
+    let has_indexed_byte = for op in ops {
+        match op {
+            BirOp.LoadPlace { place, .. } if idiom_is_u8_index_place(m, place, true) => break true
+            BirOp.StorePlace { place, .. } if idiom_is_u8_index_place(m, place, false) => break true
+            BirOp.BufSet { place, .. } if idiom_is_u8_buf_place(m, f, place) => break true
+            _ => ()
+        }
+    } else { false }
+    if !has_indexed_byte { return Option<buf<u64>>.None }
+    for i: u64 in 0u64..ns { if f.slots[i].id.to_u64() != i { return Option<buf<u64>>.None } }
+    let start = block_starts(f)
+    if start.get(nb - 1u64) + f.blocks[nb - 1u64].insts.len() != ops.len() { return Option<buf<u64>>.None }
+    let term_succs: Vec<u32> = Vec.new()
+    for b: u64 in 0u64..nb {
+        term_succs.clear()
+        term_push_succs(f.blocks[b].term, mut term_succs)
+        if blocks[b].edges.len() != term_succs.len() { return Option<buf<u64>>.None }
+        for ei: u64 in 0u64..term_succs.len() {
+            let sv = blocks[b].edges[ei]
+            if sv != term_succs[ei] || sv.to_u64() >= nb { return Option<buf<u64>>.None }
+        }
+    }
+    Option<buf<u64>>.Some(start)
+}
+
+priv fn idiom_collect_loop_body(cfg: IdiomCfg, h: u64, latch_u: u64, tb: u64, eb: u64, mut sc: IdiomScratch) -> Option<u32> {
+    let nb = cfg.f.blocks.len()
+    let h_gen = sc.body_mark.alloc(nb, 1u64, nb)
+    sc.body_list.clear()
+    sc.body_mark.set(h, h_gen); sc.body_list.push(h)
+    sc.body_mark.set(latch_u, h_gen); sc.body_list.push(latch_u)
+    let bi: u64 = 1u64
+    while bi < sc.body_list.len() {
+        let u = sc.body_list[bi]
+        bi += 1u64
+        for pk: u64 in cfg.pred_off.get(u)..cfg.pred_off.get(u + 1u64) {
+            let p = cfg.pred_from.get(pk).to_u64()
+            if cfg.entry_reach.get(p) == 0u8 { return Option<u32>.None }
+            if sc.body_mark.get(p) != h_gen {
+                if sc.body_list.len() >= IDIOM_MAX_BLOCKS { return Option<u32>.None }
+                sc.body_mark.set(p, h_gen); sc.body_list.push(p)
+            }
+        }
+    }
+    if sc.body_mark.get(0u64) == h_gen || sc.body_mark.get(tb) != h_gen || sc.body_mark.get(eb) == h_gen {
+        return Option<u32>.None
+    }
+    Option<u32>.Some(h_gen)
+}
+
+priv fn idiom_verify_single_entry(cfg: IdiomCfg, h: u64, latch_u: u64, h_gen: u32, mut sc: IdiomScratch) -> bool {
+    let nb = cfg.f.blocks.len()
+    let entry_gen = sc.entry_mark.alloc(nb, 1u64, nb)
+    sc.entry_preds.clear()
+    for v in sc.body_list {
+        for pk: u64 in cfg.pred_off.get(v)..cfg.pred_off.get(v + 1u64) {
+            let p = cfg.pred_from.get(pk).to_u64()
+            if v == h {
+                if sc.body_mark.get(p) == h_gen {
+                    if p != latch_u { return false }
+                } else if sc.entry_mark.get(p) != entry_gen {
+                    sc.entry_mark.set(p, entry_gen); sc.entry_preds.push(p)
+                }
+            } else if sc.body_mark.get(p) != h_gen {
+                return false
+            }
+        }
+    }
+    sc.entry_preds.len() != 0u64
+}
+
+priv fn idiom_collect_chain(cfg: IdiomCfg, h: u64, latch_u: u64, tb: u64, h_gen: u32, mut sc: IdiomScratch) -> Option<Vec<u64>> {
+    let nb = cfg.f.blocks.len()
+    let chain_gen = sc.chain_mark.alloc(nb, 1u64, nb)
+    let path: Vec<u64> = Vec.new()
+    let cur_b = tb
+    loop {
+        if cur_b >= nb || cur_b == h || sc.body_mark.get(cur_b) != h_gen || sc.chain_mark.get(cur_b) == chain_gen {
+            return Option<Vec<u64>>.None
+        }
+        sc.chain_mark.set(cur_b, chain_gen); path.push(cur_b)
+        if cur_b == latch_u { break }
+        match cfg.f.blocks[cur_b].term {
+            BirTerminator.Jump { target } => { cur_b = target.to_u64() }
+            _ => return Option<Vec<u64>>.None
+        }
+    }
+    if path.len() + 1u64 == sc.body_list.len() { Option<Vec<u64>>.Some(path) } else { Option<Vec<u64>>.None }
+}
+
+priv fn idiom_build_seq(f: BirFunction, start: buf<u64>, h: u64, latch_u: u64, path: Vec<u64>) -> Option<IdiomSeq> {
+    let total_ops = f.blocks[h].insts.len()
+    for pb in path { total_ops += f.blocks[pb].insts.len() }
+    if total_ops > IDIOM_MAX_OPS { return Option<IdiomSeq>.None }
+    let steps = IdiomStep.SoA.with_capacity(total_ops)
+    let hb = start.get(h)
+    let hdr_end = f.blocks[h].insts.len()
+    for j: u64 in 0u64..hdr_end { steps.push(move IdiomStep { flat: hb + j, blk: h, idx: j }) }
+    for pb in path {
+        let pbase = start.get(pb)
+        for j: u64 in 0u64..f.blocks[pb].insts.len() { steps.push(move IdiomStep { flat: pbase + j, blk: pb, idx: j }) }
+    }
+    Option<IdiomSeq>.Some(IdiomSeq { steps, hdr_end, latch: latch_u })
+}
+
+priv fn idiom_match_loop_cfg(cfg: IdiomCfg, start: buf<u64>, h: u64, e0: u64, e1: u64, mut sc: IdiomScratch) -> Option<IdiomLoopCfg> {
+    let nb = cfg.f.blocks.len()
+    // Require a single distinct latch block strictly distinct from `h`.
+    let latch_u = cfg.h_latches.get(e0).to_u64()
+    let single_latch = latch_u < nb && latch_u != h && cfg.entry_reach.get(latch_u) != 0u8 && for ei: u64 in (e0 + 1u64)..e1 {
+        if cfg.h_latches.get(ei).to_u64() != latch_u { break false }
+    } else { true }
+    if !single_latch { return Option<IdiomLoopCfg>.None }
+    let BirTerminator.Branch { cond, then_bb, else_bb, .. } = cfg.f.blocks[h].term else { return Option<IdiomLoopCfg>.None }
+    let tb = then_bb.to_u64()
+    let eb = else_bb.to_u64()
+    if tb >= nb || eb >= nb || tb == h || eb == h || tb == eb { return Option<IdiomLoopCfg>.None }
+    let BirTerminator.Jump { target: latch_target } = cfg.f.blocks[latch_u].term else { return Option<IdiomLoopCfg>.None }
+    if latch_target.to_u64() != h { return Option<IdiomLoopCfg>.None }
+    let .Some(h_gen) = idiom_collect_loop_body(cfg, h, latch_u, tb, eb, mut sc) else { return Option<IdiomLoopCfg>.None }
+    if !idiom_verify_single_entry(cfg, h, latch_u, h_gen, mut sc) { return Option<IdiomLoopCfg>.None }
+    let .Some(path) = idiom_collect_chain(cfg, h, latch_u, tb, h_gen, mut sc) else { return Option<IdiomLoopCfg>.None }
+    let .Some(seq) = idiom_build_seq(cfg.f, start, h, latch_u, path) else { return Option<IdiomLoopCfg>.None }
+    Option<IdiomLoopCfg>.Some(IdiomLoopCfg { cond, else_bb, h_gen, seq })
+}
+
+priv fn idiom_match_header(ctx: IdiomCtx, h: u64, cond: u32) -> Option<IdiomHeader> {
+    if cond.to_u64() >= ctx.defs.len() { return Option<IdiomHeader>.None }
+    let .Some(cd) = ctx.defs[cond.to_u64()] else { return Option<IdiomHeader>.None }
+    if cd.block != h { return Option<IdiomHeader>.None }
+    let .Some(cond_pos) = idiom_seq_pos(ctx.seq.steps.flat, cd.flat) else { return Option<IdiomHeader>.None }
+    let BirOp.Binary { operand_ty: cmp_ty, op: BirBinOp.Lt, lhs: cmp_lhs, rhs: cmp_rhs, .. } = ctx.ops[cd.flat] else { return Option<IdiomHeader>.None }
+    if !idiom_is_u64_ty(ctx.m, cmp_ty) { return Option<IdiomHeader>.None }
+    let .InLoop { pos: il_pos } = idiom_resolve(ctx, cmp_lhs, cond_pos) else { return Option<IdiomHeader>.None }
+    let BirOp.LoadPlace { place: ip, .. } = ctx.ops[ctx.seq.steps.flat[il_pos]] else { return Option<IdiomHeader>.None }
+    if ip.projections.len() != 0u64 { return Option<IdiomHeader>.None }
+    let idx_slot = ip.root
+    if idx_slot.to_u64() >= ctx.f.slots.len() || ctx.plain_kind.get(idx_slot.to_u64()) != 1u8 || !idiom_is_u64_ty(ctx.m, ctx.f.slots[idx_slot.to_u64()].ty) {
+        return Option<IdiomHeader>.None
+    }
+    if !idiom_header_clean(ctx, cond_pos) { return Option<IdiomHeader>.None }
+    Option<IdiomHeader>.Some(IdiomHeader { cond_pos, cmp_rhs, idx_slot })
+}
+
+priv fn idiom_scan_body(c: FnCtx, ctx: IdiomCtx, env: IdiomSlotEnv, hdr: IdiomHeader) -> Option<IdiomBody> {
+    let ns = ctx.f.slots.len()
+    let idx_write_pos = Option<u64>.None
+    let other_slots: Vec<u32> = Vec.new()
+    let other_wpos: Vec<u64> = Vec.new()
+    let src_read = Option<IdiomRead>.None
+    let src_read_pos = Option<u64>.None
+    let read_count: u64 = 0u64
+    let dst_write = Option<IdiomWrite>.None
+    let dst_write_pos = Option<u64>.None
+    let write_count: u64 = 0u64
+    for pos: u64 in ctx.seq.hdr_end..ctx.seq.steps.len() {
+        let flat = ctx.seq.steps.flat[pos]
+        let inst = ctx.f.blocks[ctx.seq.steps.blk[pos]].insts[ctx.seq.steps.idx[pos]]
+        let op = ctx.ops[flat]
+        match op {
+            BirOp.StorePlace { place, src } if place.projections.len() == 0u64 => {
+                if !idiom_store_own_ok(inst, place, src) { return Option<IdiomBody>.None }
+                let s = place.root
+                if s == hdr.idx_slot {
+                    if idx_write_pos is Option.Some { return Option<IdiomBody>.None }
+                    idx_write_pos = Option<u64>.Some(pos)
+                } else {
+                    if s.to_u64() >= ns || ctx.plain_kind.get(s.to_u64()) != 1u8 || other_slots.contains(s) { return Option<IdiomBody>.None }
+                    other_slots.push(s); other_wpos.push(pos)
+                }
+            }
+            BirOp.StorePlace { .. } | BirOp.BufSet { .. } => {
+                write_count += 1u64
+                if write_count == 1u64 {
+                    dst_write = idiom_classify_dst(ctx.m, c, env.frame, env.slot_homes, env.param_of, inst, op)
+                    dst_write_pos = Option<u64>.Some(pos)
+                }
+            }
+            BirOp.LoadPlace { dst, place } if place.projections.len() > 0u64 => {
+                read_count += 1u64
+                if read_count == 1u64 {
+                    src_read = idiom_classify_read(ctx.m, c, env.frame, inst, dst, place)
+                    src_read_pos = Option<u64>.Some(pos)
+                }
+            }
+            BirOp.BufGet { .. } => { read_count += 2u64 }
+            _ => ()
+        }
+    }
+    if read_count != 1u64 || write_count > 1u64 { return Option<IdiomBody>.None }
+    let .Some(iw_pos) = idx_write_pos else { return Option<IdiomBody>.None }
+    if ctx.seq.steps.blk[iw_pos] != ctx.seq.latch { return Option<IdiomBody>.None }
+    let .Some(sread) = src_read else { return Option<IdiomBody>.None }
+    let .Some(sr_pos) = src_read_pos else { return Option<IdiomBody>.None }
+    // Every load of `idx_slot` in `path` must precede the single increment store in `latch_u`.
+    let idx_order_ok = for pos: u64 in ctx.seq.hdr_end..ctx.seq.steps.len() {
+        match ctx.ops[ctx.seq.steps.flat[pos]] {
+            BirOp.LoadPlace { place, .. } if place.projections.len() == 0u64 && place.root == hdr.idx_slot && pos >= iw_pos => break false
+            _ => ()
+        }
+    } else { true }
+    if !idx_order_ok { return Option<IdiomBody>.None }
+    // Partition `other_slots` into loop-carried slots (read at `pos <= wpos`) and loop-local temps.
+    let temps: Vec<u32> = Vec.new()
+    let temp_wpos: Vec<u64> = Vec.new()
+    let carried: Vec<u32> = Vec.new()
+    let carried_wpos: Vec<u64> = Vec.new()
+    let written_all: Vec<u32> = [hdr.idx_slot]
+    for oi: u64 in 0u64..other_slots.len() {
+        let os = other_slots[oi]
+        let wp = other_wpos[oi]
+        written_all.push(os)
+        let read_before = for pos: u64 in 0u64..(wp + 1u64) {
+            match ctx.ops[ctx.seq.steps.flat[pos]] {
+                BirOp.LoadPlace { place, .. } if place.projections.len() == 0u64 && place.root == os => break true
+                _ => ()
+            }
+        } else { false }
+        if read_before { carried.push(os); carried_wpos.push(wp) } else { temps.push(os); temp_wpos.push(wp) }
+    }
+    Option<IdiomBody>.Some(IdiomBody {
+        idx_slot: hdr.idx_slot, iw_pos, sread, sr_pos, dst_write, dst_write_pos,
+        write_count, temps, temp_wpos, carried, carried_wpos, written_all,
+    })
+}
+
+priv fn idiom_match_byte_copy(c: FnCtx, ctx: IdiomCtx, env: IdiomSlotEnv, hdr: IdiomHeader, body: IdiomBody, step_add_flat: u64, mut watch_slots: Vec<u32>) -> Option<LoopIdiomKind> {
+    let .Some(dw) = body.dst_write else { return Option<LoopIdiomKind>.None }
+    let .Some(dw_pos) = body.dst_write_pos else { return Option<LoopIdiomKind>.None }
+    if body.sr_pos >= dw_pos { return Option<LoopIdiomKind>.None }
+    if !idiom_copy_disjoint(c, ctx.ops, env.slot_homes, env.param_of, dw.slot, body.sread.slot, body.sread.kind) {
+        return Option<LoopIdiomKind>.None
+    }
+    let .Some(take) = idiom_match_invar_u64(ctx, body.written_all, hdr.cmp_rhs, hdr.cond_pos) else { return Option<LoopIdiomKind>.None }
+    match take {
+        IdiomScalar.Const { val } if val == 0u64 => return Option<LoopIdiomKind>.None
+        _ => ()
+    }
+    let .InLoop { pos: vp } = idiom_resolve(ctx, dw.val_reg, dw_pos) else { return Option<LoopIdiomKind>.None }
+    if vp != body.sr_pos { return Option<LoopIdiomKind>.None }
+    let .Some(doff) = idiom_match_offset_plus_idx(ctx, body.written_all, hdr.idx_slot, dw.idx_reg, dw_pos) else { return Option<LoopIdiomKind>.None }
+    let .Some(soff) = idiom_match_offset_plus_idx(ctx, body.written_all, hdr.idx_slot, body.sread.idx_reg, body.sr_pos) else { return Option<LoopIdiomKind>.None }
+    let allowed: Vec<u64> = [step_add_flat]
+    if doff.add_flat is .Some(af) { allowed.push(af) }
+    if soff.add_flat is .Some(af) { allowed.push(af) }
+    if !idiom_path_clean(ctx, IdiomCastMode.Forbid, Option<u64>.Some(dw_pos), body.sr_pos, hdr.idx_slot, Option<u32>.None, allowed) {
+        return Option<LoopIdiomKind>.None
+    }
+    watch_slots.push(dw.slot)
+    watch_slots.push(body.sread.slot)
+    idiom_push_scalar_slot(mut watch_slots, doff.base)
+    idiom_push_scalar_slot(mut watch_slots, soff.base)
+    idiom_push_scalar_slot(mut watch_slots, take)
+    Option<LoopIdiomKind>.Some(LoopIdiomKind.ByteCopy {
+        copy: ByteCopyIdiom { idx_slot: hdr.idx_slot, dst_slot: dw.slot, dst_kind: dw.kind, src_slot: body.sread.slot, src_kind: body.sread.kind, d0: doff.base, s0: soff.base, take }
+    })
+}
+
+priv fn idiom_match_read_le_width(ctx: IdiomCtx, start: buf<u64>, hdr: IdiomHeader) -> Option<u64> {
+    let width_opt: Option<u64> = match idiom_resolve(ctx, hdr.cmp_rhs, hdr.cond_pos) {
+        IdiomResolved.Const { scalar: BirScalar.U64, bits } => Option<u64>.Some(bits)
+        IdiomResolved.InLoop { pos: bp } => match ctx.ops[ctx.seq.steps.flat[bp]] {
+            BirOp.LoadPlace { place: bpl, .. } if bpl.projections.len() == 0u64 && bpl.root != hdr.idx_slot && bpl.root.to_u64() < ctx.f.slots.len() && ctx.plain_kind.get(bpl.root.to_u64()) == 1u8 && idiom_is_u64_ty(ctx.m, ctx.f.slots[bpl.root.to_u64()].ty) =>
+                idiom_parked_u64_const(ctx, start, bpl.root)
+            _ => Option<u64>.None
+        }
+        _ => Option<u64>.None
+    }
+    let .Some(width) = width_opt else { return Option<u64>.None }
+    if width == 2u64 || width == 4u64 || width == 8u64 { Option<u64>.Some(width) } else { Option<u64>.None }
+}
+
+priv fn idiom_match_read_le(ctx: IdiomCtx, start: buf<u64>, entry_preds: Vec<u64>, width: u64, body: IdiomBody, step_add_flat: u64, mut watch_slots: Vec<u32>) -> Option<LoopIdiomKind> {
+    let acc_slot = body.carried[0]
+    let aw_pos = body.carried_wpos[0]
+    let acc_bits = idiom_acc_bits(ctx.m, ctx.f.slots[acc_slot.to_u64()].ty)
+    if acc_bits == 0u64 || width * 8u64 > acc_bits || body.sr_pos >= aw_pos { return Option<LoopIdiomKind>.None }
+    // `acc_slot` must be read exactly once across the entire loop, in `path` before `aw_pos`.
+    let acc_reads: u64 = 0u64
+    let acc_load_pos: u64 = 0u64
+    for pos: u64 in 0u64..ctx.seq.steps.len() {
+        match ctx.ops[ctx.seq.steps.flat[pos]] {
+            BirOp.LoadPlace { place, .. } if place.projections.len() == 0u64 && place.root == acc_slot => {
+                acc_reads += 1u64
+                acc_load_pos = pos
+            }
+            _ => ()
+        }
+    }
+    if acc_reads != 1u64 || acc_load_pos < ctx.seq.hdr_end || acc_load_pos >= aw_pos { return Option<LoopIdiomKind>.None }
+    let BirOp.StorePlace { src: or_src, .. } = ctx.ops[ctx.seq.steps.flat[aw_pos]] else { return Option<LoopIdiomKind>.None }
+    let .InLoop { pos: or_pos } = idiom_resolve(ctx, or_src, aw_pos) else { return Option<LoopIdiomKind>.None }
+    if or_pos < ctx.seq.hdr_end { return Option<LoopIdiomKind>.None }
+    let BirOp.Binary { operand_ty: or_ty, op: BirBinOp.BitOr, lhs: ol, rhs: orr, .. } = ctx.ops[ctx.seq.steps.flat[or_pos]] else { return Option<LoopIdiomKind>.None }
+    if idiom_acc_bits(ctx.m, or_ty) != acc_bits { return Option<LoopIdiomKind>.None }
+    let sh_reg: u32 = match (idiom_resolve(ctx, ol, or_pos), idiom_resolve(ctx, orr, or_pos)) {
+        (IdiomResolved.InLoop { pos: lp }, _) if lp == acc_load_pos => orr
+        (_, IdiomResolved.InLoop { pos: rp }) if rp == acc_load_pos => ol
+        _ => return Option<LoopIdiomKind>.None
+    }
+    let .InLoop { pos: sh_pos } = idiom_resolve(ctx, sh_reg, or_pos) else { return Option<LoopIdiomKind>.None }
+    if sh_pos < ctx.seq.hdr_end { return Option<LoopIdiomKind>.None }
+    let BirOp.Binary { operand_ty: sh_ty, op: sh_op, lhs: sl, rhs: sr, .. } = ctx.ops[ctx.seq.steps.flat[sh_pos]] else { return Option<LoopIdiomKind>.None }
+    if !idiom_is_shl(sh_op) || idiom_acc_bits(ctx.m, sh_ty) != acc_bits { return Option<LoopIdiomKind>.None }
+    let .InLoop { pos: zp } = idiom_resolve(ctx, sl, sh_pos) else { return Option<LoopIdiomKind>.None }
+    if zp < ctx.seq.hdr_end { return Option<LoopIdiomKind>.None }
+    let BirOp.Cast { src_ty, dst_ty, kind: BirCastKind.IntExtendUnsigned, src: byte_r, .. } = ctx.ops[ctx.seq.steps.flat[zp]] else { return Option<LoopIdiomKind>.None }
+    if !idiom_is_u8_ty(ctx.m, src_ty) || idiom_acc_bits(ctx.m, dst_ty) != acc_bits { return Option<LoopIdiomKind>.None }
+    let .InLoop { pos: bp } = idiom_resolve(ctx, byte_r, zp) else { return Option<LoopIdiomKind>.None }
+    if bp != body.sr_pos { return Option<LoopIdiomKind>.None }
+    let allowed: Vec<u64> = [step_add_flat, ctx.seq.steps.flat[or_pos], ctx.seq.steps.flat[sh_pos], ctx.seq.steps.flat[zp]]
+    if !idiom_match_shift_8i(ctx, body.idx_slot, acc_bits, sr, sh_pos, mut allowed) { return Option<LoopIdiomKind>.None }
+    let .Some(boff) = idiom_match_offset_plus_idx(ctx, body.written_all, body.idx_slot, body.sread.idx_reg, body.sr_pos) else { return Option<LoopIdiomKind>.None }
+    if boff.add_flat is .Some(af) { allowed.push(af) }
+    if !idiom_path_clean(ctx, IdiomCastMode.Allow, Option<u64>.None, body.sr_pos, body.idx_slot, Option<u32>.Some(acc_slot), allowed) {
+        return Option<LoopIdiomKind>.None
+    }
+    watch_slots.push(acc_slot)
+    watch_slots.push(body.sread.slot)
+    idiom_push_scalar_slot(mut watch_slots, boff.base)
+    let idx_init_zero = idiom_slot_init_zero(ctx.f, ctx.ops, start, ctx.defs, entry_preds, body.idx_slot)
+    Option<LoopIdiomKind>.Some(LoopIdiomKind.ReadLe {
+        read: ReadLeIdiom { idx_slot: body.idx_slot, idx_init_zero, acc_slot, acc_bits, width, src_slot: body.sread.slot, src_kind: body.sread.kind, base: boff.base }
+    })
+}
+
+/// Scans `f` for single-latch, straight-line counted byte loops that admit a guarded fast path
+/// on non-loop header entry (falling back verbatim to `bb_header` whenever the guard fails):
+/// 1. Guarded byte copy: `while j < take { dst[d0 + j] = src[s0 + j]; j += 1 }` with provably
+///    disjoint `u8` `dst` (`Array` or `never_static` `Buf`) and `src` (`Array`/`Slice`/unpacked).
+/// 2. Guarded little-endian read: `while i < W { v = v | (zext(src[base + i]) << (8 * i)); i += 1 }`
+///    with `W` in `{2, 4, 8}` on little-endian targets into a `u16`/`u32`/`u64` accumulator `v`.
+/// Returns an empty list whenever `steps` is on or `bounds` is unchecked.
+priv fn plan_loop_idioms(c: FnCtx, m: BirModule, ops: Vec<BirOp>, blocks: Vec<DebugBlock>, frame: ValueFrame, slot_homes: Vec<SlotHome>, lifetimes: Vec<LifetimeMark>, steps: StepCount, bounds: BoundsPolicy) -> Vec<LoopIdiom> {
+    let result: Vec<LoopIdiom> = Vec.new()
+    if !(steps is StepCount.Off) || !(bounds is BoundsPolicy.Checked) { return result }
+    let .Some(start) = idiom_fn_starts(c, m, ops, blocks, frame, slot_homes) else { return result }
+    let f = c.f
+    let nb = blocks.len()
+    let (edges, entry_reach) = backedges_with_reach(blocks)
+    if edges.len() == 0u64 { return result }
+    let (h_counts, h_latches) = group_backedges_by_header(nb, edges)
+    let (pred_off, pred_from) = build_pred_csr(blocks)
+    let (defs, _) = all_reg_defs(f, ops, start)
+    let param_of = idiom_slot_param_index(f)
+    let plain_kind = idiom_plain_scalar_kinds(f, m, ops, start, frame, slot_homes, c.abi, param_of)
+    let is_le = target_is_little_endian(c.target)
+    let cfg = IdiomCfg { f, entry_reach, pred_off, pred_from, h_latches }
+    let env = IdiomSlotEnv { frame, slot_homes, param_of }
+    let sc = IdiomScratch { body_mark: StampBuf.new(), entry_mark: StampBuf.new(), chain_mark: StampBuf.new(), body_list: Vec.new(), entry_preds: Vec.new() }
+    let def_mark = StampBuf.new()
+    let empty_s: Vec<u32> = Vec.new()
+    let empty_p: Vec<u64> = Vec.new()
+    for h: u64 in 1u64..nb {
+        let e0 = h_counts.get(h)
+        let e1 = h_counts.get(h + 1u64)
+        if e0 == e1 || entry_reach.get(h) == 0u8 { continue }
+        let .Some(loop_cfg) = idiom_match_loop_cfg(cfg, start, h, e0, e1, mut sc) else { continue }
+        // Keep `hdr_ctx` temp-free so header match, `idiom_scan_body`, and `idiom_match_read_le_width` cannot resolve through body temps; `ctx` adds `body.temps`/`temp_wpos`.
+        let hdr_ctx = IdiomCtx { m, f, ops, defs, seq: loop_cfg.seq, temps: empty_s, temp_wpos: empty_p, plain_kind, body_mark: sc.body_mark, h_gen: loop_cfg.h_gen }
+        let .Some(hdr) = idiom_match_header(hdr_ctx, h, loop_cfg.cond) else { continue }
+        let .Some(body) = idiom_scan_body(c, hdr_ctx, env, hdr) else { continue }
+        let ctx = IdiomCtx { m, f, ops, defs, seq: loop_cfg.seq, temps: body.temps, temp_wpos: body.temp_wpos, plain_kind, body_mark: sc.body_mark, h_gen: loop_cfg.h_gen }
+        // Verify counter step is `idx_slot + 1` (directly or through a loop-local temp).
+        let BirOp.StorePlace { src: inc_src, .. } = ops[loop_cfg.seq.steps.flat[body.iw_pos]] else { continue }
+        let .Some(step_add_flat) = idiom_match_unit_step(ctx, hdr.idx_slot, inc_src, body.iw_pos) else { continue }
+        let watch_slots: Vec<u32> = [hdr.idx_slot]
+        let matched = if body.write_count == 1u64 && body.carried.len() == 0u64 {
+            idiom_match_byte_copy(c, ctx, env, hdr, body, step_add_flat, mut watch_slots)
+        } else if body.write_count == 0u64 && body.carried.len() == 1u64 && is_le {
+            match idiom_match_read_le_width(hdr_ctx, start, hdr) {
+                .Some(width) => idiom_match_read_le(ctx, start, sc.entry_preds, width, body, step_add_flat, mut watch_slots)
+                .None => Option<LoopIdiomKind>.None
+            }
+        } else { Option<LoopIdiomKind>.None }
+        let .Some(kind) = matched else { continue }
+        let body_u32: Vec<u32> = Vec.with_capacity(sc.body_list.len())
+        for bv in sc.body_list { body_u32.push(bv.to_u32()) }
+        if !idiom_temps_unused_outside(f, ops, start, sc.body_mark, loop_cfg.h_gen, body.temps) { continue }
+        if !idiom_ownership_clean(m, c, loop_cfg.seq, body_u32, h, lifetimes, watch_slots) { continue }
+        if !idiom_no_escaped_defs(f, ops, start, loop_cfg.seq, sc.body_mark, loop_cfg.h_gen, mut def_mark) { continue }
+        result.push(LoopIdiom { header: h.to_u32(), exit_bb: loop_cfg.else_bb, body: body_u32, kind })
+    }
+    result
+}
