@@ -490,25 +490,66 @@ priv fn pack_stat_key(st: std.sys.Stat) -> Option<str> {
     .Some("${fid.dev}:${fid.low}:${fid.high}")
 }
 
-/// Opens the canonical `pack_path` without following a final symlink and verifies that the open
-/// descriptor is still a regular file of `expected_size` (and `expected_id` when reported),
-/// closing it and failing `BadPack` on any mismatch.
-priv fn open_verified_pack(pack_path: str, expected_size: u64, expected_id: Option<std.sys.FileId>) -> std.os.Fd needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    let fd: std.os.Fd = std.sys.Fs.open(pack_path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+/// Opens canonical `path` without following a final symlink and returns `Some(fd)` only when
+/// the open descriptor is a regular file of `expected_size` with `FileId` strictly equal to
+/// `expected_id` (including `.None == .None` and rejecting `.None` versus `.Some`).
+/// `open` failures propagate `IoError`; `stat_fd` failures close the descriptor and propagate the
+/// original `IoError`; kind, length, or `FileId` mismatches close the descriptor and return `None`.
+priv fn open_verified_file(path: str, expected_size: u64, expected_id: Option<std.sys.FileId>) -> Option<std.os.Fd> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
     let st: std.sys.Stat = try {
         std.sys.Fs.stat_fd(fd)?
     } catch {
         e => { std.sys.Fs.close_quiet(move fd); fail e }
     }
-    let id_ok: bool = true
-    if expected_id is .Some(want) {
-        id_ok = st.file_id() is .Some(got) && got == want
-    }
-    if !(st.kind is std.sys.FileKind.File) || st.len != expected_size || !id_ok {
+    if !(st.kind is std.sys.FileKind.File) || st.len != expected_size || st.file_id() != expected_id {
         std.sys.Fs.close_quiet(move fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+/// Opens the canonical `pack_path` without following a final symlink and verifies that the open
+/// descriptor is a regular file of `expected_size` with `FileId` strictly equal to `expected_id`.
+/// `open` failures propagate `IoError`; `stat_fd` failures close the descriptor and propagate
+/// `IoError`; kind, length, or `FileId` mismatches (including `.None` versus `.Some`) close the
+/// descriptor and fail `BadPack { at: 0 }`.
+priv fn open_verified_pack(pack_path: str, expected_size: u64, expected_id: Option<std.sys.FileId>) -> std.os.Fd needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let .Some(fd) = open_verified_file(pack_path, expected_size, expected_id)? else {
         fail git.Error.BadPack { at: 0u64 }
     }
     fd
+}
+
+/// Reads exactly `expected_len` bytes from `fd` into a new byte buffer, returning `None` on an
+/// EOF-short read (including zero-progress reads); I/O failures propagate.
+priv fn read_exact_fd(fd: std.os.Fd, expected_len: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if expected_len == 0u64 { return .Some(std.bytes.Bytes.new()) }
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(expected_len)
+    while raw.len() < expected_len {
+        let before: u64 = raw.len()
+        let _ = std.sys.Fs.read_at(fd, before, expected_len - before, mut raw)?
+        if raw.len() == before { return .None }
+    }
+    if raw.len() != expected_len { return .None }
+    .Some(raw)
+}
+
+/// Opens canonical `idx_canon` through `open_verified_file` against `idx_st` (length, regular
+/// kind, and `FileId`), reads exactly `idx_st.len` bytes through that descriptor, and closes it
+/// before returning. Because `open_verified_file` compares `stat_fd` identity with
+/// `idx_st.file_id()`, the verified descriptor identity is guaranteed to equal the key computed
+/// from `idx_st`.
+priv fn read_verified_idx(idx_canon: str, idx_st: std.sys.Stat) -> std.bytes.Bytes needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if idx_st.len > MAX_IDX_BYTES { fail git.Error.BadPackIndex { at: 0u64 } }
+    let .Some(fd) = open_verified_file(idx_canon, idx_st.len, idx_st.file_id())? else {
+        fail git.Error.BadPackIndex { at: 0u64 }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(raw) = read_exact_fd(fd, idx_st.len)? else {
+        fail git.Error.BadPackIndex { at: 0u64 }
+    }
+    raw
 }
 
 /// A collection of packfiles with shared zlib inflate scratch, a sliding read window for large
@@ -628,28 +669,15 @@ pub fn Set.append_dir(mut ps: Set, packs_dir: str) needs { std.sys.Fs } fails { 
             if ps.seen_pack_ids.contains_str(key) { continue }
         }
         if ps.packs.len() >= ps.max_packs { fail git.Error.BadPack { at: 0u64 } }
-        let idx_raw: std.bytes.Bytes = try {
-            std.sys.Fs.read_regular_bounded_nofollow(idx_canon, MAX_IDX_BYTES)?
-        } catch {
-            std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => fail git.Error.BadPackIndex { at: 0u64 },
-            _ => ?,
-        }
+        let idx_raw: std.bytes.Bytes = read_verified_idx(idx_canon, idx_st)?
         // Skip full SHA scan of .idx on open (framing + fanout still verified) for fast startup;
         // explicit parse_idx() verifies checksums.
         let ix: Index = parse_idx_options(ps.format, idx_raw.view_of(), false)?
-        // Open the canonical pack without following symlinks and validate its descriptor identity
-        // and length before reading the 12-byte PACK header.
-        let fd: std.os.Fd = std.sys.Fs.open(pack_canon, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        let pack_id: Option<std.sys.FileId> = pack_st.file_id()
+        if pack_st.len < 12u64 { fail git.Error.BadPack { at: 0u64 } }
+        let fd: std.os.Fd = open_verified_pack(pack_canon, pack_st.len, pack_id)?
         defer std.sys.Fs.close_quiet(move fd)
-        let fd_st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
-        let pack_id: Option<std.sys.FileId> = fd_st.file_id()
-        let pack_st_id: Option<std.sys.FileId> = pack_st.file_id()
-        if !(fd_st.kind is std.sys.FileKind.File) || fd_st.len != pack_st.len || pack_id != pack_st_id {
-            fail git.Error.BadPack { at: 0u64 }
-        }
-        let hdr_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
-        let hdr_got: u64 = std.sys.Fs.read_at(fd, 0u64, 12u64, mut hdr_buf)?
-        if hdr_got != 12u64 { fail git.Error.BadPack { at: 0u64 } }
+        let .Some(hdr_buf) = read_exact_fd(fd, 12u64)? else { fail git.Error.BadPack { at: 0u64 } }
         let _ = validate_pack_header(ps.format, hdr_buf.view_of(), pack_st.len)?
         let _ = ps.seen_pack_paths.insert(idx_canon)
         let _ = ps.seen_pack_paths.insert(pack_canon.clone())
@@ -715,13 +743,7 @@ priv fn Set.ensure_bytes(mut ps: Set, pack_idx: u64, off: u64, min_bytes: u64) -
     if psize <= IN_MEM_PACK_LIMIT {
         let fd: std.os.Fd = open_verified_pack(ps.packs[pack_idx].pack_path, psize, ps.packs[pack_idx].pack_id)?
         defer std.sys.Fs.close_quiet(move fd)
-        let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(psize)
-        while raw.len() < psize {
-            let before: u64 = raw.len()
-            let _ = std.sys.Fs.read_at(fd, before, psize - before, mut raw)?
-            if raw.len() == before { fail git.Error.BadPack { at: before } }
-        }
-        if raw.len() != psize { fail git.Error.BadPack { at: raw.len() } }
+        let .Some(raw) = read_exact_fd(fd, psize)? else { fail git.Error.BadPack { at: 0u64 } }
         let v: Vec<u8> = Vec.with_capacity_u8(psize)
         v.push_bytes(raw.view_of())
         ps.packs[pack_idx].mem_pack = v
