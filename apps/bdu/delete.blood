@@ -1,0 +1,889 @@
+/// Safe, descriptor-relative recursive deletion with live progress, cancellation, and best-effort
+/// partial-failure accounting for the interactive `bdu` TUI.
+///
+/// Every path traversal opens directories with `O_NOFOLLOW` (`open_dir_nofollow_bytes` /
+/// `open_dir_at_nofollow_bytes`), verifies `fstatat(AT_SYMLINK_NOFOLLOW)` entry kind before removing
+/// the target, holds at most `RM_MAX_OPEN_DIRS` (64) concurrently open descriptors (unwinding and
+/// re-descending iteratively on deeper trees or `EMFILE`), and never follows symlinks.
+namespace bdu
+
+priv const DELETE_PATH_CAP: u64 = 512u64
+priv const RM_MAX_OPEN_DIRS: u64 = 64u64
+priv const RM_DENT_BUF_BYTES: u64 = 8192u64
+
+/// Zero-cost hook invoked after recording an active relative path and before removing that entry.
+/// Production passes [[NoDeleteHook]]; tests pause deterministically mid-delete without sleeps.
+pub trait DeleteHook {
+    fn before_remove(h: Self, rel_path: [u8]);
+}
+
+@derive(Copy)
+pub struct NoDeleteHook {}
+
+impl DeleteHook for NoDeleteHook {
+    fn before_remove(h: Self, rel_path: [u8]) { let _ = h; let _ = rel_path }
+}
+
+/// Immutable display snapshot of an active background deletion, read on the UI thread per frame.
+pub struct DeleteSnapshot {
+    pub name: str,
+    pub deleted_items: u64,
+    pub total_items: u64,
+    pub deleted_bytes: u64,
+    pub total_bytes: u64,
+    pub errors: u64,
+    pub queued: u64,
+    pub current_path: str,
+    pub cancelling: bool,
+}
+
+pub fn DeleteSnapshot.initial(name: str, total_items: u64, total_bytes: u64, queued: u64) -> DeleteSnapshot {
+    DeleteSnapshot {
+        name: name.clone(),
+        deleted_items: 0u64,
+        total_items,
+        deleted_bytes: 0u64,
+        total_bytes,
+        errors: 0u64,
+        queued,
+        current_path: "",
+        cancelling: false,
+    }
+}
+
+/// Completion fraction in permille (`0..=1000`), driven by item count (matching unlink syscall work),
+/// falling back to bytes when `total_items == 0`, and returning `0` when both totals are `0`.
+pub fn delete_progress_milli(deleted_items: u64, total_items: u64, deleted_bytes: u64, total_bytes: u64) -> u64 {
+    let raw: u64 = if total_items > 0u64 {
+        scale_ratio(deleted_items, total_items, 1000u64, true)
+    } else if total_bytes > 0u64 {
+        scale_ratio(deleted_bytes, total_bytes, 1000u64, true)
+    } else {
+        0u64
+    }
+    if raw > 1000u64 { 1000u64 } else { raw }
+}
+
+/// Appends a compact percentage (`0.0%`..`100.0%`, no leading spaces) from a clamped permille value.
+pub fn push_pct_compact(mut out: std.bytes.Bytes, milli: u64) {
+    let clamped: u64 = if milli > 1000u64 { 1000u64 } else { milli }
+    out.push_u64(clamped / 10u64)
+    out.push_byte('.')
+    out.push_u64(clamped % 10u64)
+    out.push_byte('%')
+}
+
+/// Appends `name` (control-byte and UTF-8 sanitized), truncated on a UTF-8 boundary with `…` when
+/// `max_bytes > 0` and the sanitized text exceeds `max_bytes`.
+pub fn push_clipped_name(mut out: std.bytes.Bytes, name: str, max_bytes: u64) {
+    let san: str = human_sanitize_str(name)
+    if max_bytes == 0u64 || san.len <= max_bytes {
+        out.push_str(san)
+        return
+    }
+    let keep: u64 = if max_bytes > 1u64 { std.text.floor_char_boundary(san, max_bytes - 1u64) } else { 0u64 }
+    out.push_str(san[0..keep])
+    out.push_str("…")
+}
+
+/// Appends `<pct>  <deleted>/<total>  <del_bytes>/<tot_bytes>` plus optional error and queue tags.
+pub fn push_delete_counters(mut out: std.bytes.Bytes, snap: DeleteSnapshot, milli: u64, si: bool) {
+    push_pct(mut out, milli, 1000u64)
+    out.push_str("  ")
+    out.push_u64(snap.deleted_items)
+    out.push_byte('/')
+    out.push_u64(snap.total_items)
+    out.push_str("  ")
+    push_bytes_human(mut out, snap.deleted_bytes, si)
+    out.push_byte('/')
+    push_bytes_human(mut out, snap.total_bytes, si)
+    if snap.errors > 0u64 {
+        out.push_str("  !")
+        out.push_u64(snap.errors)
+        out.push_str(" err")
+    }
+    if snap.queued > 0u64 {
+        out.push_str("  +")
+        out.push_u64(snap.queued)
+        out.push_str(" queued")
+    }
+}
+
+/// Formats the status-bar line after a failed or partially failed deletion.
+pub fn format_delete_error_status(name: str, deleted_items: u64, errors: u64, first_error: str) -> str {
+    let why: str = if first_error.len > 0u64 { first_error.clone() } else { "unknown error" }
+    if deleted_items == 0u64 && errors <= 1u64 {
+        return "delete failed: $why"
+    }
+    let lbl: str = if errors == 1u64 { "error" } else { "errors" }
+    if deleted_items > 0u64 {
+        if errors > 1u64 {
+            "delete failed for '$name' ($errors $lbl, $deleted_items removed, first: $why)"
+        } else {
+            "delete failed for '$name' (1 error, $deleted_items removed): $why"
+        }
+    } else {
+        "delete failed for '$name' ($errors $lbl, first: $why)"
+    }
+}
+
+priv struct DeleteActivePath {
+    priv path: std.bytes.Bytes,
+}
+
+/// Thread-safe progress, cancellation, and active-path channel for one background delete worker.
+/// Structurally linear via its atomic and mutex fields; always consume with [[DeleteProgress.close]]
+/// after the enclosing `scope` finishes.
+pub struct DeleteProgress {
+    priv total_items: u64,
+    priv total_bytes: u64,
+    priv started_ns: u64,
+    priv deleted_items: std.sync.Atomic<u64>,
+    priv deleted_bytes: std.sync.Atomic<u64>,
+    priv errors: std.sync.Atomic<u64>,
+    priv cancelled: std.sync.Atomic<u32>,
+    priv finished: std.sync.Atomic<u32>,
+    priv current: std.sync.Mutex<DeleteActivePath>,
+}
+
+pub fn DeleteProgress.new() -> DeleteProgress {
+    DeleteProgress {
+        total_items: 0u64,
+        total_bytes: 0u64,
+        started_ns: 0u64,
+        deleted_items: std.sync.Atomic.new<u64>(0u64),
+        deleted_bytes: std.sync.Atomic.new<u64>(0u64),
+        errors: std.sync.Atomic.new<u64>(0u64),
+        cancelled: std.sync.Atomic.new<u32>(0u32),
+        finished: std.sync.Atomic.new<u32>(1u32),
+        current: std.sync.Mutex.new<DeleteActivePath>(DeleteActivePath { path: std.bytes.Bytes.new() }),
+    }
+}
+
+pub fn DeleteProgress.close(move p: DeleteProgress) {
+    let DeleteProgress {
+        total_items: _, total_bytes: _, started_ns: _,
+        deleted_items, deleted_bytes, errors, cancelled, finished, current,
+    } = move p
+    let _ = std.sync.Atomic.into_inner<u64>(move deleted_items)
+    let _ = std.sync.Atomic.into_inner<u64>(move deleted_bytes)
+    let _ = std.sync.Atomic.into_inner<u64>(move errors)
+    let _ = std.sync.Atomic.into_inner<u32>(move cancelled)
+    let _ = std.sync.Atomic.into_inner<u32>(move finished)
+    let _ = std.sync.Mutex.into_inner<DeleteActivePath>(move current)
+}
+
+pub fn DeleteProgress.restart(mut p: DeleteProgress, total_items: u64, total_bytes: u64, start_ns: u64) {
+    p.total_items = total_items
+    p.total_bytes = total_bytes
+    p.started_ns = start_ns
+    p.deleted_items.store(0u64, std.sync.Ordering.Relaxed)
+    p.deleted_bytes.store(0u64, std.sync.Ordering.Relaxed)
+    p.errors.store(0u64, std.sync.Ordering.Relaxed)
+    p.current.with(|mut slot: DeleteActivePath| {
+        slot.path.clear()
+        slot.path.reserve(DELETE_PATH_CAP)
+    })
+    p.cancelled.store(0u32, std.sync.Ordering.Release)
+    p.finished.store(0u32, std.sync.Ordering.Release)
+}
+
+pub fn DeleteProgress.start_ns(p: DeleteProgress) -> u64 { p.started_ns }
+pub fn DeleteProgress.cancel(p: DeleteProgress) { p.cancelled.store(1u32, std.sync.Ordering.Release) }
+pub fn DeleteProgress.is_cancelled(p: DeleteProgress) -> bool { p.cancelled.load(std.sync.Ordering.Acquire) != 0u32 }
+pub fn DeleteProgress.finish(p: DeleteProgress) { p.finished.store(1u32, std.sync.Ordering.Release) }
+pub fn DeleteProgress.is_finished(p: DeleteProgress) -> bool { p.finished.load(std.sync.Ordering.Acquire) != 0u32 }
+
+pub fn DeleteProgress.add_removed(p: DeleteProgress, items: u64, bytes: u64) {
+    if items > 0u64 { let _ = p.deleted_items.fetch_add(items, std.sync.Ordering.Relaxed) }
+    if bytes > 0u64 { let _ = p.deleted_bytes.fetch_add(bytes, std.sync.Ordering.Relaxed) }
+}
+
+pub fn DeleteProgress.add_error(p: DeleteProgress) {
+    let _ = p.errors.fetch_add(1u64, std.sync.Ordering.Relaxed)
+}
+
+pub fn DeleteProgress.set_path(p: DeleteProgress, rel: [u8]) {
+    let take: u64 = if rel.len <= DELETE_PATH_CAP { rel.len } else { DELETE_PATH_CAP }
+    p.current.with(|mut slot: DeleteActivePath| {
+        slot.path.clear()
+        slot.path.push_bytes(rel[0..take])
+    })
+}
+
+/// Non-blocking snapshot for the UI thread; retains `fallback_path` if the worker briefly holds
+/// the active-path mutex.
+pub fn DeleteProgress.snapshot(p: DeleteProgress, name: str, queued: u64, fallback_path: str) -> DeleteSnapshot {
+    let got_path: Option<str> = p.current.try_with(|mut slot: DeleteActivePath| -> str {
+        bytes_to_str_lossy(slot.path, 0u64, slot.path.len())
+    })
+    let cur_path: str = match got_path { .Some(s) => s, .None => fallback_path.clone() }
+    DeleteSnapshot {
+        name: name.clone(),
+        deleted_items: p.deleted_items.load(std.sync.Ordering.Relaxed),
+        total_items: p.total_items,
+        deleted_bytes: p.deleted_bytes.load(std.sync.Ordering.Relaxed),
+        total_bytes: p.total_bytes,
+        errors: p.errors.load(std.sync.Ordering.Relaxed),
+        queued,
+        current_path: cur_path,
+        cancelling: p.cancelled.load(std.sync.Ordering.Relaxed) != 0u32,
+    }
+}
+
+/// Owned, `Portable` description of one node to delete off the UI thread.
+pub struct DeleteSpec {
+    pub root_raw: std.bytes.Bytes,
+    pub follow_root: bool,
+    pub parent_segs: Vec<Vec<u8>>,
+    pub leaf: Vec<u8>,
+    pub kind: EntryKind,
+    pub track_apparent: bool,
+    pub total_items: u64,
+    pub total_bytes: u64,
+}
+
+priv fn errno_text(code: i32) -> str {
+    "errno $code (${std.os.Errno.name(std.os.Errno { code })})"
+}
+
+priv fn bytes_to_vec(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len)
+    out.push_bytes(raw)
+    out
+}
+
+pub fn DeleteSpec.from_tree(tree: Tree, target: NodeId, apparent: bool) -> Result<DeleteSpec, str> {
+    if target == ROOT_ID { return .Err("the root cannot be deleted") }
+    if tree.is_deleted(target) { return .Err("already deleted") }
+    let leaf_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    tree.push_raw_leaf_into(target, mut leaf_buf)
+    let n: u64 = leaf_buf.len()
+    if n == 0u64 || (leaf_buf.byte(0u64) == '.' && (n == 1u64 || (n == 2u64 && leaf_buf.byte(1u64) == '.'))) {
+        return .Err("refused a '.' or '..' entry")
+    }
+    let bad_leaf: Option<i32> = try {
+        std.os.validate_single_leaf_bytes_in(std.os.windows(), leaf_buf.view_of())?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(code),
+    }
+    if bad_leaf is .Some(code) { return .Err(errno_text(code)) }
+
+    let rev_ids: Vec<NodeId> = []
+    let p: NodeId = tree.nodes[target.raw.to_u64()].parent
+    while p != ROOT_ID {
+        rev_ids.push(p)
+        p = tree.nodes[p.raw.to_u64()].parent
+    }
+    let parent_segs: Vec<Vec<u8>> = Vec.with_capacity(rev_ids.len())
+    let seg_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let k: u64 = rev_ids.len()
+    while k > 0u64 {
+        k -= 1u64
+        seg_buf.clear()
+        tree.push_raw_leaf_into(rev_ids[k], mut seg_buf)
+        parent_segs.push(bytes_to_vec(seg_buf.view_of()))
+    }
+    let root_raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(tree.root_path.len)
+    tree.push_root_raw_into(mut root_raw)
+    let kind: EntryKind = tree.kind_of(target)
+    let total_items: u64 = if kind is EntryKind.Dir { add_sat(tree.items_of(target), 1u64) } else { 1u64 }
+    let total_bytes: u64 = tree.bytes_of(target, apparent)
+    .Ok(DeleteSpec {
+        root_raw: move root_raw,
+        follow_root: tree.follow_root,
+        parent_segs: move parent_segs,
+        leaf: bytes_to_vec(leaf_buf.view_of()),
+        kind,
+        track_apparent: apparent,
+        total_items,
+        total_bytes,
+    })
+}
+
+/// Final summary returned when a delete worker finishes and is joined.
+pub struct DeleteOutcome {
+    pub target_removed: bool,
+    pub deleted_items: u64,
+    pub deleted_bytes: u64,
+    pub errors: u64,
+    pub first_error: str,
+    pub cancelled: bool,
+}
+
+pub fn DeleteOutcome.cancelled_empty() -> DeleteOutcome {
+    DeleteOutcome {
+        target_removed: false,
+        deleted_items: 0u64,
+        deleted_bytes: 0u64,
+        errors: 0u64,
+        first_error: "",
+        cancelled: true,
+    }
+}
+
+@derive(Copy)
+priv struct RmChildSpan { priv off: u64, priv len: u16, priv dtype: u8 }
+
+@derive(Copy)
+priv enum RmDirHint { KnownDir, ProbeDir }
+
+@derive(Copy)
+priv enum RmEntryState { Done, NotDir, Deferred, HadErr, Stopped }
+
+@derive(Copy)
+priv struct DirClearRes { priv deferred: bool, priv had_err: bool, priv stopped: bool }
+
+priv struct DeleteCtx {
+    priv track_apparent: bool,
+    priv sep: u8,
+    priv dent_buf: std.bytes.Bytes,
+    priv rel_buf: std.bytes.Bytes,
+    priv deep: Vec<Vec<Vec<u8>>>,
+    priv post_rdirs: Vec<Vec<Vec<u8>>>,
+    priv hit_emfile: bool,
+    priv target_removed: bool,
+    priv deleted_items: u64,
+    priv deleted_bytes: u64,
+    priv errors: u64,
+    priv first_error: str,
+    priv cancelled: bool,
+}
+
+priv fn DeleteCtx.new(track_apparent: bool) -> DeleteCtx {
+    DeleteCtx {
+        track_apparent,
+        sep: path_sep_in(std.path.host_flavor()),
+        dent_buf: std.bytes.Bytes.new(),
+        rel_buf: std.bytes.Bytes.new(),
+        deep: [],
+        post_rdirs: [],
+        hit_emfile: false,
+        target_removed: false,
+        deleted_items: 0u64,
+        deleted_bytes: 0u64,
+        errors: 0u64,
+        first_error: "",
+        cancelled: false,
+    }
+}
+
+priv fn DeleteCtx.check_cancel(mut ctx: DeleteCtx, prog: DeleteProgress) -> bool {
+    if ctx.cancelled { return true }
+    if DeleteProgress.is_cancelled(prog) {
+        ctx.cancelled = true
+        return true
+    }
+    false
+}
+
+priv fn DeleteCtx.record_removed(mut ctx: DeleteCtx, prog: DeleteProgress, items: u64, bytes: u64) {
+    ctx.deleted_items = add_sat(ctx.deleted_items, items)
+    ctx.deleted_bytes = add_sat(ctx.deleted_bytes, bytes)
+    DeleteProgress.add_removed(prog, items, bytes)
+}
+
+priv fn DeleteCtx.record_error(mut ctx: DeleteCtx, prog: DeleteProgress, msg: str) {
+    if ctx.first_error.len == 0u64 { ctx.first_error = msg.clone() }
+    ctx.errors += 1u64
+    DeleteProgress.add_error(prog)
+}
+
+priv fn DeleteCtx.record_errno(mut ctx: DeleteCtx, prog: DeleteProgress, code: i32) {
+    ctx.record_error(prog, errno_text(code))
+}
+
+priv fn DeleteCtx.ensure_dent_buf(mut ctx: DeleteCtx) {
+    if ctx.dent_buf.len() < RM_DENT_BUF_BYTES {
+        ctx.dent_buf = std.bytes.Bytes.zeroed(RM_DENT_BUF_BYTES)
+    }
+}
+
+priv fn format_rel_with_into(rel: Vec<Vec<u8>>, child: [u8], sep: u8, mut out: std.bytes.Bytes) {
+    out.clear()
+    for i in 0..rel.len() {
+        if i > 0u64 { out.push_byte(sep) }
+        out.push_bytes(rel[i].view_of())
+    }
+    if rel.len() > 0u64 { out.push_byte(sep) }
+    out.push_bytes(child)
+}
+
+priv fn clone_segs(segs: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(segs.len())
+    for i in 0..segs.len() { out.push(segs[i].clone()) }
+    out
+}
+
+priv fn clone_segs_with(base: Vec<Vec<u8>>, leaf: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(base.len() + 1u64)
+    for i in 0..base.len() { out.push(base[i].clone()) }
+    out.push(bytes_to_vec(leaf))
+    out
+}
+
+priv fn stat_entry_bytes(st: std.sys.CStat, apparent: bool) -> u64 {
+    if apparent { stat_apparent_bytes(st) } else { stat_disk_bytes(st) }
+}
+
+priv fn try_stat_bytes_at(dir: std.os.DirFd, child: [u8], apparent: bool) -> u64 needs { std.os.Libc } {
+    try {
+        stat_entry_bytes(dir.fstatat_bytes(child, STAT_FLAGS)?, apparent)
+    } catch {
+        std.os.Errno { .. } => 0u64,
+    }
+}
+
+priv fn is_dir_at_bytes(dir: std.os.DirFd, child: [u8]) -> bool needs { std.os.Libc } {
+    try {
+        mode_to_kind(std.sys.stat_mode(dir.fstatat_bytes(child, STAT_FLAGS)?)) is EntryKind.Dir
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+priv fn open_dir_chain_borrowed(root: std.os.BorrowedDirFd, segs: Vec<Vec<u8>>, count: u64) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let first: std.os.DirFd = root.open_dir_at_nofollow_bytes(segs[0u64].view_of())?
+    loop (cur: std.os.DirFd = move first, i: u64 = 1u64) {
+        if i >= count { break cur }
+        let next: std.os.DirFd = try { cur.open_dir_at_nofollow_bytes(segs[i].view_of())? } catch {
+            std.os.Errno { code } => {
+                std.os.DirFd.close_quiet(move cur)
+                fail std.os.Errno { code }
+            },
+        }
+        std.os.DirFd.close_quiet(move cur)
+        continue(move next, i + 1u64)
+    }
+}
+
+priv fn open_parent_dir_nofollow_segs(root_raw: [u8], follow_root: bool, parent_segs: Vec<Vec<u8>>) -> std.os.DirFd
+    needs { std.os.Libc } fails { std.os.Errno }
+{
+    let root_fd: std.os.DirFd = if follow_root {
+        std.os.DirFd.open_dir_bytes(root_raw)?
+    } else {
+        std.os.DirFd.open_dir_nofollow_bytes(root_raw)?
+    }
+    if parent_segs.len() == 0u64 { return root_fd }
+    let res: Result<std.os.DirFd, i32> = try {
+        .Ok(open_dir_chain_borrowed(root_fd.borrow_dir(), parent_segs, parent_segs.len())?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    std.os.DirFd.close_quiet(move root_fd)
+    match move res {
+        .Ok(d) => d,
+        .Err(code) => fail std.os.Errno { code },
+    }
+}
+
+priv fn try_unlink_code(dir: std.os.DirFd, leaf: [u8], flags: i32) -> i32 needs { std.os.Libc } {
+    try { dir.unlink_at_bytes(leaf, flags)?; 0 } catch { std.os.Errno { code } => code }
+}
+
+priv fn try_unlink_code_borrowed(dir: std.os.BorrowedDirFd, leaf: [u8], flags: i32) -> i32 needs { std.os.Libc } {
+    try { dir.unlink_at_bytes(leaf, flags)?; 0 } catch { std.os.Errno { code } => code }
+}
+
+priv fn notify_before_remove<DH: DeleteHook + ?Discard>(ctx: DeleteCtx, prog: DeleteProgress, hook: DH) {
+    DeleteProgress.set_path(prog, ctx.rel_buf.view_of())
+    hook.before_remove(ctx.rel_buf.view_of())
+}
+
+priv fn rm_try_rmdir_or_defer(
+    dir: std.os.DirFd, child: [u8], hint: RmDirHint, dir_bytes: u64,
+    rel: Vec<Vec<u8>>, mut ctx: DeleteCtx, prog: DeleteProgress,
+) -> RmEntryState needs { std.os.Libc } {
+    let rcode: i32 = try_unlink_code(dir, child, std.os.AT_REMOVEDIR)
+    if rcode == 0 || rcode == std.os.ENOENT {
+        ctx.record_removed(prog, 1u64, if rcode == 0 { dir_bytes } else { 0u64 })
+        RmEntryState.Done
+    } else if rcode == std.os.ENOTDIR {
+        RmEntryState.NotDir
+    } else if rcode == std.os.ENOTEMPTY || rcode == std.os.EEXIST {
+        ctx.deep.push(clone_segs_with(rel, child))
+        RmEntryState.Deferred
+    } else if (hint is RmDirHint.ProbeDir) && !is_dir_at_bytes(dir, child) {
+        RmEntryState.NotDir
+    } else {
+        ctx.record_errno(prog, rcode)
+        RmEntryState.HadErr
+    }
+}
+
+priv fn rm_dir_entry_at<DH: DeleteHook + ?Discard>(
+    dir: std.os.DirFd, child: [u8], open_depth: u64, hint: RmDirHint, known_bytes: Option<u64>,
+    mut rel: Vec<Vec<u8>>, mut ctx: DeleteCtx, prog: DeleteProgress, hook: DH,
+) -> RmEntryState needs { std.os.Libc } {
+    let dir_bytes: u64 = match known_bytes {
+        .Some(b) => b,
+        .None => try_stat_bytes_at(dir, child, ctx.track_apparent),
+    }
+    let fast: i32 = try_unlink_code(dir, child, std.os.AT_REMOVEDIR)
+    if fast == 0 || fast == std.os.ENOENT {
+        ctx.record_removed(prog, 1u64, if fast == 0 { dir_bytes } else { 0u64 })
+        return RmEntryState.Done
+    }
+    if fast == std.os.ENOTDIR { return RmEntryState.NotDir }
+    if fast != std.os.ENOTEMPTY && fast != std.os.EEXIST {
+        if (hint is RmDirHint.ProbeDir) && !is_dir_at_bytes(dir, child) { return RmEntryState.NotDir }
+        ctx.record_errno(prog, fast)
+        return RmEntryState.HadErr
+    }
+    if open_depth >= RM_MAX_OPEN_DIRS || ctx.hit_emfile {
+        ctx.deep.push(clone_segs_with(rel, child))
+        return RmEntryState.Deferred
+    }
+    let opened: bool = false
+    let sub_res: DirClearRes = DirClearRes { deferred: false, had_err: false, stopped: false }
+    let err: i32 = try {
+        let sub: std.os.DirFd = dir.open_dir_at_nofollow_bytes(child)?
+        opened = true
+        let saved_len: u64 = rel.len()
+        rel.push(bytes_to_vec(child))
+        sub_res = rm_clear_dir_fd<DH>(move sub, open_depth + 1u64, mut rel, mut ctx, prog, hook)
+        rel.truncate(saved_len)
+        0
+    } catch {
+        std.os.Errno { code } => code,
+    }
+    if err == 0 {
+        if sub_res.stopped || ctx.check_cancel(prog) { return RmEntryState.Stopped }
+        if sub_res.deferred {
+            ctx.post_rdirs.push(clone_segs_with(rel, child))
+            return RmEntryState.Deferred
+        }
+        let rcode: i32 = try_unlink_code(dir, child, std.os.AT_REMOVEDIR)
+        if rcode == 0 || rcode == std.os.ENOENT {
+            ctx.record_removed(prog, 1u64, if rcode == 0 { dir_bytes } else { 0u64 })
+            if sub_res.had_err { RmEntryState.HadErr } else { RmEntryState.Done }
+        } else if sub_res.had_err && (rcode == std.os.ENOTEMPTY || rcode == std.os.EEXIST) {
+            RmEntryState.HadErr
+        } else {
+            ctx.record_errno(prog, rcode)
+            RmEntryState.HadErr
+        }
+    } else if !opened && err == std.os.ENOENT {
+        RmEntryState.Done
+    } else if !opened && (err == std.os.ENOTDIR || err == std.os.ELOOP) {
+        RmEntryState.NotDir
+    } else if !opened && err == std.os.EMFILE && open_depth > 1u64 {
+        let res: RmEntryState = rm_try_rmdir_or_defer(dir, child, hint, dir_bytes, rel, mut ctx, prog)
+        if res is RmEntryState.Deferred { ctx.hit_emfile = true }
+        res
+    } else {
+        ctx.record_errno(prog, err)
+        RmEntryState.HadErr
+    }
+}
+
+priv fn rm_unlink_leaf_at(dir: std.os.DirFd, child: [u8], leaf_bytes: u64, mut ctx: DeleteCtx, prog: DeleteProgress) -> RmEntryState
+    needs { std.os.Libc }
+{
+    let code: i32 = try_unlink_code(dir, child, 0)
+    if code == 0 || code == std.os.ENOENT {
+        ctx.record_removed(prog, 1u64, if code == 0 { leaf_bytes } else { 0u64 })
+        RmEntryState.Done
+    } else {
+        ctx.record_errno(prog, code)
+        RmEntryState.HadErr
+    }
+}
+
+priv fn rm_clear_dir_fd<DH: DeleteHook + ?Discard>(
+    move sub: std.os.DirFd, open_depth: u64, mut rel: Vec<Vec<u8>>,
+    mut ctx: DeleteCtx, prog: DeleteProgress, hook: DH,
+) -> DirClearRes needs { std.os.Libc } {
+    defer std.os.DirFd.close_quiet(move sub)
+    let names: std.bytes.Bytes = std.bytes.Bytes.new()
+    let kids: Vec<RmChildSpan> = []
+    let cur: std.os.DirCursor = std.os.DirCursor.new()
+    let had_err: bool = false
+    loop {
+        if ctx.check_cancel(prog) { return DirClearRes { deferred: false, had_err, stopped: true } }
+        let next_res: Result<Option<std.os.RawDirent>, i32> = try {
+            .Ok(cur.next(sub, mut ctx.dent_buf, RM_DENT_BUF_BYTES)?)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match next_res {
+            .Ok(.Some(d)) => {
+                if d.name_len > 65535u64 {
+                    ctx.record_errno(prog, std.os.ENAMETOOLONG)
+                    had_err = true
+                    break
+                }
+                let off: u64 = names.len()
+                names.push_bytes(ctx.dent_buf.view_range(d.name_off, d.name_off + d.name_len))
+                kids.push(RmChildSpan { off, len: d.name_len.to_u16(), dtype: d.dtype })
+            },
+            .Ok(.None) => break,
+            .Err(code) => {
+                ctx.record_errno(prog, code)
+                had_err = true
+                break
+            },
+        }
+    }
+    let deferred: bool = false
+    for i in 0..kids.len() {
+        if ctx.check_cancel(prog) { return DirClearRes { deferred, had_err, stopped: true } }
+        let k: RmChildSpan = kids[i]
+        let child: [u8] = names.view_range(k.off, k.off + k.len.to_u64())
+        let known_bytes: Option<u64> = .None
+        let is_dir: bool = if k.dtype == 4u8 {
+            true
+        } else if k.dtype == 8u8 || k.dtype == 10u8 {
+            false
+        } else {
+            let st_res: Result<std.sys.CStat, i32> = try {
+                .Ok(sub.fstatat_bytes(child, STAT_FLAGS)?)
+            } catch {
+                std.os.Errno { code } => .Err(code),
+            }
+            match st_res {
+                .Ok(cst) => {
+                    known_bytes = .Some(stat_entry_bytes(cst, ctx.track_apparent))
+                    mode_to_kind(std.sys.stat_mode(cst)) is EntryKind.Dir
+                },
+                .Err(code) => {
+                    if code == std.os.ENOENT { continue }
+                    ctx.record_errno(prog, code)
+                    had_err = true
+                    continue
+                },
+            }
+        }
+        format_rel_with_into(rel, child, ctx.sep, mut ctx.rel_buf)
+        notify_before_remove<DH>(ctx, prog, hook)
+        if ctx.check_cancel(prog) { return DirClearRes { deferred, had_err, stopped: true } }
+        if is_dir {
+            match rm_dir_entry_at<DH>(sub, child, open_depth, RmDirHint.KnownDir, known_bytes, mut rel, mut ctx, prog, hook) {
+                RmEntryState.Done => (),
+                RmEntryState.NotDir => {
+                    let lb: u64 = match known_bytes {
+                        .Some(b) => b,
+                        .None => try_stat_bytes_at(sub, child, ctx.track_apparent),
+                    }
+                    match rm_unlink_leaf_at(sub, child, lb, mut ctx, prog) {
+                        RmEntryState.Stopped => return DirClearRes { deferred, had_err: true, stopped: true },
+                        RmEntryState.HadErr => { had_err = true },
+                        RmEntryState.Done | RmEntryState.NotDir | RmEntryState.Deferred => (),
+                    }
+                },
+                RmEntryState.Deferred => { deferred = true },
+                RmEntryState.HadErr => { had_err = true },
+                RmEntryState.Stopped => return DirClearRes { deferred, had_err: true, stopped: true },
+            }
+        } else {
+            let lb: u64 = match known_bytes {
+                .Some(b) => b,
+                .None => try_stat_bytes_at(sub, child, ctx.track_apparent),
+            }
+            let code: i32 = try_unlink_code(sub, child, 0)
+            if code == 0 || code == std.os.ENOENT {
+                ctx.record_removed(prog, 1u64, if code == 0 { lb } else { 0u64 })
+            } else if code == std.os.EISDIR || code == std.os.EPERM {
+                let hint: RmDirHint = if code == std.os.EISDIR { RmDirHint.KnownDir } else { RmDirHint.ProbeDir }
+                match rm_dir_entry_at<DH>(sub, child, open_depth, hint, .Some(lb), mut rel, mut ctx, prog, hook) {
+                    RmEntryState.Done => (),
+                    RmEntryState.NotDir => {
+                        ctx.record_errno(prog, code)
+                        had_err = true
+                    },
+                    RmEntryState.Deferred => { deferred = true },
+                    RmEntryState.HadErr => { had_err = true },
+                    RmEntryState.Stopped => return DirClearRes { deferred, had_err: true, stopped: true },
+                }
+            } else {
+                ctx.record_errno(prog, code)
+                had_err = true
+            }
+        }
+    }
+    DirClearRes { deferred, had_err, stopped: false }
+}
+
+priv fn rmdir_chain_code(root: std.os.BorrowedDirFd, segs: Vec<Vec<u8>>) -> i32 needs { std.os.Libc } {
+    let n: u64 = segs.len()
+    if n == 0u64 { return 0 }
+    if n == 1u64 { return try_unlink_code_borrowed(root, segs[0u64].view_of(), std.os.AT_REMOVEDIR) }
+    let parent_len: u64 = n - 1u64
+    try {
+        let pdir: std.os.DirFd = open_dir_chain_borrowed(root, segs, parent_len)?
+        defer std.os.DirFd.close_quiet(move pdir)
+        try_unlink_code(pdir, segs[parent_len].view_of(), std.os.AT_REMOVEDIR)
+    } catch {
+        std.os.Errno { code } => code,
+    }
+}
+
+priv fn rm_drain_deferred<DH: DeleteHook + ?Discard>(
+    parent: std.os.BorrowedDirFd, target_own_bytes: u64,
+    mut ctx: DeleteCtx, prog: DeleteProgress, hook: DH,
+) needs { std.os.Libc } {
+    while ctx.deep.len() > 0u64 {
+        if ctx.check_cancel(prog) { return }
+        let anchor: Vec<Vec<u8>> = try { ctx.deep.pop()? } catch { NotFound {} => break }
+        ctx.hit_emfile = false
+        let opened: bool = false
+        let sub_res: DirClearRes = DirClearRes { deferred: false, had_err: false, stopped: false }
+        let err: i32 = try {
+            let adir: std.os.DirFd = open_dir_chain_borrowed(parent, anchor, anchor.len())?
+            opened = true
+            let rel: Vec<Vec<u8>> = clone_segs(anchor)
+            sub_res = rm_clear_dir_fd<DH>(move adir, 1u64, mut rel, mut ctx, prog, hook)
+            0
+        } catch {
+            std.os.Errno { code } => code,
+        }
+        if err == 0 {
+            if sub_res.stopped || ctx.check_cancel(prog) { return }
+            if sub_res.deferred {
+                ctx.post_rdirs.push(move anchor)
+            } else {
+                let rcode: i32 = rmdir_chain_code(parent, anchor)
+                if rcode == 0 || rcode == std.os.ENOENT {
+                    let b: u64 = if rcode == 0 && anchor.len() == 1u64 { target_own_bytes } else { 0u64 }
+                    ctx.record_removed(prog, 1u64, b)
+                    if anchor.len() == 1u64 { ctx.target_removed = true }
+                } else if (sub_res.had_err || ctx.errors > 0u64) && (rcode == std.os.ENOTEMPTY || rcode == std.os.EEXIST) {
+                    ()
+                } else {
+                    ctx.record_errno(prog, rcode)
+                }
+            }
+        } else if !opened && err == std.os.ENOENT {
+            if anchor.len() == 1u64 { ctx.target_removed = true }
+        } else {
+            ctx.record_errno(prog, err)
+        }
+    }
+    // Remove deferred ancestor directories strictly deepest-first so each directory is visited once.
+    {
+        let sl: [Vec<Vec<u8>>] = ctx.post_rdirs.slice_mut(0u64, ctx.post_rdirs.len())
+        sl.sort_unstable_by(|a: Vec<Vec<u8>>, b: Vec<Vec<u8>>| -> std.Ordering { b.len().cmp(a.len()) })
+    }
+    for i in 0..ctx.post_rdirs.len() {
+        if ctx.check_cancel(prog) { return }
+        let is_root: bool = ctx.post_rdirs[i].len() == 1u64
+        let rcode: i32 = rmdir_chain_code(parent, ctx.post_rdirs[i])
+        if rcode == 0 || rcode == std.os.ENOENT {
+            let b: u64 = if rcode == 0 && is_root { target_own_bytes } else { 0u64 }
+            ctx.record_removed(prog, 1u64, b)
+            if is_root { ctx.target_removed = true }
+        } else if ctx.errors > 0u64 && (rcode == std.os.ENOTEMPTY || rcode == std.os.EEXIST) {
+            ()
+        } else {
+            ctx.record_errno(prog, rcode)
+        }
+    }
+}
+
+/// Runs `spec` in best-effort mode relative to its `O_NOFOLLOW` parent `DirFd`, updating `prog`
+/// live, invoking `hook` before each removal, continuing past per-entry errors (without counting
+/// cascading `ENOTEMPTY` on non-empty parents), and stopping promptly when cancelled.
+pub fn execute_delete_with_progress<DH: DeleteHook + ?Discard>(
+    spec: DeleteSpec, prog: DeleteProgress, hook: DH,
+) -> DeleteOutcome needs { std.os.Libc } {
+    let ctx: DeleteCtx = DeleteCtx.new(spec.track_apparent)
+    if ctx.check_cancel(prog) { return DeleteOutcome.cancelled_empty() }
+    let parent_res: Result<std.os.DirFd, i32> = try {
+        .Ok(open_parent_dir_nofollow_segs(spec.root_raw.view_of(), spec.follow_root, spec.parent_segs)?)
+    } catch {
+        std.os.Errno { code } => .Err(code),
+    }
+    let parent: std.os.DirFd = match move parent_res {
+        .Ok(d) => d,
+        .Err(code) => {
+            ctx.record_errno(prog, code)
+            return DeleteOutcome {
+                target_removed: false, deleted_items: 0u64, deleted_bytes: 0u64,
+                errors: ctx.errors, first_error: ctx.first_error, cancelled: false,
+            }
+        },
+    }
+    defer std.os.DirFd.close_quiet(move parent)
+    {
+        let leaf: [u8] = spec.leaf.view_of()
+        let st_res: Result<std.sys.CStat, i32> = try {
+            .Ok(parent.fstatat_bytes(leaf, STAT_FLAGS)?)
+        } catch {
+            std.os.Errno { code } => .Err(code),
+        }
+        match st_res {
+            .Err(code) => { ctx.record_errno(prog, code) },
+            .Ok(cst) => {
+                if mode_to_kind(std.sys.stat_mode(cst)) != spec.kind {
+                    ctx.record_error(prog, "the entry changed on disk")
+                } else {
+                    let own_bytes: u64 = stat_entry_bytes(cst, spec.track_apparent)
+                    ctx.rel_buf.clear()
+                    ctx.rel_buf.push_bytes(leaf)
+                    notify_before_remove<DH>(ctx, prog, hook)
+                    if !ctx.check_cancel(prog) {
+                        if !(spec.kind is EntryKind.Dir) {
+                            let code: i32 = try_unlink_code(parent, leaf, 0)
+                            if code == 0 || code == std.os.ENOENT {
+                                ctx.record_removed(prog, 1u64, if code == 0 { own_bytes } else { 0u64 })
+                                ctx.target_removed = true
+                            } else {
+                                ctx.record_errno(prog, code)
+                            }
+                        } else {
+                            let fast_rm: i32 = try_unlink_code(parent, leaf, std.os.AT_REMOVEDIR)
+                            if fast_rm == 0 || fast_rm == std.os.ENOENT {
+                                ctx.record_removed(prog, 1u64, if fast_rm == 0 { own_bytes } else { 0u64 })
+                                ctx.target_removed = true
+                            } else if fast_rm != std.os.ENOTEMPTY && fast_rm != std.os.EEXIST {
+                                ctx.record_errno(prog, fast_rm)
+                            } else {
+                                let open_res: Result<std.os.DirFd, i32> = try {
+                                    .Ok(parent.open_dir_at_nofollow_bytes(leaf)?)
+                                } catch {
+                                    std.os.Errno { code } => .Err(code),
+                                }
+                                match move open_res {
+                                    .Err(code) => { ctx.record_errno(prog, code) },
+                                    .Ok(sub) => {
+                                        ctx.ensure_dent_buf()
+                                        let rel: Vec<Vec<u8>> = [bytes_to_vec(leaf)]
+                                        let res: DirClearRes = rm_clear_dir_fd<DH>(move sub, 1u64, mut rel, mut ctx, prog, hook)
+                                        if !res.stopped && !ctx.check_cancel(prog) {
+                                            if res.deferred {
+                                                ctx.post_rdirs.push([bytes_to_vec(leaf)])
+                                                rm_drain_deferred<DH>(parent.borrow_dir(), own_bytes, mut ctx, prog, hook)
+                                            } else {
+                                                let rcode: i32 = try_unlink_code(parent, leaf, std.os.AT_REMOVEDIR)
+                                                if rcode == 0 || rcode == std.os.ENOENT {
+                                                    ctx.record_removed(prog, 1u64, if rcode == 0 { own_bytes } else { 0u64 })
+                                                    ctx.target_removed = true
+                                                } else if res.had_err && (rcode == std.os.ENOTEMPTY || rcode == std.os.EEXIST) {
+                                                    ()
+                                                } else {
+                                                    ctx.record_errno(prog, rcode)
+                                                }
+                                            }
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    DeleteOutcome {
+        target_removed: ctx.target_removed,
+        deleted_items: ctx.deleted_items,
+        deleted_bytes: ctx.deleted_bytes,
+        errors: ctx.errors,
+        first_error: ctx.first_error,
+        cancelled: ctx.cancelled,
+    }
+}
