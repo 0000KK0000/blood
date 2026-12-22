@@ -38,7 +38,7 @@ blood build --dev bterm.main -o /tmp/bterm
 - `--auth-env <var>` — Read the HTTP `Authorization` header value from `<var>` (requires `--ws`)
 - `--allow-insecure` — Allow cleartext `ws://` (and `http://` resize) with `--ws`
 - `--allow-private-ips` — Allow loopback/private IP addresses with `--ws`
-- `--cmd <command>` — Run a shell command instead of the default/login shell
+- `--cmd <command>` — Run a non-empty shell command instead of the default/login shell (empty exits `2`)
 - `--dir <path>` — Start the shell in the given working directory
 - `--config <path>` — Load and save TOML configuration at `<path>` (interactive and `--demo`; ignored by `--ws` and non-demo `--screenshot`)
 - `--dark` / `--light` — Override the configured theme with Blood Dark or Blood Light
@@ -92,7 +92,10 @@ blood build --dev bterm.main -o /tmp/bterm
 - **Exit behavior:** in the multi-pane host, a pane whose child exits with status `0` closes
   automatically (closing its tab if last, its window if last, and exiting when no windows remain).
   Non-zero exits keep the pane open with an inline status banner until `Enter`, `Space`, or the
-  close-pane shortcut.
+  close-pane shortcut. When started with `--cmd <command>` and that initial command exits on its
+  own (interactive or headless `--screenshot`), `bterm` propagates its exit code (`128 + signal`
+  for signals `1..=127`, `1` for unknown or out-of-range non-zero codes) once closed; screenshot
+  write failures exit `1`, and killing a still-running command on close or settle exits `0`.
 - **Remote resize & auth (`--ws`):** on initial connect and debounced resize, `bterm` sends a
   best-effort 250 ms HTTP `PUT /api/pty/:ptyID` (when `pty_update_url_from_ws` matches) sharing
   `--allow-insecure` / `--allow-private-ips`. Pass `--auth-env <var>` to forward the exact HTTP
