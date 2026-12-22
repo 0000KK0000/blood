@@ -2163,6 +2163,29 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
     return 0uLL;
 }
 
+uint64_t blood_ui_native_window_handle(uint64_t host, uint64_t *out, uint64_t out_cap) {
+    if (!out || out_cap < 2uLL) return UI_NATIVE_WINDOW_NONE;
+    out[0] = 0uLL;
+    out[1] = 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) {
+        return UI_NATIVE_WINDOW_NONE;
+    }
+    if (s->kind == UI_SURFACE_XCB && s->xwin != 0u && s->xcb != NULL) {
+        uintptr_t conn = (uintptr_t)s->xcb;
+        out[0] = (uint64_t)s->xwin;
+        out[1] = (uint64_t)conn;
+        return UI_NATIVE_WINDOW_X11;
+    }
+    if (s->kind == UI_SURFACE_WAYLAND && s->wl_surf != NULL && s->wl_dpy != NULL) {
+        uintptr_t surf = (uintptr_t)s->wl_surf;
+        uintptr_t dpy = (uintptr_t)s->wl_dpy;
+        out[0] = (uint64_t)surf;
+        out[1] = (uint64_t)dpy;
+        return UI_NATIVE_WINDOW_WAYLAND;
+    }
+    return UI_NATIVE_WINDOW_NONE;
+}
 
 #else
 #include <errno.h>
@@ -2454,6 +2477,13 @@ uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t l
     (void)host; (void)text; (void)len;
     errno = ENOSYS;
     return 0uLL;
+}
+
+uint64_t blood_ui_native_window_handle(uint64_t host, uint64_t *out, uint64_t out_cap) {
+    (void)host;
+    if (out && out_cap >= 2uLL) { out[0] = 0uLL; out[1] = 0uLL; }
+    errno = ENOSYS;
+    return UI_NATIVE_WINDOW_NONE;
 }
 #endif
 

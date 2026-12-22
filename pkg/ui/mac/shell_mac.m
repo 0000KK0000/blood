@@ -6373,3 +6373,17 @@ bool ui_shell_test_modal_present_no_glyph_budget(void) {
 
 uint64_t blood_ui_capabilities(void) { return UI_CAP_MAC_ALL; }
 uint64_t blood_ui_now_ns(void) { return any_scripted_headless() ? 0uLL : mac_mono_ns(); }
+
+uint64_t blood_ui_native_window_handle(uint64_t host, uint64_t *out, uint64_t out_cap) {
+    if (!out || out_cap < 2uLL) return UI_NATIVE_WINDOW_NONE;
+    out[0] = 0uLL;
+    out[1] = 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || ui_shell_core_is_closing(&s->core) || !s->window) {
+        return UI_NATIVE_WINDOW_NONE;
+    }
+    // Retain-autorelease while borrowed so the pointer stays valid for the caller's enclosing
+    // autorelease pool even if host closes concurrently (matching blood_mac_nswindow).
+    out[0] = (uint64_t)(uintptr_t)CFAutorelease(CFBridgingRetain(s->window));
+    return UI_NATIVE_WINDOW_APPKIT;
+}

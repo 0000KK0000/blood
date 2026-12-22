@@ -244,3 +244,22 @@
 //   sendEvent:, and no windowed shell is open (otherwise sleeps via poll(NULL, 0, capped)); Linux
 //   (UI_LINUX_HAS_SHELL) waits via poll(NULL, 0, capped) (no-op in stub builds); Windows waits via
 //   MsgWaitForMultipleObjectsEx(..., QS_ALLINPUT, MWMO_INPUTAVAILABLE) + pump_win_messages().
+
+// Unsafe native OS window handle query (extern service NativeWindowHost in pkg/ui/host/abi.blood,
+// kept separate from WindowHost like MacUnsafeHost). When out != NULL, out_cap >= 2, and host is a
+// live, non-headless, non-closing windowed shell, writes (window_or_surface, connection_or_display)
+// to out[0..2] and returns a non-zero UI_NATIVE_WINDOW_* tag; otherwise zeros out[0..2] (when
+// present) and returns UI_NATIVE_WINDOW_NONE (0). On macOS, out[0] is retain-autoreleased in the
+// caller's enclosing autorelease pool (matching blood_mac_nswindow).
+#define UI_NATIVE_WINDOW_NONE    0uLL
+#define UI_NATIVE_WINDOW_APPKIT  1uLL
+#define UI_NATIVE_WINDOW_WIN32   2uLL
+#define UI_NATIVE_WINDOW_X11     3uLL
+#define UI_NATIVE_WINDOW_WAYLAND 4uLL
+#ifdef __cplusplus
+extern "C" {
+#endif
+uint64_t blood_ui_native_window_handle(uint64_t host, uint64_t *out, uint64_t out_cap);
+#ifdef __cplusplus
+}
+#endif

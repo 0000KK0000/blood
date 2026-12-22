@@ -3612,3 +3612,15 @@ uint64_t blood_ui_clipboard_read(uint64_t host, uint8_t *out, uint64_t cap) {
 uint64_t blood_ui_clipboard_write(uint64_t host, const uint8_t *text, uint64_t len) {
     return ui_win_clipboard_set_utf8(host, text, len) ? 1 : 0;
 }
+
+uint64_t blood_ui_native_window_handle(uint64_t host, uint64_t *out, uint64_t out_cap) {
+    if (!out || out_cap < 2uLL) return UI_NATIVE_WINDOW_NONE;
+    out[0] = 0uLL;
+    out[1] = 0uLL;
+    BORROW_SHELL(s, host);
+    if (!s || s->headless || ui_shell_core_is_closing(&s->core) || !s->hwnd) {
+        return UI_NATIVE_WINDOW_NONE;
+    }
+    out[0] = (uint64_t)(uintptr_t)s->hwnd;
+    return UI_NATIVE_WINDOW_WIN32;
+}
