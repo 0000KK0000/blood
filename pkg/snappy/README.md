@@ -20,8 +20,8 @@ capabilities (`caps: []`), and no FFI.
 - **Constants:** `DEFAULT_MAX_OUT` (`64 MiB`), `MAX_RAW_INPUT` (`2^32 - 1`),
   `MAX_FRAME_CHUNK` (`65,536`), `FRAME_STREAM_IDENTIFIER`
 - **Errors & Scratch:** `Error`, `CompressScratch`, `DecompressScratch`
-- **Checksums:** `mask_checksum`, `unmask_checksum`, `masked_crc32c` (pure-Blood 4-lane `u64`
-  slicing-by-8 Castagnoli CRC-32C, verified bit-exact against `std.hash.crc32c`)
+- **Checksums:** `mask_checksum`, `unmask_checksum`, `masked_crc32c` (masked Castagnoli CRC-32C
+  via `std.hash.crc32c`)
 - **Raw blocks:** `compress_bound`, `uncompressed_length`, `compress`, `compress_into`,
   `compress_slice`, `decompress`, `decompress_into`, `decompress_with_scratch_into`,
   `decompress_slice`
