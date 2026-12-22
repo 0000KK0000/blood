@@ -47,8 +47,8 @@ markers and newlines.
 ## C ABI
 
 ```sh
-blood build pkg/diff --cdylib --target wasm32-unknown-unknown -o libblood_diff.wasm
-blood build pkg/diff --cdylib -o libblood_diff.so --emit-header blood_diff.h
+blood build pkg/diff/cabi --cdylib --target wasm32-unknown-unknown -o libblood_diff.wasm
+blood build pkg/diff/cabi --cdylib -o libblood_diff.so --emit-header blood_diff.h
 ```
 
 Ten exports: `blood_diff_abi_version`, `blood_diff_unified`, `blood_diff_patch`,

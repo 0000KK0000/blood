@@ -22,7 +22,7 @@ esac
 lib=$stage/lib/libblood_diff.$ext
 header=$stage/include/blood_diff.h
 mkdir -p "$stage/lib/pkgconfig" "$stage/include"
-"$blood" --db "$db" build "$@" pkg/diff --cdylib -o "$lib" --emit-header "$header"
+"$blood" --db "$db" build "$@" pkg/diff/cabi --cdylib -o "$lib" --emit-header "$header"
 case $target in
     macos-arm64)
         install_name_tool -id @rpath/libblood_diff.dylib "$lib"
