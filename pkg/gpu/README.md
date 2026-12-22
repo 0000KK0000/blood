@@ -12,7 +12,8 @@ offset/range and vertex-buffer slot 0 presence). Each `provide { Gpu.Sim }` auto
 of silently leaking it.
 
 Backend drivers (Metal, D3D12, Vulkan/wgpu, browser WebGPU) stay outside this package and own the
-hardware last mile.
+hardware last mile; see [`pkg/gpu/metal`](metal/) (`gpu.metal`) for the native Apple Metal compute
+backend and [`pkg/gpu/mps`](mps/) (`gpu.mps`) for generic Apple MPS matrix multiplication.
 
 ## Modules
 
@@ -23,6 +24,7 @@ hardware last mile.
 | `ring.blood` | `FrameRing`: N-slot per-frame bump allocator tracking unique busy fences and idle-only growth, decoupled from GPU buffer pointers. |
 | `cache.blood` | `CacheKey` (streaming domain-separated 128-bit BLAKE3), bounded `LruIndex` with optional byte budget, and 48-byte `CacheHeader` binary-cache envelope. |
 | `handles.blood` | Linear handles (`Buffer`, `Texture`, `Shader`, `Pipeline`, `ComputePipeline`, `BindGroup`, `BindGroupBuilder`, `Encoder`, `ComputePass`, `RenderPass`, `CommandBuffer`), usage masks, descriptors, and `Error`. |
+| `bridge.blood` | Opaque `HostIssuer` raw-handle bridge keeping `linear` handles and `Fence` tokens unforgeable for external backends. |
 | `service.blood` | Capability-safe `service Gpu` contract with typestate encoder/pass transitions and explicit `Fence` submission. |
 | `sim/sim.blood` (with `sim/{ops,state}.blood`) | Sealed multi-service `Gpu.Sim` layer (`provide { Gpu.Sim }` supplies both `Gpu` and `SimGpuTape`) with automatic `SIM_ISSUER_TAG`-tagged issuer IDs, fault injection, deferred fences, device loss, and canonical `SimOp` tracing. |
 

@@ -1,0 +1,376 @@
+/// Live Apple MPS GEMM parity and validation tests for `pkg/gpu/mps`.
+///
+/// Compares GPU `F32`, `F16`, and `Bf16` GEMM results against `blas.Ref.sgemm`, including
+/// mixed `F16 -> F32` and `Bf16 -> F32`, all transpose combinations, batched 3D GEMM (packed and
+/// strided), padded leading dimensions, `alpha == 0` / `beta == 0` (`NaN`/`Inf` in `C`), and
+/// single-encoder Metal compute + MPS interop.
+namespace gpu.mps
+
+priv const BUF_RW: u32 = gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC
+
+priv fn f32_to_bf16(x: f32) -> u16 {
+    let bits = x.to_bits()
+    if (bits & 0x7FFF_FFFFu32) > 0x7F80_0000u32 { return ((bits >> 16u32) | 0x0040u32).to_u16() }
+    let rounded = bits + 0x7FFFu32 + ((bits >> 16u32) & 1u32)
+    (rounded >> 16u32).to_u16()
+}
+
+priv fn bf16_to_f32(h: u16) -> f32 { std.f32.from_bits(h.to_u32() << 16u32) }
+
+priv fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits()
+    let sign = (bits >> 16u32) & 0x8000u32
+    let exp = (bits >> 23u32) & 0xFFu32
+    let frac = bits & 0x007F_FFFFu32
+    if exp == 255u32 { return (sign | 0x7C00u32 | (if frac != 0u32 { 0x0200u32 } else { 0u32 })).to_u16() }
+    if exp == 0u32 { return sign.to_u16() }
+    let unbiased: i32 = exp.to_i32() - 127i32
+    if unbiased > 15i32 { return (sign | 0x7C00u32).to_u16() }
+    if unbiased < -14i32 {
+        let shift = (-14i32 - unbiased).to_u32()
+        if shift > 11u32 { return sign.to_u16() }
+        return (sign | ((0x0080_0000u32 | frac) >> (shift + 13u32))).to_u16()
+    }
+    (sign | (((unbiased + 15i32).to_u32() << 10u32) + ((frac + 0x1000u32) >> 13u32))).to_u16()
+}
+
+priv fn f16_to_f32(h: u16) -> f32 {
+    let u = h.to_u32()
+    let sign = (u & 0x8000u32) << 16u32
+    let exp = (u >> 10u32) & 0x1Fu32
+    let frac = u & 0x03FFu32
+    if exp == 0u32 {
+        if frac == 0u32 { return std.f32.from_bits(sign) }
+        let m = frac
+        let e: u32 = 113u32
+        while (m & 0x0400u32) == 0u32 { m = m << 1u32; e -= 1u32 }
+        return std.f32.from_bits(sign | (e << 23u32) | ((m & 0x03FFu32) << 13u32))
+    }
+    if exp == 31u32 { return std.f32.from_bits(sign | 0x7F80_0000u32 | (frac << 13u32)) }
+    std.f32.from_bits(sign | ((exp + 112u32) << 23u32) | (frac << 13u32))
+}
+
+priv fn pack_dt(vals: [f32], dt: DType, pad4: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(vals.len() * dt.byte_size() + 2u64)
+    match dt {
+        .F32 => for v in vals { out.push_u32_le(v.to_bits()) }
+        .F16 => for v in vals { out.push_u16_le(f32_to_f16(v)) }
+        .Bf16 => for v in vals { out.push_u16_le(f32_to_bf16(v)) }
+    }
+    if pad4 { while (out.len() % 4u64) != 0u64 { out.push(0u8) } }
+    out
+}
+
+priv fn unpack_dt(bytes: [u8], count: u64, dt: DType) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count)
+    match dt {
+        .F32 => for i in 0u64..count { out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4u64))) }
+        .F16 => for i in 0u64..count { out.push(f16_to_f32(std.bytes.load_u16_le(bytes, i * 2u64))) }
+        .Bf16 => for i in 0u64..count { out.push(bf16_to_f32(std.bytes.load_u16_le(bytes, i * 2u64))) }
+    }
+    out
+}
+
+priv fn make_buf(size: u64) -> gpu.Buffer needs { gpu.Gpu } fails { gpu.Error } {
+    gpu.Gpu.create_buffer(gpu.BufferDesc { size, usage: gpu.BufferUsage.from_bits(BUF_RW), memory: .HostVisible })?
+}
+
+priv fn upload_buf(bytes: [u8], offset: u64) -> gpu.Buffer needs { gpu.Gpu } fails { gpu.Error } {
+    let b = make_buf(offset + bytes.len())?
+    let err: Option<gpu.Error> = try { gpu.Gpu.write_buffer(mut b, offset, bytes)?; .None } catch { e => .Some(e) }
+    if err is .Some(e) {
+        gpu.Gpu.destroy_buffer(move b)
+        fail e
+    }
+    b
+}
+
+priv fn read_vec(buf: gpu.Buffer, offset: u64, len: u64) -> Vec<u8> needs { gpu.Gpu } fails { gpu.Error } {
+    let out: Vec<u8> = Vec.filled(len, 0u8)
+    let _ = gpu.Gpu.read_buffer(buf, offset, mut out[0u64..len])?
+    out
+}
+
+priv fn check_live_result(res: Result<(), gpu.Error>) needs { std.r#test.Asserts } {
+    match res {
+        .Ok(_) | .Err(.NoDevice) => ()
+        .Err(_) => assert false
+    }
+}
+
+priv fn ref_sgemm(
+    trans_a: blas.Transpose, trans_b: blas.Transpose,
+    m: u64, n: u64, k: u64, alpha: f32,
+    a: [f32], lda: u64, b: [f32], ldb: u64,
+    beta: f32, mut c: [f32], ldc: u64,
+) needs { blas.Blas } fails { gpu.Error } {
+    try { blas.Blas.sgemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, mut c, ldc)? }
+    catch { _ => fail gpu.Error.InvalidDesc }
+}
+
+priv fn fill_seq(len: u64, seed: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(len)
+    for i in 0u64..len {
+        out.push((((i * 7u64 + 3u64) % 11u64).to_f32() - 5.0f32) * 0.25f32 + seed * 0.125f32)
+    }
+    out
+}
+
+priv fn run_gemm_case(desc: GemmDesc, seed_c_bytes: Option<u8>, tol: f32)
+    needs { gpu.Gpu, gpu.metal.Metal, Mps, blas.Blas, std.r#test.Asserts } fails { gpu.Error }
+{
+    let out_dt = resolved_out_dtype(desc)
+    let m = desc.m.to_u64(); let n = desc.n.to_u64(); let k = desc.k.to_u64(); let batch = desc.batch.to_u64()
+    let a_rows = if desc.trans_a is .Trans { k } else { m }
+    let a_cols = if desc.trans_a is .Trans { m } else { k }
+    let b_rows = if desc.trans_b is .Trans { n } else { k }
+    let b_cols = if desc.trans_b is .Trans { k } else { n }
+    let a_slice = a_rows * a_cols; let b_slice = b_rows * b_cols; let c_slice = m * n
+
+    let a_vals = fill_seq(batch * a_slice, 1.0f32)
+    let b_vals = fill_seq(batch * b_slice, -1.0f32)
+    let c_init = fill_seq(batch * c_slice, 2.0f32)
+    let want: Vec<f32> = std.slice.to_vec(c_init.view_of())
+    for bi in 0u64..batch {
+        ref_sgemm(
+            desc.trans_a, desc.trans_b, m, n, k, desc.alpha,
+            a_vals.view_of()[bi * a_slice..(bi + 1u64) * a_slice], a_cols,
+            b_vals.view_of()[bi * b_slice..(bi + 1u64) * b_slice], b_cols,
+            desc.beta, mut want[bi * c_slice..(bi + 1u64) * c_slice], n,
+        )?
+    }
+
+    let ab = pack_dt(a_vals.view_of(), desc.dtype, true)
+    let bb = pack_dt(b_vals.view_of(), desc.dtype, true)
+    let cb = pack_dt(c_init.view_of(), out_dt, true)
+    let ba = upload_buf(ab.view_of(), desc.a_offset)?
+    defer gpu.Gpu.destroy_buffer(move ba)
+    let bbuf = upload_buf(bb.view_of(), desc.b_offset)?
+    defer gpu.Gpu.destroy_buffer(move bbuf)
+    let bc = upload_buf(cb.view_of(), desc.c_offset)?
+    defer gpu.Gpu.destroy_buffer(move bc)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let err: Option<gpu.Error> = try {
+        if seed_c_bytes is .Some(byte) {
+            gpu.metal.Metal.fill_buffer(mut enc, bc, desc.c_offset, cb.len(), byte)?
+        }
+        Mps.gemm(mut enc, ba, bbuf, mut bc, desc)?
+        .None
+    } catch { e => .Some(e) }
+    let cmd = gpu.Gpu.finish(move enc)?
+    assert err is .None
+    gpu.Gpu.wait_fence(gpu.Gpu.submit(move cmd)?)?
+
+    let got = unpack_dt(read_vec(bc, desc.c_offset, cb.len())?.view_of(), batch * c_slice, out_dt)
+    for i in 0u64..want.len() { assert (got[i] - want[i]).abs() <= tol }
+}
+
+test "F32, F16, and Bf16 2D/batched/mixed GEMM and scaling edge cases match blas.Ref" {
+    if !(std.os.target() is .MacOs) { return }
+    let res: Result<(), gpu.Error> = try {
+        provide { gpu.metal.Sys, gpu.metal.Live, Sys, Live, blas.Ref } {
+            let pairs: [(blas.Transpose, blas.Transpose); 4] = [
+                (.NoTrans, .NoTrans), (.NoTrans, .Trans), (.Trans, .NoTrans), (.Trans, .Trans),
+            ]
+            for (ta, tb) in pairs {
+                run_gemm_case(GemmDesc { m: 5u32, n: 7u32, k: 6u32, trans_a: ta, trans_b: tb, alpha: 2.0f32 }, .Some(0xFFu8), 1.0e-4f32)?
+                run_gemm_case(GemmDesc {
+                    m: 5u32, n: 7u32, k: 6u32, trans_a: ta, trans_b: tb, alpha: 2.0f32, beta: 0.5f32,
+                    a_offset: 64u64, b_offset: 128u64, c_offset: 256u64,
+                }, .None, 1.0e-4f32)?
+            }
+            // F32 batched 3D + alpha == 0 (beta == 0 ignores NaN in C; beta == 2 scales C)
+            run_gemm_case(GemmDesc { m: 4u32, n: 5u32, k: 3u32, batch: 3u32, alpha: 1.5f32, beta: 0.25f32 }, .None, 1.0e-4f32)?
+            run_gemm_case(GemmDesc { m: 3u32, n: 4u32, k: 3u32, alpha: 0.0f32, beta: 0.0f32 }, .Some(0xFFu8), 0.0f32)?
+            run_gemm_case(GemmDesc { m: 3u32, n: 4u32, k: 3u32, alpha: 0.0f32, beta: 2.0f32 }, .None, 1.0e-5f32)?
+
+            // F16 -> F16 and F16 -> F32 (odd width, transpose, negative alpha, beta != 0, alpha == 0)
+            run_gemm_case(GemmDesc { m: 3u32, n: 5u32, k: 4u32, dtype: .F16 }, .Some(0xFFu8), 1.0e-2f32)?
+            run_gemm_case(GemmDesc { m: 3u32, n: 5u32, k: 4u32, dtype: .F16, out_dtype: .Some(.F32) }, .Some(0xFFu8), 1.0e-3f32)?
+            run_gemm_case(GemmDesc { m: 3u32, n: 4u32, k: 5u32, trans_a: .Trans, alpha: -1.5f32, beta: 0.5f32, dtype: .F16 }, .None, 2.0e-2f32)?
+            run_gemm_case(GemmDesc { m: 3u32, n: 4u32, k: 3u32, alpha: 0.0f32, beta: 0.0f32, dtype: .F16 }, .Some(0xFFu8), 0.0f32)?
+
+            // Bf16 -> Bf16 and Bf16 -> F32 (sourceCount == 3 for alpha != 1, ignoring NaN in C; sourceCount == 2 fast path)
+            run_gemm_case(GemmDesc { m: 3u32, n: 5u32, k: 5u32, alpha: 2.0f32, dtype: .Bf16 }, .Some(0xFFu8), 0.1f32)?
+            run_gemm_case(GemmDesc { m: 3u32, n: 5u32, k: 5u32, alpha: 2.0f32, dtype: .Bf16, out_dtype: .Some(.F32) }, .Some(0xFFu8), 0.05f32)?
+            run_gemm_case(GemmDesc { m: 3u32, n: 5u32, k: 5u32, dtype: .Bf16, out_dtype: .Some(.F32) }, .Some(0xFFu8), 0.05f32)?
+            run_gemm_case(GemmDesc { m: 3u32, n: 4u32, k: 3u32, alpha: 0.0f32, beta: 0.0f32, dtype: .Bf16 }, .Some(0xFFu8), 0.0f32)?
+            run_gemm_case(GemmDesc { m: 3u32, n: 4u32, k: 3u32, alpha: 0.0f32, beta: 2.0f32, dtype: .Bf16 }, .None, 0.05f32)?
+            // Bf16 batched 3D with trans_b and trans_a
+            run_gemm_case(GemmDesc { m: 3u32, n: 5u32, k: 4u32, batch: 2u32, trans_b: .Trans, beta: 0.5f32, dtype: .Bf16 }, .None, 0.1f32)?
+            run_gemm_case(GemmDesc { m: 3u32, n: 5u32, k: 4u32, batch: 2u32, trans_a: .Trans, beta: 0.5f32, dtype: .Bf16 }, .None, 0.1f32)?
+
+            // Bf16 alpha == 2, beta == 0 with +Inf (0x7F80) in C
+            let inf_bytes: Vec<u8> = Vec.with_capacity(8u64)
+            for _ in 0u64..4u64 { inf_bytes.push_u16_le(0x7F80u16) }
+            let ones_vals: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+            let ones = pack_dt(ones_vals, .Bf16, true)
+            let ba = upload_buf(ones.view_of(), 0u64)?
+            defer gpu.Gpu.destroy_buffer(move ba)
+            let bb = upload_buf(ones.view_of(), 0u64)?
+            defer gpu.Gpu.destroy_buffer(move bb)
+            let bc = upload_buf(inf_bytes.view_of(), 0u64)?
+            defer gpu.Gpu.destroy_buffer(move bc)
+            let enc = gpu.Gpu.begin_encoder()?
+            let g_err: Option<gpu.Error> = try { Mps.gemm(mut enc, ba, bb, mut bc, GemmDesc { m: 2u32, n: 2u32, k: 2u32, alpha: 2.0f32, dtype: .Bf16 })?; .None } catch { e => .Some(e) }
+            let cmd = gpu.Gpu.finish(move enc)?
+            assert g_err is .None
+            gpu.Gpu.wait_fence(gpu.Gpu.submit(move cmd)?)?
+            let got = unpack_dt(read_vec(bc, 0u64, 8u64)?.view_of(), 4u64, .Bf16)
+            for v in got { assert (v - 4.0f32).abs() <= 1.0e-3f32 }
+        }
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    check_live_result(res)
+}
+
+test "F32 and F16 strided batches and padded leading dimensions preserve padding" {
+    if !(std.os.target() is .MacOs) { return }
+    let res: Result<(), gpu.Error> = try {
+        provide { gpu.metal.Sys, gpu.metal.Live, Sys, Live } {
+            // batch = 2, 2x2 matrices with stride = 7 elements (non-multiple of ld, tight end: 7 + 4 = 11 elements).
+            let a_vals: [f32; 11] = [1.0f32, 1.0f32, 1.0f32, 1.0f32, 77.0f32, 77.0f32, 77.0f32, 3.0f32, 3.0f32, 3.0f32, 3.0f32]
+            let b_vals: [f32; 11] = [2.0f32, 2.0f32, 2.0f32, 2.0f32, 88.0f32, 88.0f32, 88.0f32, 4.0f32, 4.0f32, 4.0f32, 4.0f32]
+            let c_vals: [f32; 11] = [99.0f32; 11]
+            let dts: [DType; 2] = [.F32, .F16]
+            for dt in dts {
+                let ab = pack_dt(a_vals, dt, true)
+                let bb = pack_dt(b_vals, dt, true)
+                let cb = pack_dt(c_vals, dt, true)
+                let ba = upload_buf(ab.view_of(), 0u64)?
+                defer gpu.Gpu.destroy_buffer(move ba)
+                let bbuf = upload_buf(bb.view_of(), 0u64)?
+                defer gpu.Gpu.destroy_buffer(move bbuf)
+                let bc = upload_buf(cb.view_of(), 0u64)?
+                defer gpu.Gpu.destroy_buffer(move bc)
+                let enc = gpu.Gpu.begin_encoder()?
+                let err: Option<gpu.Error> = try {
+                    Mps.gemm(mut enc, ba, bbuf, mut bc, GemmDesc {
+                        m: 2u32, n: 2u32, k: 2u32, batch: 2u32, dtype: dt,
+                        a_stride: 7u64, b_stride: 7u64, c_stride: 7u64,
+                    })?
+                    .None
+                } catch { e => .Some(e) }
+                let cmd = gpu.Gpu.finish(move enc)?
+                assert err is .None
+                gpu.Gpu.wait_fence(gpu.Gpu.submit(move cmd)?)?
+                let got = unpack_dt(read_vec(bc, 0u64, cb.len())?.view_of(), 11u64, dt)
+                for i in 0u64..4u64 { assert (got[i] - 4.0f32).abs() <= 1.0e-2f32 }
+                for i in 4u64..7u64 { assert (got[i] - 99.0f32).abs() <= 1.0e-2f32 }
+                for i in 7u64..11u64 { assert (got[i] - 24.0f32).abs() <= 1.0e-2f32 }
+            }
+
+            // Padded ld = 4 on 2x2 F32 preserves columns 2 and 3.
+            let pa: [f32; 8] = [1.0f32, 2.0f32, 99.0f32, 99.0f32, 3.0f32, 4.0f32, 99.0f32, 99.0f32]
+            let pb: [f32; 8] = [5.0f32, 6.0f32, 99.0f32, 99.0f32, 7.0f32, 8.0f32, 99.0f32, 99.0f32]
+            let pc: [f32; 8] = [-77.0f32; 8]
+            let ga = upload_buf(pack_dt(pa, .F32, true).view_of(), 0u64)?
+            defer gpu.Gpu.destroy_buffer(move ga)
+            let gb = upload_buf(pack_dt(pb, .F32, true).view_of(), 0u64)?
+            defer gpu.Gpu.destroy_buffer(move gb)
+            let gc = upload_buf(pack_dt(pc, .F32, true).view_of(), 0u64)?
+            defer gpu.Gpu.destroy_buffer(move gc)
+            let enc2 = gpu.Gpu.begin_encoder()?
+            let err2: Option<gpu.Error> = try {
+                Mps.gemm(mut enc2, ga, gb, mut gc, GemmDesc { m: 2u32, n: 2u32, k: 2u32, lda: 4u32, ldb: 4u32, ldc: 4u32 })?
+                .None
+            } catch { e => .Some(e) }
+            let cmd2 = gpu.Gpu.finish(move enc2)?
+            assert err2 is .None
+            gpu.Gpu.wait_fence(gpu.Gpu.submit(move cmd2)?)?
+            let got2 = unpack_dt(read_vec(gc, 0u64, 32u64)?.view_of(), 8u64, .F32)
+            let want2: [f32; 8] = [19.0f32, 22.0f32, -77.0f32, -77.0f32, 43.0f32, 50.0f32, -77.0f32, -77.0f32]
+            for i in 0u64..8u64 { assert (got2[i] - want2[i]).abs() <= 1.0e-4f32 }
+        }
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    check_live_result(res)
+}
+
+test "Metal compute shader and MPS GEMM share one encoder and submission" {
+    if !(std.os.target() is .MacOs) { return }
+    let res: Result<(), gpu.Error> = try {
+        provide { gpu.metal.Sys, gpu.metal.Live, Sys, Live } {
+            let src = b"#include <metal_stdlib>\nusing namespace metal;\nkernel void add_one(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { if (i < 4u) { x[i] += 1.0f; } }\n"
+            let shader = gpu.Gpu.compile_shader(.Msl, src)?
+            defer gpu.Gpu.destroy_shader(move shader)
+            let pipe = gpu.Gpu.create_compute_pipeline(shader, "add_one")?
+            defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+
+            let a_init: [f32; 4] = [0.0f32, 1.0f32, 2.0f32, 3.0f32]
+            let b_init: [f32; 4] = [2.0f32, 0.0f32, 1.0f32, 2.0f32]
+            let ba = upload_buf(pack_dt(a_init, .F32, true).view_of(), 0u64)?
+            defer gpu.Gpu.destroy_buffer(move ba)
+            let bb = upload_buf(pack_dt(b_init, .F32, true).view_of(), 0u64)?
+            defer gpu.Gpu.destroy_buffer(move bb)
+            let bc = make_buf(16u64)?
+            defer gpu.Gpu.destroy_buffer(move bc)
+
+            let bgb = gpu.Gpu.begin_bind_group()?
+            let b_err: Option<gpu.Error> = try { gpu.Gpu.bind_buffer(mut bgb, 0u32, ba, 0u64, 16u64)?; .None } catch { e => .Some(e) }
+            let bg = gpu.Gpu.build_bind_group(move bgb)?
+            defer gpu.Gpu.destroy_bind_group(move bg)
+            assert b_err is .None
+
+            let enc = gpu.Gpu.begin_encoder()?
+            let cp = gpu.Gpu.begin_compute(move enc)?
+            let c_err: Option<gpu.Error> = try {
+                gpu.Gpu.set_compute_pipeline(mut cp, pipe)?
+                gpu.Gpu.set_compute_bind_group(mut cp, 0u32, bg)?
+                gpu.metal.Metal.dispatch_threads(mut cp, 4u32, 1u32, 1u32, 4u32, 1u32, 1u32)?
+                .None
+            } catch { e => .Some(e) }
+            let enc2 = gpu.Gpu.end_compute(move cp)?
+            assert c_err is .None
+            let g_err: Option<gpu.Error> = try { Mps.gemm(mut enc2, ba, bb, mut bc, GemmDesc { m: 2u32, n: 2u32, k: 2u32 })?; .None } catch { e => .Some(e) }
+            let cmd = gpu.Gpu.finish(move enc2)?
+            assert g_err is .None
+            gpu.Gpu.wait_fence(gpu.Gpu.submit(move cmd)?)?
+
+            let got = unpack_dt(read_vec(bc, 0u64, 16u64)?.view_of(), 4u64, .F32)
+            let want: [f32; 4] = [4.0f32, 4.0f32, 10.0f32, 8.0f32]
+            for i in 0u64..4u64 { assert (got[i] - want[i]).abs() <= 1.0e-5f32 }
+        }
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    check_live_result(res)
+}
+
+test "invalid GemmDesc dimensions, dtypes, strides, overflow, and buffer bounds fail closed" {
+    assert (try GemmDesc { m: 0u32, n: 2u32, k: 2u32 }.validate()) is .Err(.InvalidDesc)
+    assert (try GemmDesc { m: 2u32, n: 2u32, k: 2u32, batch: 0u32 }.validate()) is .Err(.InvalidDesc)
+    assert (try GemmDesc { m: 2u32, n: 2u32, k: 2u32, dtype: .F32, out_dtype: .Some(.F16) }.validate()) is .Err(.InvalidDesc)
+    assert (try GemmDesc { m: 2u32, n: 2u32, k: 2u32, dtype: .F16, out_dtype: .Some(.Bf16) }.validate()) is .Err(.InvalidDesc)
+    assert (try GemmDesc { m: 2u32, n: 2u32, k: 2u32, dtype: .Bf16, out_dtype: .Some(.F16) }.validate()) is .Err(.InvalidDesc)
+    assert (try GemmDesc { m: 2u32, n: 2u32, k: 4u32, lda: 2u32 }.validate()) is .Err(.InvalidDesc)
+    assert (try GemmDesc { m: 2u32, n: 2u32, k: 2u32, dtype: .Bf16, lda: 4u32 }.validate()) is .Err(.InvalidDesc)
+    assert (try GemmDesc { m: 2u32, n: 2u32, k: 2u32, batch: 2u32, a_stride: 3u64 }.validate()) is .Err(.InvalidDesc)
+    assert (try GemmDesc { m: 2u32, n: 2u32, k: 2u32, a_offset: 2u64 }.validate()) is .Err(.Unaligned)
+    assert (try GemmDesc { m: 2u32, n: 2u32, k: 2u32, a_offset: std.u64.MAX - 3u64 }.validate()) is .Err(.OutOfBounds)
+    assert (try GemmDesc { m: 2u32, n: 2u32, k: 2u32, batch: 2u32, a_stride: std.u64.MAX }.validate()) is .Err(.OutOfBounds)
+    // Stride is ignored when batch == 1.
+    assert (try GemmDesc { m: 2u32, n: 2u32, k: 2u32, batch: 1u32, a_stride: std.u64.MAX }.validate()) is .Ok(_)
+
+    if !(std.os.target() is .MacOs) { return }
+    let res: Result<(), gpu.Error> = try {
+        provide { gpu.metal.Sys, gpu.metal.Live, Sys, Live } {
+            let small = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 8u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE), memory: .HostVisible })?
+            defer gpu.Gpu.destroy_buffer(move small)
+            let ok_b = make_buf(16u64)?
+            defer gpu.Gpu.destroy_buffer(move ok_b)
+            let ok_c = make_buf(16u64)?
+            defer gpu.Gpu.destroy_buffer(move ok_c)
+            let no_sto = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST), memory: .HostVisible })?
+            defer gpu.Gpu.destroy_buffer(move no_sto)
+
+            let enc = gpu.Gpu.begin_encoder()?
+            assert (try Mps.gemm(mut enc, small, ok_b, mut ok_c, GemmDesc { m: 2u32, n: 2u32, k: 2u32 })) is .Err(.OutOfBounds)
+            assert (try Mps.gemm(mut enc, ok_b, ok_b, mut ok_c, GemmDesc { m: 2u32, n: 2u32, k: 2u32, a_offset: 4u64 })) is .Err(.OutOfBounds)
+            assert (try Mps.gemm(mut enc, no_sto, ok_b, mut ok_c, GemmDesc { m: 2u32, n: 2u32, k: 2u32 })) is .Err(.InvalidUsage)
+            gpu.Gpu.discard_encoder(move enc)
+        }
+        Result.Ok(())
+    } catch { e => Result.Err(e) }
+    check_live_result(res)
+}

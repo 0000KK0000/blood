@@ -1,0 +1,237 @@
+/// Generic row-major 2D and batched 3D Apple MPS matrix multiplication (`namespace gpu.mps`).
+///
+/// Encodes `C := alpha * op(A) * op(B) + beta * C` directly onto an open `gpu.Encoder` and
+/// `gpu.Buffer` allocations owned by `gpu.metal.Live`, sharing the same `MTLCommandBuffer` as
+/// surrounding Metal compute passes and buffer copies.
+namespace gpu.mps
+
+priv const STATUS_OK: i32 = 0i32
+priv const STATUS_SUBMIT_FAILED: i32 = -12i32
+
+/// Floating-point element type supported by `Mps.gemm`.
+@derive(Copy, Eq, Show)
+pub enum DType {
+    /// IEEE-754 binary32 (4 bytes).
+    F32
+    /// IEEE-754 binary16 (2 bytes).
+    F16
+    /// bfloat16 (2 bytes; requires macOS 15.0+ for MPS GEMM).
+    Bf16
+}
+
+/// Element width in bytes for `dt`.
+@inline @budget(max_heap_allocs: 0)
+pub fn DType.byte_size(dt: DType) -> u64 {
+    match dt {
+        .F32 => 4u64
+        .F16 | .Bf16 => 2u64
+    }
+}
+
+@inline
+priv fn dtype_tag(dt: DType) -> u32 {
+    match dt {
+        .F32 => 0u32
+        .F16 => 1u32
+        .Bf16 => 2u32
+    }
+}
+
+@inline
+priv fn trans_tag(trans: blas.Transpose) -> u32 {
+    match trans {
+        .NoTrans => 0u32
+        .Trans => 1u32
+    }
+}
+
+@inline
+priv fn status_to_error(code: i32) -> gpu.Error {
+    if code >= 0i32 || code < STATUS_SUBMIT_FAILED { return .SubmitFailed }
+    match 0i32 - code {
+        1i32 => .NoDevice
+        2i32 => .DeviceLost
+        3i32 => .OutOfMemory
+        4i32 => .InvalidDesc
+        5i32 => .InvalidUsage
+        6i32 => .OutOfBounds
+        7i32 => .Unaligned
+        10i32 => .InvalidHandle
+        11i32 => .EncoderFailed
+        _ => .SubmitFailed
+    }
+}
+
+/// Descriptor for row-major 2D or batched 3D GEMM: `C := alpha * op(A) * op(B) + beta * C`.
+///
+/// A simple 2D `f32` multiply needs only `m`, `n`, and `k` (defaults cover tight packed row-major
+/// layout with `batch = 1`, `NoTrans`, `alpha = 1.0`, `beta = 0.0`).
+///
+/// Supported `(dtype, out_dtype)` pairs (`.None` matches `dtype`):
+/// - `F32 -> F32`
+/// - `F16 -> F16`, `F16 -> F32`
+/// - `Bf16 -> Bf16`, `Bf16 -> F32` (requires macOS 15.0+ and packed leading dimensions / strides)
+@derive(Eq, Show)
+pub struct GemmDesc {
+    pub m: u32
+    pub n: u32
+    pub k: u32
+    pub batch: u32 = 1u32
+    pub trans_a: blas.Transpose = .NoTrans
+    pub trans_b: blas.Transpose = .NoTrans
+    pub alpha: f32 = 1.0f32
+    pub beta: f32 = 0.0f32
+    pub dtype: DType = .F32
+    /// Output element type; `.None` matches `dtype`.
+    pub out_dtype: Option<DType> = .None
+    /// Byte offset into `a` (must be a multiple of `dtype.byte_size()`).
+    pub a_offset: u64 = 0u64
+    /// Byte offset into `b` (must be a multiple of `dtype.byte_size()`).
+    pub b_offset: u64 = 0u64
+    /// Byte offset into `c` (must be a multiple of `out_dtype.byte_size()`).
+    pub c_offset: u64 = 0u64
+    /// Row-major leading dimension of `a` in elements (`0` uses the tight column count).
+    pub lda: u32 = 0u32
+    /// Row-major leading dimension of `b` in elements (`0` uses the tight column count).
+    pub ldb: u32 = 0u32
+    /// Row-major leading dimension of `c` in elements (`0` uses the tight column count).
+    pub ldc: u32 = 0u32
+    /// Batch stride of `a` in elements (`0` uses `rows * lda`; ignored when `batch == 1`).
+    pub a_stride: u64 = 0u64
+    /// Batch stride of `b` in elements (`0` uses `rows * ldb`; ignored when `batch == 1`).
+    pub b_stride: u64 = 0u64
+    /// Batch stride of `c` in elements (`0` uses `rows * ldc`; ignored when `batch == 1`).
+    pub c_stride: u64 = 0u64
+}
+
+@inline
+priv fn mul_u64(a: u64, b: u64) -> u64 fails { gpu.Error } {
+    if a != 0u64 && b > std.u64.MAX / a { fail .OutOfBounds }
+    a * b
+}
+
+@inline
+priv fn add_u64(a: u64, b: u64) -> u64 fails { gpu.Error } {
+    if b > std.u64.MAX - a { fail .OutOfBounds }
+    a + b
+}
+
+@inline
+priv fn resolved_out_dtype(desc: GemmDesc) -> DType {
+    match desc.out_dtype {
+        .Some(dt) => dt
+        .None => desc.dtype
+    }
+}
+
+priv fn dtype_pair_ok(in_dt: DType, out_dt: DType) -> bool {
+    match in_dt {
+        .F32 => out_dt is .F32
+        .F16 => out_dt is .F16 | .F32
+        .Bf16 => out_dt is .Bf16 | .F32
+    }
+}
+
+priv fn validate_matrix_span(
+    rows: u64,
+    cols: u64,
+    batch: u64,
+    ld_in: u32,
+    stride_in: u64,
+    elem_bytes: u64,
+    offset: u64,
+    buf_size: u64,
+    require_packed: bool,
+) fails { gpu.Error } {
+    if (offset % elem_bytes) != 0u64 { fail .Unaligned }
+    let ld = if ld_in == 0u32 { cols } else { ld_in.to_u64() }
+    if ld < cols || (require_packed && ld != cols) { fail .InvalidDesc }
+    let mat_elems = mul_u64(rows, ld)?
+    let mat_bytes = mul_u64(mat_elems, elem_bytes)?
+    let total = if batch > 1u64 {
+        let stride = if stride_in == 0u64 { mat_elems } else { stride_in }
+        if stride < mat_elems || (require_packed && stride != mat_elems) { fail .InvalidDesc }
+        let stride_bytes = mul_u64(stride, elem_bytes)?
+        add_u64(mul_u64(batch - 1u64, stride_bytes)?, mat_bytes)?
+    } else {
+        mat_bytes
+    }
+    if total > buf_size || offset > buf_size - total { fail .OutOfBounds }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn validate_for_sizes(desc: GemmDesc, a_size: u64, b_size: u64, c_size: u64) -> DType fails { gpu.Error } {
+    if desc.m == 0u32 || desc.n == 0u32 || desc.k == 0u32 || desc.batch == 0u32 {
+        fail .InvalidDesc
+    }
+    let out_dt = resolved_out_dtype(desc)
+    if !dtype_pair_ok(desc.dtype, out_dt) { fail .InvalidDesc }
+    let is_bf16 = desc.dtype is .Bf16
+    let eb_in = desc.dtype.byte_size()
+    let eb_out = out_dt.byte_size()
+    let a_rows = if desc.trans_a is .Trans { desc.k.to_u64() } else { desc.m.to_u64() }
+    let a_cols = if desc.trans_a is .Trans { desc.m.to_u64() } else { desc.k.to_u64() }
+    let b_rows = if desc.trans_b is .Trans { desc.n.to_u64() } else { desc.k.to_u64() }
+    let b_cols = if desc.trans_b is .Trans { desc.k.to_u64() } else { desc.n.to_u64() }
+    let batch = desc.batch.to_u64()
+    validate_matrix_span(a_rows, a_cols, batch, desc.lda, desc.a_stride, eb_in, desc.a_offset, a_size, is_bf16)?
+    validate_matrix_span(b_rows, b_cols, batch, desc.ldb, desc.b_stride, eb_in, desc.b_offset, b_size, is_bf16)?
+    validate_matrix_span(desc.m.to_u64(), desc.n.to_u64(), batch, desc.ldc, desc.c_stride, eb_out, desc.c_offset, c_size, is_bf16)?
+    out_dt
+}
+
+/// Validates dimensions, dtype pair, leading dimensions, batch strides, and offset alignment.
+@budget(max_heap_allocs: 0)
+pub fn GemmDesc.validate(desc: GemmDesc) fails { gpu.Error } {
+    let _ = validate_for_sizes(desc, std.u64.MAX, std.u64.MAX, std.u64.MAX)?
+}
+
+/// Namespace-private seal token preventing external packages from implementing `Mps`.
+@derive(Copy)
+priv struct Seal {}
+
+/// Sealed Apple MPS GEMM service backed by `gpu.metal`.
+pub service Mps {
+    priv fn _seal() -> Seal
+
+    /// Encodes `c := alpha * op(a) * op(b) + beta * c` onto `enc`'s underlying `MTLCommandBuffer`.
+    ///
+    /// All three buffers must carry `gpu.BUF_STORAGE` and belong to the active `gpu.metal.Live`
+    /// scope. Any active internal blit encoder on `enc` is ended before MPS encodes.
+    fn gemm(mut enc: gpu.Encoder, a: gpu.Buffer, b: gpu.Buffer, mut c: gpu.Buffer, desc: GemmDesc) fails { gpu.Error }
+}
+
+/// Native Apple MPS provider for `Mps`, encoding directly onto `gpu.metal.Metal`.
+pub layer Live: Mps needs { Sys, gpu.metal.Metal } {
+    fn _seal() -> Seal { Seal {} }
+
+    fn gemm(mut enc: gpu.Encoder, a: gpu.Buffer, b: gpu.Buffer, mut c: gpu.Buffer, desc: GemmDesc) fails { gpu.Error } {
+        let out_dt = validate_for_sizes(desc, std.u64.MAX, std.u64.MAX, std.u64.MAX)?
+        if !a.usage().has(gpu.BUF_STORAGE) || !b.usage().has(gpu.BUF_STORAGE) || !c.usage().has(gpu.BUF_STORAGE) {
+            fail .InvalidUsage
+        }
+        let _ = validate_for_sizes(desc, a.size(), b.size(), c.size())?
+
+        if !(std.os.target() is .MacOs) { fail .NoDevice }
+
+        let (enc_ctx, enc_id) = gpu.metal.Metal.encoder_ids(enc)?
+        let (a_ctx, a_id) = gpu.metal.Metal.buffer_ids(a)?
+        let (b_ctx, b_id) = gpu.metal.Metal.buffer_ids(b)?
+        let (c_ctx, c_id) = gpu.metal.Metal.buffer_ids(c)?
+        if a_ctx != enc_ctx || b_ctx != enc_ctx || c_ctx != enc_ctx {
+            fail .InvalidHandle
+        }
+
+        let rc = Sys.gemm(
+            enc_ctx, enc_id, a_id, b_id, c_id,
+            desc.m, desc.n, desc.k, desc.batch,
+            trans_tag(desc.trans_a), trans_tag(desc.trans_b),
+            desc.alpha, desc.beta,
+            dtype_tag(desc.dtype), dtype_tag(out_dt),
+            desc.a_offset, desc.b_offset, desc.c_offset,
+            desc.lda, desc.ldb, desc.ldc,
+            desc.a_stride, desc.b_stride, desc.c_stride,
+        )
+        if rc != STATUS_OK { fail status_to_error(rc) }
+    }
+}
