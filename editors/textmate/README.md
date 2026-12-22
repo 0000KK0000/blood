@@ -32,7 +32,7 @@ Reload the editor window after creating the symlink.
 
 ### Using the grammar elsewhere (Shiki, etc.)
 
-`blood.tmLanguage.json` is a standalone TextMate grammar with scope `source.blood` and can be loaded directly into Shiki or any compatible highlighter.
+`blood.tmLanguage.json` is a standalone TextMate grammar with scope `source.blood` and can be loaded directly into Shiki or any compatible highlighter. For Sublime Text (which reads XML plist `.tmLanguage` files instead of JSON), see [`editors/sublime/`](../sublime/README.md).
 
 ## License
 
