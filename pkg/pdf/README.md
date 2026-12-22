@@ -57,7 +57,7 @@ Default bounds live in `obj.blood`:
 - `MAX_FILE_SIZE` (512 MiB), `MAX_PREALLOC` (16 MiB), `MAX_PAGES` (1,000,000)
 - `MAX_XREF_SIZE` (2,000,000), `MAX_XREF_CHAIN` (128)
 - `MAX_DEPTH` (64), `MAX_PAREN_DEPTH` (256)
-- `MAX_OBJSTM_SIZE` (64 MiB), `MAX_OBJSTM_N` (500,000)
+- `MAX_OBJSTM_SIZE` (64 MiB), `MAX_OBJSTM_N` (500,000), `MAX_TOTAL_OBJSTM_SLOTS` (2,000,000 cumulative)
 - `MAX_STREAM_DECODE` (128 MiB), `MAX_DEFLATE_BLOCKS` (1,000,000)
 - `MAX_DOC_TEXT_DECODE` (256 MiB cumulative), `MAX_DOC_TEXT_OUTPUT` (256 MiB cumulative); overridable via `extract_all_text_with_limits`
 
