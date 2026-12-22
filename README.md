@@ -223,6 +223,7 @@ The `blood` command builds, checks, lints, tests, benchmarks and profiles code. 
 | [`compiler/`](compiler/) | Self-hosting compiler |
 | [`bench/wasm/`](bench/wasm/README.md) | WebAssembly benchmarks |
 | [`skills/blood/`](skills/blood/SKILL.md) | Instructions for coding agents |
+| [`docs/brand/`](docs/brand/README.md) | Logos, icons and press copy |
 
 ## Issues and license
 
