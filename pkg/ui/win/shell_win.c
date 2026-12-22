@@ -1561,10 +1561,11 @@ bool ui_win_clamp_rect_to_work(
     return true;
 }
 
-static void clamp_initial_window_to_work(WinShell *s, HWND hwnd) {
-    if (!s || !hwnd || s->is_panel || s->is_overlay || s->has_origin) return;
-    uint32_t prev_w = s->w_pt;
-    uint32_t prev_h = s->h_pt;
+static void clamp_window_to_work(
+    WinShell *s, HWND hwnd, uint32_t expected_w, uint32_t expected_h, bool notify_on_shrink
+) {
+    if (!s || !hwnd || s->is_panel || s->is_overlay || s->has_origin ||
+        s->fullscreen || IsIconic(hwnd) || IsZoomed(hwnd)) return;
     bool clamped_size = false;
     for (int pass = 0; pass < 2; pass++) {
         RECT cur = { 0 };
@@ -1609,9 +1610,10 @@ static void clamp_initial_window_to_work(WinShell *s, HWND hwnd) {
         }
         if (!moved || GetDpiForWindow(hwnd) == dpi_before) break;
     }
-    if (win_shell_alive(s) && clamped_size) {
+    bool shrank = notify_on_shrink && (s->w_pt + 1u < expected_w || s->h_pt + 1u < expected_h);
+    if (win_shell_alive(s) && (clamped_size || shrank)) {
         // Notify callers when clamping altered the size, without flipping a genuine
-        // WM_DPICHANGED EV_RESIZE to synthetic or leaving a stale WM_DPICHANGED size queued.
+        // WM_DPICHANGED EV_RESIZE to synthetic or leaving a stale size queued.
         AcquireSRWLockExclusive(&s->mu);
         bool was_synthetic = s->queued_resize_synthetic;
         int32_t want_a = (int32_t)(s->w_pt * 16u);
@@ -1624,7 +1626,7 @@ static void clamp_initial_window_to_work(WinShell *s, HWND hwnd) {
                 last_matches = (s->inbox[idx].a == want_a && s->inbox[idx].b == want_b);
             }
         }
-        if ((had_resize && !last_matches) || (!had_resize && (s->w_pt != prev_w || s->h_pt != prev_h))) {
+        if ((had_resize && !last_matches) || (!had_resize && (s->w_pt != expected_w || s->h_pt != expected_h))) {
             if (had_resize) inbox_drop_resize_locked(s);
             bool resize_queued = push_locked(s, (HostEvent){
                 .kind = EV_RESIZE,
@@ -1697,7 +1699,7 @@ static bool init_windowed_surface(WinShell *s) {
             SetWindowPos(hwnd, NULL, 0, 0, dr.right - dr.left, dr.bottom - dr.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
             if (s->resizing_programmatic_depth > 0u) s->resizing_programmatic_depth--;
         }
-        clamp_initial_window_to_work(s, hwnd);
+        clamp_window_to_work(s, hwnd, s->w_pt, s->h_pt, false);
         if (!win_shell_alive(s)) {
             tl_win_creating_hwnd = NULL;
             break;
@@ -2356,11 +2358,17 @@ void blood_ui_set_logical_size(uint64_t host, uint32_t w_pt, uint32_t h_pt) {
     if (w_pt > 16384u) w_pt = 16384u;
     if (h_pt > 16384u) h_pt = 16384u;
 
+    uint32_t req_w = w_pt;
+    uint32_t req_h = h_pt;
     s->w_pt = w_pt;
     s->h_pt = h_pt;
 
     resize_hwnd_for_shell(s);
     if (!win_shell_alive(s)) return;
+    if (!s->headless && s->hwnd) {
+        clamp_window_to_work(s, s->hwnd, req_w, req_h, true);
+        if (!win_shell_alive(s)) return;
+    }
     resize_gpu_for_shell(s);
     AcquireSRWLockExclusive(&s->mu);
     win_patch_synthetic_resize_locked(s);

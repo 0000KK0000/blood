@@ -587,6 +587,106 @@ static bool test_clamp_rect_to_work(void) {
     return ok;
 }
 
+static bool test_set_logical_size_clamp(void) {
+    static const uint8_t title[] = "Blood SetLogicalSize Clamp";
+    uint64_t h = blood_ui_open(
+        320uLL, 200uLL, title, sizeof(title) - 1u,
+        UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN
+    );
+    if (h == 0uLL) return false;
+    HWND hw = (HWND)ui_win_hwnd_for_host(h);
+    if (!hw) { (void)blood_ui_close(h); return false; }
+
+    HostEvent evs[8];
+    for (int d = 0; d < 8; d++) {
+        if (blood_ui_poll(h, 0uLL, evs, 8uLL) == 0uLL) break;
+    }
+
+    HMONITOR mon = MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) { (void)blood_ui_close(h); return false; }
+    LONG ww = mi.rcWork.right - mi.rcWork.left;
+    LONG wh = mi.rcWork.bottom - mi.rcWork.top;
+    if (ww <= 0 || wh <= 0) { (void)blood_ui_close(h); return false; }
+
+    uint32_t over_w = (ww < 15984) ? (uint32_t)(ww + 400) : 16384u;
+    uint32_t over_h = (wh < 15984) ? (uint32_t)(wh + 400) : 16384u;
+    blood_ui_set_logical_size(h, over_w, over_h);
+
+    RECT wr = { 0 };
+    RECT cr = { 0 };
+    HMONITOR mon2 = MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi2;
+    memset(&mi2, 0, sizeof(mi2));
+    mi2.cbSize = sizeof(mi2);
+    bool rect_ok = GetWindowRect(hw, &wr) && GetClientRect(hw, &cr)
+                && mon2 && GetMonitorInfoW(mon2, &mi2)
+                && wr.left >= mi2.rcWork.left && wr.top >= mi2.rcWork.top
+                && wr.right <= mi2.rcWork.right && wr.bottom <= mi2.rcWork.bottom;
+
+    UINT dpi = GetDpiForWindow(hw);
+    if (dpi < 48u) dpi = 96u;
+    float es = (float)dpi / 96.0f;
+    long exp_w = lroundf((float)(cr.right - cr.left) / es);
+    long exp_h = lroundf((float)(cr.bottom - cr.top) / es);
+    if (exp_w < 1L) exp_w = 1L;
+    if (exp_h < 1L) exp_h = 1L;
+
+    bool got_resize = false;
+    int32_t got_a = 0, got_b = 0;
+    for (int d = 0; d < 8; d++) {
+        uint64_t n = blood_ui_poll(h, 0uLL, evs, 8uLL);
+        if (n == 0uLL) break;
+        for (uint64_t i = 0uLL; i < n; i++) {
+            if (evs[i].kind == 2u && evs[i].mods == 0u) {
+                got_resize = true;
+                got_a = evs[i].a;
+                got_b = evs[i].b;
+            }
+        }
+    }
+    bool resize_ok = got_resize
+                  && got_a == (int32_t)(exp_w * 16L) && got_b == (int32_t)(exp_h * 16L)
+                  && got_a < (int32_t)(over_w * 16u) && got_b < (int32_t)(over_h * 16u);
+
+    // Re-clamping an already-clamped window still queues a synthetic EV_RESIZE, which a
+    // subsequent in-bounds set_logical_size patches in place; once drained, an in-bounds resize
+    // emits no spurious EV_RESIZE.
+    bool patch_ok = true;
+    bool quiet_ok = true;
+    if ((double)ww / (double)es >= 400.0 && (double)wh / (double)es >= 300.0) {
+        blood_ui_set_logical_size(h, over_w, over_h);
+        blood_ui_set_logical_size(h, 240u, 160u);
+        bool saw_patch = false;
+        int32_t pa = 0, pb = 0;
+        for (int d = 0; d < 8; d++) {
+            uint64_t n = blood_ui_poll(h, 0uLL, evs, 8uLL);
+            if (n == 0uLL) break;
+            for (uint64_t i = 0uLL; i < n; i++) {
+                if (evs[i].kind == 2u && evs[i].mods == 0u) {
+                    saw_patch = true;
+                    pa = evs[i].a;
+                    pb = evs[i].b;
+                }
+            }
+        }
+        patch_ok = saw_patch && pa == 240 * 16 && pb == 160 * 16;
+
+        blood_ui_set_logical_size(h, 288u, 192u);
+        uint64_t qn = blood_ui_poll(h, 0uLL, evs, 8uLL);
+        for (uint64_t i = 0uLL; i < qn; i++) {
+            if (evs[i].kind == 2u) quiet_ok = false;
+        }
+    }
+
+    (void)blood_ui_close(h);
+    bool ok = rect_ok && resize_ok && patch_ok && quiet_ok;
+    printf("smoke_shell_win[set_logical_clamp]: rect=%d resize=%d(%ldx%ld) patch=%d quiet=%d -> %s\n",
+           rect_ok, resize_ok, exp_w, exp_h, patch_ok, quiet_ok, ok ? "ok" : "FAILED");
+    return ok;
+}
 // 3. C23 UI Automation provider COM verification
 // -----------------------------------------------------------------------------
 static bool test_uia_provider_com(void) {
@@ -1445,6 +1545,7 @@ int main(void) {
     ok &= test_uia_provider_com();
     ok &= test_clipboard_utf8();
     ok &= test_live_hidden_win32_dcomp_and_leaks();
+    ok &= test_set_logical_size_clamp();
     printf("smoke_shell_win: overall -> %s\n", ok ? "ok" : "FAILED");
     return ok ? 0 : 1;
 }
