@@ -8,7 +8,7 @@ Pure-Blood, zero-`unsafe` token-bucket / GCRA rate limiting (`caps: []`; `test_c
 |---|---|---|---|
 | `Limiter` | Value-owned (`Portable`) | Zero heap allocs | Exact 128-bit rational rates (`tokens / period_ns`, including `> 1 token/ns`), `allow`/`check`/`reserve`/`cancel`, live `set_rate`/`set_burst`, arbitrary `u64` timestamps |
 | `AtomicLimiter` | Lock-free (`Portable + Shareable`) | Zero heap allocs | Single `CachePadded<Atomic<u64>>` GCRA TAT; lock-free `allow`, `allow_n`, `check`, `check_n`, `reserve`, `reserve_n` |
-| `KeyedLimiter<K>` | Value-owned (`Portable`) | Zero allocs on hits | `std.Map<K, BucketState>` SwissTable, in-place updates, `retain_recent(now_ns)` idle pruning, optional `max_keys` with lazy eviction |
+| `KeyedLimiter<K>` | Value-owned (`Portable`) | Zero allocs on hits | `std.Map<K, BucketState>` SwissTable, in-place updates, `retain_recent(now_ns)` idle pruning, optional `max_keys` with idle pruning or LRU eviction |
 | `ShardedKeyedLimiter<K>` | Sharded lock-free hits (`Portable + Shareable`, structurally linear) | Zero allocs on hits | 32-stripe thread-indexed `Atomic<u32>` reader gate + flattened `Vec<Atomic<u64>>` fast table for `u64` and inline `str` (`<= 55` B, covering IPv4/IPv6/UUIDs/tenant IDs) hits, per-shard `CachePadded<Mutex<Shard<K>>>` fallback + Knuth Algorithm R deletion (zero tombstones) |
 
 ## Example
@@ -36,6 +36,26 @@ match lim.reserve_n(now_ns, 2, 50 * ratelimit.NS_PER_MS) {
 }
 ```
 
+## Bounding the number of clients
+
+With `max_keys` set, `KeyedLimiter` defaults to `.Fail`. It preserves live buckets and returns `Error.KeyLimitReached` for a new key when all buckets are busy. A missed lookup skips the idle scan until a bucket could be full. Weighted requests and reservations mean the oldest bucket can still owe tokens after a newer one has refilled.
+
+To keep admitting new clients, choose `.EvictLeastRecent`. At capacity this replaces one bucket in expected constant time. Checks and reservations (including denials) and cancellations refresh recency; `available_tokens` only observes. Eviction discards debt, so a returning client gets a fresh burst. Use `.Fail` if a client must never reset its quota by cycling through keys. `ShardedKeyedLimiter` only supports `.Fail`.
+
+Both limiters use unseeded `std.Map`. A cap bounds memory, but does not make hashes unpredictable. For untrusted addresses, generate a secret `std.crypto.SipKey` once at startup and use it for the lifetime of the limiter:
+
+```blood
+let lim = ratelimit.KeyedLimiter.new<u64>(ratelimit.KeyedConfig {
+    rate: ratelimit.Rate.per_second(1),
+    burst: 5,
+    max_keys: 100_000,
+    on_full: .EvictLeastRecent,
+})?
+let allowed = lim.allow(secret.hash13(address), now_ns)?
+```
+
+Use the same hash for all operations on that client. Two addresses with the same 64-bit hash share a quota.
+
 ## Semantics, Precision & Limitations
 
 - **Explicit timestamps (`u64` nanoseconds):** No hidden ambient clock or OS syscalls. Backwards timestamps (`now_ns < last_ns`) never trap, underflow, or refund tokens.
@@ -45,7 +65,6 @@ match lim.reserve_n(now_ns, 2, 50 * ratelimit.NS_PER_MS) {
   - Larger coprime numerators (`> 1024`) fall back to conservative ceiling nanoseconds per token (`ceil(den / num)`) so admitted throughput never exceeds the configured rate.
   - Lock-free single-word TAT covers `u64.MAX / scale` nanoseconds from `origin_ns` (~584 years at `scale == 1`); timestamps past that horizon fail closed with `Decision.ExceedsBurst` without trapping or over-admitting.
   - Lock-free `AtomicLimiter` does not expose `cancel` or live `set_rate`/`set_burst`; wrap `Limiter` in `std.sync.Shared<std.sync.Mutex<Limiter>>` when multi-threaded `cancel` or live reconfiguration is needed.
-- **HashDoS note for keyed limiters:** `KeyedLimiter<K>` and `ShardedKeyedLimiter<K>` back their buckets with `std.Map` (unseeded `std.Hash`), matching `pkg/pool/KeyedPool`, to stay `caps: []` and support arbitrary `K: Eq + Hash`. When keying on untrusted internet strings, enforce a `max_keys` cap or pre-hash keys with `std.crypto.SipKey` at the boundary.
 - **Sharded concurrency & fast-table sizing:** Direct methods are provided for `u64` (`allow_u64`, `check_u64_n`, `reserve_u64_n`, `cancel_u64`, `retain_recent_u64`, `remove_u64`, `available_tokens_u64`) and `str` (`*_str`). Existing-key hits for `u64` (`!= u64.MAX`) and inline `str` (`<= 55` bytes) run lock-free on the thread's local reader stripe; strings `> 55` bytes, `u64.MAX`, pacing reservations/cancels, extreme timestamps, and keys spilling past the fast table's 75% load ceiling route cleanly to the per-shard `Mutex<Shard<K>>` overflow map. Use `with_capacity(config, expected_keys)` when tracking more than ~3,000 `u64` keys (or ~1,500 `str` keys) so hot keys stay in the lock-free fast table. Any other concrete `K: Eq + Hash + Clone + Portable` uses `std.sync.Mutex.with(lim.shard_for(k), |mut sh| ...)`. Dispose `ShardedKeyedLimiter` with `.release()`.
 
 ## Files

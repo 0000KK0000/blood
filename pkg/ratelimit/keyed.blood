@@ -5,14 +5,13 @@ namespace ratelimit
 /// keys (zero key clone and zero allocation on hits), optional `max_keys` cap, and `retain_recent`
 /// idle-bucket pruning.
 ///
-/// Note on HashDoS: `KeyedLimiter<K>` uses `std.Map` (unseeded `std.Hash`), matching
-/// `pkg/pool/KeyedPool`, so it accepts any `K: Eq + Hash` with `caps: []` and zero startup
-/// syscalls. See `pkg/ratelimit/README.md` before keying on untrusted internet strings without a
-/// `max_keys` cap.
+/// Uses unseeded `std.Hash`. For untrusted client IDs see the SipKey example in the README.
 pub struct KeyedLimiter<K> {
     priv config: KeyedConfig,
     priv params: RateParams,
     priv entries: Map<K, BucketState>,
+    priv next_idle: Option<u64> = .None,
+    priv order: Recency = Recency {},
 }
 
 /// Creates a new empty [[KeyedLimiter]] after validating `config`.
@@ -66,42 +65,142 @@ pub fn KeyedLimiter.is_empty<K>(lim: KeyedLimiter<K>) -> bool {
     lim.entries.is_empty()
 }
 
+/// Circular recency list indexed by the map's dense entry indices. The oldest
+/// entry's predecessor is the newest. Only bounded LRU limiters allocate links.
+@derive(Copy)
+priv struct RecencyLink {
+    priv prev: u64,
+    priv next: u64,
+}
+
+priv struct Recency {
+    priv oldest: u64 = 0,
+    priv links: Vec<RecencyLink> = [],
+}
+
+priv fn Recency.unlink(mut order: Recency, i: u64) {
+    let link = order.links[i]
+    order.links[link.prev].next = link.next
+    order.links[link.next].prev = link.prev
+    if order.oldest == i { order.oldest = link.next }
+}
+
+priv fn Recency.append(mut order: Recency, i: u64) {
+    if order.links.is_empty() {
+        order.oldest = i
+        order.links.push(RecencyLink { prev: i, next: i })
+        return
+    }
+    let first = order.oldest
+    let last = order.links[first].prev
+    let link = RecencyLink { prev: last, next: first }
+    if i == order.links.len() { order.links.push(link) } else { order.links[i] = link }
+    order.links[last].next = i
+    order.links[first].prev = i
+}
+
+@inline
+priv fn Recency.touch(mut order: Recency, i: u64) {
+    if order.links.is_empty() || order.links[order.oldest].prev == i { return }
+    order.unlink(i)
+    order.append(i)
+}
+
+/// Repair links to the entry that Map.remove_at moved into the hole.
+priv fn Recency.relocate(mut order: Recency, from: u64, to: u64) {
+    if from == to { return }
+    let link = order.links[from]
+    order.links[to] = link
+    if link.next == from {
+        order.links[to] = RecencyLink { prev: to, next: to }
+    } else {
+        order.links[link.prev].next = to
+        order.links[link.next].prev = to
+    }
+    if order.oldest == from { order.oldest = to }
+}
+
+/// Consuming tokens can only postpone a refill, so the old lower bound
+/// stays safe on hits. Insertion and cancellation can bring it forward.
+priv fn note_idle_time(mut next: Option<u64>, at: Option<u64>) {
+    if at is .Some(t) {
+        if next is .Some(old) && old <= t { return }
+        next = .Some(t)
+    }
+}
+
 /// Evicts every bucket that is full (idle) at `now_ns`, returning the number of keys removed.
 pub fn KeyedLimiter.retain_recent<K: Eq + Hash>(mut lim: KeyedLimiter<K>, now_ns: u64) -> u64 {
-    let before: u64 = lim.entries.len()
-    if before == 0 {
-        return 0
+    let before = lim.entries.len()
+    lim.next_idle = .None
+    // Walk backwards so the entry swapped into each hole was already checked.
+    let i = before
+    while i > 0 {
+        i -= 1
+        let at = bucket_idle_time(lim.params, lim.entries.values_view()[i])
+        if at is .Some(t) && t <= now_ns {
+            keyed_remove_at(mut lim, i)
+        } else {
+            note_idle_time(mut lim.next_idle, at)
+        }
     }
-    let p: RateParams = lim.params
-    lim.entries.retain(|_, st: BucketState| -> bool { !bucket_is_idle_at(p, st, now_ns) })
     before - lim.entries.len()
+}
+
+priv fn keyed_remove_at<K>(mut lim: KeyedLimiter<K>, i: u64) {
+    let _ = lim.entries.remove_at(i)
+    if !lim.order.links.is_empty() {
+        lim.order.unlink(i)
+        lim.order.relocate(lim.entries.len(), i)
+        lim.order.links.truncate(lim.entries.len())
+    }
 }
 
 /// Removes `key`'s tracked bucket if present, returning `true` if it existed.
 pub fn KeyedLimiter.remove<K: Eq + Hash>(mut lim: KeyedLimiter<K>, key: K) -> bool {
-    lim.entries.remove(key).is_some()
+    let .Some(i) = lim.entries.index_of_opt(key) else { return false }
+    keyed_remove_at(mut lim, i)
+    true
 }
 
 /// Removes all tracked keys from `lim` while retaining allocated map capacity.
 pub fn KeyedLimiter.clear<K>(mut lim: KeyedLimiter<K>) {
     lim.entries.clear()
+    lim.order.links.clear()
+    lim.next_idle = .None
 }
 
-/// Ensures there is room to insert one new key under `config.max_keys`, lazily pruning idle keys
-/// before failing with [[Error.KeyLimitReached]].
-priv fn keyed_ensure_room<K: Eq + Hash>(mut lim: KeyedLimiter<K>, now_ns: u64) fails { Error } {
-    if lim.config.max_keys == 0 || lim.entries.len() < lim.config.max_keys {
-        return
+/// Called only for a successful admission on a previously absent key.
+priv fn keyed_insert<K: Eq + Hash + Clone>(
+    mut lim: KeyedLimiter<K>, key: K, st: BucketState, now_ns: u64,
+) fails { Error } {
+    let cap = lim.config.max_keys
+    if cap > 0 && lim.entries.len() >= cap {
+        match lim.config.on_full {
+            .Fail => {
+                if lim.next_idle is .Some(t) && t <= now_ns {
+                    let _ = lim.retain_recent(now_ns)
+                }
+                if lim.entries.len() >= cap { fail Error.KeyLimitReached }
+            },
+            .EvictLeastRecent => {
+                let victim = lim.order.oldest
+                keyed_remove_at(mut lim, victim)
+            },
+        }
     }
-    let _ = lim.retain_recent(now_ns)
-    if lim.entries.len() >= lim.config.max_keys {
-        fail Error.KeyLimitReached
+    let i = lim.entries.put(key.clone(), st)
+    if cap > 0 {
+        match lim.config.on_full {
+            .Fail => note_idle_time(mut lim.next_idle, bucket_idle_time(lim.params, st)),
+            .EvictLeastRecent => lim.order.append(i),
+        }
     }
 }
 
 /// Attempts to consume `1` token for `key` at `now_ns`, returning `true` if admitted.
 ///
-/// Fails with [[Error.KeyLimitReached]] only when `config.max_keys > 0` and inserting a new key
+/// Fails with [[Error.KeyLimitReached]] only with `.Fail` when `config.max_keys > 0` and inserting a new key
 /// would exceed `max_keys` even after pruning idle buckets.
 @inline
 pub fn KeyedLimiter.allow<K: Eq + Hash + Clone>(
@@ -113,6 +212,7 @@ pub fn KeyedLimiter.allow<K: Eq + Hash + Clone>(
         return true
     }
     if lim.entries.index_of_opt(key) is .Some(idx) {
+        lim.order.touch(idx)
         let p: RateParams = lim.params
         let vals: [BucketState] = lim.entries.values_view_mut()
         return bucket_allow_one(p, mut vals[idx], now_ns)
@@ -120,11 +220,10 @@ pub fn KeyedLimiter.allow<K: Eq + Hash + Clone>(
     if lim.params.burst == 0 {
         return false
     }
-    keyed_ensure_room<K>(mut lim, now_ns)?
     let st: BucketState = bucket_state_new()
     let ok: bool = bucket_allow_one(lim.params, mut st, now_ns)
     if ok {
-        let _ = lim.entries.put(key.clone(), st)
+        keyed_insert(mut lim, key, st, now_ns)?
     }
     ok
 }
@@ -161,6 +260,7 @@ pub fn KeyedLimiter.check_n<K: Eq + Hash + Clone>(
         return .Allowed
     }
     if lim.entries.index_of_opt(key) is .Some(idx) {
+        lim.order.touch(idx)
         let p: RateParams = lim.params
         let vals: [BucketState] = lim.entries.values_view_mut()
         let st: BucketState = vals[idx]
@@ -173,11 +273,10 @@ pub fn KeyedLimiter.check_n<K: Eq + Hash + Clone>(
     if weight > lim.params.burst {
         return .ExceedsBurst
     }
-    keyed_ensure_room<K>(mut lim, now_ns)?
     let st: BucketState = bucket_state_new()
     let dec: Decision = bucket_check_n(lim.params, mut st, now_ns, weight)
     if dec.is_allowed() {
-        let _ = lim.entries.put(key.clone(), st)
+        keyed_insert(mut lim, key, st, now_ns)?
     }
     dec
 }
@@ -216,6 +315,7 @@ pub fn KeyedLimiter.reserve_n<K: Eq + Hash + Clone>(
         })
     }
     if lim.entries.index_of_opt(key) is .Some(idx) {
+        lim.order.touch(idx)
         let p: RateParams = lim.params
         let vals: [BucketState] = lim.entries.values_view_mut()
         let st: BucketState = vals[idx]
@@ -228,11 +328,10 @@ pub fn KeyedLimiter.reserve_n<K: Eq + Hash + Clone>(
     if weight > lim.params.burst {
         return .ExceedsBurst
     }
-    keyed_ensure_room<K>(mut lim, now_ns)?
     let st: BucketState = bucket_state_new()
     let dec: ReserveDecision = bucket_reserve_n(lim.params, mut st, now_ns, weight, max_wait_ns)
     if dec.is_reserved() {
-        let _ = lim.entries.put(key.clone(), st)
+        keyed_insert(mut lim, key, st, now_ns)?
     }
     dec
 }
@@ -245,11 +344,15 @@ pub fn KeyedLimiter.cancel<K: Eq + Hash>(
     reservation: Reservation,
 ) {
     if lim.entries.index_of_opt(key) is .Some(idx) {
+        lim.order.touch(idx)
         let p: RateParams = lim.params
         let vals: [BucketState] = lim.entries.values_view_mut()
         let st: BucketState = vals[idx]
         bucket_cancel(p, mut st, now_ns, reservation)
         vals[idx] = st
+        if lim.config.max_keys > 0 && lim.config.on_full == .Fail {
+            note_idle_time(mut lim.next_idle, bucket_idle_time(p, st))
+        }
     }
 }
 
