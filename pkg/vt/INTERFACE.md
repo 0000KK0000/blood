@@ -20,8 +20,8 @@ Depends only on `std` and `ui.tokens` (for `ATTR_*`, `COLOR_TAG_*`, `MOD_*`, `KE
     row has no `ROW_HAS_HYPERLINK` overlap at or past `s.cursor.col` (`col >= meta.used_cols`),
     `try_fast_osc` handles fast-path OSC sequences, and everything else falls back to `feed_one_byte`.
   - `try_fast_csi` returns `0` immediately when `modes.left_right_margin` is true.
-  - `Screen.cached_ascii_base` embeds `s.semantic` via `ascii_cell_base_semantic(sid, has_link, s.semantic)`,
-    so OSC 133 semantic tagging keeps the SIMD fast path active.
+  - `Screen.cached_ascii_base` embeds `s.pen_bits()` (`s.semantic` and the `DECSCA` flag `s.protected`) via
+    `ascii_cell_base_pen(sid, has_link, s.pen_bits())`, so OSC 133 tagging and cell protection keep the SIMD fast path active.
 - `row_budget_bytes(cols)` returns `size_of<RowMeta>() + size_of<Cell>() * min(cols, MAX_COLS)` (`16 + 8 * cols`), used by `default_scrollback_bytes` and byte-capped `PageList` sizing.
 - `default_scrollback_lines()` (used by `Config`'s default, `Config.new`, and `Terminal.new`) returns `DEFAULT_SCROLLBACK_LINES_WASM` (`2,000`) when `std.os.target_os() == 3` (`wasm32`) and `DEFAULT_SCROLLBACK_LINES` (`10,000`) on all other targets.
 - `Palette.default_dark()` and `PromptMarks.new()` perform zero heap allocations until `Palette.set(.Palette(_), _)`
