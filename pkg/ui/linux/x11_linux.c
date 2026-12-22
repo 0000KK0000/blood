@@ -1069,6 +1069,15 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     return s->gpu != NULL;
 }
 
+static inline bool x11_button_code(uint8_t detail, uint32_t *out) {
+    switch (detail) {
+        case 1u: *out = UI_BUTTON_LEFT; return true;
+        case 3u: *out = UI_BUTTON_RIGHT; return true;
+        case 2u: *out = UI_BUTTON_MIDDLE; return true;
+        default: return false;
+    }
+}
+
 // X11's core modifier mask: Shift 1, Control 4, Mod1 (Alt) 8, Mod4 (Super) 64.
 UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
     X11ClipState *cs = x11_clip_find(s);
@@ -1137,8 +1146,10 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
         } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
             if (!s->ignores_mouse) {
                 const xcb_button_press_event_t *bp = (const xcb_button_press_event_t *)ev;
-                if (bp->detail == 1) {
-                    push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
+                uint32_t btn = 0u;
+                if (x11_button_code(bp->detail, &btn)) {
+                    push_point_mods(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, btn << UI_BUTTON_SHIFT,
+                        bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
                 } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
                     ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });
                 }

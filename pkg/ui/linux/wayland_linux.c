@@ -460,12 +460,23 @@ static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, 
     s->ptr_y = wl_fixed_to_double(y) / us;
     push_point(s, EV_MOVE, s->ptr_x, s->ptr_y);
 }
+static inline bool wayland_button_code(uint32_t button, uint32_t *out) {
+    switch (button) {
+        case 0x110u: *out = UI_BUTTON_LEFT; return true;
+        case 0x111u: *out = UI_BUTTON_RIGHT; return true;
+        case 0x112u: *out = UI_BUTTON_MIDDLE; return true;
+        default: return false;
+    }
+}
 // A press and a release carry the point they happened at, so the host can tell a click from a drag.
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, uint32_t button, uint32_t state) {
     (void)p; (void)t;
     LinuxShell *s = d;
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) wl_clip_set_serial(s, ser);
-    if (button == 0x110u) push_point(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, s->ptr_x, s->ptr_y);
+    uint32_t btn = 0u;
+    if (wayland_button_code(button, &btn)) {
+        push_point_mods(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, btn << UI_BUTTON_SHIFT, s->ptr_x, s->ptr_y);
+    }
 }
 // Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {

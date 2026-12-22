@@ -65,6 +65,7 @@ _Static_assert(EV_SCROLL == UI_INBOX_EV_SCROLL, "EV_SCROLL must match UI_INBOX_E
 _Static_assert(EV_KEY == UI_INBOX_EV_KEY, "EV_KEY must match UI_INBOX_EV_KEY");
 _Static_assert(EV_TEXT == UI_INBOX_EV_TEXT, "EV_TEXT must match UI_INBOX_EV_TEXT");
 _Static_assert(EV_QUIT == UI_INBOX_EV_QUIT, "EV_QUIT must match UI_INBOX_EV_QUIT");
+_Static_assert((UI_BUTTON_MASK & (UI_MOD_CMD | UI_MOD_SHIFT | UI_MOD_OPT | UI_MOD_CTRL | UI_MOD_REPEAT)) == 0u, "UI_BUTTON_MASK/UI_MOD_* overlap");
 
 #define INBOX_CAP         256u
 #define MAX_HOTKEYS       16u
@@ -281,6 +282,7 @@ typedef struct WinShell {
     bool              in_fullscreen_toggle;
     bool              screen_share_private;
     bool              mouse_tracked;
+    uint8_t           buttons_down; // bit 0 left, bit 1 right, bit 2 middle
     bool              focused;
     bool              has_origin;
     bool              theme_light;
@@ -563,6 +565,14 @@ static uint32_t win_current_mods(void) {
     if ((GetKeyState(VK_SHIFT) & 0x8000) != 0)   m |= UI_MOD_SHIFT;
     if ((GetKeyState(VK_MENU) & 0x8000) != 0)    m |= UI_MOD_OPT;
     if (((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0) m |= UI_MOD_CTRL;
+    return m;
+}
+
+static inline uint8_t win_wparam_buttons(WPARAM wp) {
+    uint8_t m = 0u;
+    if (wp & MK_LBUTTON) m |= (uint8_t)(1u << UI_BUTTON_LEFT);
+    if (wp & MK_RBUTTON) m |= (uint8_t)(1u << UI_BUTTON_RIGHT);
+    if (wp & MK_MBUTTON) m |= (uint8_t)(1u << UI_BUTTON_MIDDLE);
     return m;
 }
 
@@ -1228,15 +1238,33 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             s->mouse_tracked = false;
             return 0;
 
-        // Primary button only until the host event wire carries button identity (matches macOS/X11/Wayland).
-        case WM_LBUTTONDOWN: {
-            SetCapture(hwnd);
+        case WM_CAPTURECHANGED:
+            s->buttons_down = 0u;
+            return 0;
+
+        case WM_CANCELMODE:
+            s->buttons_down = 0u;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            return def_window_proc_unborrowed(&wb, hwnd, msg, wp, lp);
+
+        case WM_LBUTTONDOWN:
+        case WM_RBUTTONDOWN:
+        case WM_MBUTTONDOWN: {
+            uint32_t btn = msg == WM_LBUTTONDOWN ? UI_BUTTON_LEFT
+                : (msg == WM_RBUTTONDOWN ? UI_BUTTON_RIGHT : UI_BUTTON_MIDDLE);
+            uint8_t bit = (uint8_t)(1u << btn);
+            uint8_t held = (uint8_t)(win_wparam_buttons(wp) | bit);
+            if (GetCapture() != hwnd) {
+                s->buttons_down = 0u;
+                SetCapture(hwnd);
+            }
+            s->buttons_down = (GetCapture() == hwnd) ? (uint8_t)(held & 0x07u) : 0u;
             float es = effective_scale(s);
             double x_pt = (double)win_lparam_x(lp) / (double)es;
             double y_pt = (double)win_lparam_y(lp) / (double)es;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_DOWN,
-                .mods = win_current_mods(),
+                .mods = win_current_mods() | (btn << UI_BUTTON_SHIFT),
                 .a = clamp_fp16(x_pt),
                 .b = clamp_fp16(y_pt),
                 .t_ns = mono_ns(),
@@ -1244,14 +1272,20 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
 
-        case WM_LBUTTONUP: {
-            if (GetCapture() == hwnd) ReleaseCapture();
+        case WM_LBUTTONUP:
+        case WM_RBUTTONUP:
+        case WM_MBUTTONUP: {
+            uint32_t btn = msg == WM_LBUTTONUP ? UI_BUTTON_LEFT
+                : (msg == WM_RBUTTONUP ? UI_BUTTON_RIGHT : UI_BUTTON_MIDDLE);
+            uint8_t bit = (uint8_t)(1u << btn);
+            s->buttons_down &= (uint8_t)(win_wparam_buttons(wp) & (uint8_t)~bit);
+            if (s->buttons_down == 0u && GetCapture() == hwnd) ReleaseCapture();
             float es = effective_scale(s);
             double x_pt = (double)win_lparam_x(lp) / (double)es;
             double y_pt = (double)win_lparam_y(lp) / (double)es;
             (void)push_event_shell(s, (HostEvent){
                 .kind = EV_UP,
-                .mods = win_current_mods(),
+                .mods = win_current_mods() | (btn << UI_BUTTON_SHIFT),
                 .a = clamp_fp16(x_pt),
                 .b = clamp_fp16(y_pt),
                 .t_ns = mono_ns(),
@@ -2238,6 +2272,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
         return 0uLL;
     }
     if (s->headless) s->custom_headless = true;
+    s->buttons_down = 0u;
+    HWND adopt_hwnd = s->headless ? NULL : s->hwnd;
     s->pending_high_surrogate = 0u;
     s->last_mods = 0u;
     s->ime_cursor = (UiImeCursor){ 0 };
@@ -2282,6 +2318,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
     ReleaseSRWLockExclusive(&s->mu);
     ReleaseSRWLockExclusive(&s->a11y_mu);
     if (discard_a11y) ui_win_a11y_destroy(discard_a11y);
+    if (adopt_hwnd && GetCapture() == adopt_hwnd) ReleaseCapture();
     signal_wake_post_hwnd(s);
     return host;
 }
