@@ -1391,13 +1391,32 @@ function Get-BloodStandardLlvmDirs {
         $dirs.Add((Join-Path $env:USERPROFILE "scoop\apps\llvm\current\bin"))
     }
     $dirs.Add("C:\Program Files\LLVM\bin")
-    foreach ($year in @("2026", "2022")) {
-        foreach ($ed in @("BuildTools", "Community", "Professional", "Enterprise")) {
-            $dirs.Add("C:\Program Files\Microsoft Visual Studio\$year\$ed\VC\Tools\Llvm\$archSub\bin")
+    foreach ($ver in @("18", "2026", "2022")) {
+        foreach ($ed in @("BuildTools", "Community", "Professional", "Enterprise", "Insiders")) {
+            $dirs.Add("C:\Program Files\Microsoft Visual Studio\$ver\$ed\VC\Tools\Llvm\$archSub\bin")
         }
-        $dirs.Add("C:\Program Files (x86)\Microsoft Visual Studio\$year\BuildTools\VC\Tools\Llvm\$archSub\bin")
+        $dirs.Add("C:\Program Files (x86)\Microsoft Visual Studio\$ver\BuildTools\VC\Tools\Llvm\$archSub\bin")
     }
     return @($dirs)
+}
+
+function Get-BloodVisualStudioFallbackRoots {
+    param(
+        [string[]]$ProgramFilesRoots = @("C:\Program Files", "C:\Program Files (x86)")
+    )
+    $roots = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($ver in @("18", "2026", "2022")) {
+        foreach ($pf in $ProgramFilesRoots) {
+            if ([string]::IsNullOrWhiteSpace($pf)) { continue }
+            foreach ($ed in @("BuildTools", "Community", "Professional", "Enterprise", "Insiders")) {
+                $candVs = Join-Path $pf "Microsoft Visual Studio\$ver\$ed"
+                if ((Test-Path -LiteralPath $candVs) -and (-not $roots.Contains($candVs))) {
+                    $roots.Add($candVs)
+                }
+            }
+        }
+    }
+    return @($roots)
 }
 
 function Find-BloodToolchainExecutable {
@@ -1513,19 +1532,14 @@ function Invoke-BloodToolchainDoctor {
     $vsRoots = New-Object 'System.Collections.Generic.List[string]'
     $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path -LiteralPath $vswhere) {
-        $vsInst = @(& $vswhere -all -products * -property installationPath 2>$null)
+        $vsInst = @(& $vswhere -all -prerelease -products * -property installationPath 2>$null)
         foreach ($p in $vsInst) {
             if (-not [string]::IsNullOrWhiteSpace($p)) { $vsRoots.Add($p.Trim()) }
         }
     }
-    foreach ($pf in @("C:\Program Files", "C:\Program Files (x86)")) {
-        foreach ($year in @("2026", "2022")) {
-            foreach ($ed in @("BuildTools", "Community", "Professional", "Enterprise")) {
-                $candVs = "$pf\Microsoft Visual Studio\$year\$ed"
-                if ((Test-Path -LiteralPath $candVs) -and (-not $vsRoots.Contains($candVs))) {
-                    $vsRoots.Add($candVs)
-                }
-            }
+    foreach ($candVs in (Get-BloodVisualStudioFallbackRoots)) {
+        if (-not $vsRoots.Contains($candVs)) {
+            $vsRoots.Add($candVs)
         }
     }
     foreach ($vsRoot in $vsRoots) {
