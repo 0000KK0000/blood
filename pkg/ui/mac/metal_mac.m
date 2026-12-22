@@ -591,6 +591,7 @@ struct UiMetal {
     bool                       glyph_budget_short;
     bool                       glyph_budget_active;
     bool                       frame_offscreen;
+    bool                       frame_atlas_reset;
     bool                       immediate_wake_needed;
     uint8_t                    drop_retry_shift;
     uint32_t                   glyph_raster_n;
@@ -5644,6 +5645,12 @@ static void wake_for_icon_atlas_reset(UiMetal *m) {
     cb(ctx);
 }
 
+static void wake_for_frame_atlas_reset(UiMetal *m) {
+    if (!m || !m->frame_atlas_reset) return;
+    m->frame_atlas_reset = false;
+    wake_for_icon_atlas_reset(m);
+}
+
 // Restore UI_ASYNC_FAIL_ICON_GROW if draining all RING_COUNT permits timed out after
 // consume_async_failures already cleared fail_bits, so a subsequent ensure_offscreen_rendered
 // still sees it; when wake_window is true on a non-headless renderer (windowed offscreen),
@@ -5663,7 +5670,7 @@ static void recover_icon_grow_drain_timeout(UiMetal *m, uint32_t async_fail, boo
 
 // Only after taking an in-flight permit. A failed encode keeps the slot free;
 // pending blits still mark the atlas for reset before its next use.
-static uint64_t drop_frame(UiMetal *m, bool wake_icon_reset) {
+static uint64_t drop_frame(UiMetal *m) {
     if (m->icon_atlas_prev) {
         m->last_frame.valid = false;
         atomic_store(&m->offscreen_fresh, false);
@@ -5673,7 +5680,7 @@ static uint64_t drop_frame(UiMetal *m, bool wake_icon_reset) {
     m->dropped_frames++;
     finish_onscreen_drop(m, m->frame_offscreen);
     dispatch_semaphore_signal(m->inflight);
-    if (wake_icon_reset) wake_for_icon_atlas_reset(m);
+    wake_for_frame_atlas_reset(m);
     return 0;
 }
 
@@ -5752,8 +5759,8 @@ uint64_t ui_metal_render_frame(
     if (!m->queue || !m->inflight) return 0;
     @autoreleasepool {
         bool use_offscreen = m->headless || offscreen_only;
-        bool atlas_reset = false;
         m->frame_offscreen = use_offscreen;
+        m->frame_atlas_reset = false;
         const bool tracing = __builtin_expect(m->trace.enabled, 0);
         UiMetalTraceFrame tf = { 0 };
         uint64_t t_tr0 = 0uLL, t_tr_p = 0uLL, t_tr_up = 0uLL, t_tr_ic = 0uLL, t_tr_dr = 0uLL;
@@ -5794,7 +5801,7 @@ uint64_t ui_metal_render_frame(
             if (atlas_reasons != 0u) {
                 m->atlas_overflowed = false;
                 if (!m->headless) m->immediate_wake_needed = true;
-                if (!m->headless && use_offscreen) atlas_reset = true;
+                if (!m->headless && use_offscreen) m->frame_atlas_reset = true;
                 if (atlas_reasons == ATLAS_RESET_OVERFLOW) {
                     uint64_t rt = now_ns(m);
                     m->last_atlas_reset_ns = rt ? rt : 1uLL;
@@ -5815,7 +5822,7 @@ uint64_t ui_metal_render_frame(
             }
             if (atomic_exchange_explicit(&m->icon_atlas_full, false, memory_order_acq_rel)) {
                 reset_icon_atlas_idle(m);
-                if (!m->headless && use_offscreen) atlas_reset = true;
+                if (!m->headless && use_offscreen) m->frame_atlas_reset = true;
             }
         }
         // Three frames may be in flight; the fourth upload waits here for one to finish, but only
@@ -5825,7 +5832,7 @@ uint64_t ui_metal_render_frame(
             m->dropped_frames++;
             if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr0, 0uLL, TRACE_PH_PERMIT, 0u, &tf);
             finish_onscreen_drop(m, use_offscreen);
-            if (atlas_reset) wake_for_icon_atlas_reset(m);
+            wake_for_frame_atlas_reset(m);
             return 0;
         }
         if (tracing) {
@@ -5854,7 +5861,7 @@ uint64_t ui_metal_render_frame(
             fprintf(stderr, "ui metal: could not allocate frame storage\n");
             m->dropped_quads += quad_count;
             if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_UPLOAD, 0u, &tf);
-            return drop_frame(m, atlas_reset);
+            return drop_frame(m);
         }
         if (tracing) { uint64_t t = now_ns(m); t_tr_up += trace_ns_diff(t, t_tr_p); t_tr_p = t; }
         if (icon_count > 0 && icons && !m->icon_atlas_tex) {
@@ -6117,7 +6124,7 @@ uint64_t ui_metal_render_frame(
             if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, -1,
                                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
                 if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
-                return drop_frame(m, atlas_reset);
+                return drop_frame(m);
             }
         } else {
             for (uint32_t b = ui_band_mask_next(base_band_mask, 0u); b <= UI_MAX_DRAW_BAND; b = ui_band_mask_next(base_band_mask, b + 1u)) {
@@ -6126,7 +6133,7 @@ uint64_t ui_metal_render_frame(
                     !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, (int32_t)b,
                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
                     if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
-                    return drop_frame(m, atlas_reset);
+                    return drop_frame(m);
                 }
                 slot->base_bands.glyphs.start[b] = s;
                 slot->base_bands.glyphs.count[b] = gn - s;
@@ -6138,7 +6145,7 @@ uint64_t ui_metal_render_frame(
             if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, true, -1,
                                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
                 if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
-                return drop_frame(m, atlas_reset);
+                return drop_frame(m);
             }
         } else {
             for (uint32_t b = ui_band_mask_next(ov_band_mask, 0u); b <= UI_MAX_DRAW_BAND; b = ui_band_mask_next(ov_band_mask, b + 1u)) {
@@ -6147,7 +6154,7 @@ uint64_t ui_metal_render_frame(
                     !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, true, (int32_t)b,
                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
                     if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
-                    return drop_frame(m, atlas_reset);
+                    return drop_frame(m);
                 }
                 slot->ov_bands.glyphs.start[b] = s;
                 slot->ov_bands.glyphs.count[b] = gn - s;
@@ -6179,7 +6186,7 @@ uint64_t ui_metal_render_frame(
         if (use_offscreen) {
             if (!ensure_offscreen_texture(m)) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
-                return drop_frame(m, atlas_reset);
+                return drop_frame(m);
             }
             target_tex = m->offscreen_tex;
         } else {
@@ -6187,7 +6194,7 @@ uint64_t ui_metal_render_frame(
             drawable = [m->layer nextDrawable];
             if (!drawable) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
-                return drop_frame(m, atlas_reset);
+                return drop_frame(m);
             }
             target_tex = drawable.texture;
             if (m->overlay_layer) {
@@ -6222,7 +6229,7 @@ uint64_t ui_metal_render_frame(
             // Nothing will run this frame, so no completion handler will ever fire: return the
             // permit here or the fourth frame waits forever on a semaphore nothing signals.
             if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
-            return drop_frame(m, atlas_reset);
+            return drop_frame(m);
         }
         bool atlas_cleared = false;
         if (m->atlas_needs_clear && m->atlas_tex) {
@@ -6234,7 +6241,7 @@ uint64_t ui_metal_render_frame(
             id<MTLRenderCommandEncoder> cenc = [cb renderCommandEncoderWithDescriptor:cpd];
             if (!cenc) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
-                return drop_frame(m, atlas_reset);
+                return drop_frame(m);
             }
             [cenc endEncoding];
             atlas_cleared = true;
@@ -6243,7 +6250,7 @@ uint64_t ui_metal_render_frame(
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
             if (!blit) {
                 if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
-                return drop_frame(m, atlas_reset);
+                return drop_frame(m);
             }
             if (m->icon_atlas_prev && m->icon_atlas_tex) {
                 NSUInteger ps = m->icon_atlas_prev.width;
@@ -6307,7 +6314,7 @@ uint64_t ui_metal_render_frame(
         if (!encode_frame_passes(m, cb, target_tex, overlay_tex, skip_overlay_on_base, &lf, post_pass_on)) {
             m->encode_pending = false;
             if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
-            return drop_frame(m, atlas_reset);
+            return drop_frame(m);
         }
         // Holding an inflight permit guarantees one unused group. Don't
         // assume callbacks arrive in ring order, even on a single queue.
@@ -6322,7 +6329,7 @@ uint64_t ui_metal_render_frame(
         if (!gpu_done) {
             m->encode_pending = false;
             if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
-            return drop_frame(m, atlas_reset);
+            return drop_frame(m);
         }
         // This command buffer commits below, and its icon + glyph blits (and any atlas copy) with it.
         // Purge unused staging buffers only when slot ri's own prior command buffer has completed.
@@ -6432,12 +6439,9 @@ uint64_t ui_metal_render_frame(
             }
             // The completion handler still owns the in-flight permit. A caller
             // timing a headless frame must not count a timeout as a receipt.
-            if (!completed) {
-                m->dropped_frames++;
-                if (atlas_reset) wake_for_icon_atlas_reset(m);
-                return 0;
-            }
-            if (atlas_reset) wake_for_icon_atlas_reset(m);
+            if (!completed) m->dropped_frames++;
+            wake_for_frame_atlas_reset(m);
+            if (!completed) return 0;
         } else if (m->icon_mu_init) {
             m->drop_retry_shift = 0u;
             uint64_t rem_ns = m->atlas_overflowed ? atlas_reset_remaining_ns(m) : 0uLL;
@@ -6447,14 +6451,8 @@ uint64_t ui_metal_render_frame(
             // Only a committed frame proves the atlas reset survived: cancel any armed retry
             // wake unless a future overflow cooldown will need it.
             if (!(m->atlas_overflowed && rem_ns > 0uLL)) atlas_wake_cancel(m);
-            if (wake_now) {
-                // Icons or glyphs skipped this frame, or an atlas reset is cooldown-ready: make sure an idle window comes soon.
-                pthread_mutex_lock(&m->icon_mu);
-                void (*wake)(void *) = m->icon_ready_cb;
-                void *wake_ctx = m->icon_ready_ctx;
-                pthread_mutex_unlock(&m->icon_mu);
-                if (wake) wake(wake_ctx);
-            }
+            // Icons or glyphs skipped this frame, or an atlas reset is cooldown-ready: make sure an idle window comes soon.
+            if (wake_now) wake_for_icon_atlas_reset(m);
             if (m->atlas_overflowed && rem_ns > 0uLL) {
                 (void)atlas_wake_schedule(m, rem_ns);
             }
