@@ -365,6 +365,132 @@ pub fn Conn.notify(mut c: Conn, channel: str, payload: str) needs { std.sys.Net,
     let _ = c.simple_query("NOTIFY ${q}, ${p}")?
 }
 
+priv const MAX_IDLE_CHECK_FRAMES: u64 = 64u64
+priv const MAX_IDLE_CHECK_READS: u64 = 8u64
+priv const MAX_IDLE_CHECK_RX_BYTES: u64 = 65_536u64
+
+/// Performs a bounded, best-effort non-blocking liveness check on an idle connection without
+/// sending a query.
+///
+/// Processes immediately available async frames (`NoticeResponse`, `ParameterStatus`,
+/// `NotificationResponse`) into the connection's bounded inbox until the socket reports
+/// `WouldBlock`, up to 64 frames, 8 non-blocking reads, and
+/// `min(65_536, Config.max_pipeline_rx_bytes)` bytes read or buffered (`65_536` when
+/// `max_pipeline_rx_bytes == 0`; on TLS, `tls.io.Stream.read` decrypts one record of up to
+/// 16 KiB plaintext at a time, so the byte budget may be exceeded by up to one record before
+/// failing closed). Incomplete async frames within budget remain buffered in `rx`.
+///
+/// Returns `false` if the connection is already closed or not in `TxStatus.Idle`. Marks the
+/// connection closed (`Conn.is_closed() == true`, so a subsequent `Conn.close()` skips sending
+/// `Terminate` and TLS `close_notify`) and returns `false` on EOF/reset, read/decode errors,
+/// malformed or oversized headers, any leading byte other than `'N'`, `'S'`, or `'A'` (including
+/// incomplete `ErrorResponse` or stray `ReadyForQuery` frames), or exhausting the frame, read,
+/// or byte budget before observing `WouldBlock`.
+pub fn Conn.check_idle(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if c.closed || !(c.tx_status is .Idle) {
+        return false
+    }
+    let rx_limit: u64 = if c.max_pipeline_rx_bytes == 0u64 || c.max_pipeline_rx_bytes > MAX_IDLE_CHECK_RX_BYTES {
+        MAX_IDLE_CHECK_RX_BYTES
+    } else {
+        c.max_pipeline_rx_bytes
+    }
+    let frames: u64 = 0u64
+    let reads: u64 = 0u64
+    let rx_read: u64 = 0u64
+    while true {
+        let avail: u64 = c.rx.len() - c.rx_pos
+        if avail > rx_limit {
+            c.closed = true
+            return false
+        }
+        if avail > 0u64 {
+            if frames >= MAX_IDLE_CHECK_FRAMES {
+                c.closed = true
+                return false
+            }
+            let tag: u8 = c.rx.view_of()[c.rx_pos]
+            if tag != 'N' && tag != 'S' && tag != 'A' {
+                c.closed = true
+                return false
+            }
+            if avail >= 5u64 {
+                let hdr: Result<(u8, u64), Error> = try {
+                    .Ok(conn_peek_header(mut c)?)
+                } catch {
+                    _ => .Err(Error.Closed)
+                }
+                let body_len: u64 = match hdr {
+                    .Ok((_, bl)) => bl,
+                    .Err(_) => {
+                        c.closed = true
+                        return false
+                    }
+                }
+                if 5u64 + body_len > rx_limit {
+                    c.closed = true
+                    return false
+                }
+                if avail - 5u64 >= body_len {
+                    c.rx_pos += 5u64
+                    let decoded: Result<BackendMsg, Error> = try {
+                        .Ok(conn_decode_ready_frame(mut c, tag, body_len)?)
+                    } catch {
+                        _ => .Err(Error.Closed)
+                    }
+                    match move decoded {
+                        .Err(_) => {
+                            c.closed = true
+                            return false
+                        }
+                        .Ok(msg) => {
+                            frames += 1u64
+                            if inbox_record_async(mut c.inbox, move msg) is .Some(_) {
+                                c.closed = true
+                                return false
+                            }
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        if reads >= MAX_IDLE_CHECK_READS || rx_read >= rx_limit {
+            c.closed = true
+            return false
+        }
+        conn_compact_rx(mut c)
+        let rem: u64 = rx_limit - rx_read
+        let buf_rem: u64 = rx_limit - (c.rx.len() - c.rx_pos)
+        let want: u64 = std.num.min<u64>(READ_CHUNK, std.num.min<u64>(rem, buf_rem))
+        if want == 0u64 {
+            c.closed = true
+            return false
+        }
+        let got: Result<TryRead, Error> = try {
+            .Ok(transport_try_read_some(mut c.transport, mut c.rx, want)?)
+        } catch {
+            _ => .Err(Error.Closed)
+        }
+        match got {
+            .Err(_) | .Ok(.Eof) => {
+                c.closed = true
+                return false
+            }
+            .Ok(.WouldBlock) => return !c.closed && c.tx_status is .Idle,
+            .Ok(.Bytes(n)) => {
+                reads += 1u64
+                if n > rem || c.rx.len() - c.rx_pos > rx_limit {
+                    c.closed = true
+                    return false
+                }
+                rx_read += n
+            }
+        }
+    }
+    false
+}
+
 /// Returns the next pending notification without blocking when no complete frame is available.
 /// Drains any already-queued notification first; otherwise reads immediately available bytes from
 /// the socket (plain TCP via `readable`, TLS via non-blocking `Stream.read`), buffering partial
