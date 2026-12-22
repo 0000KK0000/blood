@@ -274,14 +274,7 @@ esac
 [ "${notes_tail%x}" != $'\n\n' ] || die "Release notes $notes end with a doubled newline."
 body_sha=$(sha256_of "$notes")
 
-title_platforms="macOS arm64 + Linux x86-64"
-if [ "$include_linux_arm64" = true ]; then
-  title_platforms="$title_platforms + Linux arm64"
-fi
-if [ "$include_windows" = true ]; then
-  title_platforms="$title_platforms + experimental Windows x86-64"
-fi
-release_title="Blood $version ($title_platforms)"
+release_title="$tag"
 
 expected_assets=$(jq -cn \
   --arg ln "$linux_name" --argjson ls "$linux_size" --arg ld "sha256:$linux_sha" \
