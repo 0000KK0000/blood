@@ -189,7 +189,7 @@ Layers you can stack on any database:
 ## Limits
 
 - `sql.pg` uses Blood's cryptography and TLS, which are early pre-alpha and unaudited. Don't use them in production. See [sql.pg](pg/README.md).
-- `sql.sqlite.Open` defaults to `PRAGMA synchronous = NORMAL`, which can lose the last few commits if the machine loses power. Pass `synchronous: .Full` (or `.Extra`) to flush every commit (preserved across poisoned-writer replacement; slower).
+- `sql.sqlite.Open` defaults to `PRAGMA synchronous = NORMAL`, which can lose the last few commits if the machine loses power. Pass `synchronous: .Full` (or `.Extra`) to request a per-commit WAL sync (`fdatasync` on Linux; `F_BARRIERFSYNC` on macOS, which orders writes without flushing the drive cache — also set `PRAGMA fullfsync = ON` if you need `fsync` / `F_FULLFSYNC` for power-loss durability). This option is preserved across poisoned-writer replacement (manual `Sqlite.pragma_exec("synchronous = ...")` calls are not); it is slower.
 - Adapters exist for SQLite and PostgreSQL only. `Mysql` and `Duckdb` are dialects that queries can render for, with no adapter. `sql.migrate` can't apply migrations on MySQL.
 - `sql.frag` and `sql.unsafe_raw` paste text into SQL. Never pass user input to them.
 - Migrations only go forward, and only one migrator may run at a time. Versions must be positive and ascending. A new version lower than one already applied fails with `Usage`, and so does a script with its own `BEGIN`, `COMMIT` or other transaction statement. SQLite `CREATE TRIGGER ... BEGIN ...; END;` bodies are split at their inner semicolons.
