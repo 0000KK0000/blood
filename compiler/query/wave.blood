@@ -22,7 +22,6 @@ priv struct BlockedWake {
     product: blood_core.Product
     task: u64
     obs: u32
-    bidx: u32
 }
 
 pub struct Wave {
@@ -125,13 +124,14 @@ pub struct Wave {
     // Warm refusal cascade: a failed product's readers can settle blocked without rerunning their
     // producers while their prior memos still hold.
     priv fast_block: bool = false
-    priv has_run_only_ready: bool = false
+    priv fast_block_aborted: bool = false
     priv dirty_changed: Set<blood_core.Product> = Set.new()
-    priv blocked_bytes: Vec<Vec<u8>> = []
+    priv blocked_payload: Option<Vec<u8>> = .None
     priv blocked_wakes: Vec<BlockedWake> = []
     priv blocked_pending: Set<blood_core.Product> = Set.new()
     priv blocked_cursor: u64 = 0
     priv blocked_validated: u64 = 0
+    priv blocked_param_count: u64 = 0
 }
 
 /// Returns an empty wave for `domains` with no resident memos or task facets.
@@ -1023,7 +1023,7 @@ priv fn accept_ticket(mut cache: Cache, mut wave: Wave, product: blood_core.Prod
             cache.stats.work.projected_units += 1
         }
         let .Some(bytes) = refused(out.answer) else { continue }
-        if wave.fast_block && !wave.has_run_only_ready && first_refusal is .None { first_refusal = .Some(i) }
+        if wave.fast_block && !wave.fast_block_aborted && first_refusal is .None { first_refusal = .Some(i) }
         let blocked = out.answer is .Blocked(_)
         let issue = match product.subject {
             .Member(id) => QueryIssue.for_member(id, blocked, bytes)
@@ -1045,20 +1045,20 @@ priv fn accept_ticket(mut cache: Cache, mut wave: Wave, product: blood_core.Prod
                 if read_memo_slot(mut cache, probe)? is .Some((at, i)) {
                     let prior = cache.rows[at].memos[i].clone()
                     let task = cache.ordinals.task(product)?
-                    if wave.fast_block && !wave.has_run_only_ready {
+                    if wave.fast_block && !wave.fast_block_aborted {
                         let refusal: Option<Vec<u8>> = match first_refusal {
                             .Some(idx) => refused(proposal.outputs[idx].answer)
                             .None => .None
                         }
                         if move refusal is .Some(bytes) {
-                            withdraw_blocked(mut cache, mut wave, task, prior, move bytes)?
+                            withdraw_blocked(mut cache, mut wave, task, prior, bytes.view_of())?
                         } else { withdraw(mut cache, mut wave, task, prior)? }
                     } else { withdraw(mut cache, mut wave, task, prior)? }
                 }
             } catch { fault => fail QueryFault.Cache(fault) }
         }
     } else {
-        if wave.fast_block && proposal.evidence is .RunOnly(_) { wave.has_run_only_ready = true }
+        if wave.fast_block && proposal.evidence is .RunOnly(_) { wave.fast_block_aborted = true }
         record_parameters(mut wave.parameters, proposal.outputs.view_of())?
         if wave.planner.pin is .Some(pin) && proposal.evidence is .Tracked(entry) {
             if proposal.fence != pin.fence || entry.key.probe != probe { fail QueryFault.Invalid }
@@ -2475,12 +2475,18 @@ priv fn memo_has_read(memo: Memo, id: u32) -> bool {
     false
 }
 
-/// Queue one reader to settle blocked by the refusal bytes carried by `bytes`.
-/// Consecutive identical payloads share one stored byte vector via bytes_idx.
-priv fn queue_blocked_reader(mut wave: Wave, product: blood_core.Product, reader: u64, obs: u32, mut bytes: Option<Vec<u8>>, mut bytes_idx: Option<u32>) {
+/// Queue one unchanged reader to settle blocked with `raw`. A distinct refusal payload from
+/// an already-queued cascade aborts fast-blocking so multi-fault waves preserve read order.
+priv fn queue_blocked_reader(mut wave: Wave, product: blood_core.Product, reader: u64, obs: u32, raw: [u8]) {
     if product.subject is .Member(id) && wave.removed.contains(id) { return }
-    if !wave.fast_block || demand_only(product.phase) || wave.dirty_changed.contains(product) ||
-        wave.computed.contains(product) || wave.produced.contains(product) || wave.scheduled.contains(product) {
+    if !wave.fast_block || wave.fast_block_aborted || demand_only(product.phase) ||
+        wave.dirty_changed.contains(product) || wave.computed.contains(product) ||
+        wave.produced.contains(product) || wave.scheduled.contains(product) {
+        wake_task(mut wave, product)
+        return
+    }
+    if wave.blocked_payload is .Some(prev) && prev.view_of() != raw {
+        wave.fast_block_aborted = true
         wake_task(mut wave, product)
         return
     }
@@ -2489,35 +2495,15 @@ priv fn queue_blocked_reader(mut wave: Wave, product: blood_core.Product, reader
         wake_task(mut wave, product)
         return
     }
+    if wave.blocked_payload is .None { wave.blocked_payload = .Some(raw.to_vec()) }
     wave.cut = .None
-    let bidx = match bytes_idx {
-        .Some(i) => i
-        .None => {
-            let raw = std.mem.replace(mut bytes, .None) ?? []
-            let n = wave.blocked_bytes.len()
-            let i = if n != 0 && wave.blocked_bytes[n - 1] == raw {
-                (n - 1).to_u32()
-            } else if n < std.u32.MAX.to_u64() {
-                wave.blocked_bytes.push(move raw)
-                n.to_u32()
-            } else {
-                let _ = wave.dirty_changed.insert(product)
-                if wave.scheduled.insert(product) { wave.pending.push(product) }
-                return
-            }
-            bytes_idx = .Some(i)
-            i
-        }
-    }
     let _ = wave.blocked_pending.insert(product)
-    wave.blocked_wakes.push(BlockedWake { product, task: reader, obs, bidx })
+    wave.blocked_wakes.push(BlockedWake { product, task: reader, obs })
 }
 
 /// A refusal withdraws every former facet and queues each subscriber's blocked
 /// wake with the observation id its memo read, so the cascade stays O(1).
-priv fn withdraw_blocked(mut cache: Cache, mut wave: Wave, word: u64, prior: Memo, move raw_bytes: Vec<u8>) needs { std.sys.Fs } fails { CacheFault } {
-    let bytes: Option<Vec<u8>> = .Some(move raw_bytes)
-    let bytes_idx: Option<u32> = .None
+priv fn withdraw_blocked(mut cache: Cache, mut wave: Wave, word: u64, prior: Memo, raw_bytes: [u8]) needs { std.sys.Fs } fails { CacheFault } {
     let owner = pg_ordinal(word)?
     let local_readers: Vec<u64> = []
     let foreign_out: Vec<u64> = []
@@ -2534,7 +2520,7 @@ priv fn withdraw_blocked(mut cache: Cache, mut wave: Wave, word: u64, prior: Mem
             for reader in local_readers.view_of() {
                 if reader == word { continue }
                 let product = task_product(mut cache, reader)?
-                queue_blocked_reader(mut wave, product, reader, local, mut bytes, mut bytes_idx)
+                queue_blocked_reader(mut wave, product, reader, local, raw_bytes)
             }
         }
         let fid = cache.ordinals.find(.Observation { node: site, foreign: true })?
@@ -2546,7 +2532,7 @@ priv fn withdraw_blocked(mut cache: Cache, mut wave: Wave, word: u64, prior: Mem
             for reader in foreign_out.view_of() {
                 if reader == word { continue }
                 let product = task_product(mut cache, reader)?
-                queue_blocked_reader(mut wave, product, reader, fid, mut bytes, mut bytes_idx)
+                queue_blocked_reader(mut wave, product, reader, fid, raw_bytes)
             }
         }
     }
@@ -2582,25 +2568,48 @@ priv fn promote_blocked(mut wave: Wave, product: blood_core.Product) {
 }
 
 /// Settle one queued reader blocked with the cascade's refusal bytes.
-priv fn settle_blocked_wake(mut cache: Cache, mut wave: Wave, fence: blood_core.PublishFence, product: blood_core.Product, bidx: u64) needs { std.sys.Fs } fails { QueryFault } {
-    let bytes = wave.blocked_bytes[bidx].clone()
-    let out = blood_core.Output { facet: .Diagnostics, answer: .Blocked(bytes) }
+priv fn settle_blocked_wake(mut cache: Cache, mut wave: Wave, fence: blood_core.PublishFence, product: blood_core.Product) needs { std.sys.Fs } fails { QueryFault } {
+    let bytes = match wave.blocked_payload {
+        .Some(raw) => raw.clone()
+        .None => fail QueryFault.Invalid
+    }
+    let out = blood_core.Output { facet: .Diagnostics, answer: .Blocked(move bytes) }
     let proposal = blood_core.Proposal { fence, outputs: [out], evidence: .RunOnly(.UnknownReach) }
     accept_task(mut cache, mut wave, product, move proposal)?
 }
 
-/// Validate queued blocked wakes and settle one per call, falling back to normal
-/// scheduling whenever eligibility fails or a run-only ready answer invalidates fast block.
+/// Validate newly queued blocked wakes and settle consecutive eligible entries until the queue
+/// empties or a settlement adds deferred, pending, or unvalidated work; fall back to normal
+/// scheduling whenever eligibility fails or fast-block is aborted.
 priv fn drain_blocked_wakes(mut cache: Cache, owner: blood.store_v2.Session, mut wave: Wave) needs { std.sys.Fs } fails { QueryFault } {
     let fence = frontier_fence(owner, wave)
-    if wave.has_run_only_ready {
+    if wave.fast_block_aborted {
         for k in wave.blocked_cursor..wave.blocked_wakes.len() {
             let p = wave.blocked_wakes[k].product
             if wave.blocked_pending.contains(p) { promote_blocked(mut wave, p) }
         }
-        wave.blocked_cursor = wave.blocked_wakes.len()
-        wave.blocked_validated = wave.blocked_cursor
+        wave.blocked_wakes.clear()
+        wave.blocked_cursor = 0
+        wave.blocked_validated = 0
         return
+    }
+    if wave.blocked_param_count < wave.parameters.len() {
+        let new_keys = [wave.parameters.keys_view()[k] for k in wave.blocked_param_count..wave.parameters.len()]
+        wave.blocked_param_count = wave.parameters.len()
+        let promoted = false
+        for key in new_keys {
+            let list = try { readers(mut cache, .Input(key))? } catch { fault => fail QueryFault.Cache(fault) }
+            for r in list.view_of() {
+                let p = try { task_product(mut cache, r)? } catch { fault => fail QueryFault.Cache(fault) }
+                if wave.blocked_pending.contains(p) {
+                    promote_blocked(mut wave, p)
+                    promoted = true
+                } else {
+                    let _ = wave.dirty_changed.insert(p)
+                }
+            }
+        }
+        if promoted || wave.deferred.len() != 0 { return }
     }
     if wave.blocked_validated < wave.blocked_cursor { wave.blocked_validated = wave.blocked_cursor }
     let fallback = false
@@ -2632,15 +2641,14 @@ priv fn drain_blocked_wakes(mut cache: Cache, owner: blood.store_v2.Session, mut
         let idx = wave.blocked_cursor
         wave.blocked_cursor += 1
         let product = wave.blocked_wakes[idx].product
-        let bidx = wave.blocked_wakes[idx].bidx
         if !wave.blocked_pending.remove(product) || wave.computed.contains(product) ||
             wave.dirty_changed.contains(product) { continue }
-        if bidx.to_u64() >= wave.blocked_bytes.len() {
+        if wave.blocked_payload is .None {
             promote_blocked(mut wave, product)
             return
         }
         let pending_before = wave.pending.len()
-        settle_blocked_wake(mut cache, mut wave, fence, product, bidx.to_u64())?
+        settle_blocked_wake(mut cache, mut wave, fence, product)?
         if wave.deferred.len() != 0 || wave.pending.len() != pending_before ||
             wave.blocked_wakes.len() != wave.blocked_validated { return }
     }
@@ -2901,6 +2909,16 @@ priv fn reserve_cold(mut cache: Cache, mut wave: Wave, roots: u64) {
     }
 }
 
+/// Whether a wave satisfies every precondition for fast-blocking unchanged refusal readers.
+priv fn can_fast_block(cache: Cache, wave: Wave, request: QueryRequest, publication: Publication) -> bool {
+    let .Some(seal) = cache.parent else { return false }
+    cache.mode is .Incremental && cache.seed is .None && !cache.seed_parent && !cache.foreign &&
+        publication is .WhenClean && !wave.selection && !wave.reconcile &&
+        !cache.options_changed && !cache.instance_changed && wave.removed.len() == 0 &&
+        !seal.unverified_roots && !seal.unverified_ranks && seal.domains == wave.domains &&
+        !wave.copy_answers && !request.collect_dependencies
+}
+
 /// One wave on one pin. Rings come from the recorded peer graph, so groups are solved in
 /// dependency order and every later wake only enqueues work this same wave answers.
 pub fn run_wave<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Cache, mut owner: blood.store_v2.Session, stage: S, request: QueryRequest, publication: Publication, move pin: blood_core.SnapshotView) -> Wave needs { std.sys.Fs } fails { QueryFault } {
@@ -2974,11 +2992,8 @@ pub fn run_wave<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Cache, 
     wave.ranked = cache.parent is .Some(_) && !parent_unverified_ranks && !cache.options_changed && !cache.instance_changed &&
         !wave.reconcile && wave.removed.len() == 0 &&
         ((publication is .WhenClean && workspace_roots(request.scope)) || roots_ranked)
-    wave.fast_block = cache.parent is .Some(_) && cache.mode is .Incremental &&
-        cache.seed is .None && !cache.seed_parent && !cache.foreign &&
-        publication is .WhenClean && !wave.selection && !wave.reconcile &&
-        !cache.options_changed && !cache.instance_changed && wave.removed.len() == 0 &&
-        parent_verified && !wave.copy_answers && !request.collect_dependencies
+    wave.fast_block = can_fast_block(cache, wave, request, publication)
+    if wave.fast_block { wave.blocked_param_count = wave.parameters.len() }
     let fresh_ordinals = cache.ordinals.from_ord.len() == 0 && cache.ordinals.prefix == 0 && cache.ordinals.frames.len() == 0
     let seeded = wave_roots(mut cache, mut owner, request, publication, move pin, mut wave)?
     let seeds = if wave.removed.len() == 0 { move seeded } else {
@@ -3126,13 +3141,14 @@ priv fn finish_wave_scratch(mut wave: Wave, is_roots: bool) {
     wave.memo = move kept
     wave.pending = []
     wave.fast_block = false
-    wave.has_run_only_ready = false
+    wave.fast_block_aborted = false
     wave.dirty_changed = Set.new()
-    wave.blocked_bytes = []
+    wave.blocked_payload = .None
     wave.blocked_wakes = []
     wave.blocked_pending = Set.new()
     wave.blocked_cursor = 0
     wave.blocked_validated = 0
+    wave.blocked_param_count = 0
     if wave.issues.len() != 0 || wave.gap is .Some { wave.planner = PlannerTrace {} }
 }
 
