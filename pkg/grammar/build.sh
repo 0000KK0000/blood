@@ -44,7 +44,7 @@ fi
 
 cd "$ROOT"
 if [ -n "$HEADER" ]; then
-    BLOOD_CPU="$BLOOD_CPU" "$BLOOD" --db "$DB" build --cdylib --release --emit-header "$HEADER" grammar -o "$OUT"
+    BLOOD_CPU="$BLOOD_CPU" "$BLOOD" --db "$DB" build --cdylib --release --emit-header "$HEADER" grammar.cabi -o "$OUT"
 else
-    BLOOD_CPU="$BLOOD_CPU" "$BLOOD" --db "$DB" build --cdylib --release grammar -o "$OUT"
+    BLOOD_CPU="$BLOOD_CPU" "$BLOOD" --db "$DB" build --cdylib --release grammar.cabi -o "$OUT"
 fi

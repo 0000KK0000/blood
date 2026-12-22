@@ -4,7 +4,8 @@ Pure-Blood constrained-decoding engine with a C11 shared-library ABI (`bg_*`) su
 
 ## Layout
 
-- `package.blood`, `*.blood` — `grammar` package source at the package root
+- `package.blood`, `*.blood` — `grammar` package source at the package root (pure Blood, no `ffi`)
+- `cabi/` — nested `grammar.cabi` package holding the `@export("bg_*")` C11 entry points
 - `include/blood_grammar.h` — C11 header (status/dialect/flag constants, lifetime contract, `bg_*` exports)
 - `build.sh` — builds `libblood_grammar.{so,dylib}`
 - `test_capi.c` — standalone C11 ABI and concurrency test
