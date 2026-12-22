@@ -1,4 +1,4 @@
-# `pkg/quic`
+# quic
 
 Interoperable QUIC v1 transport (RFC 9000, RFC 9001, RFC 9002, RFC 9221, RFC 9287) for Blood (`namespace quic`), backed by [`libngtcp2`](https://github.com/ngtcp2/ngtcp2), `libngtcp2_crypto_ossl`, and OpenSSL via a narrow C11 shim (`quic_shim.c`) and explicit `quic.Native` FFI bindings.
 

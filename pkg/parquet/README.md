@@ -1,4 +1,4 @@
-# `parquet` — Read-only Apache Parquet in Blood
+# parquet
 
 Pure-Blood, byte-slice Apache Parquet columnar reader (`namespace parquet`) with Thrift
 TCompactProtocol metadata decoding, row-group statistics pruning, and bounded allocation guards.

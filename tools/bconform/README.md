@@ -1,4 +1,4 @@
-# Conformance harness (`bconform`)
+# bconform
 
 `bconform` is a Blood program (`bconform.main`, in this package) that runs existing binaries; it does not build the tools it checks or install anything. It unifies two conformance layers under one runner and JSON report format:
 

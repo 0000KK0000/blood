@@ -1,4 +1,4 @@
-# pkg/http
+# http
 
 > [!WARNING]
 > **The Blood TLS and cryptography used by `pkg/http` are early pre-alpha and unaudited. Do not use them in production. Their APIs will change.**

@@ -1,4 +1,4 @@
-# pkg/grpc: gRPC over HTTP/2 for Blood
+# grpc
 
 > [!WARNING]
 > **Blood TLS is early pre-alpha and unaudited. Do not use it in production.** APIs will change.

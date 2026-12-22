@@ -1,4 +1,4 @@
-# `bench/bsqlite/`
+# bsqlite
 
 23-family benchmark harness comparing the `pkg/bsqlite` C ABI shared library (`libbsqlite.so`)
 against system `libsqlite3` in three configurations: `sq_stock` (default pragmas), `sq_tuned`

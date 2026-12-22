@@ -1,4 +1,4 @@
-# Zoekt literal search in Blood
+# zoekt
 
 This standalone experiment measures the cost of finding **all byte ranges** for
 a literal in a set of files. The control is a Blood scan. The independent

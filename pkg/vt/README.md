@@ -1,4 +1,4 @@
-# `pkg/vt`
+# vt
 
 A pure-Blood VT500/xterm terminal emulator (`namespace vt`, `caps: []`, zero FFI, zero `unsafe`) that depends only on `std` and `ui.tokens`.
 

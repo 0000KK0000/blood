@@ -1,4 +1,4 @@
-# `image` — RGBA8 in Blood
+# image
 
 `image.decode` returns tightly packed **straight** RGBA, left to right and top to bottom.
 A pixel occupies four bytes, including the RGB behind zero alpha. No EXIF rotation,

@@ -1,4 +1,4 @@
-# `tools/ctgrind` — Dynamic Constant-Time Verification (Valgrind)
+# ctgrind
 
 > [!WARNING]
 > **This is a test harness for `std.crypto` and `pkg/tls`, which are early pre-alpha and not yet independently audited. Do not use them in production.** Dynamic `ctgrind` checks cover only the instrumented paths and do not constitute a security audit.

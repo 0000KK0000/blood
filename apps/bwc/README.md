@@ -1,4 +1,4 @@
-# `bwc`
+# bwc
 
 A streaming `wc` in pure Blood: newlines, words, bytes, UTF-8 characters and the longest display
 line, from 256 KiB reads over SIMD fast paths (`0` `unsafe`, no C files). It

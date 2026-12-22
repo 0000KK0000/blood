@@ -1,4 +1,4 @@
-# tools/prof
+# prof
 
 Lightweight Linux `LD_PRELOAD` profiling helpers and a POSIX shell wrapper.
 

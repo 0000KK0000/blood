@@ -1,4 +1,4 @@
-# `bdiff`
+# bdiff
 
 A diff and unified-patch tool written in Blood over `pkg/diff`. Outputs normal diffs by default;
 `-u` writes a unified patch, and `--apply` applies a unified patch to a base file.

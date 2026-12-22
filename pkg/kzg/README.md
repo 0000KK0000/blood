@@ -1,4 +1,4 @@
-# `pkg/kzg` — Reusable BLS12-381 KZG10 Polynomial Commitments
+# kzg
 
 > [!WARNING]
 > **The Blood `pkg/kzg` package is early pre-alpha and unaudited. Do not use it in production.** APIs will change.

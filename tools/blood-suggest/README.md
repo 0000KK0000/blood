@@ -1,4 +1,4 @@
-# Try local names at a typed hole
+# blood-suggest
 
 `blood-suggest` tries up to four local names in a temporary copy of your project. It suggests
 one only if that edit checks and passes every test that reaches the definition, and no other

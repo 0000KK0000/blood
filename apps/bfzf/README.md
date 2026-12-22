@@ -1,4 +1,4 @@
-# `bfzf`
+# bfzf
 
 A non-interactive stdin-to-stdout fuzzy filter over `pkg/fuzzy`. Reads candidate lines, keeps the
 ones every query term matches, and prints them best first (score descending, shorter line, then

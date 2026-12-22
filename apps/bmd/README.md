@@ -1,4 +1,4 @@
-# `bmd`
+# bmd
 
 Markdown renderer written in Blood over `pkg/md`. Reads a file or standard input and writes ANSI
 for a terminal (default) or semantic HTML5.

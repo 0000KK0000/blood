@@ -1,4 +1,4 @@
-# `bsed`
+# bsed
 
 A POSIX and GNU `sed` in pure Blood: one program joined from every `-e`/`-f` source, line
 addresses and ranges, the hold space, branches and labels, and in-place editing through a temporary

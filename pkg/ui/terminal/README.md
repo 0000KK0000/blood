@@ -1,4 +1,4 @@
-# `pkg/ui/terminal`
+# ui.terminal
 
 Embeddable terminal pane widget library built on `pkg/vt`, `pkg/ui`, `pkg/ui/tokens`,
 `pkg/image`, `pkg/pty`, and `pkg/http` (`namespace ui.terminal`). For the standalone terminal application, see

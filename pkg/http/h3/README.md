@@ -1,4 +1,4 @@
-# `pkg/http/h3`
+# http.h3
 
 Pure-Blood HTTP/3 (RFC 9114), QPACK header compression (RFC 9204), and HTTP/3 Datagrams (RFC 9297) client and server (`namespace http.h3`) layered cleanly over `pkg/quic`.
 

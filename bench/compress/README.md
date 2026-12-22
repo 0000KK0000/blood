@@ -1,4 +1,4 @@
-# bench/compress — the compression duel
+# compress
 
 One pure-Blood program measures the codecs in `std/compress` and `pkg/brotli` on fixed corpora and fails when a
 change slows them down, grows their output, or changes a byte. It exists because a single BVR row

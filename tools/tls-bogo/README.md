@@ -1,4 +1,4 @@
-# BoringSSL BoGo TLS 1.3 test shim (`tools/tls-bogo`)
+# tls-bogo
 
 > [!WARNING]
 > **This is a test harness for `pkg/tls`, which is early pre-alpha and not yet independently audited. Do not use `pkg/tls` in production.** Passing conformance vectors does not constitute a security audit.

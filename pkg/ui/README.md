@@ -1,4 +1,4 @@
-# `ui`
+# ui
 
 `ui` draws native desktop windows on the GPU. It has layout, text, controls, keyboard and screen reader support, and animation. You describe the window in a `draw` function and change your state in an `on` function when the user does something.
 
