@@ -4,7 +4,7 @@
 
 Pure SQL database interface (`namespace sql`) shared by backend adapters (SQLite, PostgreSQL). Depends only on `std` (`caps: [.Clock]`, used by `SlowLog`); no FFI, `unsafe`, filesystem, or network access.
 
-Check commands: `blood test pkg/sql/`, `blood test pkg/sql/sqlite/`, `blood test pkg/sql/pg/` (one test file or `-k` at a time). The README examples were compiled and run as a `sql.sqlite` test file (`provide { sql.sqlite.Memory }`); keep them in sync with the API.
+Check commands: `blood test pkg/sql/`, `blood test pkg/sql/sqlite/`, `blood test pkg/sql/pg/` (one test file or `-k` at a time). The README examples were compiled and run as a `sql.sqlite` test file (`provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory }`); keep them in sync with the API.
 
 ### Service Seam
 

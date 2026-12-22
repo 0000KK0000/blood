@@ -9,7 +9,7 @@ pub struct Item {
     pub name: str,
 }
 
-provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
     sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
     let name = "alpha"
     let created = sql"INSERT INTO items(name) VALUES($name) RETURNING id, name".returning_one<Item>()?
@@ -189,8 +189,7 @@ Layers you can stack on any database:
 ## Limits
 
 - `sql.pg` uses Blood's cryptography and TLS, which are early pre-alpha and unaudited. Don't use them in production. See [sql.pg](pg/README.md).
-- `sql.sqlite.Open` can lose the last few commits if the machine loses power. To flush every commit, run `sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")` after opening. It is slower.
-- `sql.sqlite` groups and joins with a fixed hash key, so crafted data can make queries slow. Take care with values from untrusted users.
+- `sql.sqlite.Open` defaults to `PRAGMA synchronous = NORMAL`, which can lose the last few commits if the machine loses power. Pass `synchronous: .Full` (or `.Extra`) to flush every commit (preserved across poisoned-writer replacement; slower).
 - Adapters exist for SQLite and PostgreSQL only. `Mysql` and `Duckdb` are dialects that queries can render for, with no adapter. `sql.migrate` can't apply migrations on MySQL.
 - `sql.frag` and `sql.unsafe_raw` paste text into SQL. Never pass user input to them.
 - Migrations only go forward, and only one migrator may run at a time. Versions must be positive and ascending. A new version lower than one already applied fails with `Usage`, and so does a script with its own `BEGIN`, `COMMIT` or other transaction statement. SQLite `CREATE TRIGGER ... BEGIN ...; END;` bodies are split at their inner semicolons.
