@@ -1,0 +1,299 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// AES in 8-bit cipher feedback mode (SP 800-38A §6.3, `s = 8`) for one stream or many at once.
+///
+/// CFB8 runs one whole AES block per byte and each byte depends on the one before it, so a single
+/// stream cannot go faster than one AES latency per byte. [[Cfb8.encrypt_many]] steps up to 16
+/// independent streams, each under its own key, in lockstep instead: AES instructions stay busy when
+/// the target has them, and the bit-sliced fallback fills all 16 blocks it computes anyway.
+/// Decryption has every ciphertext byte up front, so [[Cfb8.decrypt]] runs 16 bytes of one stream
+/// at a time and needs no batching.
+///
+/// CFB8 has no integrity: an attacker can flip plaintext bits undetected. Use it only for protocols
+/// that already require it, and [[aes_gcm_seal]] for anything new.
+namespace std.crypto
+
+/// Streams stepped together by [[Cfb8.encrypt_many]], matching the 16 blocks of [[aes_encrypt]].
+priv const CFB8_LANES: u64 = 16
+priv const CFB8_ZERO16: [u8; 16] = [0; 16]
+priv const CFB8_ZERO_RK: [u8; 176] = [0; 176]
+
+/// Why [[Cfb8.new]] refused its inputs.
+@derive(Copy, Eq, Show)
+pub enum Cfb8.Error {
+    /// The key is neither 16 nor 32 bytes.
+    InvalidKeyLength,
+    /// The initialization vector is not 16 bytes.
+    InvalidIvLength,
+}
+
+/// One direction of one CFB8 stream: the expanded key and the 16-byte shift register. Successive
+/// calls continue the stream, so splitting the input anywhere gives the same bytes. Use one value
+/// per direction, and [[Cfb8.wipe]] it when finished. A [[Secret]] can hold an idle stream but not
+/// advance it in place: [[Secret.wipe_with]] runs it one last time and wipes it.
+pub struct Cfb8 {
+    priv rk: [u8; 240],
+    priv iv: [u8; 16],
+    priv rounds: u8,
+}
+
+/// The round-key bytes in use: 176 for AES-128, 240 for AES-256.
+@inline
+priv fn Cfb8.rk_len(c: Cfb8) -> u64 { 16 * (c.rounds.to_u64() + 1) }
+
+priv fn Cfb8.blank() -> Cfb8 { Cfb8 { rk: [0; 240], iv: [0; 16], rounds: 0 } }
+
+/// Starts a stream under a 16-byte (AES-128) or 32-byte (AES-256) `key` and a 16-byte `iv`.
+pub fn Cfb8.new(key: [u8], iv: [u8]) -> Cfb8 fails { Cfb8.Error } {
+    if key.len != AES128_KEY_LEN && key.len != AES256_KEY_LEN { fail Cfb8.Error.InvalidKeyLength }
+    if iv.len != AES_BLOCK_LEN { fail Cfb8.Error.InvalidIvLength }
+    let c = Cfb8.blank()
+    c.rounds = gcm_expand_rk(key, mut c.rk).to_u8()
+    let _ = std.slice.copy_bytes(mut c.iv, iv)
+    c
+}
+
+/// Overwrites the round keys and shift register in place. A wiped stream traps if used again.
+pub fn Cfb8.wipe(mut c: Cfb8) {
+    std.mem.volatile_zero(mut c.rk)
+    std.mem.volatile_zero(mut c.iv)
+    c.rounds = 0
+}
+
+impl Wipe for Cfb8 {
+    @inline fn wipe_in_place(mut x: Self) { x.wipe() }
+    @inline fn wipe_blank() -> Self { Cfb8.blank() }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) {
+        dst.wipe()
+        let _ = std.slice.copy_bytes(mut dst.rk, src.rk)
+        let _ = std.slice.copy_bytes(mut dst.iv, src.iv)
+        dst.rounds = src.rounds
+        src.wipe()
+    }
+}
+
+/// Replaces each block of `state` with its AES encryption using AES instructions, block `i` under
+/// the `stride`-byte schedule at `rks[i * stride..]` (`stride == 0` shares one schedule). Answers
+/// `false` with `state` untouched when the target has none.
+priv fn cfb8_blocks_hw(mut state: [u8], rks: [u8], rk_len: u64, stride: u64) -> bool {
+    let out: [u8; 16] = [0; 16]
+    let ok = true
+    for i in 0..state.len / 16 {
+        let at = 16 * i
+        ok = gcm_aes_ctr_raw(mut out, rks[i * stride..i * stride + rk_len], state[at..at + 16], CFB8_ZERO16)
+        if !ok { break }
+        std.simd.u8x16.store(std.simd.u8x16.load(out, 0), mut state, at)
+    }
+    std.mem.volatile_zero(mut out)
+    ok
+}
+
+/// Whether the running CPU has AES instructions Blood can use (never in the BIR VM).
+priv fn cfb8_has_hw() -> bool {
+    let probe: [u8; 16] = [0; 16]
+    cfb8_blocks_hw(mut probe, CFB8_ZERO_RK, 176, 0)
+}
+
+/// Broadcasts 16 schedules, one per block, into the bit planes [[aes_encrypt]] reads. Each round's
+/// 16 keys are one ordinary batch, so [[aes_transpose]] is the whole conversion.
+priv fn cfb8_lane_planes(rks: [u8; 3840], rounds: u64, mut keys: [u8; 3840]) requires rounds == 10 || rounds == 14 {
+    let stride = 16 * (rounds + 1)
+    let batch: [u8; 256] = [0; 256]
+    let q: [simd<u8, 32>; 8] = [std.simd.u8x32.splat(0); 8]
+    for r in 0..rounds + 1 {
+        // The S-box affine constant folds into every round key but the first (see `aes_rk_to_planes`).
+        let affine = std.simd.u8x16.splat(if r > 0 { 0x63 } else { 0 })
+        for l in 0..16 {
+            std.simd.u8x16.store(std.simd.u8x16.load(rks, l * stride + 16 * r) ^ affine, mut batch, 16 * l)
+        }
+        for i in 0..8 { q[i] = std.simd.u8x32.load(batch, 32 * i) }
+        aes_transpose(mut q)
+        for i in 0..8 { std.simd.u8x32.store(q[i], mut keys, 256 * r + 32 * i) }
+    }
+    std.mem.volatile_zero(mut batch)
+    aes_wipe_planes(mut q)
+}
+
+/// The streams in flight inside [[Cfb8.encrypt_many]]. Lanes `0..n` are busy: lane `l` runs
+/// `streams[who[l]]` over `data[at[l]..end[l]]`.
+priv struct Cfb8.Lanes {
+    priv rks: [u8; 3840],
+    priv iv: [u8; 256],
+    priv at: [u64; 16],
+    priv end: [u64; 16],
+    priv who: [u64; 16],
+    priv n: u64,
+}
+
+/// Encrypts `steps` bytes of every busy lane, `soft` through the bit planes in `keys`.
+priv fn Cfb8.Lanes.step(mut s: Cfb8.Lanes, mut data: [u8], steps: u64, rounds: u64, soft: bool, keys: [u8; 3840])
+    requires s.n <= 16 && (rounds == 10 || rounds == 14) {
+    let n = s.n
+    let stride = 16 * (rounds + 1)
+    let state: [u8; 256] = [0; 256]
+    for i in 0..steps {
+        for l in 0..n { std.simd.u8x16.store(std.simd.u8x16.load(s.iv, 16 * l), mut state, 16 * l) }
+        if soft { aes_encrypt(keys, rounds, mut state) } else {
+            let ran = cfb8_blocks_hw(mut state[0..16 * n], s.rks[0..stride * n], stride, stride)
+            assert ran
+        }
+        for l in 0..n {
+            let at = s.at[l] + i
+            let c = data[at] ^ state[16 * l]
+            data[at] = c
+            std.simd.u8x16.store(std.simd.u8x16.alignr(std.simd.u8x16.load(s.iv, 16 * l), std.simd.u8x16.splat(c), 1), mut s.iv, 16 * l)
+        }
+    }
+    for l in 0..n { s.at[l] = s.at[l] + steps }
+    std.mem.volatile_zero(mut state)
+}
+
+/// Encrypts `data` in place and advances the stream.
+pub fn Cfb8.encrypt(mut c: Cfb8, mut data: [u8]) { cfb8_encrypt_on(mut c, mut data, !cfb8_has_hw()) }
+
+/// [[Cfb8.encrypt]] on a chosen path: AES instructions, or bit planes when `soft`.
+priv fn cfb8_encrypt_on(mut c: Cfb8, mut data: [u8], soft: bool) requires c.rounds == 10 || c.rounds == 14 {
+    let rk_len = c.rk_len()
+    let iv = std.simd.u8x16.load(c.iv, 0)
+    let state: [u8; 16] = [0; 16]
+    if !soft {
+        for b in mut data {
+            std.simd.u8x16.store(iv, mut state, 0)
+            let ran = cfb8_blocks_hw(mut state, c.rk, rk_len, 0)
+            assert ran
+            b = b ^ state[0]
+            iv = std.simd.u8x16.alignr(iv, std.simd.u8x16.splat(b), 1)
+        }
+    } else {
+        let keys: [u8; 3840] = [0; 3840]
+        let batch: [u8; 256] = [0; 256]
+        aes_rk_to_planes(c.rk, c.rounds.to_u64(), mut keys)
+        for b in mut data {
+            std.simd.u8x16.store(iv, mut batch, 0)
+            aes_encrypt(keys, c.rounds.to_u64(), mut batch)
+            b = b ^ batch[0]
+            iv = std.simd.u8x16.alignr(iv, std.simd.u8x16.splat(b), 1)
+        }
+        std.mem.volatile_zero(mut keys)
+        std.mem.volatile_zero(mut batch)
+    }
+    std.simd.u8x16.store(iv, mut c.iv, 0)
+    std.mem.volatile_zero(mut state)
+}
+
+/// Decrypts `data` in place and advances the stream, 16 bytes per batch of AES blocks.
+pub fn Cfb8.decrypt(mut c: Cfb8, mut data: [u8]) { cfb8_decrypt_on(mut c, mut data, !cfb8_has_hw()) }
+
+/// [[Cfb8.decrypt]] on a chosen path, as [[cfb8_encrypt_on]].
+priv fn cfb8_decrypt_on(mut c: Cfb8, mut data: [u8], soft: bool) requires c.rounds == 10 || c.rounds == 14 {
+    let rk_len = c.rk_len()
+    // The shift register followed by the next 16 ciphertext bytes: block `j` starts at byte `j`.
+    let window: [u8; 32] = [0; 32]
+    let batch: [u8; 256] = [0; 256]
+    let keys: [u8; 3840] = [0; 3840]
+    let _ = std.slice.copy_bytes(mut window[0..16], c.iv)
+    if soft { aes_rk_to_planes(c.rk, c.rounds.to_u64(), mut keys) }
+    let at: u64 = 0
+    while at < data.len {
+        let n = std.num.min(data.len - at, 16)
+        for j in 0..n { window[16 + j] = data[at + j] }
+        for j in 0..n { std.simd.u8x16.store(std.simd.u8x16.load(window, j), mut batch, 16 * j) }
+        if soft { aes_encrypt(keys, c.rounds.to_u64(), mut batch) } else {
+            let ran = cfb8_blocks_hw(mut batch[0..16 * n], c.rk, rk_len, 0)
+            assert ran
+        }
+        for j in 0..n { data[at + j] = data[at + j] ^ batch[16 * j] }
+        std.simd.u8x16.store(std.simd.u8x16.load(window, n), mut window, 0)
+        at += n
+    }
+    let _ = std.slice.copy_bytes(mut c.iv, window[0..16])
+    // Until 16 bytes have passed, the window holds the IV, which some protocols make a copy of the key.
+    std.mem.volatile_zero(mut window)
+    std.mem.volatile_zero(mut batch)
+    if soft { std.mem.volatile_zero(mut keys) }
+}
+
+/// Encrypts `data[spans[i]]` in place under `streams[i]` for every `i`, advancing each stream as
+/// [[Cfb8.encrypt]] would. Lengths may differ and may be zero; a stream that ends hands its lane to
+/// the next one, so throughput holds until fewer than 16 streams remain. Spans must not overlap (an
+/// overlap encrypts those bytes twice, in an unspecified order).
+///
+/// Traps before touching `data` unless `spans.len == streams.len`, every span lies inside `data`, no
+/// stream is wiped, and all streams with bytes to encrypt use one key size.
+pub fn Cfb8.encrypt_many(mut streams: [Cfb8], mut data: [u8], spans: [std.bytes.Span]) {
+    cfb8_encrypt_many_on(mut streams, mut data, spans, !cfb8_has_hw())
+}
+
+/// [[Cfb8.encrypt_many]] on a chosen path, as [[cfb8_encrypt_on]].
+priv fn cfb8_encrypt_many_on(mut streams: [Cfb8], mut data: [u8], spans: [std.bytes.Span], soft: bool) requires spans.len == streams.len {
+    let rounds: u64 = 0
+    for i in 0..spans.len {
+        let own = streams[i].rounds.to_u64()
+        assert own == 10 || own == 14
+        assert spans[i].off.to_u64() + spans[i].len.to_u64() <= data.len
+        if spans[i].len > 0 {
+            assert rounds == 0 || rounds == own
+            rounds = own
+        }
+    }
+    if rounds == 0 { return }
+    let s = Cfb8.Lanes { rks: [0; 3840], iv: [0; 256], at: [0; 16], end: [0; 16], who: [0; 16], n: 0 }
+    let keys: [u8; 3840] = [0; 3840]
+    // Whether a lane's schedule changed since `keys` was built.
+    let stale = false
+    let next: u64 = 0
+    loop {
+        while s.n < CFB8_LANES && next < spans.len {
+            let i = next
+            next += 1
+            let len = spans[i].len.to_u64()
+            if len == 0 { continue }
+            let l = s.n
+            let stride = 16 * (rounds + 1)
+            let _ = std.slice.copy_bytes(mut s.rks[l * stride..l * stride + stride], streams[i].rk[0..stride])
+            std.simd.u8x16.store(std.simd.u8x16.load(streams[i].iv, 0), mut s.iv, 16 * l)
+            s.at[l] = spans[i].off.to_u64()
+            s.end[l] = s.at[l] + len
+            s.who[l] = i
+            s.n = l + 1
+            stale = true
+        }
+        if s.n == 0 { break }
+        if s.n == 1 {
+            // No stream waits and only one is left: alone, it is faster on the single-stream path.
+            let i = s.who[0]
+            std.simd.u8x16.store(std.simd.u8x16.load(s.iv, 0), mut streams[i].iv, 0)
+            cfb8_encrypt_on(mut streams[i], mut data[s.at[0]..s.end[0]], soft)
+            break
+        }
+        if soft && stale { cfb8_lane_planes(s.rks, rounds, mut keys) }
+        stale = false
+        let steps = s.end[0] - s.at[0]
+        for l in 1..s.n { steps = std.num.min(steps, s.end[l] - s.at[l]) }
+        s.step(mut data, steps, rounds, soft, keys)
+        // Retire finished lanes from the top so the last busy lane fills each gap.
+        let busy = s.n
+        for back in 0..busy {
+            let l = busy - 1 - back
+            if s.at[l] < s.end[l] { continue }
+            std.simd.u8x16.store(std.simd.u8x16.load(s.iv, 16 * l), mut streams[s.who[l]].iv, 0)
+            let last = s.n - 1
+            if l != last {
+                let stride = 16 * (rounds + 1)
+                for r in 0..rounds + 1 {
+                    std.simd.u8x16.store(std.simd.u8x16.load(s.rks, last * stride + 16 * r), mut s.rks, l * stride + 16 * r)
+                }
+                std.simd.u8x16.store(std.simd.u8x16.load(s.iv, 16 * last), mut s.iv, 16 * l)
+                s.at[l] = s.at[last]
+                s.end[l] = s.end[last]
+                s.who[l] = s.who[last]
+                stale = true
+            }
+            s.n = last
+        }
+    }
+    std.mem.volatile_zero(mut s.rks)
+    std.mem.volatile_zero(mut s.iv)
+    std.mem.volatile_zero(mut keys)
+}
