@@ -282,7 +282,7 @@ One field change reads as `std.perf.stats.VerdictConfig { min_effect_permille: 5
 Keep original argument bytes through parsing and file access for commands that take paths:
 
 1. Read `std.os.args_bytes()` in `main` and pass a slice to `exec_raw(raw: [std.bytes.Bytes])` so tests can supply exact arguments.
-2. Parse derived commands (`@derive(cli.Command)`) with `cli.parse_bytes<T>(std.os.args_bytes())` or `cli.parse_versioned_bytes`, using `std.path.OsPath` options and `cli.RawOperand` positionals; on a hand-built `cli.Spec` call `cli.matches_bytes` with `cli.ArgOptions { raw_bytes: true }` or `cli.ArgOptions { raw_pair_value: true }`. Keep paths as `std.path.OsPath` through `std.sys.Fs` `_os` operations; text conversion can merge distinct filenames.
+2. Parse derived commands (`@derive(cli.Command)`) with `cli.parse_bytes<T>(std.os.args_bytes())` or `cli.parse_versioned_bytes`, using `std.path.OsPath` options and `cli.RawOperand` positionals; on a hand-built `cli.Spec` call `cli.matches_bytes` with `raw_bytes: true` or `raw_pair_value: true` in a `cli.Arg { .. }` passed to `Spec.push_arg`. Keep paths as `std.path.OsPath` through `std.sys.Fs` `_os` operations; text conversion can merge distinct filenames.
 3. Test a non-UTF-8 name beside one containing U+FFFD.
 
 See [btoml's entry point](../apps/btoml/main.blood) and [bdu's parser](../apps/bdu/main.blood) for raw and versioned byte arguments.
