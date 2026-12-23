@@ -51,7 +51,7 @@ pub struct Quad {
 
 ## WebAssembly
 
-`blood build app.main --target wasm32-wasip1 -o app.wasm` (or `wasm32-unknown-unknown --emit cdylib`, adding `--export-memory`). WASI supports `std.sys.Stdio`; other syscalls may fail. SIMD128 on (`BLOOD_CPU=-mno-simd128` off). `ld_flags`: `-pthread`, `--allow-undefined`, `--export-memory`, attached `-L<dir>`, `-Wl,-rpath,<dir>`. Other: `BLOOD_WASM_LD` script (`exec .../wasm-ld "$@"`); edit script to relink.
+`blood build app.main --target wasm32-wasip1 -o app.wasm` (or `wasm32-unknown-unknown --emit cdylib`, `--export-memory`). Single-threaded (`Tasks.width() == 1`; `PoolTasks` runs inline). WASI: `std.sys.Stdio` only. SIMD128 on (`BLOOD_CPU=-mno-simd128` off). Wasm `ld_flags`: `--allow-undefined`, `--export-memory`, `-L<dir>` (`-pthread`, `-Wl,-rpath,<dir>` native-only; `wasm-ld` rejects); else `BLOOD_WASM_LD`.
 
 - Imports: `extern service` + `ffi.symbols`; Wasm `common: Link { ld_flags: ["--allow-undefined"] }` needs its own package.
 - Buffers: `[T]`/`mut [T]` or `Option<Ptr<T>>`/`MutPtr` + `CSize`. JS: `u32` signed (`x >>> 0`), `u64` `BigInt`; rebuild views on `memory.grow`.
