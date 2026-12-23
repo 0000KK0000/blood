@@ -1,0 +1,1094 @@
+/// Bounded, single-pass streaming CSS selector parser and NFA matcher shared by
+/// `Document.select` and `Rewriter`.
+///
+/// Supported syntax: `*`, tag names (ASCII case-insensitive), `#id` (case-sensitive),
+/// `.class` (ASCII-whitespace-separated token match, case-sensitive), `[attr]` and
+/// `[attr OP val]` where `OP` is `=`, `~=`, `|=`, `^=`, `$=`, or `*=` with quoted or
+/// unquoted ident values, CSS escapes (including 1–6 hex-digit escapes), and optional
+/// `i` (ASCII case-insensitive) or `s` (case-sensitive, default) flags, combinators
+/// ` ` (descendant), `>` (child), `+` (next sibling), and `~` (subsequent sibling),
+/// comma-separated selector lists, `:first-child`, and single-level `:not(<compound>)`.
+///
+/// Matching runs as a flat bitset NFA over the open-ancestor stack with zero recursion
+/// and no exponential backtracking on repeated descendant chains.
+namespace html
+
+priv const MAX_SELECTOR_BYTES: u64 = 4_096u64
+priv const MAX_SELECTOR_CLAUSES: u64 = 64u64
+priv const MAX_SELECTOR_PREDICATES: u64 = 128u64
+priv const MAX_SELECTOR_COMPOUNDS: u64 = 128u64
+
+@derive(Copy, Eq)
+priv enum Combinator {
+    Start
+    Descendant
+    Child
+    NextSibling
+    SubsequentSibling
+}
+
+@derive(Copy, Eq)
+priv enum AttrOp {
+    Exists
+    Exact
+    Includes
+    DashMatch
+    Prefix
+    Suffix
+    Substring
+}
+
+@derive(Copy, Eq)
+priv enum PredKind {
+    Any
+    Tag
+    Id
+    Class
+    Attr { op: AttrOp, case_insensitive: bool }
+    FirstChild
+}
+
+/// One simple selector predicate; byte ranges index the owning pool. (24 bytes <= 64)
+@derive(Copy)
+priv struct SelectorPred {
+    priv kind: PredKind
+    priv name_start: u32
+    priv name_end: u32
+    priv val_start: u32
+    priv val_end: u32
+}
+
+/// Contiguous predicate slice forming one `:not(<compound>)` group. (4 bytes <= 64)
+@derive(Copy)
+priv struct NotGroup {
+    priv pred_start: u16
+    priv pred_end: u16
+}
+
+/// One compound selector in a flattened clause sequence. (12 bytes <= 64)
+@derive(Copy)
+priv struct SelectorCompound {
+    priv combinator: Combinator
+    priv is_terminal: bool
+    priv pred_start: u16
+    priv pred_end: u16
+    priv not_start: u16
+    priv not_end: u16
+}
+
+/// 128-bit mask for single-pass `Document.select` NFA state (16 bytes <= 64).
+@derive(Copy, Eq)
+priv struct BitSet128 {
+    priv lo: u64
+    priv hi: u64
+}
+
+@inline(always)
+priv fn bs128_empty() -> BitSet128 {
+    BitSet128 { lo: 0u64, hi: 0u64 }
+}
+
+@inline(always)
+priv fn bs128_set(m: BitSet128, idx: u64) -> BitSet128 {
+    if idx < 64u64 {
+        BitSet128 { lo: m.lo | (1u64 << idx), hi: m.hi }
+    } else if idx < 128u64 {
+        BitSet128 { lo: m.lo, hi: m.hi | (1u64 << (idx - 64u64)) }
+    } else {
+        m
+    }
+}
+
+@inline(always)
+priv fn bs128_has(m: BitSet128, idx: u64) -> bool {
+    if idx < 64u64 {
+        ((m.lo >> idx) & 1u64) != 0u64
+    } else if idx < 128u64 {
+        ((m.hi >> (idx - 64u64)) & 1u64) != 0u64
+    } else {
+        false
+    }
+}
+
+@inline(always)
+priv fn bs128_or(a: BitSet128, b: BitSet128) -> BitSet128 {
+    BitSet128 { lo: a.lo | b.lo, hi: a.hi | b.hi }
+}
+
+/// Downward NFA eligibility masks stored per open element in `Document.select` (32 bytes <= 64).
+@derive(Copy)
+priv struct DocDownMask {
+    priv child: BitSet128
+    priv desc: BitSet128
+}
+
+/// Sibling NFA eligibility masks stored per open parent in `Document.select` (40 bytes <= 64).
+@derive(Copy)
+priv struct DocSibMask {
+    priv next: BitSet128
+    priv sub: BitSet128
+    priv seen_elem: bool
+}
+
+/// Compiled, immutable CSS selector shared by `Document.select` and `Rewriter`.
+/// Literal `NUL` (`U+0000`) bytes and `\0`/surrogate/out-of-range hex escapes normalize to
+/// `U+FFFD` per CSS Syntax Level 3. Attribute value comparisons default to case-sensitive
+/// unless the `i` flag (or escaped `\69`) is given. Dangling backslash escapes at EOF,
+/// unclosed brackets/quotes, CSS comments, and `-->` CDC tokens at identifier boundaries
+/// are strictly rejected with `Error.InvalidSelector` rather than recovered.
+pub struct Selector {
+    priv compounds: Vec<SelectorCompound>
+    priv preds: Vec<SelectorPred>
+    priv not_groups: Vec<NotGroup>
+    priv pool: str
+}
+
+/// Cursor used while parsing a CSS selector string.
+priv struct SelParser {
+    priv pos: u64
+    priv pool: std.bytes.Bytes
+}
+
+@inline(always)
+priv fn skip_css_ws(bs: [u8], mut p: SelParser) {
+    let n: u64 = bs.len
+    while p.pos < n && is_html_space(bs[p.pos]) {
+        p.pos += 1u64
+    }
+}
+
+@inline(always)
+priv fn is_css_newline(b: u8) -> bool {
+    b == '\n' || b == '\r' || b == 0x0Cu8
+}
+
+@inline(always)
+priv fn is_sel_ident_start_byte(b: u8) -> bool {
+    is_ascii_alpha_byte(b) || b == '_' || b == 0u8 || b >= 0x80u8
+}
+
+@inline(always)
+priv fn is_sel_ident_cont_byte(b: u8) -> bool {
+    is_ascii_alpha_byte(b) || is_ascii_digit_byte(b) || b == '_' || b == '-' || b >= 0x80u8
+}
+
+@inline(always)
+priv fn is_valid_css_escape(bs: [u8], at: u64) -> bool {
+    at + 1u64 < bs.len && !is_css_newline(bs[at + 1u64])
+}
+
+/// CSS Syntax Level 3 §4.3.9 "would start an ident sequence" check, also used after `#`
+/// where a leading `#` already prevented `-->` from tokenizing as a CDC token.
+priv fn starts_css_ident_raw(bs: [u8], at: u64) -> bool {
+    let n: u64 = bs.len
+    if at >= n { return false }
+    let b0: u8 = bs[at]
+    if b0 == '-' {
+        if at + 1u64 >= n { return false }
+        let b1: u8 = bs[at + 1u64]
+        return b1 == '-' || is_sel_ident_start_byte(b1) || (b1 == '\\' && is_valid_css_escape(bs, at + 1u64))
+    }
+    if is_sel_ident_start_byte(b0) { return true }
+    b0 == '\\' && is_valid_css_escape(bs, at)
+}
+
+/// Starts a standalone CSS identifier token (rejects `-->` CDC token per CSS Syntax §4.3.1).
+priv fn starts_css_ident(bs: [u8], at: u64) -> bool {
+    if at + 2u64 < bs.len && bs[at] == '-' && bs[at + 1u64] == '-' && bs[at + 2u64] == '>' {
+        return false
+    }
+    starts_css_ident_raw(bs, at)
+}
+
+@inline(always)
+priv fn push_css_scalar(cp: u32, ascii_lower: bool, mut out: std.bytes.Bytes) {
+    let safe: u32 = if cp == 0u32 || cp > 0x10_FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        0xFFFDu32
+    } else if ascii_lower && cp >= 65u32 && cp <= 90u32 {
+        cp + 32u32
+    } else {
+        cp
+    }
+    let _ = out.push_scalar(safe)
+}
+
+/// Consumes one CSS escape sequence starting at `bs[p.pos] == '\\'` (CSS Syntax Level 3 §4.3.7).
+priv fn consume_css_escape(bs: [u8], ascii_lower: bool, mut p: SelParser) fails { Error } {
+    let err_at: u64 = p.pos
+    if p.pos >= bs.len || bs[p.pos] != '\\' || !is_valid_css_escape(bs, p.pos) {
+        fail Error.InvalidSelector { at: err_at }
+    }
+    p.pos += 1u64
+    let b: u8 = bs[p.pos]
+    if is_ascii_hex_byte(b) {
+        let val: u32 = 0u32
+        let digits: u64 = 0u64
+        while p.pos < bs.len && digits < 6u64 {
+            let d: u8 = std.enc.HEX_VALUES[bs[p.pos].to_u64()]
+            if d >= 16u8 { break }
+            val = (val << 4u32) | d.to_u32()
+            p.pos += 1u64
+            digits += 1u64
+        }
+        // Consume a single optional trailing CSS whitespace (CRLF counts as one).
+        if p.pos < bs.len && is_html_space(bs[p.pos]) {
+            if bs[p.pos] == '\r' && p.pos + 1u64 < bs.len && bs[p.pos + 1u64] == '\n' {
+                p.pos += 2u64
+            } else {
+                p.pos += 1u64
+            }
+        }
+        push_css_scalar(val, ascii_lower, mut p.pool)
+        return
+    }
+    if b == 0u8 {
+        push_css_scalar(0xFFFDu32, false, mut p.pool)
+        p.pos += 1u64
+        return
+    }
+    if b < 0x80u8 {
+        let ch: u8 = if ascii_lower { lower_ascii_byte(b) } else { b }
+        p.pool.push_byte(ch)
+        p.pos += 1u64
+        return
+    }
+    let dec: std.text.Decoded = try {
+        std.bytes.decode_utf8_at(bs, p.pos)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidSelector { at: p.pos },
+    }
+    let _ = p.pool.push_scalar(dec.c)
+    p.pos += dec.len
+}
+
+/// Parses a CSS identifier into `p.pool`, returning its `(start, end)` byte range.
+/// Set `allow_cdc` to `true` only immediately after `#` (where `#` already consumed the token start).
+priv fn parse_css_ident_with(bs: [u8], ascii_lower: bool, allow_cdc: bool, mut p: SelParser) -> (u32, u32) fails { Error } {
+    let ok_start: bool = if allow_cdc { starts_css_ident_raw(bs, p.pos) } else { starts_css_ident(bs, p.pos) }
+    if !ok_start {
+        fail Error.InvalidSelector { at: p.pos }
+    }
+    let start: u64 = p.pool.len()
+    let n: u64 = bs.len
+    while p.pos < n {
+        let b: u8 = bs[p.pos]
+        if b == 0u8 {
+            push_css_scalar(0xFFFDu32, false, mut p.pool)
+            p.pos += 1u64
+        } else if b == '\\' {
+            if !is_valid_css_escape(bs, p.pos) {
+                fail Error.InvalidSelector { at: p.pos }
+            }
+            consume_css_escape(bs, ascii_lower, mut p)?
+        } else if b >= 0x80u8 {
+            let dec: std.text.Decoded = try {
+                std.bytes.decode_utf8_at(bs, p.pos)?
+            } catch {
+                std.Malformed { .. } => fail Error.InvalidSelector { at: p.pos },
+            }
+            let _ = p.pool.push_scalar(dec.c)
+            p.pos += dec.len
+        } else if is_sel_ident_cont_byte(b) {
+            let ch: u8 = if ascii_lower { lower_ascii_byte(b) } else { b }
+            p.pool.push_byte(ch)
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+    let end: u64 = p.pool.len()
+    if end == start {
+        fail Error.InvalidSelector { at: p.pos }
+    }
+    (start.to_u32(), end.to_u32())
+}
+
+@inline(always)
+priv fn parse_css_ident(bs: [u8], ascii_lower: bool, mut p: SelParser) -> (u32, u32) fails { Error } {
+    parse_css_ident_with(bs, ascii_lower, false, mut p)?
+}
+
+/// Parses a quoted CSS string (`"..."` or `'...'`) into `p.pool`, returning its `(start, end)` range.
+priv fn parse_css_string(bs: [u8], ascii_lower: bool, mut p: SelParser) -> (u32, u32) fails { Error } {
+    let n: u64 = bs.len
+    if p.pos >= n || (bs[p.pos] != '"' && bs[p.pos] != '\'') {
+        fail Error.InvalidSelector { at: p.pos }
+    }
+    let quote: u8 = bs[p.pos]
+    p.pos += 1u64
+    let start: u64 = p.pool.len()
+    while p.pos < n {
+        let b: u8 = bs[p.pos]
+        if b == quote {
+            let end: u64 = p.pool.len()
+            p.pos += 1u64
+            return (start.to_u32(), end.to_u32())
+        }
+        if is_css_newline(b) {
+            fail Error.InvalidSelector { at: p.pos }
+        }
+        if b == 0u8 {
+            push_css_scalar(0xFFFDu32, false, mut p.pool)
+            p.pos += 1u64
+        } else if b == '\\' {
+            if p.pos + 1u64 >= n {
+                fail Error.InvalidSelector { at: p.pos }
+            }
+            let nb: u8 = bs[p.pos + 1u64]
+            if is_css_newline(nb) {
+                // Escaped newline is a CSS string line continuation.
+                if nb == '\r' && p.pos + 2u64 < n && bs[p.pos + 2u64] == '\n' {
+                    p.pos += 3u64
+                } else {
+                    p.pos += 2u64
+                }
+            } else {
+                consume_css_escape(bs, ascii_lower, mut p)?
+            }
+        } else if b >= 0x80u8 {
+            let dec: std.text.Decoded = try {
+                std.bytes.decode_utf8_at(bs, p.pos)?
+            } catch {
+                std.Malformed { .. } => fail Error.InvalidSelector { at: p.pos },
+            }
+            let _ = p.pool.push_scalar(dec.c)
+            p.pos += dec.len
+        } else {
+            let ch: u8 = if ascii_lower { lower_ascii_byte(b) } else { b }
+            p.pool.push_byte(ch)
+            p.pos += 1u64
+        }
+    }
+    fail Error.InvalidSelector { at: p.pos }
+}
+
+/// Parses one attribute selector `[attr]` or `[attr OP val (i|s)?]`.
+priv fn parse_attr_selector(bs: [u8], mut p: SelParser) -> SelectorPred fails { Error } {
+    let n: u64 = bs.len
+    if p.pos >= n || bs[p.pos] != '[' {
+        fail Error.InvalidSelector { at: p.pos }
+    }
+    p.pos += 1u64
+    skip_css_ws(bs, mut p)
+    let (ns, ne) = parse_css_ident(bs, true, mut p)?
+    skip_css_ws(bs, mut p)
+    if p.pos >= n {
+        fail Error.InvalidSelector { at: p.pos }
+    }
+    if bs[p.pos] == ']' {
+        p.pos += 1u64
+        return SelectorPred {
+            kind: .Attr { op: .Exists, case_insensitive: false },
+            name_start: ns,
+            name_end: ne,
+            val_start: 0u32,
+            val_end: 0u32,
+        }
+    }
+    let op: AttrOp = if bs[p.pos] == '=' {
+        p.pos += 1u64
+        .Exact
+    } else if p.pos + 1u64 < n && bs[p.pos + 1u64] == '=' {
+        let matched: AttrOp = match bs[p.pos] {
+            126u8 => .Includes,
+            124u8 => .DashMatch,
+            94u8 => .Prefix,
+            36u8 => .Suffix,
+            42u8 => .Substring,
+            _ => fail Error.InvalidSelector { at: p.pos },
+        }
+        p.pos += 2u64
+        matched
+    } else {
+        fail Error.InvalidSelector { at: p.pos }
+    }
+    skip_css_ws(bs, mut p)
+    if p.pos >= n {
+        fail Error.InvalidSelector { at: p.pos }
+    }
+    let (vs, ve) = if bs[p.pos] == '"' || bs[p.pos] == '\'' {
+        parse_css_string(bs, false, mut p)?
+    } else {
+        parse_css_ident(bs, false, mut p)?
+    }
+    skip_css_ws(bs, mut p)
+    let ci: bool = false
+    if p.pos < n && bs[p.pos] != ']' {
+        let flag_at: u64 = p.pos
+        let saved_pool: u64 = p.pool.len()
+        let (fs, fe) = parse_css_ident(bs, true, mut p)?
+        let code: u8 = {
+            let fv: [u8] = p.pool.view_of()[fs.to_u64()..fe.to_u64()]
+            if std.bytes.eq(fv, b"i") {
+                1u8
+            } else if std.bytes.eq(fv, b"s") {
+                2u8
+            } else {
+                0u8
+            }
+        }
+        p.pool.truncate(saved_pool)
+        if code == 1u8 {
+            ci = true
+        } else if code == 2u8 {
+            ci = false
+        } else {
+            fail Error.InvalidSelector { at: flag_at }
+        }
+        skip_css_ws(bs, mut p)
+    }
+    if p.pos >= n || bs[p.pos] != ']' {
+        fail Error.InvalidSelector { at: p.pos }
+    }
+    p.pos += 1u64
+    SelectorPred {
+        kind: .Attr { op, case_insensitive: ci },
+        name_start: ns,
+        name_end: ne,
+        val_start: vs,
+        val_end: ve,
+    }
+}
+
+/// Parses a single simple-selector compound (no nested `:not`) used inside `:not(...)`.
+priv fn parse_not_compound(
+    bs: [u8],
+    mut p: SelParser,
+    mut pred_total: u64,
+    mut out_preds: Vec<SelectorPred>,
+) -> NotGroup fails { Error } {
+    let n: u64 = bs.len
+    let start_idx: u64 = out_preds.len()
+    if p.pos < n {
+        if bs[p.pos] == '*' {
+            if pred_total >= MAX_SELECTOR_PREDICATES {
+                fail Error.InvalidSelector { at: p.pos }
+            }
+            p.pos += 1u64
+            out_preds.push(SelectorPred { kind: .Any, name_start: 0u32, name_end: 0u32, val_start: 0u32, val_end: 0u32 })
+            pred_total += 1u64
+        } else if starts_css_ident(bs, p.pos) {
+            if pred_total >= MAX_SELECTOR_PREDICATES {
+                fail Error.InvalidSelector { at: p.pos }
+            }
+            let (ts, te) = parse_css_ident(bs, true, mut p)?
+            out_preds.push(SelectorPred { kind: .Tag, name_start: ts, name_end: te, val_start: 0u32, val_end: 0u32 })
+            pred_total += 1u64
+        }
+    }
+    while p.pos < n {
+        let b: u8 = bs[p.pos]
+        if b == '#' {
+            if pred_total >= MAX_SELECTOR_PREDICATES {
+                fail Error.InvalidSelector { at: p.pos }
+            }
+            p.pos += 1u64
+            let (is0, ie0) = parse_css_ident_with(bs, false, true, mut p)?
+            out_preds.push(SelectorPred { kind: .Id, name_start: 0u32, name_end: 0u32, val_start: is0, val_end: ie0 })
+            pred_total += 1u64
+        } else if b == '.' {
+            if pred_total >= MAX_SELECTOR_PREDICATES {
+                fail Error.InvalidSelector { at: p.pos }
+            }
+            p.pos += 1u64
+            let (cs0, ce0) = parse_css_ident(bs, false, mut p)?
+            out_preds.push(SelectorPred { kind: .Class, name_start: 0u32, name_end: 0u32, val_start: cs0, val_end: ce0 })
+            pred_total += 1u64
+        } else if b == '[' {
+            if pred_total >= MAX_SELECTOR_PREDICATES {
+                fail Error.InvalidSelector { at: p.pos }
+            }
+            let pr: SelectorPred = parse_attr_selector(bs, mut p)?
+            out_preds.push(pr)
+            pred_total += 1u64
+        } else if b == ':' {
+            let err_at: u64 = p.pos
+            p.pos += 1u64
+            let saved_pool: u64 = p.pool.len()
+            let (ps, pe) = parse_css_ident(bs, true, mut p)?
+            let is_fc: bool = std.bytes.eq(p.pool.view_of()[ps.to_u64()..pe.to_u64()], b"first-child")
+            p.pool.truncate(saved_pool)
+            if !is_fc || (p.pos < n && bs[p.pos] == '(') {
+                fail Error.InvalidSelector { at: err_at }
+            }
+            if pred_total >= MAX_SELECTOR_PREDICATES {
+                fail Error.InvalidSelector { at: err_at }
+            }
+            out_preds.push(SelectorPred { kind: .FirstChild, name_start: 0u32, name_end: 0u32, val_start: 0u32, val_end: 0u32 })
+            pred_total += 1u64
+        } else {
+            break
+        }
+    }
+    let end_idx: u64 = out_preds.len()
+    if end_idx == start_idx {
+        fail Error.InvalidSelector { at: p.pos }
+    }
+    NotGroup { pred_start: start_idx.to_u16(), pred_end: end_idx.to_u16() }
+}
+
+/// Parses one top-level compound selector (including optional `:not(<compound>)` groups).
+priv fn parse_compound(
+    bs: [u8],
+    combinator: Combinator,
+    mut p: SelParser,
+    mut pred_total: u64,
+    mut compounds: Vec<SelectorCompound>,
+    mut preds: Vec<SelectorPred>,
+    mut not_groups: Vec<NotGroup>,
+) fails { Error } {
+    if compounds.len() >= MAX_SELECTOR_COMPOUNDS {
+        fail Error.InvalidSelector { at: p.pos }
+    }
+    let n: u64 = bs.len
+    let start_pos: u64 = p.pos
+    let pos_preds: Vec<SelectorPred> = []
+    let neg_preds: Vec<SelectorPred> = []
+    let local_nots: Vec<NotGroup> = []
+    if p.pos < n {
+        if bs[p.pos] == '*' {
+            if pred_total >= MAX_SELECTOR_PREDICATES {
+                fail Error.InvalidSelector { at: p.pos }
+            }
+            p.pos += 1u64
+            pos_preds.push(SelectorPred { kind: .Any, name_start: 0u32, name_end: 0u32, val_start: 0u32, val_end: 0u32 })
+            pred_total += 1u64
+        } else if starts_css_ident(bs, p.pos) {
+            if pred_total >= MAX_SELECTOR_PREDICATES {
+                fail Error.InvalidSelector { at: p.pos }
+            }
+            let (ts, te) = parse_css_ident(bs, true, mut p)?
+            pos_preds.push(SelectorPred { kind: .Tag, name_start: ts, name_end: te, val_start: 0u32, val_end: 0u32 })
+            pred_total += 1u64
+        }
+    }
+    while p.pos < n {
+        let b: u8 = bs[p.pos]
+        if b == '#' {
+            if pred_total >= MAX_SELECTOR_PREDICATES {
+                fail Error.InvalidSelector { at: p.pos }
+            }
+            p.pos += 1u64
+            let (is0, ie0) = parse_css_ident_with(bs, false, true, mut p)?
+            pos_preds.push(SelectorPred { kind: .Id, name_start: 0u32, name_end: 0u32, val_start: is0, val_end: ie0 })
+            pred_total += 1u64
+        } else if b == '.' {
+            if pred_total >= MAX_SELECTOR_PREDICATES {
+                fail Error.InvalidSelector { at: p.pos }
+            }
+            p.pos += 1u64
+            let (cs0, ce0) = parse_css_ident(bs, false, mut p)?
+            pos_preds.push(SelectorPred { kind: .Class, name_start: 0u32, name_end: 0u32, val_start: cs0, val_end: ce0 })
+            pred_total += 1u64
+        } else if b == '[' {
+            if pred_total >= MAX_SELECTOR_PREDICATES {
+                fail Error.InvalidSelector { at: p.pos }
+            }
+            let pr: SelectorPred = parse_attr_selector(bs, mut p)?
+            pos_preds.push(pr)
+            pred_total += 1u64
+        } else if b == ':' {
+            let err_at: u64 = p.pos
+            p.pos += 1u64
+            if p.pos < n && bs[p.pos] == ':' {
+                fail Error.InvalidSelector { at: err_at }
+            }
+            let saved_pool: u64 = p.pool.len()
+            let (ps, pe) = parse_css_ident(bs, true, mut p)?
+            let kind_code: u8 = {
+                let pv: [u8] = p.pool.view_of()[ps.to_u64()..pe.to_u64()]
+                if std.bytes.eq(pv, b"first-child") {
+                    1u8
+                } else if std.bytes.eq(pv, b"not") {
+                    2u8
+                } else {
+                    0u8
+                }
+            }
+            p.pool.truncate(saved_pool)
+            if kind_code == 1u8 {
+                if p.pos < n && bs[p.pos] == '(' {
+                    fail Error.InvalidSelector { at: err_at }
+                }
+                if pred_total >= MAX_SELECTOR_PREDICATES {
+                    fail Error.InvalidSelector { at: err_at }
+                }
+                pos_preds.push(SelectorPred { kind: .FirstChild, name_start: 0u32, name_end: 0u32, val_start: 0u32, val_end: 0u32 })
+                pred_total += 1u64
+            } else if kind_code == 2u8 {
+                if p.pos >= n || bs[p.pos] != '(' {
+                    fail Error.InvalidSelector { at: p.pos }
+                }
+                p.pos += 1u64
+                skip_css_ws(bs, mut p)
+                let grp: NotGroup = parse_not_compound(bs, mut p, mut pred_total, mut neg_preds)?
+                skip_css_ws(bs, mut p)
+                if p.pos >= n || bs[p.pos] != ')' {
+                    fail Error.InvalidSelector { at: p.pos }
+                }
+                p.pos += 1u64
+                local_nots.push(grp)
+            } else {
+                fail Error.InvalidSelector { at: err_at }
+            }
+        } else {
+            break
+        }
+    }
+    if pos_preds.is_empty() && local_nots.is_empty() {
+        fail Error.InvalidSelector { at: start_pos }
+    }
+    let pred_start: u16 = preds.len().to_u16()
+    for i in 0..pos_preds.len() {
+        preds.push(pos_preds[i])
+    }
+    let pred_end: u16 = preds.len().to_u16()
+    let not_start: u16 = not_groups.len().to_u16()
+    let neg_base: u16 = preds.len().to_u16()
+    for i in 0..neg_preds.len() {
+        preds.push(neg_preds[i])
+    }
+    for i in 0..local_nots.len() {
+        let g: NotGroup = local_nots[i]
+        not_groups.push(NotGroup {
+            pred_start: neg_base + g.pred_start,
+            pred_end: neg_base + g.pred_end,
+        })
+    }
+    let not_end: u16 = not_groups.len().to_u16()
+    compounds.push(SelectorCompound {
+        combinator,
+        is_terminal: false,
+        pred_start,
+        pred_end,
+        not_start,
+        not_end,
+    })
+}
+
+/// Parses and compiles a CSS selector list into a reusable `Selector`.
+/// Fails `Error.InvalidSelector` on empty, malformed, unsupported, or oversized selectors.
+pub fn Selector.parse(input: str) -> Selector fails { Error } {
+    let bs: [u8] = input
+    let n: u64 = bs.len
+    if n > MAX_SELECTOR_BYTES {
+        fail Error.InvalidSelector { at: MAX_SELECTOR_BYTES }
+    }
+    let p: SelParser = SelParser { pos: 0u64, pool: std.bytes.Bytes.new() }
+    let compounds: Vec<SelectorCompound> = []
+    let preds: Vec<SelectorPred> = []
+    let not_groups: Vec<NotGroup> = []
+    let pred_total: u64 = 0u64
+    let clauses: u64 = 0u64
+    loop {
+        skip_css_ws(bs, mut p)
+        if p.pos >= n {
+            fail Error.InvalidSelector { at: p.pos }
+        }
+        if clauses >= MAX_SELECTOR_CLAUSES {
+            fail Error.InvalidSelector { at: p.pos }
+        }
+        clauses += 1u64
+        parse_compound(bs, .Start, mut p, mut pred_total, mut compounds, mut preds, mut not_groups)?
+        loop {
+            let ws_start: u64 = p.pos
+            skip_css_ws(bs, mut p)
+            let saw_ws: bool = p.pos > ws_start
+            if p.pos >= n || bs[p.pos] == ',' {
+                let last: u64 = compounds.len() - 1u64
+                let c: SelectorCompound = compounds[last]
+                c.is_terminal = true
+                compounds.items.set(last, c)
+                break
+            }
+            let b: u8 = bs[p.pos]
+            if b == '>' || b == '+' || b == '~' {
+                let comb: Combinator = match b {
+                    62u8 => .Child,
+                    43u8 => .NextSibling,
+                    _ => .SubsequentSibling,
+                }
+                p.pos += 1u64
+                skip_css_ws(bs, mut p)
+                if p.pos >= n || bs[p.pos] == ',' || bs[p.pos] == '>' || bs[p.pos] == '+' || bs[p.pos] == '~' {
+                    fail Error.InvalidSelector { at: p.pos }
+                }
+                parse_compound(bs, comb, mut p, mut pred_total, mut compounds, mut preds, mut not_groups)?
+            } else if saw_ws {
+                parse_compound(bs, .Descendant, mut p, mut pred_total, mut compounds, mut preds, mut not_groups)?
+            } else {
+                fail Error.InvalidSelector { at: p.pos }
+            }
+        }
+        if p.pos < n && bs[p.pos] == ',' {
+            p.pos += 1u64
+            continue
+        }
+        break
+    }
+    let pool_str: str = std.bytes.Bytes.into_str_lossy(move p.pool)
+    Selector { compounds, preds, not_groups, pool: pool_str }
+}
+
+@inline(always)
+priv fn sel_bytes(pool: [u8], start: u32, end: u32) -> [u8] from { pool } {
+    slice_span(pool, start.to_u64(), end.to_u64())
+}
+
+@inline(always)
+priv fn byte_eq_ci(a: u8, b: u8, ci: bool) -> bool {
+    if ci { lower_ascii_byte(a) == lower_ascii_byte(b) } else { a == b }
+}
+
+priv fn bytes_eq_case(a: [u8], b: [u8], ci: bool) -> bool {
+    if a.len != b.len { return false }
+    if !ci { return std.bytes.eq(a, b) }
+    for i in 0..a.len {
+        if lower_ascii_byte(a[i]) != lower_ascii_byte(b[i]) { return false }
+    }
+    true
+}
+
+/// Linear-time KMP substring search used when `needle` and `hay` are both large.
+priv fn bytes_contains_kmp(hay: [u8], needle: [u8], ci: bool) -> bool {
+    let m: u64 = needle.len
+    let n: u64 = hay.len
+    if m == 0u64 || m > n { return false }
+    let lps: Vec<u16> = Vec.with_capacity<u16>(m)
+    for _ in 0..m { lps.push(0u16) }
+    let k: u64 = 0u64
+    let i: u64 = 1u64
+    while i < m {
+        let nb: u8 = needle[i]
+        while k > 0u64 && !byte_eq_ci(needle[k], nb, ci) {
+            k = lps[k - 1u64].to_u64()
+        }
+        if byte_eq_ci(needle[k], nb, ci) {
+            k += 1u64
+        }
+        lps.items.set(i, k.to_u16())
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    for h in 0..n {
+        let hb: u8 = hay[h]
+        while j > 0u64 && !byte_eq_ci(needle[j], hb, ci) {
+            j = lps[j - 1u64].to_u64()
+        }
+        if byte_eq_ci(needle[j], hb, ci) {
+            j += 1u64
+            if j == m { return true }
+        }
+    }
+    false
+}
+
+/// Zero-allocation linear-time KMP substring search for needles of length `1..=16`.
+priv fn bytes_contains_kmp_small(hay: [u8], needle: [u8], ci: bool) -> bool {
+    let m: u64 = needle.len
+    let n: u64 = hay.len
+    let lps: [u8; 16] = [0u8; 16]
+    let k: u64 = 0u64
+    let i: u64 = 1u64
+    while i < m {
+        let nb: u8 = needle[i]
+        while k > 0u64 && !byte_eq_ci(needle[k], nb, ci) {
+            k = lps[k - 1u64].to_u64()
+        }
+        if byte_eq_ci(needle[k], nb, ci) {
+            k += 1u64
+        }
+        lps[i] = k.to_u8()
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    for h in 0..n {
+        let hb: u8 = hay[h]
+        while j > 0u64 && !byte_eq_ci(needle[j], hb, ci) {
+            j = lps[j - 1u64].to_u64()
+        }
+        if byte_eq_ci(needle[j], hb, ci) {
+            j += 1u64
+            if j == m { return true }
+        }
+    }
+    false
+}
+
+/// Strictly `O(n + m)` substring search for all needle and haystack lengths.
+priv fn bytes_contains_case(hay: [u8], needle: [u8], ci: bool) -> bool {
+    let m: u64 = needle.len
+    let n: u64 = hay.len
+    if m == 0u64 || m > n { return false }
+    if m == 1u64 {
+        let b0: u8 = needle[0u64]
+        if ci && is_ascii_alpha_byte(b0) {
+            let lo: u8 = lower_ascii_byte(b0)
+            return std.bytes.find_byte2(hay, 0u64, n, lo, lo - 32u8) < n
+        }
+        return std.bytes.find_byte(hay, 0u64, n, b0) < n
+    }
+    if m <= 16u64 {
+        return bytes_contains_kmp_small(hay, needle, ci)
+    }
+    bytes_contains_kmp(hay, needle, ci)
+}
+
+/// Matches a whitespace-separated token (`~=` and `.class`) using HTML ASCII whitespace.
+/// Tokens sliced from `actual` contain no HTML whitespace, so an `expected` value containing
+/// whitespace can never match without a separate pre-scan.
+priv fn match_ws_token(actual: [u8], expected: [u8], ci: bool) -> bool {
+    if expected.len == 0u64 || expected.len > actual.len { return false }
+    let n: u64 = actual.len
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_html_space(actual[i]) { i += 1u64 }
+        if i >= n { break }
+        let st: u64 = i
+        while i < n && !is_html_space(actual[i]) { i += 1u64 }
+        if bytes_eq_case(actual[st..i], expected, ci) { return true }
+    }
+    false
+}
+
+/// Evaluates an attribute selector operator on a present attribute value `actual`.
+priv fn match_attr_value(actual: [u8], op: AttrOp, expected: [u8], ci: bool) -> bool {
+    match op {
+        .Exists => true,
+        .Exact => bytes_eq_case(actual, expected, ci),
+        .Includes => match_ws_token(actual, expected, ci),
+        .DashMatch => {
+            if actual.len == expected.len {
+                bytes_eq_case(actual, expected, ci)
+            } else if actual.len > expected.len && actual[expected.len] == '-' {
+                bytes_eq_case(actual[0..expected.len], expected, ci)
+            } else {
+                false
+            }
+        },
+        .Prefix => {
+            expected.len > 0u64 && actual.len >= expected.len
+                && bytes_eq_case(actual[0..expected.len], expected, ci)
+        },
+        .Suffix => {
+            expected.len > 0u64 && actual.len >= expected.len
+                && bytes_eq_case(actual[(actual.len - expected.len)..actual.len], expected, ci)
+        },
+        .Substring => bytes_contains_case(actual, expected, ci),
+    }
+}
+
+priv fn doc_find_attr_bytes(doc: Document, n: DocNode, lower_name: [u8]) -> Option<(u64, u64)> {
+    let pv: [u8] = doc.pool
+    let a0: u64 = n.attr_start.to_u64()
+    let a1: u64 = a0 + n.attr_len.to_u64()
+    let ai: u64 = a0
+    while ai < a1 && ai < doc.attrs.len() {
+        let a: DocAttr = doc.attrs[ai]
+        if a.name_start <= a.name_end && a.name_end <= pv.len
+            && std.bytes.eq(pv[a.name_start..a.name_end], lower_name)
+        {
+            return .Some((a.value_start, a.value_end))
+        }
+        ai += 1u64
+    }
+    .None
+}
+
+priv fn doc_match_pred(
+    doc: Document,
+    n: DocNode,
+    tag: [u8],
+    is_first: bool,
+    pr: SelectorPred,
+    spool: [u8],
+) -> bool {
+    let dpool: [u8] = doc.pool
+    match pr.kind {
+        .Any => true,
+        .Tag => std.bytes.eq(tag, sel_bytes(spool, pr.name_start, pr.name_end)),
+        .FirstChild => is_first,
+        .Id => match doc_find_attr_bytes(doc, n, b"id") {
+            .Some((vs, ve)) => std.bytes.eq(slice_span(dpool, vs, ve), sel_bytes(spool, pr.val_start, pr.val_end)),
+            .None => false,
+        },
+        .Class => match doc_find_attr_bytes(doc, n, b"class") {
+            .Some((vs, ve)) => match_ws_token(slice_span(dpool, vs, ve), sel_bytes(spool, pr.val_start, pr.val_end), false),
+            .None => false,
+        },
+        .Attr { op, case_insensitive } => match doc_find_attr_bytes(doc, n, sel_bytes(spool, pr.name_start, pr.name_end)) {
+            .Some((vs, ve)) => match_attr_value(slice_span(dpool, vs, ve), op, sel_bytes(spool, pr.val_start, pr.val_end), case_insensitive),
+            .None => false,
+        },
+    }
+}
+
+priv fn doc_match_pred_range(
+    doc: Document,
+    n: DocNode,
+    tag: [u8],
+    is_first: bool,
+    sel: Selector,
+    spool: [u8],
+    from: u64,
+    to: u64,
+) -> bool {
+    for i in from..to {
+        if !doc_match_pred(doc, n, tag, is_first, sel.preds[i], spool) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn doc_match_compound(
+    doc: Document,
+    n: DocNode,
+    tag: [u8],
+    is_first: bool,
+    comp: SelectorCompound,
+    sel: Selector,
+) -> bool {
+    let spool: [u8] = sel.pool
+    if !doc_match_pred_range(doc, n, tag, is_first, sel, spool, comp.pred_start.to_u64(), comp.pred_end.to_u64()) {
+        return false
+    }
+    let n0: u64 = comp.not_start.to_u64()
+    let n1: u64 = comp.not_end.to_u64()
+    for g in n0..n1 {
+        let grp: NotGroup = sel.not_groups[g]
+        if doc_match_pred_range(doc, n, tag, is_first, sel, spool, grp.pred_start.to_u64(), grp.pred_end.to_u64()) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn doc_select_start_mask(sel: Selector) -> BitSet128 {
+    let m: BitSet128 = bs128_empty()
+    for i in 0..sel.compounds.len() {
+        if sel.compounds[i].combinator is .Start {
+            m = bs128_set(m, i)
+        }
+    }
+    m
+}
+
+priv fn doc_select_word(
+    doc: Document,
+    n: DocNode,
+    tag: [u8],
+    is_first: bool,
+    sel: Selector,
+    first_only: bool,
+    base: u64,
+    word: u64,
+    mut matched: bool,
+    mut out_child: BitSet128,
+    mut add_desc: BitSet128,
+    mut out_next_sib: BitSet128,
+    mut add_sub_sib: BitSet128,
+) {
+    let w: u64 = word
+    while w != 0u64 {
+        let tz: u64 = std.u64.trailing_zeros(w)
+        let idx: u64 = base + tz
+        w = w & (w - 1u64)
+        let comp: SelectorCompound = sel.compounds[idx]
+        if doc_match_compound(doc, n, tag, is_first, comp, sel) {
+            if comp.is_terminal {
+                matched = true
+                if first_only { return }
+            } else {
+                let nxt: u64 = idx + 1u64
+                if nxt < sel.compounds.len() {
+                    match sel.compounds[nxt].combinator {
+                        .Child => { out_child = bs128_set(out_child, nxt) },
+                        .Descendant => { add_desc = bs128_set(add_desc, nxt) },
+                        .NextSibling => { out_next_sib = bs128_set(out_next_sib, nxt) },
+                        .SubsequentSibling => { add_sub_sib = bs128_set(add_sub_sib, nxt) },
+                        .Start => {},
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn doc_select_walk(doc: Document, sel: Selector, first_only: bool, mut out: Vec<NodeId>) {
+    if doc.nodes.is_empty() || sel.compounds.is_empty() { return }
+    let start_mask: BitSet128 = doc_select_start_mask(sel)
+    let downs: Vec<DocDownMask> = [DocDownMask { child: bs128_empty(), desc: bs128_empty() }]
+    let sibs: Vec<DocSibMask> = [DocSibMask { next: bs128_empty(), sub: bs128_empty(), seen_elem: false }]
+    let dpool: [u8] = doc.pool
+    let cur: u32 = doc.nodes[0u64].first_child
+    while cur != NO_NODE {
+        let n: DocNode = doc.nodes[cur.to_u64()]
+        if n.kind is .Element {
+            let top: u64 = downs.len() - 1u64
+            let dm: DocDownMask = downs[top]
+            let sm: DocSibMask = sibs[top]
+            let is_first: bool = !sm.seen_elem
+            let tag: [u8] = slice_span(dpool, n.text_start, n.text_end)
+            let eligible: BitSet128 = bs128_or(
+                bs128_or(start_mask, dm.child),
+                bs128_or(dm.desc, bs128_or(sm.next, sm.sub)),
+            )
+            let matched: bool = false
+            let out_child: BitSet128 = bs128_empty()
+            let add_desc: BitSet128 = bs128_empty()
+            let out_next_sib: BitSet128 = bs128_empty()
+            let add_sub_sib: BitSet128 = bs128_empty()
+            if eligible.lo != 0u64 {
+                doc_select_word(doc, n, tag, is_first, sel, first_only, 0u64, eligible.lo, mut matched, mut out_child, mut add_desc, mut out_next_sib, mut add_sub_sib)
+            }
+            if eligible.hi != 0u64 && !(first_only && matched) {
+                doc_select_word(doc, n, tag, is_first, sel, first_only, 64u64, eligible.hi, mut matched, mut out_child, mut add_desc, mut out_next_sib, mut add_sub_sib)
+            }
+            if matched {
+                out.push(NodeId { index: cur })
+                if first_only { return }
+            }
+            sibs.items.set(top, DocSibMask {
+                next: out_next_sib,
+                sub: bs128_or(sm.sub, add_sub_sib),
+                seen_elem: true,
+            })
+            if n.first_child != NO_NODE {
+                downs.push(DocDownMask { child: out_child, desc: bs128_or(dm.desc, add_desc) })
+                sibs.push(DocSibMask { next: bs128_empty(), sub: bs128_empty(), seen_elem: false })
+                cur = n.first_child
+                continue
+            }
+        }
+        loop {
+            let next: u32 = doc.nodes[cur.to_u64()].next_sibling
+            if next != NO_NODE {
+                cur = next
+                break
+            }
+            let par: u32 = doc.nodes[cur.to_u64()].parent
+            if par == 0u32 || par == NO_NODE {
+                cur = NO_NODE
+                break
+            }
+            if doc.nodes[par.to_u64()].kind is .Element {
+                let _ = downs.pop() ?? DocDownMask { child: bs128_empty(), desc: bs128_empty() }
+                let _ = sibs.pop() ?? DocSibMask { next: bs128_empty(), sub: bs128_empty(), seen_elem: false }
+            }
+            cur = par
+        }
+    }
+}
+
+priv fn doc_select_all(doc: Document, sel: Selector) -> Vec<NodeId> {
+    let out: Vec<NodeId> = []
+    doc_select_walk(doc, sel, false, mut out)
+    out
+}
+
+priv fn doc_select_first(doc: Document, sel: Selector) -> Option<NodeId> {
+    let out: Vec<NodeId> = []
+    doc_select_walk(doc, sel, true, mut out)
+    if out.is_empty() { .None } else { .Some(out[0u64]) }
+}

@@ -1,0 +1,1929 @@
+/// Internal engine backing `html.Rewriter`: validation, bounded edit budgets, `O(log depth)`
+/// open-tag AVL index with free-list deletion, HashDoS-safe attribute lookup, flat bitset NFA
+/// evaluation, and the streaming `drain` loop.
+namespace html
+
+@derive(Copy, Eq)
+priv enum TagClass {
+    Normal
+    Void
+    ObsoleteVoid
+    Rcdata
+    Rawtext
+    ScriptData
+    Plaintext
+    Foreign
+    Template
+}
+
+priv fn classify_tag(lower: str, scripting: bool) -> TagClass {
+    if is_void_element(lower) { return .Void }
+    if is_obsolete_void_element(lower) { return .ObsoleteVoid }
+    match lower {
+        "title" | "textarea" => .Rcdata,
+        "style" | "xmp" | "iframe" | "noembed" | "noframes" => .Rawtext,
+        "noscript" => if scripting { .Rawtext } else { .Normal },
+        "script" => .ScriptData,
+        "plaintext" => .Plaintext,
+        "svg" | "math" => .Foreign,
+        "template" => .Template,
+        _ => .Normal,
+    }
+}
+
+@inline(always)
+priv fn is_special_text_tag(lower: str, scripting: bool) -> bool {
+    match classify_tag(lower, scripting) {
+        .Rcdata | .Rawtext | .ScriptData | .Plaintext => true,
+        _ => false,
+    }
+}
+
+priv fn is_valid_tag_name(name: str) -> bool {
+    let bs: [u8] = name
+    if bs.len == 0u64 || !is_ascii_alpha_byte(bs[0u64]) { return false }
+    for i in 1..bs.len {
+        let b: u8 = bs[i]
+        if !is_ascii_alpha_byte(b) && !is_ascii_digit_byte(b) && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn can_rename_tag(orig_lower: str, new_lower: str, scripting: bool) -> bool {
+    let c0: TagClass = classify_tag(orig_lower, scripting)
+    let c1: TagClass = classify_tag(new_lower, scripting)
+    match c0 {
+        .Normal => c1 is .Normal,
+        .Void => c1 is .Void,
+        .ObsoleteVoid | .Rcdata | .Rawtext | .ScriptData | .Plaintext | .Foreign | .Template => orig_lower == new_lower,
+    }
+}
+
+priv fn is_valid_attr_name(name: str) -> bool {
+    let bs: [u8] = name
+    let n: u64 = bs.len
+    if n == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b < 0x80u8 {
+            if b <= 0x20u8 || b == 0x7Fu8 || b == '"' || b == '\'' || b == '<' || b == '>' || b == '/' || b == '=' {
+                return false
+            }
+            i += 1u64
+        } else {
+            let dec: std.text.Decoded = try {
+                std.bytes.decode_utf8_at(bs, i)?
+            } catch {
+                std.Malformed { .. } => return false,
+            }
+            let cp: u32 = dec.c
+            if cp <= 0x9Fu32 || (cp >= 0xFDD0u32 && cp <= 0xFDEFu32)
+                || (cp & 0xFFFFu32) == 0xFFFEu32 || (cp & 0xFFFFu32) == 0xFFFFu32
+            {
+                return false
+            }
+            i += dec.len
+        }
+    }
+    true
+}
+
+priv fn is_valid_comment_text(text: str) -> bool {
+    let bs: [u8] = text
+    let n: u64 = bs.len
+    if n == 0u64 { return true }
+    if bs[0u64] == '>' { return false }
+    if n >= 2u64 && bs[0u64] == '-' && bs[1u64] == '>' { return false }
+    if n >= 3u64 && bs[n - 3u64] == '<' && bs[n - 2u64] == '!' && bs[n - 1u64] == '-' { return false }
+    for i in 0..n {
+        let b: u8 = bs[i]
+        if b == 0u8 { return false }
+        if b == '<' && i + 3u64 < n && bs[i + 1u64] == '!' && bs[i + 2u64] == '-' && bs[i + 3u64] == '-' {
+            return false
+        }
+        if b == '-' && i + 1u64 < n && bs[i + 1u64] == '-' {
+            if i + 2u64 < n && bs[i + 2u64] == '>' { return false }
+            if i + 3u64 < n && bs[i + 2u64] == '!' && bs[i + 3u64] == '>' { return false }
+        }
+    }
+    true
+}
+
+// --- Checked edit budget helpers ---
+
+@inline(always)
+priv fn empty_budget() -> EditBudget {
+    EditBudget { cap: 0u64, base_used: 0u64, local_used: 0u64, exceeded: false }
+}
+
+@inline(always)
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn escaped_html_len(s: str) -> u64 {
+    let bs: [u8] = s
+    let extra: u64 = 0u64
+    for i in 0..bs.len {
+        let add: u64 = match bs[i] {
+            38u8 => 4u64, // & -> &amp;
+            60u8 => 3u64, // < -> &lt;
+            62u8 => 3u64, // > -> &gt;
+            34u8 => 5u64, // " -> &quot;
+            39u8 => 4u64, // ' -> &#39;
+            _ => 0u64,
+        }
+        extra = sat_add_u64(extra, add)
+    }
+    sat_add_u64(bs.len, extra)
+}
+
+@inline(always)
+priv fn budget_try_reserve(mut b: EditBudget, add: u64) -> bool {
+    if b.exceeded { return false }
+    let used: u64 = sat_add_u64(b.base_used, b.local_used)
+    if used > b.cap || add > b.cap - used {
+        b.exceeded = true
+        return false
+    }
+    b.local_used += add
+    true
+}
+
+priv fn budget_push_escaped(mut b: EditBudget, text: str, mut dst: std.bytes.Bytes) {
+    if text.is_empty() || b.exceeded { return }
+    let add: u64 = escaped_html_len(text)
+    if !budget_try_reserve(mut b, add) { return }
+    escape_text_into(text, mut dst)
+}
+
+priv fn budget_push_raw(mut b: EditBudget, text: view str, mut dst: std.bytes.Bytes) {
+    let add: u64 = text.len()
+    if add == 0u64 || b.exceeded { return }
+    if !budget_try_reserve(mut b, add) { return }
+    dst.push_str(text)
+}
+
+@inline(always)
+priv fn budget_release(mut b: EditBudget, mut dst: std.bytes.Bytes) {
+    let n: u64 = dst.len()
+    if n > 0u64 {
+        b.local_used = if b.local_used >= n { b.local_used - n } else { 0u64 }
+        dst.clear()
+    }
+}
+
+@inline(always)
+priv fn rw_check_add(rw: Rewriter, add: u64, at: u64) fails { Error } {
+    let cap: u64 = rw.options.max_output_bytes
+    let used: u64 = sat_add_u64(rw.emitted_bytes, rw.queued_bytes)
+    if used > cap || add > cap - used {
+        fail Error.OutputTooLarge { at, cap }
+    }
+}
+
+@inline(always)
+priv fn rw_emit_scanner_span(mut rw: Rewriter, start: u64, end: u64, at: u64, mut out: std.bytes.Bytes) fails { Error } {
+    if end <= start { return }
+    let len: u64 = end - start
+    rw_check_add(rw, len, at)?
+    out.push_bytes(slice_span(rw.scanner.buffer(), start, end))
+    rw.emitted_bytes += len
+}
+
+@inline(always)
+priv fn rw_flush_queued(mut rw: Rewriter, mut src: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    let n: u64 = src.len()
+    if n == 0u64 { return }
+    out.push_bytes(src.view_of())
+    rw.queued_bytes = if rw.queued_bytes >= n { rw.queued_bytes - n } else { 0u64 }
+    rw.emitted_bytes += n
+    src.clear()
+}
+
+// --- Open-element stack & O(log depth) AVL tag index with free-list deletion ---
+
+priv struct RwFrame {
+    priv orig_tag: str
+    priv emit_tag: str
+    priv tag_renamed: bool
+    priv omit_end_tag: bool
+    priv suppress_children: bool
+    priv escape_raw_children: bool
+    priv prev_same: u32
+    priv seen_elem: bool
+    priv append_buf: std.bytes.Bytes
+    priv after_buf: std.bytes.Bytes
+}
+
+@derive(Copy)
+priv struct RwTagNode {
+    priv top_slot: u32
+    priv left: u32
+    priv right: u32
+    priv height: u8
+}
+
+priv struct RwTagIndex {
+    priv nodes: Vec<RwTagNode>
+    priv free_list: Vec<u32>
+    priv root: u32
+    priv count: u64
+    priv path_nodes: Vec<u32>
+    priv path_left: Vec<bool>
+}
+
+priv fn RwTagIndex.new() -> RwTagIndex {
+    RwTagIndex {
+        nodes: [],
+        free_list: [],
+        root: NO_NODE,
+        count: 0u64,
+        path_nodes: [],
+        path_left: [],
+    }
+}
+
+@inline(always)
+priv fn rti_height(nodes: Vec<RwTagNode>, idx: u32) -> i32 {
+    if idx == NO_NODE { 0 } else { nodes[idx.to_u64()].height.to_i32() }
+}
+
+@inline(always)
+priv fn rti_fix_height(mut nodes: Vec<RwTagNode>, idx: u32) {
+    let n: RwTagNode = nodes[idx.to_u64()]
+    let hl: i32 = rti_height(nodes, n.left)
+    let hr: i32 = rti_height(nodes, n.right)
+    n.height = ((if hl > hr { hl } else { hr }) + 1).to_u8()
+    nodes.items.set(idx.to_u64(), n)
+}
+
+priv fn rti_rot_left(mut nodes: Vec<RwTagNode>, x: u32) -> u32 {
+    let xn: RwTagNode = nodes[x.to_u64()]
+    let y: u32 = xn.right
+    let yn: RwTagNode = nodes[y.to_u64()]
+    xn.right = yn.left
+    yn.left = x
+    nodes.items.set(x.to_u64(), xn)
+    nodes.items.set(y.to_u64(), yn)
+    rti_fix_height(mut nodes, x)
+    rti_fix_height(mut nodes, y)
+    y
+}
+
+priv fn rti_rot_right(mut nodes: Vec<RwTagNode>, y: u32) -> u32 {
+    let yn: RwTagNode = nodes[y.to_u64()]
+    let x: u32 = yn.left
+    let xn: RwTagNode = nodes[x.to_u64()]
+    yn.left = xn.right
+    xn.right = y
+    nodes.items.set(y.to_u64(), yn)
+    nodes.items.set(x.to_u64(), xn)
+    rti_fix_height(mut nodes, y)
+    rti_fix_height(mut nodes, x)
+    x
+}
+
+priv fn rti_rebalance(mut nodes: Vec<RwTagNode>, idx: u32) -> u32 {
+    rti_fix_height(mut nodes, idx)
+    let n: RwTagNode = nodes[idx.to_u64()]
+    let bal: i32 = rti_height(nodes, n.left) - rti_height(nodes, n.right)
+    if bal > 1 {
+        let ln: RwTagNode = nodes[n.left.to_u64()]
+        if rti_height(nodes, ln.left) < rti_height(nodes, ln.right) {
+            n.left = rti_rot_left(mut nodes, n.left)
+            nodes.items.set(idx.to_u64(), n)
+        }
+        return rti_rot_right(mut nodes, idx)
+    }
+    if bal < -1 {
+        let rn: RwTagNode = nodes[n.right.to_u64()]
+        if rti_height(nodes, rn.right) < rti_height(nodes, rn.left) {
+            n.right = rti_rot_right(mut nodes, n.right)
+            nodes.items.set(idx.to_u64(), n)
+        }
+        return rti_rot_left(mut nodes, idx)
+    }
+    idx
+}
+
+@inline(always)
+priv fn frame_tag_cmp(frames: Vec<RwFrame>, slot: u32, tag: [u8]) -> Ordering {
+    match frames.get_view(slot.to_u64()) {
+        .Some(f) => {
+            let fb: [u8] = f.orig_tag
+            cmp_bytes(tag, fb)
+        },
+        .None => .Equal,
+    }
+}
+
+priv fn rti_lookup(frames: Vec<RwFrame>, ti: RwTagIndex, tag: [u8]) -> u32 {
+    let cur: u32 = ti.root
+    while cur != NO_NODE {
+        let tn: RwTagNode = ti.nodes[cur.to_u64()]
+        match frame_tag_cmp(frames, tn.top_slot, tag) {
+            .Equal => return tn.top_slot,
+            .Less => { cur = tn.left },
+            .Greater => { cur = tn.right },
+        }
+    }
+    0u32
+}
+
+priv fn rti_rebalance_up(mut ti: RwTagIndex, start_child: u32) {
+    let child: u32 = start_child
+    while ti.path_nodes.len() > 0u64 {
+        let par: u32 = ti.path_nodes.pop() ?? NO_NODE
+        let went_left: bool = ti.path_left.pop() ?? false
+        let pn: RwTagNode = ti.nodes[par.to_u64()]
+        if went_left {
+            pn.left = child
+        } else {
+            pn.right = child
+        }
+        ti.nodes.items.set(par.to_u64(), pn)
+        child = rti_rebalance(mut ti.nodes, par)
+    }
+    ti.root = child
+}
+
+priv fn rti_push(frames: Vec<RwFrame>, tag: [u8], new_slot: u32, mut ti: RwTagIndex) -> u32 {
+    ti.path_nodes.clear()
+    ti.path_left.clear()
+    let cur: u32 = ti.root
+    while cur != NO_NODE {
+        let tn: RwTagNode = ti.nodes[cur.to_u64()]
+        match frame_tag_cmp(frames, tn.top_slot, tag) {
+            .Equal => {
+                let prev: u32 = tn.top_slot
+                tn.top_slot = new_slot
+                ti.nodes.items.set(cur.to_u64(), tn)
+                return prev
+            },
+            .Less => {
+                ti.path_nodes.push(cur)
+                ti.path_left.push(true)
+                cur = tn.left
+            },
+            .Greater => {
+                ti.path_nodes.push(cur)
+                ti.path_left.push(false)
+                cur = tn.right
+            },
+        }
+    }
+    let created: u32 = if ti.free_list.len() > 0u64 {
+        let idx: u32 = ti.free_list.pop() ?? 0u32
+        ti.nodes.items.set(idx.to_u64(), RwTagNode {
+            top_slot: new_slot,
+            left: NO_NODE,
+            right: NO_NODE,
+            height: 1u8,
+        })
+        idx
+    } else {
+        let idx: u32 = ti.nodes.len().to_u32()
+        ti.nodes.push(RwTagNode {
+            top_slot: new_slot,
+            left: NO_NODE,
+            right: NO_NODE,
+            height: 1u8,
+        })
+        idx
+    }
+    ti.count += 1u64
+    rti_rebalance_up(mut ti, created)
+    0u32
+}
+
+priv fn rti_pop(frames: Vec<RwFrame>, tag: [u8], prev_same: u32, mut ti: RwTagIndex) {
+    ti.path_nodes.clear()
+    ti.path_left.clear()
+    let cur: u32 = ti.root
+    while cur != NO_NODE {
+        let tn: RwTagNode = ti.nodes[cur.to_u64()]
+        match frame_tag_cmp(frames, tn.top_slot, tag) {
+            .Equal => {
+                if prev_same != 0u32 {
+                    tn.top_slot = prev_same
+                    ti.nodes.items.set(cur.to_u64(), tn)
+                    return
+                }
+                if tn.left == NO_NODE || tn.right == NO_NODE {
+                    let repl: u32 = if tn.left != NO_NODE { tn.left } else { tn.right }
+                    ti.free_list.push(cur)
+                    ti.count -= 1u64
+                    if ti.count == 0u64 {
+                        ti.root = NO_NODE
+                        ti.nodes.clear()
+                        ti.free_list.clear()
+                        return
+                    }
+                    rti_rebalance_up(mut ti, repl)
+                    return
+                }
+                ti.path_nodes.push(cur)
+                ti.path_left.push(false)
+                let succ: u32 = tn.right
+                while ti.nodes[succ.to_u64()].left != NO_NODE {
+                    ti.path_nodes.push(succ)
+                    ti.path_left.push(true)
+                    succ = ti.nodes[succ.to_u64()].left
+                }
+                let sn: RwTagNode = ti.nodes[succ.to_u64()]
+                tn.top_slot = sn.top_slot
+                ti.nodes.items.set(cur.to_u64(), tn)
+                let repl: u32 = sn.right
+                ti.free_list.push(succ)
+                ti.count -= 1u64
+                rti_rebalance_up(mut ti, repl)
+                return
+            },
+            .Less => {
+                ti.path_nodes.push(cur)
+                ti.path_left.push(true)
+                cur = tn.left
+            },
+            .Greater => {
+                ti.path_nodes.push(cur)
+                ti.path_left.push(false)
+                cur = tn.right
+            },
+        }
+    }
+}
+
+// --- Empty constructors ---
+
+priv fn Element.empty() -> Element {
+    Element {
+        orig_tag: "",
+        tag: "",
+        tag_dirty: false,
+        attrs_dirty: false,
+        self_closing: false,
+        is_void: false,
+        scripting: true,
+        attrs: [],
+        attr_pool: "",
+        attr_tree: [],
+        attr_tree_root: NO_NODE,
+        attr_indexed: false,
+        attr_path_nodes: [],
+        attr_path_left: [],
+        before_buf: std.bytes.Bytes.new(),
+        after_buf: std.bytes.Bytes.new(),
+        prepend_buf: std.bytes.Bytes.new(),
+        append_buf: std.bytes.Bytes.new(),
+        inner_buf: std.bytes.Bytes.new(),
+        replace_buf: std.bytes.Bytes.new(),
+        has_inner: false,
+        replaced: false,
+        removed: false,
+        unwrap: false,
+        budget: empty_budget(),
+    }
+}
+
+priv fn TextChunk.empty() -> TextChunk {
+    TextChunk {
+        raw: "",
+        decoded: "",
+        last: false,
+        before_buf: std.bytes.Bytes.new(),
+        after_buf: std.bytes.Bytes.new(),
+        replace_buf: std.bytes.Bytes.new(),
+        replaced: false,
+        removed: false,
+        budget: empty_budget(),
+    }
+}
+
+priv fn Comment.empty() -> Comment {
+    Comment {
+        text: "",
+        dirty: false,
+        before_buf: std.bytes.Bytes.new(),
+        after_buf: std.bytes.Bytes.new(),
+        replace_buf: std.bytes.Bytes.new(),
+        replaced: false,
+        removed: false,
+        budget: empty_budget(),
+    }
+}
+
+priv fn Rewriter.Hit.empty() -> Rewriter.Hit {
+    Rewriter.Hit {
+        kind: .None,
+        rule_index: 0u64,
+        stamp: 0u64,
+        elem: Element.empty(),
+        txt: TextChunk.empty(),
+        cmt: Comment.empty(),
+    }
+}
+
+@inline(always)
+priv fn empty_token() -> Token {
+    Token {
+        kind: .Text,
+        mode: .Data,
+        self_closing: false,
+        attr_count: 0u32,
+        start: 0u64,
+        end: 0u64,
+        name_start: 0u64,
+        name_end: 0u64,
+        body_start: 0u64,
+        body_end: 0u64,
+    }
+}
+
+// --- HashDoS-safe attribute lookup index (shared shape for Element & scan_attrs) ---
+
+@inline(always)
+priv fn next_pow2_at_least(n: u64, min_cap: u64) -> u64 {
+    let cap: u64 = min_cap
+    let target: u64 = if n > std.u64.MAX / 2u64 { std.u64.MAX } else { n * 2u64 }
+    while cap < target && cap <= std.u64.MAX / 2u64 {
+        cap *= 2u64
+    }
+    cap
+}
+
+priv fn lower_bytes_to_str(name: str, mut dst: std.bytes.Bytes) {
+    dst.clear()
+    let bs: [u8] = name
+    dst.reserve(bs.len)
+    for i in 0..bs.len {
+        dst.push_byte(lower_ascii_byte(bs[i]))
+    }
+}
+
+/// Deterministic insert-only AVL index for `Element.attrs` when `attrs.len() > 16`.
+/// Gives worst-case `O(log n)` lookup and `set_attr` insertion with zero hash-seed attack
+/// surface (`remove_attr` toggles `present` in place, so no deletions are needed).
+priv fn elem_tree_insert(mut el: Element, attr_idx: u32) {
+    let pv: [u8] = el.attr_pool
+    let target: ElemAttrSpan = el.attrs[attr_idx.to_u64()]
+    let key: [u8] = slice_span(pv, target.name_start, target.name_end)
+    el.attr_path_nodes.clear()
+    el.attr_path_left.clear()
+    let cur: u32 = el.attr_tree_root
+    while cur != NO_NODE {
+        let tn: RwTagNode = el.attr_tree[cur.to_u64()]
+        let existing: ElemAttrSpan = el.attrs[tn.top_slot.to_u64()]
+        match cmp_bytes(key, slice_span(pv, existing.name_start, existing.name_end)) {
+            .Equal => {
+                tn.top_slot = attr_idx
+                el.attr_tree.items.set(cur.to_u64(), tn)
+                return
+            },
+            .Less => {
+                el.attr_path_nodes.push(cur)
+                el.attr_path_left.push(true)
+                cur = tn.left
+            },
+            .Greater => {
+                el.attr_path_nodes.push(cur)
+                el.attr_path_left.push(false)
+                cur = tn.right
+            },
+        }
+    }
+    let created: u32 = el.attr_tree.len().to_u32()
+    el.attr_tree.push(RwTagNode {
+        top_slot: attr_idx,
+        left: NO_NODE,
+        right: NO_NODE,
+        height: 1u8,
+    })
+    let child: u32 = created
+    while el.attr_path_nodes.len() > 0u64 {
+        let par: u32 = el.attr_path_nodes.pop() ?? NO_NODE
+        let went_left: bool = el.attr_path_left.pop() ?? false
+        let pn: RwTagNode = el.attr_tree[par.to_u64()]
+        if went_left {
+            pn.left = child
+        } else {
+            pn.right = child
+        }
+        el.attr_tree.items.set(par.to_u64(), pn)
+        child = rti_rebalance(mut el.attr_tree, par)
+    }
+    el.attr_tree_root = child
+}
+
+priv fn elem_build_tree(mut el: Element) {
+    el.attr_tree.clear()
+    el.attr_tree_root = NO_NODE
+    for i in 0..el.attrs.len() {
+        elem_tree_insert(mut el, i.to_u32())
+    }
+    el.attr_indexed = true
+}
+
+priv fn elem_find_attr(el: Element, name: str) -> Option<u64> {
+    let pv: [u8] = el.attr_pool
+    let n: u64 = el.attrs.len()
+    if n == 0u64 { return .None }
+    if !el.attr_indexed {
+        for i in 0..n {
+            let a: ElemAttrSpan = el.attrs[i]
+            if std.bytes.eq_ignore_ascii_case(pv, a.name_start, a.name_end, name) {
+                return .Some(i)
+            }
+        }
+        return .None
+    }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    lower_bytes_to_str(name, mut tmp)
+    let key: [u8] = tmp.view_of()
+    let cur: u32 = el.attr_tree_root
+    while cur != NO_NODE {
+        let tn: RwTagNode = el.attr_tree[cur.to_u64()]
+        let idx: u64 = tn.top_slot.to_u64()
+        let a: ElemAttrSpan = el.attrs[idx]
+        match cmp_bytes(key, slice_span(pv, a.name_start, a.name_end)) {
+            .Equal => return .Some(idx),
+            .Less => { cur = tn.left },
+            .Greater => { cur = tn.right },
+        }
+    }
+    .None
+}
+
+priv fn elem_set_attr_impl(mut el: Element, name: str, value: str) fails { Error } {
+    if !is_valid_attr_name(name) {
+        fail Error.InvalidName
+    }
+    if elem_find_attr(el, name) is .Some(i) {
+        let a: ElemAttrSpan = el.attrs[i]
+        let vs: u64 = el.attr_pool.len()
+        el.attr_pool.push(value)
+        let ve: u64 = el.attr_pool.len()
+        a.val_start = vs
+        a.val_end = ve
+        a.present = true
+        el.attrs.items.set(i, a)
+        el.attrs_dirty = true
+        return
+    }
+    if el.attrs.len() >= MAX_ATTR_STORAGE {
+        fail Error.TooManyAttributes { at: 0u64, cap: MAX_ATTR_STORAGE }
+    }
+    let lower: str = std.text.ascii_lower_str(name)
+    let ns: u64 = el.attr_pool.len()
+    el.attr_pool.push(lower)
+    let ne: u64 = el.attr_pool.len()
+    let vs: u64 = el.attr_pool.len()
+    el.attr_pool.push(value)
+    let ve: u64 = el.attr_pool.len()
+    let idx: u64 = el.attrs.len()
+    el.attrs.push(ElemAttrSpan {
+        name_start: ns,
+        name_end: ne,
+        val_start: vs,
+        val_end: ve,
+        present: true,
+    })
+    el.attrs_dirty = true
+    if el.attr_indexed {
+        elem_tree_insert(mut el, idx.to_u32())
+    } else if el.attrs.len() > 16u64 {
+        elem_build_tree(mut el)
+    }
+}
+
+priv fn find_first_zero_slot(slots: Vec<u32>) -> u64 {
+    for i in 0..slots.len() {
+        if slots[i] == 0u32 { return i }
+    }
+    slots.len()
+}
+
+/// Returns `true` if `slots` has no empty slot or contains any contiguous circular run of
+/// occupied (non-zero) slots strictly longer than `limit`. Bounds every hash lookup to at
+/// most `limit + 1` probes even under a predictable seed.
+priv fn has_long_cluster(slots: Vec<u32>, limit: u64) -> bool {
+    let n: u64 = slots.len()
+    if n == 0u64 { return false }
+    let first_empty: u64 = find_first_zero_slot(slots)
+    if first_empty == n { return true }
+    let run: u64 = 0u64
+    for step in 1..n {
+        let idx: u64 = (first_empty + step) % n
+        if slots[idx] != 0u32 {
+            run += 1u64
+            if run > limit { return true }
+        } else {
+            run = 0u64
+        }
+    }
+    false
+}
+
+priv fn scan_sort_index(mut rw: Rewriter) {
+    let n: u64 = rw.scan_attrs.len()
+    rw.scan_slots.clear()
+    let sorted: Vec<u32> = std.mem.replace(mut rw.scan_sorted, [])
+    sorted.clear()
+    for k in 0..n { sorted.push(k.to_u32()) }
+    let pv: [u8] = rw.scan_pool.view_of()
+    sorted.sort_by { x, y =>
+        let ax: DocAttr = rw.scan_attrs[x.to_u64()]
+        let ay: DocAttr = rw.scan_attrs[y.to_u64()]
+        cmp_bytes(slice_span(pv, ax.name_start, ax.name_end), slice_span(pv, ay.name_start, ay.name_end))
+    }
+    rw.scan_sorted = sorted
+    rw.scan_index_mode = 2u8
+}
+
+priv fn scan_build_index(mut rw: Rewriter) {
+    let n: u64 = rw.scan_attrs.len()
+    rw.scan_slots.clear()
+    rw.scan_sorted.clear()
+    if n <= 16u64 {
+        rw.scan_index_mode = 0u8
+        return
+    }
+    let cap: u64 = next_pow2_at_least(n, 64u64)
+    if cap <= n || (cap & (cap - 1u64)) != 0u64 {
+        scan_sort_index(mut rw)
+        return
+    }
+    let mask: u64 = cap - 1u64
+    let seed: u64 = compute_attr_seed(n, rw.scan_pool.len(), rw.tmp_tag.len())
+    for _ in 0..cap { rw.scan_slots.push(0u32) }
+    let budget: u64 = if n > std.u64.MAX / 8u64 { std.u64.MAX } else { n * 8u64 }
+    let probes: u64 = 0u64
+    let pv: [u8] = rw.scan_pool.view_of()
+    for i in 0..n {
+        let a: DocAttr = rw.scan_attrs[i]
+        let nm: [u8] = slice_span(pv, a.name_start, a.name_end)
+        let slot: u64 = std.hash.wyhash(nm, seed) & mask
+        loop {
+            probes += 1u64
+            if probes > budget {
+                scan_sort_index(mut rw)
+                return
+            }
+            if rw.scan_slots[slot] == 0u32 {
+                rw.scan_slots.items.set(slot, (i + 1u64).to_u32())
+                break
+            }
+            slot = (slot + 1u64) & mask
+        }
+    }
+    if has_long_cluster(rw.scan_slots, 32u64) {
+        scan_sort_index(mut rw)
+        return
+    }
+    rw.scan_seed = seed
+    rw.scan_index_mode = 1u8
+}
+
+priv fn scan_find_attr(rw: Rewriter, lower_name: [u8]) -> Option<(u64, u64)> {
+    let pv: [u8] = rw.scan_pool.view_of()
+    let n: u64 = rw.scan_attrs.len()
+    if n == 0u64 { return .None }
+    if rw.scan_index_mode == 0u8 {
+        for i in 0..n {
+            let a: DocAttr = rw.scan_attrs[i]
+            if std.bytes.eq(slice_span(pv, a.name_start, a.name_end), lower_name) {
+                return .Some((a.value_start, a.value_end))
+            }
+        }
+        return .None
+    }
+    if rw.scan_index_mode == 1u8 && rw.scan_slots.len() > 0u64 {
+        let mask: u64 = rw.scan_slots.len() - 1u64
+        let slot: u64 = std.hash.wyhash(lower_name, rw.scan_seed) & mask
+        loop {
+            let entry: u32 = rw.scan_slots[slot]
+            if entry == 0u32 { return .None }
+            let a: DocAttr = rw.scan_attrs[(entry - 1u32).to_u64()]
+            if std.bytes.eq(slice_span(pv, a.name_start, a.name_end), lower_name) {
+                return .Some((a.value_start, a.value_end))
+            }
+            slot = (slot + 1u64) & mask
+        }
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = rw.scan_sorted.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let a: DocAttr = rw.scan_attrs[rw.scan_sorted[mid].to_u64()]
+        match cmp_bytes(lower_name, slice_span(pv, a.name_start, a.name_end)) {
+            .Equal => return .Some((a.value_start, a.value_end)),
+            .Less => { hi = mid },
+            .Greater => { lo = mid + 1u64 },
+        }
+    }
+    .None
+}
+
+priv fn ensure_scan_attrs(mut rw: Rewriter, tok: Token) fails { Error } {
+    if rw.scan_ready { return }
+    rw.scan_attrs.clear()
+    rw.scan_pool.clear()
+    let buf_len: u64 = rw.scanner.buffer().len
+    let _ = insert_token_attrs(tok, rw.scanner.buffer(), buf_len, mut rw.scan_attrs, mut rw.scan_pool)?
+    scan_build_index(mut rw)
+    rw.scan_ready = true
+}
+
+// --- Bitset helpers ---
+
+@inline(always)
+priv fn words_for_bits(bits: u64) -> u64 {
+    if bits == 0u64 { 0u64 } else { (bits + 63u64) / 64u64 }
+}
+
+priv fn zero_vec_u64(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity<u64>(n)
+    for _ in 0..n { v.push(0u64) }
+    v
+}
+
+@inline(always)
+priv fn clear_bits(mut v: Vec<u64>) {
+    for i in 0..v.len() { v.items.set(i, 0u64) }
+}
+
+@inline(always)
+priv fn set_bit(mut v: Vec<u64>, idx: u64) {
+    let w: u64 = idx >> 6u64
+    let b: u64 = idx & 63u64
+    if w < v.len() {
+        v.items.set(w, v[w] | (1u64 << b))
+    }
+}
+
+priv fn any_bit_set(v: Vec<u64>, offset: u64, count: u64) -> bool {
+    for i in 0..count {
+        if v[offset + i] != 0u64 { return true }
+    }
+    false
+}
+
+priv fn rewriter_init(move rules: Rules, options: Rewriter.Options) -> Rewriter {
+    let scanner: Scanner = Scanner.with_options(Scanner.Options {
+        max_token_bytes: options.max_token_bytes,
+        max_attributes: options.max_attributes,
+        max_buffer_bytes: options.max_buffer_bytes,
+        scripting: options.scripting,
+    })
+    let mask_words: u64 = words_for_bits(rules.compounds.len())
+    let text_words: u64 = words_for_bits(rules.text_sel_to_rule.len())
+    let comment_words: u64 = words_for_bits(rules.comment_sel_to_rule.len())
+    let elem_words: u64 = words_for_bits(rules.elem_rule_count.to_u64())
+    let start_mask: Vec<u64> = zero_vec_u64(mask_words)
+    for i in 0..rules.compounds.len() {
+        if rules.compounds[i].combinator is .Start {
+            set_bit(mut start_mask, i)
+        }
+    }
+    let root_frame: RwFrame = RwFrame.empty()
+    let nfa_masks: Vec<u64> = zero_vec_u64(mask_words * 4u64)
+    let active_text_masks: Vec<u64> = zero_vec_u64(text_words)
+    let active_comment_masks: Vec<u64> = zero_vec_u64(comment_words)
+    Rewriter {
+        scanner,
+        rules,
+        options,
+        frames: [root_frame],
+        tag_index: RwTagIndex.new(),
+        mask_words,
+        text_words,
+        comment_words,
+        elem_words,
+        start_mask,
+        nfa_masks,
+        active_text_masks,
+        active_comment_masks,
+        sc_child: zero_vec_u64(mask_words),
+        sc_desc: zero_vec_u64(mask_words),
+        sc_next_sib: zero_vec_u64(mask_words),
+        sc_sub_sib: zero_vec_u64(mask_words),
+        sc_text: zero_vec_u64(text_words),
+        sc_comment: zero_vec_u64(comment_words),
+        sc_elem: zero_vec_u64(elem_words),
+        tmp_tag: std.bytes.Bytes.new(),
+        scan_attrs: [],
+        scan_pool: std.bytes.Bytes.new(),
+        scan_slots: [],
+        scan_sorted: [],
+        scan_index_mode: 0u8,
+        scan_seed: 0u64,
+        scan_ready: false,
+        hit: Rewriter.Hit.empty(),
+        emitted_bytes: 0u64,
+        queued_bytes: 0u64,
+        in_text_node: false,
+        eof_done: false,
+        poisoned: false,
+    }
+}
+
+@inline(always)
+priv fn top_frame_suppressed(rw: Rewriter) -> bool {
+    let idx: u64 = rw.frames.len() - 1u64
+    match rw.frames.get_view(idx) {
+        .Some(f) => f.suppress_children,
+        .None => false,
+    }
+}
+
+@inline(always)
+priv fn top_frame_escape_raw(rw: Rewriter) -> bool {
+    let idx: u64 = rw.frames.len() - 1u64
+    match rw.frames.get_view(idx) {
+        .Some(f) => f.escape_raw_children,
+        .None => false,
+    }
+}
+
+@inline(always)
+priv fn has_active_text_rules(rw: Rewriter) -> bool {
+    if !rw.rules.any_text_rules.is_empty() { return true }
+    if rw.text_words == 0u64 { return false }
+    let off: u64 = (rw.frames.len() - 1u64) * rw.text_words
+    any_bit_set(rw.active_text_masks, off, rw.text_words)
+}
+
+@inline(always)
+priv fn has_active_comment_rules(rw: Rewriter) -> bool {
+    if !rw.rules.any_comment_rules.is_empty() { return true }
+    if rw.comment_words == 0u64 { return false }
+    let off: u64 = (rw.frames.len() - 1u64) * rw.comment_words
+    any_bit_set(rw.active_comment_masks, off, rw.comment_words)
+}
+
+// --- Selector matching against a scanned StartTag ---
+
+priv fn raw_eq_lower_bytes(raw: [u8], lower_name: [u8]) -> bool {
+    if raw.len != lower_name.len { return false }
+    for i in 0..raw.len {
+        if lower_ascii_byte(raw[i]) != lower_name[i] { return false }
+    }
+    true
+}
+
+priv fn token_find_attr_lower(tok: Token, buf: [u8], lower_name: [u8]) -> Option<Attribute> {
+    let it: Attributes = tok.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        let raw: [u8] = a.name_raw(buf)
+        if std.bytes.find_byte(raw, 0u64, raw.len, 0u8) < raw.len {
+            let norm: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_lower_name_into(raw, mut norm)
+            if std.bytes.eq(norm.view_of(), lower_name) { return .Some(a) }
+        } else if raw_eq_lower_bytes(raw, lower_name) {
+            return .Some(a)
+        }
+    }
+    .None
+}
+
+@inline(always)
+priv fn raw_attr_is_plain_ascii(raw: [u8]) -> bool {
+    for i in 0..raw.len {
+        let b: u8 = raw[i]
+        if b == '&' || b == '\r' || b == 0u8 || b >= 0x80u8 { return false }
+    }
+    true
+}
+
+priv fn match_tok_attr(
+    mut rw: Rewriter,
+    tok: Token,
+    name_is_fixed: u8, // 0 = pool[name_start..name_end], 1 = "id", 2 = "class"
+    pr: SelectorPred,
+    op: AttrOp,
+    ci: bool,
+) -> bool fails { Error } {
+    if tok.attr_count == 0u32 { return false }
+    if tok.attr_count > 16u32 {
+        ensure_scan_attrs(mut rw, tok)?
+    }
+    if rw.scan_ready {
+        let found: Option<(u64, u64)> = {
+            let rp: [u8] = rw.rules.pool.view_of()
+            let nm: [u8] = if name_is_fixed == 1u8 {
+                b"id"
+            } else if name_is_fixed == 2u8 {
+                b"class"
+            } else {
+                sel_bytes(rp, pr.name_start, pr.name_end)
+            }
+            scan_find_attr(rw, nm)
+        }
+        match found {
+            .Some((vs, ve)) => {
+                let sp: [u8] = rw.scan_pool.view_of()
+                let rp: [u8] = rw.rules.pool.view_of()
+                let exp: [u8] = sel_bytes(rp, pr.val_start, pr.val_end)
+                return match_attr_value(slice_span(sp, vs, ve), op, exp, ci)
+            },
+            .None => return false,
+        }
+    }
+    let attr_opt: Option<Attribute> = {
+        let buf: [u8] = rw.scanner.buffer()
+        let rp: [u8] = rw.rules.pool.view_of()
+        let nm: [u8] = if name_is_fixed == 1u8 {
+            b"id"
+        } else if name_is_fixed == 2u8 {
+            b"class"
+        } else {
+            sel_bytes(rp, pr.name_start, pr.name_end)
+        }
+        token_find_attr_lower(tok, buf, nm)
+    }
+    let .Some(a) = attr_opt else { return false }
+    if op is .Exists { return true }
+    let buf: [u8] = rw.scanner.buffer()
+    let raw: [u8] = a.raw_value(buf)
+    let rp: [u8] = rw.rules.pool.view_of()
+    let exp: [u8] = sel_bytes(rp, pr.val_start, pr.val_end)
+    if raw_attr_is_plain_ascii(raw) {
+        return match_attr_value(raw, op, exp, ci)
+    }
+    let decoded: str = a.value(buf)
+    match_attr_value(decoded, op, exp, ci)
+}
+
+priv fn match_rw_pred(mut rw: Rewriter, tok: Token, is_first: bool, pr: SelectorPred) -> bool fails { Error } {
+    match pr.kind {
+        .Any => true,
+        .FirstChild => is_first,
+        .Tag => {
+            let rp: [u8] = rw.rules.pool.view_of()
+            std.bytes.eq(rw.tmp_tag.view_of(), sel_bytes(rp, pr.name_start, pr.name_end))
+        },
+        .Id => match_tok_attr(mut rw, tok, 1u8, pr, .Exact, false)?,
+        .Class => match_tok_attr(mut rw, tok, 2u8, pr, .Includes, false)?,
+        .Attr { op, case_insensitive } => match_tok_attr(mut rw, tok, 0u8, pr, op, case_insensitive)?,
+    }
+}
+
+priv fn match_rw_pred_range(mut rw: Rewriter, tok: Token, is_first: bool, from: u64, to: u64) -> bool fails { Error } {
+    for i in from..to {
+        let pr: SelectorPred = rw.rules.preds[i]
+        if !match_rw_pred(mut rw, tok, is_first, pr)? { return false }
+    }
+    true
+}
+
+priv fn match_rw_compound(mut rw: Rewriter, tok: Token, is_first: bool, comp: RwCompound) -> bool fails { Error } {
+    if !match_rw_pred_range(mut rw, tok, is_first, comp.pred_start.to_u64(), comp.pred_end.to_u64())? {
+        return false
+    }
+    let n0: u64 = comp.not_start.to_u64()
+    let n1: u64 = comp.not_end.to_u64()
+    for g in n0..n1 {
+        let grp: RwNotGroup = rw.rules.not_groups[g]
+        if match_rw_pred_range(mut rw, tok, is_first, grp.pred_start.to_u64(), grp.pred_end.to_u64())? {
+            return false
+        }
+    }
+    true
+}
+
+priv fn evaluate_nfa_for_start(mut rw: Rewriter, tok: Token, parent_idx: u64, is_first: bool) -> bool fails { Error } {
+    clear_bits(mut rw.sc_child)
+    clear_bits(mut rw.sc_desc)
+    clear_bits(mut rw.sc_next_sib)
+    clear_bits(mut rw.sc_sub_sib)
+    clear_bits(mut rw.sc_text)
+    clear_bits(mut rw.sc_comment)
+    clear_bits(mut rw.sc_elem)
+    if rw.mask_words == 0u64 { return false }
+    let mw: u64 = rw.mask_words
+    let c_off: u64 = (parent_idx * 4u64) * mw
+    let d_off: u64 = (parent_idx * 4u64 + 1u64) * mw
+    let ns_off: u64 = (parent_idx * 4u64 + 2u64) * mw
+    let ss_off: u64 = (parent_idx * 4u64 + 3u64) * mw
+    let any_elem: bool = false
+    let total_c: u64 = rw.rules.compounds.len()
+    for wi in 0..mw {
+        let w: u64 = rw.start_mask[wi]
+            | rw.nfa_masks[c_off + wi]
+            | rw.nfa_masks[d_off + wi]
+            | rw.nfa_masks[ns_off + wi]
+            | rw.nfa_masks[ss_off + wi]
+        let base: u64 = wi << 6u64
+        while w != 0u64 {
+            let tz: u64 = std.u64.trailing_zeros(w)
+            let idx: u64 = base + tz
+            w = w & (w - 1u64)
+            let comp: RwCompound = rw.rules.compounds[idx]
+            if match_rw_compound(mut rw, tok, is_first, comp)? {
+                match comp.target_kind {
+                    .Element => {
+                        set_bit(mut rw.sc_elem, comp.target_slot.to_u64())
+                        any_elem = true
+                    },
+                    .Text => set_bit(mut rw.sc_text, comp.target_slot.to_u64()),
+                    .Comment => set_bit(mut rw.sc_comment, comp.target_slot.to_u64()),
+                    .None => {},
+                }
+                let nxt: u64 = idx + 1u64
+                if (comp.target_kind is .None) && nxt < total_c {
+                    match rw.rules.compounds[nxt].combinator {
+                        .Child => set_bit(mut rw.sc_child, nxt),
+                        .Descendant => set_bit(mut rw.sc_desc, nxt),
+                        .NextSibling => set_bit(mut rw.sc_next_sib, nxt),
+                        .SubsequentSibling => set_bit(mut rw.sc_sub_sib, nxt),
+                        .Start => {},
+                    }
+                }
+            }
+        }
+    }
+    // Update parent's sibling masks for subsequent siblings.
+    for wi in 0..mw {
+        rw.nfa_masks.items.set(ns_off + wi, rw.sc_next_sib[wi])
+        rw.nfa_masks.items.set(ss_off + wi, rw.nfa_masks[ss_off + wi] | rw.sc_sub_sib[wi])
+    }
+    any_elem
+}
+
+// --- Frame push / pop ---
+
+priv fn push_frame(mut rw: Rewriter, move frame: RwFrame, suppressed: bool) {
+    let parent_idx: u64 = rw.frames.len() - 1u64
+    let new_slot: u32 = rw.frames.len().to_u32()
+    let prev: u32 = {
+        let tb: [u8] = frame.orig_tag
+        rti_push(rw.frames, tb, new_slot, mut rw.tag_index)
+    }
+    frame.prev_same = prev
+    rw.frames.push(move frame)
+    let mw: u64 = rw.mask_words
+    if mw > 0u64 {
+        if suppressed {
+            for _ in 0..(mw * 4u64) { rw.nfa_masks.push(0u64) }
+        } else {
+            let pd_off: u64 = (parent_idx * 4u64 + 1u64) * mw
+            for wi in 0..mw { rw.nfa_masks.push(rw.sc_child[wi]) }
+            for wi in 0..mw { rw.nfa_masks.push(rw.nfa_masks[pd_off + wi] | rw.sc_desc[wi]) }
+            for _ in 0..(mw * 2u64) { rw.nfa_masks.push(0u64) }
+        }
+    }
+    let tw: u64 = rw.text_words
+    if tw > 0u64 {
+        if suppressed {
+            for _ in 0..tw { rw.active_text_masks.push(0u64) }
+        } else {
+            let pt_off: u64 = parent_idx * tw
+            for wi in 0..tw { rw.active_text_masks.push(rw.active_text_masks[pt_off + wi] | rw.sc_text[wi]) }
+        }
+    }
+    let cw: u64 = rw.comment_words
+    if cw > 0u64 {
+        if suppressed {
+            for _ in 0..cw { rw.active_comment_masks.push(0u64) }
+        } else {
+            let pc_off: u64 = parent_idx * cw
+            for wi in 0..cw { rw.active_comment_masks.push(rw.active_comment_masks[pc_off + wi] | rw.sc_comment[wi]) }
+        }
+    }
+}
+
+priv fn pop_top_frame(mut rw: Rewriter) -> RwFrame {
+    let idx: u64 = rw.frames.len() - 1u64
+    let prev_same: u32 = match rw.frames.get_view(idx) {
+        .Some(f) => f.prev_same,
+        .None => 0u32,
+    }
+    let tag_copy: str = match rw.frames.get_view(idx) {
+        .Some(f) => f.orig_tag.clone(),
+        .None => "",
+    }
+    let tb: [u8] = tag_copy
+    rti_pop(rw.frames, tb, prev_same, mut rw.tag_index)
+    let new_len: u64 = idx
+    rw.nfa_masks.truncate(new_len * rw.mask_words * 4u64)
+    rw.active_text_masks.truncate(new_len * rw.text_words)
+    rw.active_comment_masks.truncate(new_len * rw.comment_words)
+    rw.frames.pop() ?? RwFrame.empty()
+}
+
+priv fn RwFrame.empty() -> RwFrame {
+    RwFrame {
+        orig_tag: "",
+        emit_tag: "",
+        tag_renamed: false,
+        omit_end_tag: false,
+        suppress_children: false,
+        escape_raw_children: false,
+        prev_same: 0u32,
+        seen_elem: false,
+        append_buf: std.bytes.Bytes.new(),
+        after_buf: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn mark_frame_seen_elem(mut rw: Rewriter, idx: u64) {
+    let f: RwFrame = rw.frames.replace(idx, RwFrame.empty()) ?? RwFrame.empty()
+    f.seen_elem = true
+    let _ = rw.frames.replace(idx, move f) ?? RwFrame.empty()
+}
+
+// --- Element population and serialization ---
+
+priv fn populate_element(mut rw: Rewriter, tok: Token, is_void: bool, mut el: Element) fails { Error } {
+    ensure_scan_attrs(mut rw, tok)?
+    let orig: str = std.text.from_utf8_lossy(rw.tmp_tag.view_of())
+    el.orig_tag = orig.clone()
+    el.tag = orig
+    el.tag_dirty = false
+    el.attrs_dirty = false
+    el.self_closing = tok.self_closing
+    el.is_void = is_void
+    el.scripting = rw.options.scripting
+    el.attrs.clear()
+    for i in 0..rw.scan_attrs.len() {
+        let a: DocAttr = rw.scan_attrs[i]
+        el.attrs.push(ElemAttrSpan {
+            name_start: a.name_start,
+            name_end: a.name_end,
+            val_start: a.value_start,
+            val_end: a.value_end,
+            present: true,
+        })
+    }
+    el.attr_pool = std.text.from_utf8_lossy(rw.scan_pool.view_of())
+    el.attr_tree.clear()
+    el.attr_tree_root = NO_NODE
+    el.attr_indexed = false
+    if el.attrs.len() > 16u64 {
+        elem_build_tree(mut el)
+    }
+    el.before_buf.clear()
+    el.after_buf.clear()
+    el.prepend_buf.clear()
+    el.append_buf.clear()
+    el.inner_buf.clear()
+    el.replace_buf.clear()
+    el.has_inner = false
+    el.replaced = false
+    el.removed = false
+    el.unwrap = false
+    el.budget = EditBudget {
+        cap: rw.options.max_output_bytes,
+        base_used: sat_add_u64(rw.emitted_bytes, rw.queued_bytes),
+        local_used: 0u64,
+        exceeded: false,
+    }
+}
+
+priv fn serialized_start_tag_len(el: Element) -> u64 {
+    let base: u64 = if el.self_closing { 3u64 } else { 2u64 } // `<tag/>` or `<tag>`
+    let total: u64 = sat_add_u64(base, el.tag.len())
+    for i in 0..el.attrs.len() {
+        let a: ElemAttrSpan = el.attrs[i]
+        if !a.present { continue }
+        let nlen: u64 = a.name_end - a.name_start
+        let vlen: u64 = match std.text.get_view(el.attr_pool, a.val_start, a.val_end) {
+            .Some(vv) => escaped_html_len(vv),
+            .None => 0u64,
+        }
+        // ` name="val"`
+        total = sat_add_u64(total, sat_add_u64(4u64, sat_add_u64(nlen, vlen)))
+    }
+    total
+}
+
+priv fn emit_serialized_start_tag(el: Element, mut out: std.bytes.Bytes) {
+    out.push_byte('<')
+    out.push_str(el.tag)
+    for i in 0..el.attrs.len() {
+        let a: ElemAttrSpan = el.attrs[i]
+        if !a.present { continue }
+        if std.text.get_view(el.attr_pool, a.name_start, a.name_end) is .Some(nv) {
+            if std.text.get_view(el.attr_pool, a.val_start, a.val_end) is .Some(vv) {
+                out.push_byte(' ')
+                out.push_str(nv)
+                out.push_bytes(b"=\"")
+                escape_attr_into(vv, mut out)
+                out.push_byte('"')
+            }
+        }
+    }
+    if el.self_closing {
+        out.push_bytes(b"/>")
+    } else {
+        out.push_byte('>')
+    }
+}
+
+// --- Ordered dispatch helpers for text and comment rules ---
+
+priv fn collect_merged_rules(
+    any_list: Vec<u64>,
+    mask: Vec<u64>,
+    mask_off: u64,
+    words: u64,
+    sel_to_rule: Vec<u64>,
+) -> Vec<u64> {
+    let sel_rules: Vec<u64> = []
+    for wi in 0..words {
+        let w: u64 = mask[mask_off + wi]
+        let base: u64 = wi << 6u64
+        while w != 0u64 {
+            let tz: u64 = std.u64.trailing_zeros(w)
+            sel_rules.push(sel_to_rule[base + tz])
+            w = w & (w - 1u64)
+        }
+    }
+    if any_list.is_empty() { return sel_rules }
+    if sel_rules.is_empty() { return any_list.clone() }
+    let out: Vec<u64> = Vec.with_capacity<u64>(any_list.len() + sel_rules.len())
+    let ia: u64 = 0u64
+    let is0: u64 = 0u64
+    while ia < any_list.len() && is0 < sel_rules.len() {
+        let a: u64 = any_list[ia]
+        let s: u64 = sel_rules[is0]
+        if a < s {
+            out.push(a)
+            ia += 1u64
+        } else if s < a {
+            out.push(s)
+            is0 += 1u64
+        } else {
+            out.push(a)
+            ia += 1u64
+            is0 += 1u64
+        }
+    }
+    while ia < any_list.len() {
+        out.push(any_list[ia])
+        ia += 1u64
+    }
+    while is0 < sel_rules.len() {
+        out.push(sel_rules[is0])
+        is0 += 1u64
+    }
+    out
+}
+
+priv fn dispatch_text_token(
+    mut rw: Rewriter,
+    tok: Token,
+    has_raw: bool,
+    abs_at: u64,
+    is_last: bool,
+    mut out: std.bytes.Bytes,
+    on_hit: (mut Rewriter.Hit) -> () fails E,
+) fails { Error, E } {
+    let off: u64 = (rw.frames.len() - 1u64) * rw.text_words
+    let escape_raw: bool = top_frame_escape_raw(rw)
+    let rule_ids: Vec<u64> = collect_merged_rules(
+        rw.rules.any_text_rules,
+        rw.active_text_masks,
+        off,
+        rw.text_words,
+        rw.rules.text_sel_to_rule,
+    )
+    if rule_ids.is_empty() {
+        if has_raw {
+            if escape_raw {
+                let dec: str = tok.text(rw.scanner.buffer())
+                let elen: u64 = escaped_html_len(dec)
+                rw_check_add(rw, elen, abs_at)?
+                escape_text_into(dec, mut out)
+                rw.emitted_bytes += elen
+            } else {
+                rw_emit_scanner_span(mut rw, tok.start, tok.end, abs_at, mut out)?
+            }
+        }
+        return
+    }
+    let hit: Rewriter.Hit = std.mem.replace(mut rw.hit, Rewriter.Hit.empty())
+    hit.kind = .Text
+    hit.stamp = rw.rules.stamp
+    if has_raw {
+        let buf: [u8] = rw.scanner.buffer()
+        hit.txt.raw = std.text.from_utf8_lossy(slice_span(buf, tok.start, tok.end))
+        hit.txt.decoded = tok.text(buf)
+    } else {
+        hit.txt.raw = ""
+        hit.txt.decoded = ""
+    }
+    hit.txt.last = is_last
+    hit.txt.before_buf.clear()
+    hit.txt.after_buf.clear()
+    hit.txt.replace_buf.clear()
+    hit.txt.replaced = false
+    hit.txt.removed = false
+    hit.txt.budget = EditBudget {
+        cap: rw.options.max_output_bytes,
+        base_used: sat_add_u64(rw.emitted_bytes, rw.queued_bytes),
+        local_used: 0u64,
+        exceeded: false,
+    }
+    for i in 0..rule_ids.len() {
+        hit.rule_index = rule_ids[i]
+        on_hit(mut hit)?
+        if hit.txt.budget.exceeded {
+            hit.kind = .None
+            let _ = std.mem.replace(mut rw.hit, move hit)
+            fail Error.OutputTooLarge { at: abs_at, cap: rw.options.max_output_bytes }
+        }
+    }
+    hit.kind = .None
+    let mid_len: u64 = if hit.txt.removed {
+        0u64
+    } else if hit.txt.replaced {
+        hit.txt.replace_buf.len()
+    } else if has_raw {
+        if escape_raw {
+            escaped_html_len(hit.txt.decoded)
+        } else {
+            tok.end - tok.start
+        }
+    } else {
+        0u64
+    }
+    let total: u64 = sat_add_u64(hit.txt.before_buf.len(), sat_add_u64(mid_len, hit.txt.after_buf.len()))
+    let check_res: () = {
+        let cap: u64 = rw.options.max_output_bytes
+        let used: u64 = sat_add_u64(rw.emitted_bytes, rw.queued_bytes)
+        if used > cap || total > cap - used {
+            let _ = std.mem.replace(mut rw.hit, move hit)
+            fail Error.OutputTooLarge { at: abs_at, cap }
+        }
+    }
+    let _ = check_res
+    if hit.txt.before_buf.len() > 0u64 {
+        out.push_bytes(hit.txt.before_buf.view_of())
+    }
+    if hit.txt.removed {
+        // omitted
+    } else if hit.txt.replaced {
+        if hit.txt.replace_buf.len() > 0u64 {
+            out.push_bytes(hit.txt.replace_buf.view_of())
+        }
+    } else if has_raw {
+        if escape_raw {
+            escape_text_into(hit.txt.decoded, mut out)
+        } else {
+            out.push_bytes(slice_span(rw.scanner.buffer(), tok.start, tok.end))
+        }
+    }
+    if hit.txt.after_buf.len() > 0u64 {
+        out.push_bytes(hit.txt.after_buf.view_of())
+    }
+    rw.emitted_bytes += total
+    let _ = std.mem.replace(mut rw.hit, move hit)
+}
+
+priv fn handle_comment(
+    mut rw: Rewriter,
+    tok: Token,
+    abs_at: u64,
+    mut out: std.bytes.Bytes,
+    on_hit: (mut Rewriter.Hit) -> () fails E,
+) fails { Error, E } {
+    if top_frame_suppressed(rw) { return }
+    if !has_active_comment_rules(rw) {
+        rw_emit_scanner_span(mut rw, tok.start, tok.end, abs_at, mut out)?
+        return
+    }
+    let off: u64 = (rw.frames.len() - 1u64) * rw.comment_words
+    let rule_ids: Vec<u64> = collect_merged_rules(
+        rw.rules.any_comment_rules,
+        rw.active_comment_masks,
+        off,
+        rw.comment_words,
+        rw.rules.comment_sel_to_rule,
+    )
+    let hit: Rewriter.Hit = std.mem.replace(mut rw.hit, Rewriter.Hit.empty())
+    hit.kind = .Comment
+    hit.stamp = rw.rules.stamp
+    hit.cmt.text = tok.text(rw.scanner.buffer())
+    hit.cmt.dirty = false
+    hit.cmt.before_buf.clear()
+    hit.cmt.after_buf.clear()
+    hit.cmt.replace_buf.clear()
+    hit.cmt.replaced = false
+    hit.cmt.removed = false
+    hit.cmt.budget = EditBudget {
+        cap: rw.options.max_output_bytes,
+        base_used: sat_add_u64(rw.emitted_bytes, rw.queued_bytes),
+        local_used: 0u64,
+        exceeded: false,
+    }
+    for i in 0..rule_ids.len() {
+        hit.rule_index = rule_ids[i]
+        on_hit(mut hit)?
+        if hit.cmt.budget.exceeded {
+            hit.kind = .None
+            let _ = std.mem.replace(mut rw.hit, move hit)
+            fail Error.OutputTooLarge { at: abs_at, cap: rw.options.max_output_bytes }
+        }
+    }
+    hit.kind = .None
+    let mid_len: u64 = if hit.cmt.removed {
+        0u64
+    } else if hit.cmt.replaced {
+        hit.cmt.replace_buf.len()
+    } else if hit.cmt.dirty {
+        sat_add_u64(7u64, hit.cmt.text.len()) // `<!--` + text + `-->`
+    } else {
+        tok.end - tok.start
+    }
+    let total: u64 = sat_add_u64(hit.cmt.before_buf.len(), sat_add_u64(mid_len, hit.cmt.after_buf.len()))
+    let cap: u64 = rw.options.max_output_bytes
+    let used: u64 = sat_add_u64(rw.emitted_bytes, rw.queued_bytes)
+    if used > cap || total > cap - used {
+        let _ = std.mem.replace(mut rw.hit, move hit)
+        fail Error.OutputTooLarge { at: abs_at, cap }
+    }
+    if hit.cmt.before_buf.len() > 0u64 {
+        out.push_bytes(hit.cmt.before_buf.view_of())
+    }
+    if hit.cmt.removed {
+        // omitted
+    } else if hit.cmt.replaced {
+        if hit.cmt.replace_buf.len() > 0u64 {
+            out.push_bytes(hit.cmt.replace_buf.view_of())
+        }
+    } else if hit.cmt.dirty {
+        out.push_bytes(b"<!--")
+        out.push_str(hit.cmt.text)
+        out.push_bytes(b"-->")
+    } else {
+        out.push_bytes(slice_span(rw.scanner.buffer(), tok.start, tok.end))
+    }
+    if hit.cmt.after_buf.len() > 0u64 {
+        out.push_bytes(hit.cmt.after_buf.view_of())
+    }
+    rw.emitted_bytes += total
+    let _ = std.mem.replace(mut rw.hit, move hit)
+}
+
+priv fn handle_start_tag(
+    mut rw: Rewriter,
+    tok: Token,
+    abs_at: u64,
+    mut out: std.bytes.Bytes,
+    on_hit: (mut Rewriter.Hit) -> () fails E,
+) fails { Error, E } {
+    if rw.frames.len() > rw.options.max_depth {
+        fail Error.TooDeep { at: abs_at, cap: rw.options.max_depth }
+    }
+    rw.tmp_tag.clear()
+    push_lower_name_into(token_name_raw_copy(rw.scanner.buffer(), tok), mut rw.tmp_tag)
+    let is_void: bool = tag_is_void_like_bytes(rw.tmp_tag.view_of())
+    let parent_idx: u64 = rw.frames.len() - 1u64
+    if top_frame_suppressed(rw) {
+        if !is_void {
+            let orig: str = std.text.from_utf8_lossy(rw.tmp_tag.view_of())
+            push_frame(mut rw, RwFrame {
+                orig_tag: orig,
+                emit_tag: "",
+                tag_renamed: false,
+                omit_end_tag: true,
+                suppress_children: true,
+                escape_raw_children: false,
+                prev_same: 0u32,
+                seen_elem: false,
+                append_buf: std.bytes.Bytes.new(),
+                after_buf: std.bytes.Bytes.new(),
+            }, true)
+        }
+        return
+    }
+    let is_first: bool = match rw.frames.get_view(parent_idx) {
+        .Some(f) => !f.seen_elem,
+        .None => true,
+    }
+    // Mark parent as having seen an element child before evaluating children.
+    mark_frame_seen_elem(mut rw, parent_idx)
+
+    rw.scan_ready = false
+    let any_elem: bool = evaluate_nfa_for_start(mut rw, tok, parent_idx, is_first)?
+    if !any_elem {
+        rw_emit_scanner_span(mut rw, tok.start, tok.end, abs_at, mut out)?
+        if !is_void {
+            let orig: str = std.text.from_utf8_lossy(rw.tmp_tag.view_of())
+            push_frame(mut rw, RwFrame {
+                orig_tag: orig,
+                emit_tag: "",
+                tag_renamed: false,
+                omit_end_tag: false,
+                suppress_children: false,
+                escape_raw_children: false,
+                prev_same: 0u32,
+                seen_elem: false,
+                append_buf: std.bytes.Bytes.new(),
+                after_buf: std.bytes.Bytes.new(),
+            }, false)
+        }
+        return
+    }
+    let hit: Rewriter.Hit = std.mem.replace(mut rw.hit, Rewriter.Hit.empty())
+    let pop_res: () = try {
+        populate_element(mut rw, tok, is_void, mut hit.elem)?
+    } catch {
+        e => {
+            let _ = std.mem.replace(mut rw.hit, move hit)
+            fail e
+        },
+    }
+    let _ = pop_res
+    hit.kind = .Element
+    hit.stamp = rw.rules.stamp
+    for wi in 0..rw.elem_words {
+        let w: u64 = rw.sc_elem[wi]
+        let base: u64 = wi << 6u64
+        while w != 0u64 {
+            let tz: u64 = std.u64.trailing_zeros(w)
+            hit.rule_index = base + tz
+            w = w & (w - 1u64)
+            on_hit(mut hit)?
+            if hit.elem.budget.exceeded {
+                hit.kind = .None
+                let _ = std.mem.replace(mut rw.hit, move hit)
+                fail Error.OutputTooLarge { at: abs_at, cap: rw.options.max_output_bytes }
+            }
+        }
+    }
+    hit.kind = .None
+    let drop_whole: bool = hit.elem.removed || hit.elem.replaced
+    let emit_now: u64 = {
+        let t: u64 = hit.elem.before_buf.len()
+        if hit.elem.removed {
+            t = sat_add_u64(t, hit.elem.after_buf.len())
+        } else if hit.elem.replaced {
+            t = sat_add_u64(t, hit.elem.replace_buf.len())
+            t = sat_add_u64(t, hit.elem.after_buf.len())
+        } else {
+            if !hit.elem.unwrap {
+                let tag_len: u64 = if hit.elem.tag_dirty || hit.elem.attrs_dirty {
+                    serialized_start_tag_len(hit.elem)
+                } else {
+                    tok.end - tok.start
+                }
+                t = sat_add_u64(t, tag_len)
+            }
+            if is_void {
+                t = sat_add_u64(t, hit.elem.after_buf.len())
+            } else if hit.elem.has_inner {
+                t = sat_add_u64(t, hit.elem.inner_buf.len())
+            } else {
+                t = sat_add_u64(t, hit.elem.prepend_buf.len())
+            }
+        }
+        t
+    }
+    let queue_now: u64 = if drop_whole || is_void {
+        0u64
+    } else if hit.elem.has_inner {
+        hit.elem.after_buf.len()
+    } else {
+        sat_add_u64(hit.elem.append_buf.len(), hit.elem.after_buf.len())
+    }
+    let total_need: u64 = sat_add_u64(emit_now, queue_now)
+    let cap: u64 = rw.options.max_output_bytes
+    let used: u64 = sat_add_u64(rw.emitted_bytes, rw.queued_bytes)
+    if used > cap || total_need > cap - used {
+        let _ = std.mem.replace(mut rw.hit, move hit)
+        fail Error.OutputTooLarge { at: abs_at, cap }
+    }
+    if hit.elem.before_buf.len() > 0u64 {
+        out.push_bytes(hit.elem.before_buf.view_of())
+    }
+    if drop_whole {
+        if hit.elem.replaced && hit.elem.replace_buf.len() > 0u64 {
+            out.push_bytes(hit.elem.replace_buf.view_of())
+        }
+        if hit.elem.after_buf.len() > 0u64 {
+            out.push_bytes(hit.elem.after_buf.view_of())
+        }
+        rw.emitted_bytes += emit_now
+        let orig: str = hit.elem.orig_tag.clone()
+        let _ = std.mem.replace(mut rw.hit, move hit)
+        if !is_void {
+            push_frame(mut rw, RwFrame {
+                orig_tag: orig,
+                emit_tag: "",
+                tag_renamed: false,
+                omit_end_tag: true,
+                suppress_children: true,
+                escape_raw_children: false,
+                prev_same: 0u32,
+                seen_elem: false,
+                append_buf: std.bytes.Bytes.new(),
+                after_buf: std.bytes.Bytes.new(),
+            }, true)
+        }
+        return
+    }
+    if !hit.elem.unwrap {
+        if hit.elem.tag_dirty || hit.elem.attrs_dirty {
+            emit_serialized_start_tag(hit.elem, mut out)
+        } else {
+            out.push_bytes(slice_span(rw.scanner.buffer(), tok.start, tok.end))
+        }
+    }
+    if is_void {
+        if hit.elem.after_buf.len() > 0u64 {
+            out.push_bytes(hit.elem.after_buf.view_of())
+        }
+        rw.emitted_bytes += emit_now
+        let _ = std.mem.replace(mut rw.hit, move hit)
+        return
+    }
+    if hit.elem.has_inner {
+        if hit.elem.inner_buf.len() > 0u64 {
+            out.push_bytes(hit.elem.inner_buf.view_of())
+        }
+    } else if hit.elem.prepend_buf.len() > 0u64 {
+        out.push_bytes(hit.elem.prepend_buf.view_of())
+    }
+    rw.emitted_bytes += emit_now
+    rw.queued_bytes += queue_now
+    let q_append: std.bytes.Bytes = if hit.elem.has_inner {
+        std.bytes.Bytes.new()
+    } else {
+        std.mem.replace(mut hit.elem.append_buf, std.bytes.Bytes.new())
+    }
+    let q_after: std.bytes.Bytes = std.mem.replace(mut hit.elem.after_buf, std.bytes.Bytes.new())
+    let renamed: bool = hit.elem.tag_dirty
+    let emit_tag: str = if renamed { hit.elem.tag.clone() } else { "" }
+    let orig: str = hit.elem.orig_tag.clone()
+    let omit_end: bool = hit.elem.unwrap
+    let suppress_kids: bool = hit.elem.has_inner
+    let escape_raw: bool = omit_end && !suppress_kids && is_special_text_tag(orig, rw.options.scripting)
+    let _ = std.mem.replace(mut rw.hit, move hit)
+    push_frame(mut rw, RwFrame {
+        orig_tag: orig,
+        emit_tag,
+        tag_renamed: renamed,
+        omit_end_tag: omit_end,
+        suppress_children: suppress_kids,
+        escape_raw_children: escape_raw,
+        prev_same: 0u32,
+        seen_elem: false,
+        append_buf: q_append,
+        after_buf: q_after,
+    }, suppress_kids)
+}
+
+@inline(always)
+priv fn token_name_raw_copy(buf: [u8], tok: Token) -> [u8] from { buf } {
+    slice_span(buf, tok.name_start, tok.name_end)
+}
+
+priv fn handle_end_tag(mut rw: Rewriter, tok: Token, abs_at: u64, mut out: std.bytes.Bytes) fails { Error } {
+    rw.tmp_tag.clear()
+    push_lower_name_into(slice_span(rw.scanner.buffer(), tok.name_start, tok.name_end), mut rw.tmp_tag)
+    let found: u32 = rti_lookup(rw.frames, rw.tag_index, rw.tmp_tag.view_of())
+    if found == 0u32 {
+        if !top_frame_suppressed(rw) {
+            rw_emit_scanner_span(mut rw, tok.start, tok.end, abs_at, mut out)?
+        }
+        return
+    }
+    let target: u64 = found.to_u64()
+    let end_len: u64 = match rw.frames.get_view(target) {
+        .Some(f) => {
+            if f.omit_end_tag {
+                0u64
+            } else if f.tag_renamed {
+                sat_add_u64(3u64, f.emit_tag.len())
+            } else {
+                tok.end - tok.start
+            }
+        },
+        .None => 0u64,
+    }
+    if end_len > 0u64 {
+        rw_check_add(rw, end_len, abs_at)?
+    }
+    while rw.frames.len() - 1u64 > target {
+        let f: RwFrame = pop_top_frame(mut rw)
+        rw_flush_queued(mut rw, mut f.append_buf, mut out)
+        rw_flush_queued(mut rw, mut f.after_buf, mut out)
+    }
+    let m: RwFrame = pop_top_frame(mut rw)
+    rw_flush_queued(mut rw, mut m.append_buf, mut out)
+    if !m.omit_end_tag {
+        if m.tag_renamed {
+            out.push_bytes(b"</")
+            out.push_str(m.emit_tag)
+            out.push_byte('>')
+        } else {
+            out.push_bytes(slice_span(rw.scanner.buffer(), tok.start, tok.end))
+        }
+        rw.emitted_bytes += end_len
+    }
+    rw_flush_queued(mut rw, mut m.after_buf, mut out)
+}
+
+priv fn flush_eof_frames(mut rw: Rewriter, mut out: std.bytes.Bytes) {
+    while rw.frames.len() > 1u64 {
+        let f: RwFrame = pop_top_frame(mut rw)
+        rw_flush_queued(mut rw, mut f.append_buf, mut out)
+        rw_flush_queued(mut rw, mut f.after_buf, mut out)
+    }
+}
+
+priv fn rewriter_drain_loop(
+    mut rw: Rewriter,
+    mut out: std.bytes.Bytes,
+    on_hit: (mut Rewriter.Hit) -> () fails E,
+) -> Rewriter.Step fails { Error, E } {
+    let has_pending: bool = false
+    let pending_tok: Token = empty_token()
+    let pending_abs: u64 = 0u64
+    loop {
+        let tok: Token = empty_token()
+        let abs_at: u64 = 0u64
+        if has_pending {
+            tok = pending_tok
+            abs_at = pending_abs
+            has_pending = false
+        } else {
+            match rw.scanner.next()? {
+                .Token { token } => {
+                    tok = token
+                    abs_at = rw.scanner.offset() - (token.end - token.start)
+                },
+                .NeedMore => return .NeedMore,
+                .Eof => {
+                    if rw.in_text_node {
+                        let eof_at: u64 = rw.scanner.offset()
+                        rw.in_text_node = false
+                        dispatch_text_token(mut rw, empty_token(), false, eof_at, true, mut out, on_hit)?
+                    }
+                    flush_eof_frames(mut rw, mut out)
+                    rw.eof_done = true
+                    return .Eof
+                },
+            }
+        }
+        if tok.kind is .Text {
+            if top_frame_suppressed(rw) { continue }
+            if !has_active_text_rules(rw) {
+                if top_frame_escape_raw(rw) {
+                    let dec: str = tok.text(rw.scanner.buffer())
+                    let elen: u64 = escaped_html_len(dec)
+                    rw_check_add(rw, elen, abs_at)?
+                    escape_text_into(dec, mut out)
+                    rw.emitted_bytes += elen
+                } else {
+                    rw_emit_scanner_span(mut rw, tok.start, tok.end, abs_at, mut out)?
+                }
+                continue
+            }
+            match rw.scanner.next()? {
+                .Token { token: next_tok } => {
+                    let next_abs: u64 = rw.scanner.offset() - (next_tok.end - next_tok.start)
+                    let is_last: bool = !(next_tok.kind is .Text)
+                    dispatch_text_token(mut rw, tok, true, abs_at, is_last, mut out, on_hit)?
+                    rw.in_text_node = !is_last
+                    has_pending = true
+                    pending_tok = next_tok
+                    pending_abs = next_abs
+                },
+                .NeedMore => {
+                    dispatch_text_token(mut rw, tok, true, abs_at, false, mut out, on_hit)?
+                    rw.in_text_node = true
+                    return .NeedMore
+                },
+                .Eof => {
+                    dispatch_text_token(mut rw, tok, true, abs_at, true, mut out, on_hit)?
+                    rw.in_text_node = false
+                    flush_eof_frames(mut rw, mut out)
+                    rw.eof_done = true
+                    return .Eof
+                },
+            }
+            continue
+        }
+        if rw.in_text_node {
+            rw.in_text_node = false
+            dispatch_text_token(mut rw, empty_token(), false, abs_at, true, mut out, on_hit)?
+        }
+        match tok.kind {
+            .StartTag => handle_start_tag(mut rw, tok, abs_at, mut out, on_hit)?,
+            .EndTag => handle_end_tag(mut rw, tok, abs_at, mut out)?,
+            .Comment => handle_comment(mut rw, tok, abs_at, mut out, on_hit)?,
+            .Doctype => {
+                if !top_frame_suppressed(rw) {
+                    rw_emit_scanner_span(mut rw, tok.start, tok.end, abs_at, mut out)?
+                }
+            },
+            .Text => {},
+        }
+    }
+}

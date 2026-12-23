@@ -1,0 +1,828 @@
+/// Streaming HTML5 rewriter with compiled selector rules and inline second-class closure dispatch.
+///
+/// Rules are compiled once on `Rules` and return typed, stamp-tagged handles (`ElementRule`,
+/// `TextRule`, `CommentRule`) so handles from one `Rules` set can never match hits from another.
+/// `Rewriter.drain` emits untouched markup byte-for-byte, applies element/text/comment edits in
+/// deterministic order, and enforces `max_output_bytes` across both emitted and queued output.
+namespace html
+
+priv const MAX_REWRITER_SELECTOR_RULES: u64 = 1_024u64
+priv const MAX_REWRITER_COMPOUNDS: u64 = 16_384u64
+
+@inline(always)
+priv fn next_rules_stamp() -> u64 {
+    let id: u64 = std.sync.next_unique_id()
+    if id == 0u64 { std.sync.next_unique_id() } else { id }
+}
+
+/// Typed handle identifying an element rule registered on a specific `Rules` instance (16 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct ElementRule {
+    priv index: u32
+    priv stamp: u64
+}
+
+/// Typed handle identifying a text rule registered on a specific `Rules` instance (16 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct TextRule {
+    priv index: u64
+    priv stamp: u64
+}
+
+/// Typed handle identifying a comment rule registered on a specific `Rules` instance (16 bytes).
+@derive(Copy, Eq, Hash, Show)
+pub struct CommentRule {
+    priv index: u64
+    priv stamp: u64
+}
+
+@derive(Copy, Eq)
+priv enum RuleTargetKind {
+    None
+    Element
+    Text
+    Comment
+}
+
+/// Flattened compound belonging to one compiled rule inside `Rules` (24 bytes <= 64).
+@derive(Copy)
+priv struct RwCompound {
+    priv combinator: Combinator
+    priv target_kind: RuleTargetKind
+    priv target_slot: u32
+    priv pred_start: u32
+    priv pred_end: u32
+    priv not_start: u32
+    priv not_end: u32
+}
+
+/// Flattened `:not(<compound>)` predicate slice indexing `Rules.preds` (8 bytes <= 64).
+@derive(Copy)
+priv struct RwNotGroup {
+    priv pred_start: u32
+    priv pred_end: u32
+}
+
+/// Compiled collection of selector and wildcard rules passed into `Rewriter.new`.
+///
+/// Each `Rules` instance receives a process-unique non-zero 64-bit stamp from
+/// `std.sync.next_unique_id()`, so handles from a different `Rules` instance are ignored.
+/// Selector-bearing rules are capped at 1,024 rules and 16,384 compiled compounds total.
+pub struct Rules {
+    priv stamp: u64
+    priv compounds: Vec<RwCompound>
+    priv preds: Vec<SelectorPred>
+    priv not_groups: Vec<RwNotGroup>
+    priv pool: std.bytes.Bytes
+    priv selector_rule_count: u64
+    priv elem_rule_count: u32
+    priv text_rule_count: u64
+    priv comment_rule_count: u64
+    priv text_sel_to_rule: Vec<u64>
+    priv comment_sel_to_rule: Vec<u64>
+    priv any_text_rules: Vec<u64>
+    priv any_comment_rules: Vec<u64>
+}
+
+/// Creates an empty `Rules` set with a fresh non-zero handle stamp.
+pub fn Rules.new() -> Rules {
+    Rules {
+        stamp: next_rules_stamp(),
+        compounds: [],
+        preds: [],
+        not_groups: [],
+        pool: std.bytes.Bytes.new(),
+        selector_rule_count: 0u64,
+        elem_rule_count: 0u32,
+        text_rule_count: 0u64,
+        comment_rule_count: 0u64,
+        text_sel_to_rule: [],
+        comment_sel_to_rule: [],
+        any_text_rules: [],
+        any_comment_rules: [],
+    }
+}
+
+priv fn rules_append_selector(
+    mut r: Rules,
+    selector: str,
+    target_kind: RuleTargetKind,
+    target_slot: u32,
+) fails { Error } {
+    if r.selector_rule_count >= MAX_REWRITER_SELECTOR_RULES {
+        fail Error.TooLarge { at: 0u64, cap: MAX_REWRITER_SELECTOR_RULES }
+    }
+    let sel: Selector = Selector.parse(selector)?
+    let add_c: u64 = sel.compounds.len()
+    if add_c > MAX_REWRITER_COMPOUNDS - r.compounds.len() {
+        fail Error.TooLarge { at: 0u64, cap: MAX_REWRITER_COMPOUNDS }
+    }
+    let pool_base: u32 = r.pool.len().to_u32()
+    let pred_base: u32 = r.preds.len().to_u32()
+    let not_base: u32 = r.not_groups.len().to_u32()
+    let sp: [u8] = sel.pool
+    if sp.len > 0u64 {
+        r.pool.push_bytes(sp)
+    }
+    for i in 0..sel.preds.len() {
+        let pr: SelectorPred = sel.preds[i]
+        r.preds.push(SelectorPred {
+            kind: pr.kind,
+            name_start: if pr.name_end > pr.name_start { pool_base + pr.name_start } else { 0u32 },
+            name_end: if pr.name_end > pr.name_start { pool_base + pr.name_end } else { 0u32 },
+            val_start: if pr.val_end > pr.val_start { pool_base + pr.val_start } else { 0u32 },
+            val_end: if pr.val_end > pr.val_start { pool_base + pr.val_end } else { 0u32 },
+        })
+    }
+    for i in 0..sel.not_groups.len() {
+        let g: NotGroup = sel.not_groups[i]
+        r.not_groups.push(RwNotGroup {
+            pred_start: pred_base + g.pred_start.to_u32(),
+            pred_end: pred_base + g.pred_end.to_u32(),
+        })
+    }
+    for i in 0..add_c {
+        let c: SelectorCompound = sel.compounds[i]
+        r.compounds.push(RwCompound {
+            combinator: c.combinator,
+            target_kind: if c.is_terminal { target_kind } else { .None },
+            target_slot: if c.is_terminal { target_slot } else { 0u32 },
+            pred_start: pred_base + c.pred_start.to_u32(),
+            pred_end: pred_base + c.pred_end.to_u32(),
+            not_start: not_base + c.not_start.to_u32(),
+            not_end: not_base + c.not_end.to_u32(),
+        })
+    }
+    r.selector_rule_count += 1u64
+}
+
+/// Registers an element handler for every element matching `selector`.
+pub fn Rules.element(mut r: Rules, selector: str) -> ElementRule fails { Error } {
+    let idx: u32 = r.elem_rule_count
+    rules_append_selector(mut r, selector, .Element, idx)?
+    r.elem_rule_count += 1u32
+    ElementRule { index: idx, stamp: r.stamp }
+}
+
+/// Registers a text-chunk handler for text inside any open element matching `selector`.
+pub fn Rules.text(mut r: Rules, selector: str) -> TextRule fails { Error } {
+    let idx: u64 = r.text_rule_count
+    let slot: u32 = r.text_sel_to_rule.len().to_u32()
+    rules_append_selector(mut r, selector, .Text, slot)?
+    r.text_sel_to_rule.push(idx)
+    r.text_rule_count += 1u64
+    TextRule { index: idx, stamp: r.stamp }
+}
+
+/// Registers a comment handler for comments inside any open element matching `selector`.
+pub fn Rules.comment(mut r: Rules, selector: str) -> CommentRule fails { Error } {
+    let idx: u64 = r.comment_rule_count
+    let slot: u32 = r.comment_sel_to_rule.len().to_u32()
+    rules_append_selector(mut r, selector, .Comment, slot)?
+    r.comment_sel_to_rule.push(idx)
+    r.comment_rule_count += 1u64
+    CommentRule { index: idx, stamp: r.stamp }
+}
+
+/// Registers a text-chunk handler matching every non-suppressed text chunk in the document.
+pub fn Rules.any_text(mut r: Rules) -> TextRule {
+    let idx: u64 = r.text_rule_count
+    r.any_text_rules.push(idx)
+    r.text_rule_count += 1u64
+    TextRule { index: idx, stamp: r.stamp }
+}
+
+/// Registers a comment handler matching every non-suppressed comment in the document.
+pub fn Rules.any_comment(mut r: Rules) -> CommentRule {
+    let idx: u64 = r.comment_rule_count
+    r.any_comment_rules.push(idx)
+    r.comment_rule_count += 1u64
+    CommentRule { index: idx, stamp: r.stamp }
+}
+
+/// Resource limits and scripting behavior for `Rewriter` (48 bytes <= 64).
+///
+/// - `max_token_bytes`: maximum byte length of one scanned token.
+/// - `max_buffer_bytes`: maximum unread bytes buffered (`0` means `2 * max_token_bytes`, saturating).
+/// - `max_output_bytes`: maximum cumulative emitted plus pending queued output bytes.
+/// - `max_attributes`: maximum raw attributes parsed on a single tag.
+/// - `max_depth`: maximum element nesting depth beneath the document root.
+/// - `scripting`: forwarded to `Scanner` (`<noscript>` treated as `Rawtext` when `true`).
+@derive(Copy, Eq, Show)
+pub struct Rewriter.Options {
+    pub max_token_bytes: u64 = 16_777_216u64
+    pub max_buffer_bytes: u64 = 0u64
+    pub max_output_bytes: u64 = 67_108_864u64
+    pub max_attributes: u64 = 4_096u64
+    pub max_depth: u64 = 512u64
+    pub scripting: bool = true
+}
+
+/// Default rewriter options (16 MiB token cap, 32 MiB buffer cap, 64 MiB output cap,
+/// 4,096 attributes per tag, depth 512, `scripting: true`).
+pub fn Rewriter.Options.standard() -> Rewriter.Options {
+    Rewriter.Options {}
+}
+
+/// Progress indicator returned by `Rewriter.drain`.
+@derive(Copy, Eq, Show)
+pub enum Rewriter.Step {
+    NeedMore
+    Eof
+}
+
+@derive(Copy, Eq)
+priv enum HitKind {
+    None
+    Element
+    Text
+    Comment
+}
+
+@derive(Copy)
+priv struct EditBudget {
+    priv cap: u64
+    priv base_used: u64
+    priv local_used: u64
+    priv exceeded: bool
+}
+
+@derive(Copy)
+priv struct ElemAttrSpan {
+    priv name_start: u64
+    priv name_end: u64
+    priv val_start: u64
+    priv val_end: u64
+    priv present: bool
+}
+
+/// Mutable view of a matched HTML start tag passed inside `Rewriter.Hit.element`.
+///
+/// `before`, `after`, `prepend`, `append`, `set_inner`, and `replace` escape `str` via
+/// `escape_text_into` (including inside raw-text elements; use the `*_html` methods with
+/// appropriately escaped `SafeHtml` to emit raw JS/CSS/HTML). Repeated calls to `before`,
+/// `after`, `prepend`, or `append` append in call order. Precedence is
+/// `remove` > `replace` > `set_inner` > `prepend`/`append`; `before` and `after` remain emitted
+/// around removed or replaced elements. Void and obsolete parser-void elements ignore
+/// `prepend`, `append`, and `set_inner`. If any insertion exceeds `max_output_bytes` (including
+/// an intermediate edit later superseded by `remove`, `replace`, or `set_inner`), it is dropped
+/// without allocating and `Rewriter.drain` fails `Error.OutputTooLarge` immediately (sticky).
+pub struct Element {
+    priv orig_tag: str
+    priv tag: str
+    priv tag_dirty: bool
+    priv attrs_dirty: bool
+    priv self_closing: bool
+    priv is_void: bool
+    priv scripting: bool
+    priv attrs: Vec<ElemAttrSpan>
+    priv attr_pool: str
+    priv attr_tree: Vec<RwTagNode>
+    priv attr_tree_root: u32
+    priv attr_indexed: bool
+    priv attr_path_nodes: Vec<u32>
+    priv attr_path_left: Vec<bool>
+    priv before_buf: std.bytes.Bytes
+    priv after_buf: std.bytes.Bytes
+    priv prepend_buf: std.bytes.Bytes
+    priv append_buf: std.bytes.Bytes
+    priv inner_buf: std.bytes.Bytes
+    priv replace_buf: std.bytes.Bytes
+    priv has_inner: bool
+    priv replaced: bool
+    priv removed: bool
+    priv unwrap: bool
+    priv budget: EditBudget
+}
+
+/// Mutable view of a matched text chunk passed inside `Rewriter.Hit.text`.
+///
+/// Every non-empty text node ends with a single chunk whose `is_last()` is `true` (preceded by
+/// zero or more chunks with `is_last() == false` when split across `drain` boundaries or token
+/// caps). If the final non-empty chunk was already flushed on `NeedMore` before the next
+/// non-text token or `Eof` arrived, a trailing empty chunk with `is_last() == true` closes the
+/// text node. When untouched (and not inside an unwrapped raw-text/RCDATA/script/plaintext
+/// element), the scanner's original bytes are emitted verbatim. Output-budget exhaustion is
+/// sticky within the callback and causes `drain` to fail `Error.OutputTooLarge`.
+pub struct TextChunk {
+    priv raw: str
+    priv decoded: str
+    priv last: bool
+    priv before_buf: std.bytes.Bytes
+    priv after_buf: std.bytes.Bytes
+    priv replace_buf: std.bytes.Bytes
+    priv replaced: bool
+    priv removed: bool
+    priv budget: EditBudget
+}
+
+/// Mutable view of a matched HTML comment passed inside `Rewriter.Hit.comment`.
+/// When untouched, the scanner's original comment bytes are emitted verbatim.
+pub struct Comment {
+    priv text: str
+    priv dirty: bool
+    priv before_buf: std.bytes.Bytes
+    priv after_buf: std.bytes.Bytes
+    priv replace_buf: std.bytes.Bytes
+    priv replaced: bool
+    priv removed: bool
+    priv budget: EditBudget
+}
+
+/// Active rule match delivered to the inline `Rewriter.drain` closure.
+pub struct Rewriter.Hit {
+    priv kind: HitKind
+    priv rule_index: u64
+    priv stamp: u64
+    priv elem: Element
+    priv txt: TextChunk
+    priv cmt: Comment
+}
+
+/// Invokes `f` when `h` matches `rule` (including handle stamp verification).
+pub fn Rewriter.Hit.element(mut h: Rewriter.Hit, rule: ElementRule, f: (mut Element) -> () fails E) fails E {
+    if (h.kind is .Element) && h.stamp == rule.stamp && h.rule_index == rule.index.to_u64() {
+        f(mut h.elem)?
+    }
+}
+
+/// Invokes `f` when `h` matches `rule` (including handle stamp verification).
+pub fn Rewriter.Hit.text(mut h: Rewriter.Hit, rule: TextRule, f: (mut TextChunk) -> () fails E) fails E {
+    if (h.kind is .Text) && h.stamp == rule.stamp && h.rule_index == rule.index {
+        f(mut h.txt)?
+    }
+}
+
+/// Invokes `f` when `h` matches `rule` (including handle stamp verification).
+pub fn Rewriter.Hit.comment(mut h: Rewriter.Hit, rule: CommentRule, f: (mut Comment) -> () fails E) fails E {
+    if (h.kind is .Comment) && h.stamp == rule.stamp && h.rule_index == rule.index {
+        f(mut h.cmt)?
+    }
+}
+
+// --- Element accessors and mutations ---
+
+/// Returns the element's current ASCII-lowercased tag name.
+@inline(always)
+pub fn Element.tag_view(el: Element) -> view str from { el } {
+    el.tag
+}
+
+/// Renames the element to `name` (ASCII-lowercased, `[A-Za-z][A-Za-z0-9-]*`).
+/// Fails `Error.InvalidName` if `name` is invalid or attempts to cross a void, obsolete-void,
+/// RCDATA, RAWTEXT, script, plaintext, foreign-namespace (`svg`/`math`), or `template`
+/// content-model boundary (those special tags may only be renamed to themselves).
+pub fn Element.set_tag(mut el: Element, name: str) fails { Error } {
+    if !is_valid_tag_name(name) {
+        fail Error.InvalidName
+    }
+    let lower: str = std.text.ascii_lower_str(name)
+    if !can_rename_tag(el.orig_tag, lower, el.scripting) {
+        fail Error.InvalidName
+    }
+    el.tag = lower
+    el.tag_dirty = true
+}
+
+/// Returns `true` if the scanned start tag ended with `/>`.
+@inline(always)
+pub fn Element.is_self_closing(el: Element) -> bool {
+    el.self_closing
+}
+
+/// Looks up the first attribute matching `name` (ASCII case-insensitive), returning its decoded value.
+pub fn Element.attr_view(el: Element, name: str) -> Option<view str> from { el } {
+    match elem_find_attr(el, name) {
+        .Some(i) => {
+            let a: ElemAttrSpan = el.attrs[i]
+            if a.present {
+                std.text.get_view(el.attr_pool, a.val_start, a.val_end)
+            } else {
+                Option<view str>.None
+            }
+        },
+        .None => Option<view str>.None,
+    }
+}
+
+/// Returns `true` if `el` currently carries an attribute matching `name` (ASCII case-insensitive).
+pub fn Element.has_attr(el: Element, name: str) -> bool {
+    match elem_find_attr(el, name) {
+        .Some(i) => el.attrs[i].present,
+        .None => false,
+    }
+}
+
+/// Invokes `f(name, value)` for each present attribute of `el` in order.
+/// Names are ASCII-lowercased and values are decoded.
+pub fn Element.for_each_attr(el: Element, f: (str, str) -> () fails E) fails E {
+    for i in 0..el.attrs.len() {
+        let a: ElemAttrSpan = el.attrs[i]
+        if !a.present { continue }
+        if std.text.get_view(el.attr_pool, a.name_start, a.name_end) is .Some(nv) {
+            if std.text.get_view(el.attr_pool, a.val_start, a.val_end) is .Some(vv) {
+                f(nv.to_owned(), vv.to_owned())?
+            }
+        }
+    }
+}
+
+/// Sets or replaces attribute `name` (matched ASCII case-insensitively) to `value`.
+/// Fails `Error.InvalidName` if `name` is empty or contains ASCII whitespace, controls,
+/// `"`, `'`, `<`, `>`, `/`, `=`, ill-formed UTF-8, or Unicode noncharacters.
+/// Call `is_safe_url` before inserting untrusted URLs; values are escaped with `escape_attr_into`.
+pub fn Element.set_attr(mut el: Element, name: str, value: str) fails { Error } {
+    elem_set_attr_impl(mut el, name, value)?
+}
+
+/// Removes attribute `name` (matched ASCII case-insensitively), if present.
+/// Removing a missing attribute leaves the element untouched for verbatim passthrough.
+pub fn Element.remove_attr(mut el: Element, name: str) {
+    if elem_find_attr(el, name) is .Some(i) {
+        let a: ElemAttrSpan = el.attrs[i]
+        if a.present {
+            a.present = false
+            el.attrs.items.set(i, a)
+            el.attrs_dirty = true
+        }
+    }
+}
+
+/// Inserts HTML-escaped `text` immediately before the element.
+pub fn Element.before(mut el: Element, text: str) {
+    budget_push_escaped(mut el.budget, text, mut el.before_buf)
+}
+
+/// Inserts trusted `markup` immediately before the element without escaping.
+pub fn Element.before_html(mut el: Element, markup: SafeHtml) {
+    budget_push_raw(mut el.budget, markup.as_str(), mut el.before_buf)
+}
+
+/// Inserts HTML-escaped `text` immediately after the element (or after a start tag for void elements).
+pub fn Element.after(mut el: Element, text: str) {
+    budget_push_escaped(mut el.budget, text, mut el.after_buf)
+}
+
+/// Inserts trusted `markup` immediately after the element without escaping.
+pub fn Element.after_html(mut el: Element, markup: SafeHtml) {
+    budget_push_raw(mut el.budget, markup.as_str(), mut el.after_buf)
+}
+
+/// Inserts HTML-escaped `text` right after the start tag. Ignored on void elements or when
+/// superseded by `set_inner`, `replace`, or `remove`.
+pub fn Element.prepend(mut el: Element, text: str) {
+    if el.is_void || el.removed || el.replaced || el.has_inner { return }
+    budget_push_escaped(mut el.budget, text, mut el.prepend_buf)
+}
+
+/// Inserts trusted `markup` right after the start tag without escaping. Ignored on void elements
+/// or when superseded by `set_inner`, `replace`, or `remove`.
+pub fn Element.prepend_html(mut el: Element, markup: SafeHtml) {
+    if el.is_void || el.removed || el.replaced || el.has_inner { return }
+    budget_push_raw(mut el.budget, markup.as_str(), mut el.prepend_buf)
+}
+
+/// Inserts HTML-escaped `text` right before the closing tag (or at `Eof` if unclosed).
+/// Ignored on void elements or when superseded by `set_inner`, `replace`, or `remove`.
+pub fn Element.append(mut el: Element, text: str) {
+    if el.is_void || el.removed || el.replaced || el.has_inner { return }
+    budget_push_escaped(mut el.budget, text, mut el.append_buf)
+}
+
+/// Inserts trusted `markup` right before the closing tag without escaping.
+/// Ignored on void elements or when superseded by `set_inner`, `replace`, or `remove`.
+pub fn Element.append_html(mut el: Element, markup: SafeHtml) {
+    if el.is_void || el.removed || el.replaced || el.has_inner { return }
+    budget_push_raw(mut el.budget, markup.as_str(), mut el.append_buf)
+}
+
+/// Replaces all inner content of `el` with HTML-escaped `text`, superseding `prepend`/`append`
+/// and suppressing descendant output and handler hits. Ignored on void elements or after
+/// `replace`/`remove`.
+pub fn Element.set_inner(mut el: Element, text: str) {
+    if el.is_void || el.removed || el.replaced { return }
+    budget_release(mut el.budget, mut el.prepend_buf)
+    budget_release(mut el.budget, mut el.append_buf)
+    budget_release(mut el.budget, mut el.inner_buf)
+    el.has_inner = true
+    budget_push_escaped(mut el.budget, text, mut el.inner_buf)
+}
+
+/// Replaces all inner content of `el` with trusted `markup` without escaping.
+pub fn Element.set_inner_html(mut el: Element, markup: SafeHtml) {
+    if el.is_void || el.removed || el.replaced { return }
+    budget_release(mut el.budget, mut el.prepend_buf)
+    budget_release(mut el.budget, mut el.append_buf)
+    budget_release(mut el.budget, mut el.inner_buf)
+    el.has_inner = true
+    budget_push_raw(mut el.budget, markup.as_str(), mut el.inner_buf)
+}
+
+/// Replaces `el` (tags and descendants) with HTML-escaped `text`, superseding inner edits and
+/// suppressing descendant hits. Ignored if `remove` was already called.
+pub fn Element.replace(mut el: Element, text: str) {
+    if el.removed { return }
+    budget_release(mut el.budget, mut el.prepend_buf)
+    budget_release(mut el.budget, mut el.append_buf)
+    budget_release(mut el.budget, mut el.inner_buf)
+    budget_release(mut el.budget, mut el.replace_buf)
+    el.has_inner = false
+    el.replaced = true
+    budget_push_escaped(mut el.budget, text, mut el.replace_buf)
+}
+
+/// Replaces `el` (tags and descendants) with trusted `markup` without escaping.
+pub fn Element.replace_html(mut el: Element, markup: SafeHtml) {
+    if el.removed { return }
+    budget_release(mut el.budget, mut el.prepend_buf)
+    budget_release(mut el.budget, mut el.append_buf)
+    budget_release(mut el.budget, mut el.inner_buf)
+    budget_release(mut el.budget, mut el.replace_buf)
+    el.has_inner = false
+    el.replaced = true
+    budget_push_raw(mut el.budget, markup.as_str(), mut el.replace_buf)
+}
+
+/// Removes `el` (tags and descendants), superseding `replace` and inner edits.
+/// `before` and `after` insertions remain emitted.
+pub fn Element.remove(mut el: Element) {
+    budget_release(mut el.budget, mut el.prepend_buf)
+    budget_release(mut el.budget, mut el.append_buf)
+    budget_release(mut el.budget, mut el.inner_buf)
+    budget_release(mut el.budget, mut el.replace_buf)
+    el.has_inner = false
+    el.replaced = false
+    el.removed = true
+}
+
+/// Omits `el`'s start and end tags while preserving `before`, `prepend`, children, `append`, and `after`.
+/// When called on an RCDATA, RAWTEXT, script, or plaintext element, untouched child text is
+/// decoded for the element's `ScanMode` and escaped via `escape_text_into` so inert raw text
+/// cannot become active HTML markup in the surrounding context.
+pub fn Element.remove_and_keep_content(mut el: Element) {
+    el.unwrap = true
+}
+
+/// Returns `true` if `remove`, `replace` / `replace_html`, or `remove_and_keep_content` has been called.
+@inline(always)
+pub fn Element.is_removed(el: Element) -> bool {
+    el.removed || el.replaced || el.unwrap
+}
+
+// --- TextChunk accessors and mutations ---
+
+/// Returns the chunk's raw text (ill-formed UTF-8 replaced with `U+FFFD`; character references intact).
+@inline(always)
+pub fn TextChunk.raw_view(t: TextChunk) -> view str from { t } {
+    t.raw
+}
+
+/// Returns the chunk's decoded text (matching `Token.text` for the active `ScanMode`).
+@inline(always)
+pub fn TextChunk.text(t: TextChunk) -> str {
+    t.decoded.clone()
+}
+
+/// Returns `true` if this is the final chunk of the current contiguous HTML text node.
+@inline(always)
+pub fn TextChunk.is_last(t: TextChunk) -> bool {
+    t.last
+}
+
+/// Inserts HTML-escaped `text` immediately before this chunk.
+pub fn TextChunk.before(mut t: TextChunk, text: str) {
+    budget_push_escaped(mut t.budget, text, mut t.before_buf)
+}
+
+/// Inserts trusted `markup` immediately before this chunk without escaping.
+pub fn TextChunk.before_html(mut t: TextChunk, markup: SafeHtml) {
+    budget_push_raw(mut t.budget, markup.as_str(), mut t.before_buf)
+}
+
+/// Inserts HTML-escaped `text` immediately after this chunk.
+pub fn TextChunk.after(mut t: TextChunk, text: str) {
+    budget_push_escaped(mut t.budget, text, mut t.after_buf)
+}
+
+/// Inserts trusted `markup` immediately after this chunk without escaping.
+pub fn TextChunk.after_html(mut t: TextChunk, markup: SafeHtml) {
+    budget_push_raw(mut t.budget, markup.as_str(), mut t.after_buf)
+}
+
+/// Replaces this chunk with HTML-escaped `text`. Ignored if `remove` was already called.
+pub fn TextChunk.replace(mut t: TextChunk, text: str) {
+    if t.removed { return }
+    budget_release(mut t.budget, mut t.replace_buf)
+    t.replaced = true
+    budget_push_escaped(mut t.budget, text, mut t.replace_buf)
+}
+
+/// Replaces this chunk with trusted `markup` without escaping. Ignored if `remove` was already called.
+pub fn TextChunk.replace_html(mut t: TextChunk, markup: SafeHtml) {
+    if t.removed { return }
+    budget_release(mut t.budget, mut t.replace_buf)
+    t.replaced = true
+    budget_push_raw(mut t.budget, markup.as_str(), mut t.replace_buf)
+}
+
+/// Removes this chunk (`before` and `after` remain emitted). Supersedes `replace`.
+pub fn TextChunk.remove(mut t: TextChunk) {
+    budget_release(mut t.budget, mut t.replace_buf)
+    t.replaced = false
+    t.removed = true
+}
+
+// --- Comment accessors and mutations ---
+
+/// Returns the comment's decoded body text (excluding `<!--` and `-->`).
+@inline(always)
+pub fn Comment.text_view(c: Comment) -> view str from { c } {
+    c.text
+}
+
+/// Replaces the comment body text with `text` (emitted as `<!--text-->`).
+/// Fails `Error.InvalidComment` per WHATWG HTML §13.1.6 if `text` contains `<!--`, `-->`, `--!>`,
+/// or `NUL`, starts with `>` or `->`, or ends with `<!-`.
+pub fn Comment.set_text(mut c: Comment, text: str) fails { Error } {
+    if !is_valid_comment_text(text) {
+        fail Error.InvalidComment
+    }
+    c.text = text.clone()
+    c.dirty = true
+}
+
+/// Inserts HTML-escaped `text` immediately before this comment.
+pub fn Comment.before(mut c: Comment, text: str) {
+    budget_push_escaped(mut c.budget, text, mut c.before_buf)
+}
+
+/// Inserts trusted `markup` immediately before this comment without escaping.
+pub fn Comment.before_html(mut c: Comment, markup: SafeHtml) {
+    budget_push_raw(mut c.budget, markup.as_str(), mut c.before_buf)
+}
+
+/// Inserts HTML-escaped `text` immediately after this comment.
+pub fn Comment.after(mut c: Comment, text: str) {
+    budget_push_escaped(mut c.budget, text, mut c.after_buf)
+}
+
+/// Inserts trusted `markup` immediately after this comment without escaping.
+pub fn Comment.after_html(mut c: Comment, markup: SafeHtml) {
+    budget_push_raw(mut c.budget, markup.as_str(), mut c.after_buf)
+}
+
+/// Replaces this comment with HTML-escaped `text`. Ignored if `remove` was already called.
+pub fn Comment.replace(mut c: Comment, text: str) {
+    if c.removed { return }
+    budget_release(mut c.budget, mut c.replace_buf)
+    c.replaced = true
+    budget_push_escaped(mut c.budget, text, mut c.replace_buf)
+}
+
+/// Replaces this comment with trusted `markup` without escaping. Ignored if `remove` was already called.
+pub fn Comment.replace_html(mut c: Comment, markup: SafeHtml) {
+    if c.removed { return }
+    budget_release(mut c.budget, mut c.replace_buf)
+    c.replaced = true
+    budget_push_raw(mut c.budget, markup.as_str(), mut c.replace_buf)
+}
+
+/// Removes this comment (`before` and `after` remain emitted). Supersedes `replace`.
+pub fn Comment.remove(mut c: Comment) {
+    budget_release(mut c.budget, mut c.replace_buf)
+    c.replaced = false
+    c.removed = true
+}
+
+// --- Rewriter ---
+
+/// Push-and-drain streaming HTML5 rewriter (HTML namespace; foreign SVG/MathML parsing is out of
+/// scope). Like `lol-html`, open-element matching follows lexical start and end tags (void and
+/// obsolete parser-void elements never push a frame; implicit HTML5 optional end tags such as
+/// omitted `</li>` or `</p>` are not inferred until an enclosing end tag closes or `Eof`).
+pub struct Rewriter {
+    priv scanner: Scanner
+    priv rules: Rules
+    priv options: Rewriter.Options
+    priv frames: Vec<RwFrame>
+    priv tag_index: RwTagIndex
+    priv mask_words: u64
+    priv text_words: u64
+    priv comment_words: u64
+    priv elem_words: u64
+    priv start_mask: Vec<u64>
+    priv nfa_masks: Vec<u64>
+    priv active_text_masks: Vec<u64>
+    priv active_comment_masks: Vec<u64>
+    priv sc_child: Vec<u64>
+    priv sc_desc: Vec<u64>
+    priv sc_next_sib: Vec<u64>
+    priv sc_sub_sib: Vec<u64>
+    priv sc_text: Vec<u64>
+    priv sc_comment: Vec<u64>
+    priv sc_elem: Vec<u64>
+    priv tmp_tag: std.bytes.Bytes
+    priv scan_attrs: Vec<DocAttr>
+    priv scan_pool: std.bytes.Bytes
+    priv scan_slots: Vec<u32>
+    priv scan_sorted: Vec<u32>
+    priv scan_index_mode: u8
+    priv scan_seed: u64
+    priv scan_ready: bool
+    priv hit: Rewriter.Hit
+    priv emitted_bytes: u64
+    priv queued_bytes: u64
+    priv in_text_node: bool
+    priv eof_done: bool
+    priv poisoned: bool
+}
+
+/// Creates a `Rewriter` with `Rewriter.Options.standard()`.
+pub fn Rewriter.new(move rules: Rules) -> Rewriter {
+    Rewriter.with_options(move rules, Rewriter.Options.standard())
+}
+
+/// Creates a `Rewriter` with explicit `options`.
+pub fn Rewriter.with_options(move rules: Rules, options: Rewriter.Options) -> Rewriter {
+    rewriter_init(move rules, options)
+}
+
+/// Feeds `chunk` into the underlying scanner.
+/// Fails `Error.TooLarge` without mutating or poisoning when the unread buffer would exceed the
+/// effective `max_buffer_bytes` cap. Fails `Error.WrongState` if already poisoned or called after
+/// `finish` (pushing after `finish` poisons the rewriter).
+pub fn Rewriter.push(mut rw: Rewriter, chunk: [u8]) fails { Error } {
+    if rw.poisoned {
+        fail Error.WrongState { at: rw.scanner.offset() }
+    }
+    try {
+        rw.scanner.push(chunk)?
+    } catch {
+        e => {
+            if e is Error.WrongState { .. } {
+                rw.poisoned = true
+            }
+            fail e
+        },
+    }
+}
+
+/// Marks the end of input. Idempotent; has no effect if poisoned.
+/// Subsequent `push` calls fail `Error.WrongState`.
+pub fn Rewriter.finish(mut rw: Rewriter) {
+    if rw.poisoned { return }
+    rw.scanner.finish()
+}
+
+/// Drains buffered tokens into `out`, invoking `on_hit` for each matching rule in registration order.
+/// Returns `Rewriter.Step.NeedMore` when more input is required, or `Rewriter.Step.Eof` once all
+/// input (including `append`/`after` on unclosed elements) has been flushed.
+/// Any error (`Error` or user error `E`) poisons `rw` so subsequent `push` or `drain` calls fail
+/// `Error.WrongState`.
+pub fn Rewriter.drain(
+    mut rw: Rewriter,
+    mut out: std.bytes.Bytes,
+    on_hit: (mut Rewriter.Hit) -> () fails E,
+) -> Rewriter.Step fails { Error, E } {
+    if rw.poisoned {
+        fail Error.WrongState { at: rw.scanner.offset() }
+    }
+    if rw.eof_done {
+        return .Eof
+    }
+    errdefer rw.poisoned = true
+    rewriter_drain_loop(mut rw, mut out, on_hit)?
+}
+
+/// Convenience helper that streams `input` through a fresh `Rewriter` into `out`.
+pub fn rewrite(
+    move rules: Rules,
+    input: [u8],
+    options: Rewriter.Options,
+    mut out: std.bytes.Bytes,
+    on_hit: (mut Rewriter.Hit) -> () fails E,
+) fails { Error, E } {
+    let rw: Rewriter = Rewriter.with_options(move rules, options)
+    let eff_buf: u64 = effective_max_buffer(Scanner.Options {
+        max_token_bytes: options.max_token_bytes,
+        max_attributes: options.max_attributes,
+        max_buffer_bytes: options.max_buffer_bytes,
+        scripting: options.scripting,
+    })
+    let pos: u64 = 0u64
+    let n: u64 = input.len
+    while pos < n {
+        let unread: u64 = rw.scanner.buffered_bytes()
+        let take: u64 = if eff_buf > unread {
+            let room: u64 = eff_buf - unread
+            if room < n - pos { room } else { n - pos }
+        } else {
+            n - pos
+        }
+        rw.push(input[pos..(pos + take)])?
+        pos += take
+        let _ = rw.drain(mut out, on_hit)?
+    }
+    rw.finish()
+    let _ = rw.drain(mut out, on_hit)?
+}
