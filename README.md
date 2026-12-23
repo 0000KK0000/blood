@@ -53,7 +53,7 @@ Set up Blood from https://github.com/anomalyco/blood and read its skill.
 
 To build for older CPUs, set `BLOOD_CPU=generic`. WebAssembly builds need `wasm-ld`.
 
-`blood update` installs the latest release. If a project pins a compiler version you don't have, Blood downloads it. Blood sends no usage data and never checks for updates by itself.
+On macOS and Linux, `blood update` installs the latest release, and Blood downloads the compiler version a project pins if you don't have it. On Windows, run the installer again. Blood sends no usage data and never checks for updates by itself.
 
 ## Examples
 
