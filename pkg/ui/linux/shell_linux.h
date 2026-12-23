@@ -173,6 +173,7 @@ typedef struct LinuxShell {
     uint64_t              rep_next_ns;
 
     // X11
+    xcb_colormap_t    x11_argb_colormap;
     xcb_connection_t *xcb;
     xcb_window_t      xwin;
     xcb_window_t      xroot;

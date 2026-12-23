@@ -695,6 +695,9 @@ uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uin
         destroy_shell(s, false);
         return 0uLL;
     }
+    if (s->is_panel && (s->kind == UI_SURFACE_WAYLAND || s->x11_argb_colormap)) {
+        ui_gpu_enable_transparency(s->gpu);
+    }
     uint64_t handle = ui_host_table_alloc(&g_shells, s);
     if (handle == 0uLL) {
         destroy_shell(s, false);

@@ -1004,6 +1004,48 @@ static xkb_keysym_t x11_lookup_core_keysym(const LinuxShell *s, xcb_keycode_t de
                                 xkb_keysym_to_lower, xkb_keysym_to_upper, override_out);
 }
 
+static xcb_visualid_t x11_argb_visual(xcb_screen_t *screen) {
+    for (xcb_depth_iterator_t d = xcb_screen_allowed_depths_iterator(screen); d.rem; xcb_depth_next(&d)) {
+        if (d.data->depth != 32) continue;
+        for (xcb_visualtype_iterator_t v = xcb_depth_visuals_iterator(d.data); v.rem; xcb_visualtype_next(&v)) {
+            if (v.data->_class == XCB_VISUAL_CLASS_TRUE_COLOR && v.data->red_mask == 0xff0000 &&
+                v.data->green_mask == 0xff00 && v.data->blue_mask == 0xff) return v.data->visual_id;
+        }
+    }
+    return XCB_NONE;
+}
+
+static bool x11_create_window(LinuxShell *s, xcb_screen_t *scr, uint32_t events, bool override_redirect, xcb_visualid_t argb) {
+    uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
+    xcb_create_window_value_list_t attrs = {
+        .background_pixel = argb ? 0 : scr->black_pixel,
+        .border_pixel = 0,
+        .override_redirect = override_redirect,
+        .event_mask = events,
+    };
+    if (override_redirect) mask |= XCB_CW_OVERRIDE_REDIRECT;
+    if (argb) {
+        // A different depth can't inherit the root's border pixmap or colormap.
+        mask |= XCB_CW_BORDER_PIXEL | XCB_CW_COLORMAP;
+        attrs.colormap = xcb_generate_id(s->xcb);
+        xcb_generic_error_t *err = xcb_request_check(s->xcb, xcb_create_colormap_checked(
+            s->xcb, XCB_COLORMAP_ALLOC_NONE, attrs.colormap, scr->root, argb));
+        if (err) { free(err); return false; }
+    }
+    xcb_window_t win = xcb_generate_id(s->xcb);
+    xcb_generic_error_t *err = xcb_request_check(s->xcb, xcb_create_window_aux_checked(
+        s->xcb, argb ? 32 : XCB_COPY_FROM_PARENT, win, scr->root, 0, 0, (uint16_t)s->w_pt, (uint16_t)s->h_pt,
+        0, XCB_WINDOW_CLASS_INPUT_OUTPUT, argb ? argb : scr->root_visual, mask, &attrs));
+    if (err || xcb_connection_has_error(s->xcb)) {
+        free(err);
+        if (attrs.colormap) xcb_free_colormap(s->xcb, attrs.colormap);
+        return false;
+    }
+    s->xwin = win;
+    s->x11_argb_colormap = attrs.colormap;
+    return true;
+}
+
 UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     int screen_num = 0;
     s->xcb = xcb_connect(NULL, &screen_num);
@@ -1038,20 +1080,9 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
         ev_mask |= XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION;
     }
     bool override_redirect = s->no_key || s->is_overlay;
-    // XCB value list entries must match ascending numeric order of XCB_CW_* bitmasks:
-    // BACK_PIXEL (1<<1) < OVERRIDE_REDIRECT (1<<9) < EVENT_MASK (1<<11).
-    uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
-    uint32_t vals[3];
-    uint32_t vi = 0;
-    vals[vi++] = scr->black_pixel;
-    if (override_redirect) {
-        mask |= XCB_CW_OVERRIDE_REDIRECT;
-        vals[vi++] = 1u;
-    }
-    vals[vi++] = ev_mask;
-    s->xwin = xcb_generate_id(s->xcb);
-    xcb_create_window(s->xcb, XCB_COPY_FROM_PARENT, s->xwin, scr->root, 0, 0, (uint16_t)s->w_pt, (uint16_t)s->h_pt, 0,
-                      XCB_WINDOW_CLASS_INPUT_OUTPUT, scr->root_visual, mask, vals);
+    xcb_visualid_t argb = s->is_panel ? x11_argb_visual(scr) : XCB_NONE;
+    bool created = argb && x11_create_window(s, scr, ev_mask, override_redirect, argb);
+    if (!created && !x11_create_window(s, scr, ev_mask, override_redirect, XCB_NONE)) return false;
     uint32_t tlen = (uint32_t)strlen(s->title);
     xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8, tlen, s->title);
     xcb_atom_t net_wm_name = intern(s->xcb, "_NET_WM_NAME");
@@ -1444,6 +1475,7 @@ UI_LINUX_INTERNAL void teardown_x11(LinuxShell *s) {
     if (s->xkb_map) { xkb_keymap_unref(s->xkb_map); s->xkb_map = NULL; }
     if (s->xcb) {
         if (s->xwin) { xcb_destroy_window(s->xcb, s->xwin); s->xwin = 0; }
+        if (s->x11_argb_colormap) xcb_free_colormap(s->xcb, s->x11_argb_colormap);
         xcb_disconnect(s->xcb);
         s->xcb = NULL;
     }

@@ -101,6 +101,7 @@ struct UiGpu {
     WGPUTextureFormat   surface_fmt;
     WGPUTextureFormat   view_fmt;
     WGPUCompositeAlphaMode alpha_mode;
+    WGPUCompositeAlphaMode panel_alpha_mode;
     bool                surface_ok;
     bool                surface_configured;
     bool                headless;
@@ -276,8 +277,8 @@ static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
 }
 
 // Picks the swapchain format (an sRGB one, or an 8-bit one drawn through an sRGB view of it) and
-// an opaque alpha mode, before any pipeline is made for that format.
-static void choose_surface_format(UiGpu *g) {
+// the supported alpha modes before any pipeline is made for that format.
+static void choose_surface_format(UiGpu *g, UiSurfaceKind kind) {
     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
     if (wgpuSurfaceGetCapabilities(g->surface, g->adapter, &caps) != WGPUStatus_Success) return;
     WGPUTextureFormat pick = WGPUTextureFormat_Undefined;
@@ -293,8 +294,18 @@ static void choose_surface_format(UiGpu *g) {
         g->view_fmt = srgb_of(pick);
     }
     g->alpha_mode = WGPUCompositeAlphaMode_Auto;
+    g->panel_alpha_mode = WGPUCompositeAlphaMode_Auto;
     for (size_t i = 0; i < caps.alphaModeCount; i++) {
-        if (caps.alphaModes[i] == WGPUCompositeAlphaMode_Opaque) { g->alpha_mode = WGPUCompositeAlphaMode_Opaque; break; }
+        WGPUCompositeAlphaMode mode = caps.alphaModes[i];
+        if (mode == WGPUCompositeAlphaMode_Opaque) g->alpha_mode = mode;
+        // Vulkan on X11 often exposes only Opaque and Inherit. Inherit lets
+        // the compositor use the ARGB visual's premultiplied pixels.
+        if (mode == WGPUCompositeAlphaMode_Premultiplied) {
+            g->panel_alpha_mode = mode;
+        } else if (kind == UI_SURFACE_XCB && mode == WGPUCompositeAlphaMode_Inherit &&
+                   g->panel_alpha_mode == WGPUCompositeAlphaMode_Auto) {
+            g->panel_alpha_mode = mode;
+        }
     }
     wgpuSurfaceCapabilitiesFreeMembers(caps);
 }
@@ -537,14 +548,20 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     if (!g->device) { ui_gpu_destroy(g); return NULL; }
     g->queue = wgpuDeviceGetQueue(g->device);
 
-    if (!g->headless) choose_surface_format(g);
+    if (!g->headless) choose_surface_format(g, surf->kind);
     g->text = ui_text_create(g->scale);
-    if (!g->queue || !g->text || !make_pipelines(g) || !make_resources(g) || !configure_targets(g)) {
+    // Windowed targets are configured on first render, after the shell has
+    // selected the compositing mode. Headless readback needs its target now.
+    if (!g->queue || !g->text || !make_pipelines(g) || !make_resources(g) || (g->headless && !configure_targets(g))) {
         fprintf(stderr, "ui wgpu: could not build the renderer\n");
         ui_gpu_destroy(g);
         return NULL;
     }
     return g;
+}
+
+void ui_gpu_enable_transparency(UiGpu *g) {
+    if (g->panel_alpha_mode != WGPUCompositeAlphaMode_Auto) g->alpha_mode = g->panel_alpha_mode;
 }
 
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
@@ -1053,12 +1070,14 @@ uint64_t ui_gpu_render_scene(
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     g->prev_clip_count = cn;
 
-    // The opaque backing the Mac window keeps behind its content (sRGB 22, 22, 24).
+    bool transparent = g->alpha_mode == WGPUCompositeAlphaMode_Premultiplied ||
+                       g->alpha_mode == WGPUCompositeAlphaMode_Inherit;
     WGPURenderPassColorAttachment ca = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
     ca.view = view;
     ca.loadOp = WGPULoadOp_Clear;
     ca.storeOp = WGPUStoreOp_Store;
-    ca.clearValue = g->post_next ? (WGPUColor){0} : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
+    ca.clearValue = (transparent || g->post_next) ? (WGPUColor){0}
+        : (WGPUColor){ srgb_to_lin(22), srgb_to_lin(22), srgb_to_lin(24), 1.0 };
     WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     rpd.colorAttachmentCount = 1;
     rpd.colorAttachments = &ca;
@@ -1523,6 +1542,8 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     errno = ENOSYS;
     return NULL;
 }
+
+void ui_gpu_enable_transparency(UiGpu *g) { (void)g; }
 
 void ui_gpu_resize(UiGpu *g, uint32_t width_pt, uint32_t height_pt, float scale) {
     (void)g; (void)width_pt; (void)height_pt; (void)scale;
