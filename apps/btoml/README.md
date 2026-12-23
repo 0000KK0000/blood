@@ -46,9 +46,10 @@ printf 'enabled = true\n' | btoml --tagged
   endings (`\n` vs `\r\n`), and inline `# comments` stay byte-for-byte identical. Repeatable
   `--set`, `--set-str`, and `--del` flags execute in exact command-line order, and every result
   is re-validated against the TOML spec before writing.
-- **`-i` / `--in-place`** performs a durable, atomic, permission-preserving replacement (sibling
-  temp file, `fsync`, atomic rename) with zero temp leftovers on failure and never touches the
-  file on parse, conflict, or missing-key errors.
+- **`-i` / `--in-place`** follows symbolic links to their target regular file and performs a
+  durable, atomic, permission-preserving replacement (sibling temp file beside the resolved target,
+  `fsync`, atomic rename) with zero temp leftovers on failure and never touches the link or target
+  on parse, conflict, or missing-key errors.
 - **`btoml fmt`** normalizes spacing, headers, indentation, blank lines, and trailing newlines
   while preserving every comment and exact scalar value. `--check` exits `0` when already
   formatted and `1` when changes are needed without modifying files.

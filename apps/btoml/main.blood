@@ -447,29 +447,96 @@ priv fn write_stdout_bytes(bytes: [u8]) needs { std.sys.Stdio } fails { Fault } 
     if !ok { fail Fault.BrokenPipe }
 }
 
-/// Write `buf` to `path`. Regular / new files use durable atomic mode-preserving `Fs.write_os`;
+priv fn ensure_in_place_regular(kind: std.sys.FileKind, shown: str) fails { Fault } {
+    match kind {
+        .File => (),
+        .Dir => fail Fault.Io { path: shown.clone(), kind: std.sys.IoKind.IsDir },
+        .Symlink | .Other => fail Fault.Io { path: shown.clone(), kind: std.sys.IoKind.Invalid },
+    }
+}
+
+/// Resolve an `--in-place` (`-i`) operand to the regular file to replace atomically:
+/// - Regular files (including raw non-UTF-8 `OsPath` operands) return unchanged without UTF-8
+///   round-tripping.
+/// - Symbolic links (direct, relative, cross-directory, or chained) are followed to their final
+///   regular-file target so the atomic sibling temp + `fsync` + `rename` updates the target in its
+///   own parent directory while keeping every symlink and the target's permission bits intact.
+/// - Directories, dangling symlinks, symlink loops, and special files (devices/FIFOs/sockets) fail
+///   closed before creating any temp file.
+priv fn resolve_in_place_target(path: std.path.OsPath) -> std.path.OsPath needs { std.sys.Fs } fails { Fault } {
+    let shown: str = path.display_safe()
+    let raw: [u8] = path.view_of()
+    if raw.len == 0u64 {
+        fail Fault.Io { path: shown, kind: std.sys.IoKind.NotFound }
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if std.path.is_sep_in(flavor, raw[raw.len - 1u64]) {
+        fail Fault.Io { path: shown, kind: std.sys.IoKind.IsDir }
+    }
+    let lst: std.sys.Stat = try {
+        std.sys.Fs.stat_os(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fault.Io { path: shown.clone(), kind },
+    }
+    if !(lst.kind is std.sys.FileKind.Symlink) {
+        ensure_in_place_regular(lst.kind, shown)?
+        return std.path.OsPath.from_bytes(raw)
+    }
+    let followed: std.sys.Stat = try {
+        std.sys.Fs.stat_follow_os(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fault.Io { path: shown.clone(), kind },
+    }
+    ensure_in_place_regular(followed.kind, shown)?
+    let utf8_path: str = try {
+        path.to_str()?
+    } catch {
+        std.Malformed { .. } => fail Fault.Io { path: shown.clone(), kind: std.sys.IoKind.Invalid },
+    }
+    let resolved_str: str = try {
+        std.sys.Fs.resolve(utf8_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fault.Io { path: shown.clone(), kind },
+    }
+    let resolved: std.path.OsPath = std.path.OsPath.from_str(resolved_str)
+    let rst: std.sys.Stat = try {
+        std.sys.Fs.stat_os(resolved)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fault.Io { path: shown.clone(), kind },
+    }
+    ensure_in_place_regular(rst.kind, shown)?
+    resolved
+}
+
+/// Write `buf` to `-o path`. Regular / new files use durable atomic mode-preserving `Fs.write_os`;
 /// special device targets (e.g. `-o /dev/null`, `-o /dev/full`) write directly to the device.
-priv fn write_file_bytes(path: std.path.OsPath, move buf: std.bytes.Bytes, in_place: bool) needs { std.sys.Fs } fails { Fault } {
+priv fn write_output_file(path: std.path.OsPath, move buf: std.bytes.Bytes) needs { std.sys.Fs } fails { Fault } {
     try {
-        if !in_place {
-            let existing: Option<std.sys.Stat> = try {
-                .Some(std.sys.Fs.stat_follow_os(path)?)
-            } catch {
-                std.sys.IoError { .. } => .None,
+        let existing: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.stat_follow_os(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if existing is .Some(st) && st.kind is std.sys.FileKind.Other {
+            let fd: std.os.Fd = std.sys.Fs.open_mode_os(path, std.sys.OpenHow.WriteOnly, 420)?
+            {
+                errdefer std.sys.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, buf.view_of())?
             }
-            if existing is .Some(st) && st.kind is std.sys.FileKind.Other {
-                let fd: std.os.Fd = std.sys.Fs.open_mode_os(path, std.sys.OpenHow.WriteOnly, 420)?
-                {
-                    errdefer std.sys.close_quiet(move fd)
-                    std.sys.Fs.write_all(fd, buf.view_of())?
-                }
-                std.sys.Fs.close(move fd)?
-                return
-            }
+            std.sys.Fs.close(move fd)?
+            return
         }
         std.sys.Fs.write_os(path, std.bytes.Bytes.into_vec(move buf))?
     } catch {
         std.sys.IoError { kind, .. } => fail Fault.Io { path: path.display_safe(), kind },
+    }
+}
+
+priv fn write_in_place_file(orig_path: std.path.OsPath, resolved_path: std.path.OsPath, move buf: std.bytes.Bytes) needs { std.sys.Fs } fails { Fault } {
+    try {
+        std.sys.Fs.write_os(resolved_path, std.bytes.Bytes.into_vec(move buf))?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fault.Io { path: orig_path.display_safe(), kind },
     }
 }
 
@@ -481,13 +548,14 @@ priv fn emit_bytes(
 ) needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
     match dest {
         .Stdout => write_stdout_bytes(out.view_of())?,
-        .File(path) => write_file_bytes(path, move out, false)?,
+        .File(path) => write_output_file(path, move out)?,
         .InPlace => {
-            if std.bytes.eq(orig, out.view_of()) { return }
             let .Some(target) = in_file else {
                 fail Fault.Usage("btoml: --in-place requires a FILE operand")
             }
-            write_file_bytes(target, move out, true)?
+            let resolved: std.path.OsPath = resolve_in_place_target(target)?
+            if std.bytes.eq(orig, out.view_of()) { return }
+            write_in_place_file(target, resolved, move out)?
         },
     }
 }
