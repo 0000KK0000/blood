@@ -1,0 +1,307 @@
+/// Blood's cryptography and TLS are EARLY PRE-ALPHA and UNAUDITED. Do not use them in production.
+/// Their APIs will change. `mysql_native_password` (SHA-1) and `caching_sha2_password` (SHA-256)
+/// invoke `std.crypto` even without TLS.
+///
+/// Pure authentication digest helpers, `AuthSwitchRequest`/`AuthMoreData` decoders, and the
+/// handshake authentication state machine.
+namespace mysql
+
+priv const MAX_HASH_PASSWORD_LEN: u64 = (1u64 << 61u64) - 1u64
+
+/// Computes the `mysql_native_password` authentication response:
+/// empty `password` yields `[]`; otherwise
+/// `SHA1(password) XOR SHA1(scramble[0..20] || SHA1(SHA1(password)))`.
+///
+/// Wipes intermediate digests and hash state via `defer` (runtime traps skip `defer`).
+pub fn native_password_response(password: [u8], scramble: [u8]) -> Vec<u8> fails { Error } {
+    if password.len() == 0u64 {
+        return []
+    }
+    if password.len() > MAX_HASH_PASSWORD_LEN {
+        fail Error.Auth("password length exceeds SHA-1 limit")
+    }
+    if scramble.len() < SCRAMBLE_LEN {
+        fail Error.Auth("mysql_native_password scramble must be at least 20 bytes")
+    }
+    let stage1: [u8; 20] = [0u8; 20]
+    defer std.mem.volatile_zero(mut stage1)
+    let stage2: [u8; 20] = [0u8; 20]
+    defer std.mem.volatile_zero(mut stage2)
+    let stage3: [u8; 20] = [0u8; 20]
+    defer std.mem.volatile_zero(mut stage3)
+
+    std.crypto.sha1_into(password, mut stage1)
+    std.crypto.sha1_into(stage1, mut stage2)
+    let hasher: std.crypto.Sha1 = std.crypto.Sha1.new()
+    defer hasher.wipe()
+    hasher.update(scramble[0u64..SCRAMBLE_LEN])
+    hasher.update(stage2)
+    hasher.finish_into_wipe(mut stage3)
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(20u64)
+    for i in 0u64..20u64 {
+        out.push(stage1[i] ^ stage3[i])
+    }
+    out
+}
+
+/// Computes the `caching_sha2_password` fast-authentication response:
+/// empty `password` yields `[]`; otherwise
+/// `SHA256(password) XOR SHA256(SHA256(SHA256(password)) || scramble[0..20])`.
+///
+/// Note that the concatenation order is `stage2 || scramble`, opposite to `mysql_native_password`.
+/// Wipes intermediate digests and hash state via `defer` (runtime traps skip `defer`).
+pub fn caching_sha2_fast_response(password: [u8], scramble: [u8]) -> Vec<u8> fails { Error } {
+    if password.len() == 0u64 {
+        return []
+    }
+    if password.len() > MAX_HASH_PASSWORD_LEN {
+        fail Error.Auth("password length exceeds SHA-256 limit")
+    }
+    if scramble.len() < SCRAMBLE_LEN {
+        fail Error.Auth("caching_sha2_password scramble must be at least 20 bytes")
+    }
+    let stage1: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut stage1)
+    let stage2: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut stage2)
+    let stage3: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut stage3)
+
+    std.crypto.sha256_into(password, mut stage1)
+    std.crypto.sha256_into(stage1, mut stage2)
+    let hasher: std.crypto.Sha256 = std.crypto.Sha256.new()
+    defer hasher.wipe()
+    hasher.update(stage2)
+    hasher.update(scramble[0u64..SCRAMBLE_LEN])
+    hasher.finish_into_wipe(mut stage3)
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for i in 0u64..32u64 {
+        out.push(stage1[i] ^ stage3[i])
+    }
+    out
+}
+
+/// Appends `password || 0x00` for `caching_sha2_password` full authentication over TLS or a Unix
+/// socket, rejecting embedded NUL bytes to prevent silent truncation.
+pub fn encode_cleartext_password(password: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if has_nul_byte(password) {
+        fail Error.Auth("NUL byte not allowed in password")
+    }
+    out.push_bytes(password)
+    out.push_byte(0u8)
+}
+
+/// Supported MySQL authentication plugins.
+@derive(Copy, Eq, Show)
+pub enum AuthPlugin {
+    NativePassword,
+    CachingSha2Password,
+}
+
+/// Parses an authentication plugin name into `AuthPlugin`, rejecting unsupported plugins.
+pub fn AuthPlugin.from_name(name: str) -> AuthPlugin fails { Error } {
+    if name == AUTH_PLUGIN_NATIVE {
+        return .NativePassword
+    }
+    if name == AUTH_PLUGIN_CACHING_SHA2 {
+        return .CachingSha2Password
+    }
+    fail Error.Unsupported("unsupported MySQL authentication plugin")
+}
+
+/// Returns the canonical wire plugin name for `plugin`.
+pub fn AuthPlugin.name(plugin: AuthPlugin) -> str {
+    match plugin {
+        .NativePassword => AUTH_PLUGIN_NATIVE,
+        .CachingSha2Password => AUTH_PLUGIN_CACHING_SHA2,
+    }
+}
+
+/// Appends the initial or auth-switch response payload for `plugin` into `out`, wiping any
+/// temporary digest buffer before returning.
+pub fn encode_auth_response(
+    plugin: AuthPlugin,
+    password: [u8],
+    scramble: [u8],
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let digest: Vec<u8> = match plugin {
+        .NativePassword => native_password_response(password, scramble)?,
+        .CachingSha2Password => caching_sha2_fast_response(password, scramble)?,
+    }
+    defer digest.zeroize()
+    out.push_bytes(digest.view_of())
+}
+
+/// Parsed `AuthSwitchRequest` (`0xFE`) sent during handshake authentication.
+@derive(Eq, Show)
+pub struct AuthSwitchRequest {
+    pub plugin: str,
+    pub scramble: Vec<u8>,
+}
+
+/// Decodes a server `AuthSwitchRequest` (`0xFE`) packet body.
+///
+/// Rejects the legacy 1-byte `OldAuthSwitchRequest` (`[0xFE]`) and strips a single trailing NUL
+/// byte only when the remaining scramble exceeds `SCRAMBLE_LEN` (20) bytes, so an unterminated
+/// 20-byte scramble ending in `0x00` is preserved intact.
+pub fn decode_auth_switch_request(body: [u8]) -> AuthSwitchRequest fails { Error } {
+    let n: u64 = body.len()
+    if n == 0u64 || body[0u64] != PKT_EOF {
+        fail Error.Protocol("expected AuthSwitchRequest packet")
+    }
+    if n == 1u64 {
+        fail Error.Unsupported("mysql_old_password authentication is not supported")
+    }
+    let pos: u64 = 1u64
+    let plugin: str = read_cstr(body, mut pos, "AuthSwitchRequest plugin")?
+    let rem_len: u64 = n - pos
+    let rem_end: u64 = if rem_len > SCRAMBLE_LEN && body[n - 1u64] == 0u8 { n - 1u64 } else { n }
+    let scramble: Vec<u8> = slice_to_vec(body[pos..rem_end])
+    AuthSwitchRequest { plugin, scramble }
+}
+
+/// Parsed `AuthMoreData` (`0x01`) packet sent during handshake authentication.
+@derive(Eq, Show)
+pub enum AuthMoreData {
+    /// `[0x01, 0x03]` — `caching_sha2_password` fast authentication succeeded; await `OK_Packet`.
+    FastAuthOk,
+    /// `[0x01, 0x04]` — `caching_sha2_password` requires full authentication.
+    PerformFullAuth,
+    /// Any other non-empty `AuthMoreData` payload.
+    Other(Vec<u8>),
+}
+
+/// Decodes a server `AuthMoreData` (`0x01`) packet body.
+pub fn decode_auth_more_data(body: [u8]) -> AuthMoreData fails { Error } {
+    let n: u64 = body.len()
+    if n < 2u64 || body[0u64] != PKT_AUTH_MORE_DATA {
+        fail Error.Protocol("invalid or truncated AuthMoreData packet")
+    }
+    if n == 2u64 && body[1u64] == AUTH_MORE_FAST_OK {
+        return .FastAuthOk
+    }
+    if n == 2u64 && body[1u64] == AUTH_MORE_FULL_AUTH {
+        return .PerformFullAuth
+    }
+    .Other(slice_to_vec(body[1u64..n]))
+}
+
+/// Next caller action returned by `AuthState.step`.
+///
+/// Outbound secret/response bytes are written directly into the caller's `mut out` buffer rather
+/// than stored in this enum, avoiding accidental copies or printing via `std.Show`.
+@derive(Eq, Show)
+pub enum AuthStep {
+    /// Send the unframed payload appended to `out` (then zeroize `out`) and read the next packet.
+    SendResponse,
+    /// Wait for the next packet (for example, `OK_Packet` after `AuthMoreData.FastAuthOk`).
+    AwaitMore,
+    /// Authentication succeeded with the decoded `OK_Packet`.
+    Complete(OkPacket),
+}
+
+@derive(Copy, Eq, Show)
+priv enum AuthPhase {
+    Initial,
+    AwaitingFinalOk,
+    Done,
+}
+
+/// Pure handshake authentication state helper tracking active plugin, switch count (capped at
+/// `MAX_AUTH_SWITCHES = 2`), phase, and whether the underlying transport is confidential (`TLS`
+/// or Unix domain socket).
+@derive(Copy, Eq, Show)
+pub struct AuthState {
+    priv plugin: AuthPlugin,
+    priv switches: u8,
+    priv secure_channel: bool,
+    priv phase: AuthPhase,
+}
+
+/// Creates a new `AuthState` after sending the initial `HandshakeResponse41` for `plugin`.
+pub fn AuthState.new(plugin: AuthPlugin, secure_channel: bool) -> AuthState {
+    AuthState {
+        plugin,
+        switches: 0u8,
+        secure_channel,
+        phase: .Initial,
+    }
+}
+
+/// Returns the currently active `AuthPlugin`.
+pub fn AuthState.plugin(s: AuthState) -> AuthPlugin { s.plugin }
+
+/// Returns how many `AuthSwitchRequest` transitions have occurred so far.
+pub fn AuthState.switches(s: AuthState) -> u8 { s.switches }
+
+/// Advances the authentication state machine on the next server packet `body`, appending any
+/// reply payload into `out` (callers should zeroize `out` after transmitting it).
+pub fn AuthState.step(
+    mut s: AuthState,
+    body: [u8],
+    caps: u32,
+    password: [u8],
+    mut out: std.bytes.Bytes,
+) -> AuthStep fails { Error } {
+    if s.phase is .Done {
+        fail Error.Protocol("unexpected auth packet after authentication completed")
+    }
+    let n: u64 = body.len()
+    if n == 0u64 {
+        fail Error.Protocol("empty auth packet")
+    }
+    let out_start: u64 = out.len()
+    errdefer out.truncate_zeroize(out_start)
+
+    let tag: u8 = body[0u64]
+    if tag == PKT_ERR {
+        let srv: ServerError = decode_err(body, caps)?
+        fail Error.Server(move srv)
+    }
+    if tag == PKT_OK {
+        let ok: OkPacket = decode_ok(body, caps)?
+        s.phase = .Done
+        return .Complete(move ok)
+    }
+    if s.phase is .AwaitingFinalOk {
+        fail Error.Protocol("expected OK or ERR after final authentication step")
+    }
+    if tag == PKT_EOF {
+        if (caps & CLIENT_PLUGIN_AUTH) == 0u32 {
+            fail Error.Protocol("unexpected AuthSwitchRequest without CLIENT_PLUGIN_AUTH")
+        }
+        if s.switches >= MAX_AUTH_SWITCHES {
+            fail Error.Auth("exceeded maximum authentication plugin switches")
+        }
+        let req: AuthSwitchRequest = decode_auth_switch_request(body)?
+        let next_plugin: AuthPlugin = AuthPlugin.from_name(req.plugin)?
+        encode_auth_response(next_plugin, password, req.scramble.view_of(), mut out)?
+        s.switches += 1u8
+        s.plugin = next_plugin
+        return .SendResponse
+    }
+    if tag == PKT_AUTH_MORE_DATA {
+        if s.plugin is .NativePassword {
+            fail Error.Protocol("unexpected AuthMoreData for mysql_native_password")
+        }
+        match decode_auth_more_data(body)? {
+            .FastAuthOk => {
+                s.phase = .AwaitingFinalOk
+                return .AwaitMore
+            },
+            .PerformFullAuth => {
+                if !s.secure_channel {
+                    fail Error.Auth("caching_sha2_password full authentication requires TLS or a Unix socket")
+                }
+                encode_cleartext_password(password, mut out)?
+                s.phase = .AwaitingFinalOk
+                return .SendResponse
+            },
+            .Other(_) => fail Error.Auth("unsupported AuthMoreData payload"),
+        }
+    }
+    fail Error.Protocol("unexpected packet during authentication")
+}

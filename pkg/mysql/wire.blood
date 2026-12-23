@@ -1,0 +1,615 @@
+/// Blood's cryptography and TLS are EARLY PRE-ALPHA and UNAUDITED. Do not use them in production.
+/// Their APIs will change. Auth plugins use `std.crypto` even without TLS.
+///
+/// MySQL / MariaDB packet framing, handshake/response codecs, `OK`/`ERR`/`EOF`/`ColumnDesc`
+/// decoders, `0xFE` packet disambiguation helpers, and `COM_*` command encoders.
+namespace mysql
+
+/// Transaction state derived from `STATUS_IN_TRANS` (MySQL has no aborted transaction-block state).
+@derive(Copy, Eq, Show)
+pub enum TxStatus {
+    Idle,
+    InTx,
+}
+
+/// Derives `TxStatus` from server status flags.
+pub fn TxStatus.from_status_flags(flags: u16) -> TxStatus {
+    if (flags & STATUS_IN_TRANS) != 0u16 { .InTx } else { .Idle }
+}
+
+/// Parsed server `HandshakeV10` greeting packet.
+@derive(Eq, Show)
+pub struct HandshakeV10 {
+    pub protocol_version: u8,
+    pub server_version: str,
+    pub connection_id: u32,
+    pub scramble: Vec<u8>,
+    pub capabilities: u32,
+    pub charset: u8,
+    pub status_flags: u16,
+    pub auth_plugin: str,
+}
+
+/// Parsed `OK_Packet` (header `0x00`, or `0xFE` under `CLIENT_DEPRECATE_EOF`).
+@derive(Eq, Show)
+pub struct OkPacket {
+    pub rows_affected: u64,
+    pub last_insert_id: u64,
+    pub status_flags: u16,
+    pub warnings: u16,
+    pub info: str,
+}
+
+/// Parsed `EOF_Packet` (`0xFE`, `< 9` bytes).
+@derive(Copy, Eq, Show)
+pub struct EofPacket {
+    pub warnings: u16,
+    pub status_flags: u16,
+}
+
+/// Parsed `ColumnDefinition41` metadata packet.
+@derive(Eq, Show)
+pub struct ColumnDesc {
+    pub schema: str,
+    pub table: str,
+    pub org_table: str,
+    pub name: str,
+    pub org_name: str,
+    pub charset: u16,
+    pub column_length: u32,
+    pub field_type: u8,
+    pub flags: u16,
+    pub decimals: u8,
+}
+
+/// Parsed `COM_STMT_PREPARE_OK` response packet.
+@derive(Copy, Eq, Show)
+pub struct StmtPrepareOk {
+    pub stmt_id: u32,
+    pub num_columns: u16,
+    pub num_params: u16,
+    pub warning_count: u16,
+}
+
+/// Splits `payload` into one or more framed MySQL packets (`u24` LE length + wrapping `u8` `seq`)
+/// and appends them to `out`, advancing `seq` past the last emitted frame.
+///
+/// Emits a single zero-length packet for an empty `payload`, splits at `MAX_FRAME_PAYLOAD`
+/// (`0xFFFFFF`), and appends a trailing zero-length packet whenever `payload.len() % 0xFFFFFF == 0`.
+/// Fails with `Error.Protocol` when `payload.len() > max_bytes`.
+pub fn encode_packets(
+    payload: [u8],
+    mut seq: u8,
+    max_bytes: u64,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let total: u64 = payload.len()
+    if total > max_bytes {
+        fail Error.Protocol("packet payload exceeds max_packet_bytes")
+    }
+    let offset: u64 = 0u64
+    let cur_seq: u8 = seq
+    while true {
+        let remaining: u64 = total - offset
+        let chunk: u64 = if remaining >= MAX_FRAME_PAYLOAD { MAX_FRAME_PAYLOAD } else { remaining }
+        out.push_u24_le(chunk.to_u32())
+        out.push_byte(cur_seq)
+        cur_seq = wrapping_inc_u8(cur_seq)
+        if chunk > 0u64 {
+            out.push_bytes(payload[offset..(offset + chunk)])
+            offset += chunk
+        }
+        if chunk < MAX_FRAME_PAYLOAD {
+            break
+        }
+    }
+    seq = cur_seq
+}
+
+/// Decodes the 4-byte MySQL packet header at the start of `buf` into `(payload_len, seq)`,
+/// returning `None` when fewer than 4 bytes are available.
+pub fn decode_packet_header(buf: [u8]) -> Option<(u32, u8)> {
+    if buf.len() < PACKET_HEADER_LEN {
+        return .None
+    }
+    .Some((std.bytes.load_u24_le(buf, 0u64), buf[3u64]))
+}
+
+/// Reassembles one complete logical MySQL packet (including `0xFFFFFF` continuations) from the
+/// front of `frames` into `out`, verifying wrapping sequence IDs starting at `seq` and enforcing
+/// `max_bytes`.
+///
+/// Returns `Some(bytes_consumed)` and advances `seq` when a complete logical packet is available,
+/// or `None` without modifying `seq` or `out` when more bytes are needed.
+pub fn decode_packets(
+    frames: [u8],
+    mut seq: u8,
+    max_bytes: u64,
+    mut out: std.bytes.Bytes,
+) -> Option<u64> fails { Error } {
+    let n: u64 = frames.len()
+    // Pass 1: validate framing, sequence IDs, and total size before copying any bytes into `out`.
+    let scan: u64 = 0u64
+    let total_payload: u64 = 0u64
+    let cur_seq: u8 = seq
+    while true {
+        if n - scan < PACKET_HEADER_LEN {
+            return .None
+        }
+        let chunk_len: u64 = std.bytes.load_u24_le(frames, scan).to_u64()
+        if frames[scan + 3u64] != cur_seq {
+            fail Error.Protocol("MySQL packet sequence ID mismatch")
+        }
+        if max_bytes < total_payload || max_bytes - total_payload < chunk_len {
+            fail Error.Protocol("reassembled packet exceeds max_packet_bytes")
+        }
+        let body_start: u64 = scan + PACKET_HEADER_LEN
+        if n - body_start < chunk_len {
+            return .None
+        }
+        total_payload += chunk_len
+        scan = body_start + chunk_len
+        cur_seq = wrapping_inc_u8(cur_seq)
+        if chunk_len < MAX_FRAME_PAYLOAD {
+            break
+        }
+    }
+    // Pass 2: complete logical packet is verified; reserve once and append payloads.
+    out.reserve(total_payload)
+    let pos: u64 = 0u64
+    while pos < scan {
+        let chunk_len: u64 = std.bytes.load_u24_le(frames, pos).to_u64()
+        let body_start: u64 = pos + PACKET_HEADER_LEN
+        if chunk_len > 0u64 {
+            out.push_bytes(frames[body_start..(body_start + chunk_len)])
+        }
+        pos = body_start + chunk_len
+    }
+    seq = cur_seq
+    .Some(scan)
+}
+
+/// True when `body` is a MySQL `EOF_Packet` (`0xFE` with length `< 9`, distinct from a `>= 9`-byte
+/// text-row cell starting with `0xFE`).
+pub fn is_eof_packet(body: [u8]) -> bool {
+    let n: u64 = body.len()
+    n >= 1u64 && body[0u64] == PKT_EOF && n < 9u64
+}
+
+/// True when `body` is an `OK_Packet` (`0x00`, or `0xFE` of length `7..0xFFFFFF` when
+/// `CLIENT_DEPRECATE_EOF` is set and `expecting_eof` is `false`).
+pub fn is_ok_packet(body: [u8], caps: u32, expecting_eof: bool) -> bool {
+    let n: u64 = body.len()
+    if n == 0u64 {
+        return false
+    }
+    let tag: u8 = body[0u64]
+    if tag == PKT_OK {
+        return if (caps & CLIENT_PROTOCOL_41) != 0u32 { n >= 7u64 } else { n >= 3u64 }
+    }
+    if tag == PKT_EOF && (caps & CLIENT_DEPRECATE_EOF) != 0u32 && !expecting_eof {
+        return n >= 7u64 && n < MAX_FRAME_PAYLOAD
+    }
+    false
+}
+
+/// True when `body` terminates a result-set row stream (`0xFE` `OK_Packet` of length `7..0xFFFFFF`
+/// under `CLIENT_DEPRECATE_EOF`, otherwise `EOF_Packet` of length `< 9`).
+pub fn is_resultset_end(body: [u8], caps: u32) -> bool {
+    if (caps & CLIENT_DEPRECATE_EOF) != 0u32 {
+        let n: u64 = body.len()
+        n >= 7u64 && body[0u64] == PKT_EOF && n < MAX_FRAME_PAYLOAD
+    } else {
+        is_eof_packet(body)
+    }
+}
+
+/// Encodes the 32-byte unframed `SSLRequest` payload into `out`, stripping `CLIENT_FORBIDDEN_MASK`.
+pub fn encode_ssl_request(caps: u32, max_packet: u32, collation: u8, mut out: std.bytes.Bytes) {
+    out.push_u32_le(caps & (CLIENT_FORBIDDEN_MASK ^ 0xFFFF_FFFFu32))
+    out.push_u32_le(max_packet)
+    out.push_byte(collation)
+    let start: u64 = out.len()
+    out.resize(start + 23u64, 0u8)
+}
+
+/// Encodes an unframed `HandshakeResponse41` payload into `out`.
+///
+/// Rejects any capability bit in `CLIENT_FORBIDDEN_MASK`, embedded NUL bytes in `user`, `database`,
+/// or `auth_plugin`, and oversized/NUL-containing `auth_response` values when the negotiated
+/// capability flags cannot frame them.
+pub fn encode_handshake_response41(
+    caps: u32,
+    max_packet: u32,
+    collation: u8,
+    user: str,
+    auth_response: [u8],
+    database: str,
+    auth_plugin: str,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    if (caps & CLIENT_FORBIDDEN_MASK) != 0u32 {
+        fail Error.Protocol("forbidden MySQL client capability requested")
+    }
+    if (caps & CLIENT_PROTOCOL_41) == 0u32 {
+        fail Error.Protocol("HandshakeResponse41 requires CLIENT_PROTOCOL_41")
+    }
+    if !is_utf8_collation(collation) {
+        fail Error.Config("unsupported non-UTF-8 connection collation")
+    }
+    let user_bs: [u8] = user
+    if has_nul_byte(user_bs) {
+        fail Error.Config("NUL byte not allowed in user")
+    }
+    let db_bs: [u8] = database
+    if has_nul_byte(db_bs) {
+        fail Error.Config("NUL byte not allowed in database")
+    }
+    let plugin_bs: [u8] = auth_plugin
+    if has_nul_byte(plugin_bs) {
+        fail Error.Config("NUL byte not allowed in auth_plugin")
+    }
+    let use_lenenc: bool = (caps & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) != 0u32
+    let use_secure: bool = (caps & CLIENT_SECURE_CONNECTION) != 0u32
+    if !use_lenenc && use_secure && auth_response.len() > 255u64 {
+        fail Error.Protocol("auth response exceeds 255 bytes without lenenc capability")
+    }
+    if !use_lenenc && !use_secure && has_nul_byte(auth_response) {
+        fail Error.Protocol("NUL byte in auth response without length-prefixed capability")
+    }
+    let start_len: u64 = out.len()
+    errdefer out.truncate_zeroize(start_len)
+
+    out.push_u32_le(caps)
+    out.push_u32_le(max_packet)
+    out.push_byte(collation)
+    let pad_start: u64 = out.len()
+    out.resize(pad_start + 23u64, 0u8)
+    out.push_str(user)
+    out.push_byte(0u8)
+    if use_lenenc {
+        encode_lenenc_bytes(auth_response, mut out)
+    } else if use_secure {
+        out.push_byte(auth_response.len().to_u8())
+        out.push_bytes(auth_response)
+    } else {
+        out.push_bytes(auth_response)
+        out.push_byte(0u8)
+    }
+    if (caps & CLIENT_CONNECT_WITH_DB) != 0u32 {
+        out.push_str(database)
+        out.push_byte(0u8)
+    }
+    if (caps & CLIENT_PLUGIN_AUTH) != 0u32 {
+        out.push_str(auth_plugin)
+        out.push_byte(0u8)
+    }
+}
+
+/// Decodes a server `HandshakeV10` packet body.
+///
+/// Surfaces early `0xFF` `ERR_Packet` replies as `Error.Server`, rejects protocol versions other
+/// than `10` and pre-4.1 servers missing `CLIENT_PROTOCOL_41`, ignores MariaDB extended-capability
+/// bytes in the 10-byte reserved slot, and strips at most one trailing NUL terminator from
+/// `auth_plugin_data_part_2` (preserving any legitimate trailing `0x00` inside a 20-byte scramble).
+pub fn decode_handshake_v10(body: [u8]) -> HandshakeV10 fails { Error } {
+    let n: u64 = body.len()
+    if n == 0u64 {
+        fail Error.Protocol("empty handshake packet")
+    }
+    let protocol_version: u8 = body[0u64]
+    if protocol_version == PKT_ERR {
+        let err_caps: u32 = if n >= 9u64 && body[3u64] == '#' && is_ascii_sqlstate(body[4u64..9u64]) {
+            CLIENT_PROTOCOL_41
+        } else {
+            0u32
+        }
+        let srv: ServerError = decode_err(body, err_caps)?
+        fail Error.Server(move srv)
+    }
+    if protocol_version != PROTOCOL_VERSION {
+        fail Error.Unsupported("unsupported MySQL protocol version (expected 10)")
+    }
+    let pos: u64 = 1u64
+    let server_version: str = read_cstr(body, mut pos, "HandshakeV10 server_version")?
+    ensure_remaining(n, pos, 4u64 + SCRAMBLE_PART1_LEN + 1u64 + 2u64, "HandshakeV10 fixed fields")?
+    let connection_id: u32 = std.bytes.load_u32_le(body, pos)
+    pos += 4u64
+    let part1_start: u64 = pos
+    pos += SCRAMBLE_PART1_LEN
+    if body[pos] != 0u8 {
+        fail Error.Protocol("non-zero filler byte in HandshakeV10")
+    }
+    pos += 1u64
+    let cap_lo: u32 = std.bytes.load_u16_le(body, pos).to_u32()
+    pos += 2u64
+
+    let charset: u8 = 0u8
+    let status_flags: u16 = 0u16
+    let cap_hi: u32 = 0u32
+    let auth_data_len: u8 = 0u8
+    if pos < n {
+        ensure_remaining(n, pos, 16u64, "HandshakeV10 extended fields")?
+        charset = body[pos]
+        pos += 1u64
+        status_flags = std.bytes.load_u16_le(body, pos)
+        pos += 2u64
+        cap_hi = std.bytes.load_u16_le(body, pos).to_u32()
+        pos += 2u64
+        auth_data_len = body[pos]
+        pos += 1u64
+        // 10 reserved bytes (MariaDB stores extended capability flags in the last 4 bytes).
+        pos += 10u64
+    }
+    let capabilities: u32 = cap_lo | (cap_hi << 16u32)
+    if (capabilities & CLIENT_PROTOCOL_41) == 0u32 {
+        fail Error.Unsupported("server does not support MySQL 4.1 protocol")
+    }
+    if (capabilities & CLIENT_SECURE_CONNECTION) == 0u32 {
+        fail Error.Unsupported("server does not support CLIENT_SECURE_CONNECTION")
+    }
+    if (capabilities & CLIENT_PLUGIN_AUTH) != 0u32 && auth_data_len != 0u8 && auth_data_len < 20u8 {
+        fail Error.Protocol("HandshakeV10 auth_plugin_data_len must be 0 or at least 20")
+    }
+    let scramble: Vec<u8> = Vec.with_capacity<u8>(SCRAMBLE_LEN)
+    scramble.push_bytes(body[part1_start..(part1_start + SCRAMBLE_PART1_LEN)])
+    let len2: u64 = if (capabilities & CLIENT_PLUGIN_AUTH) != 0u32 && auth_data_len > 21u8 {
+        (auth_data_len - 8u8).to_u64()
+    } else {
+        13u64
+    }
+    ensure_remaining(n, pos, len2, "HandshakeV10 auth plugin data")?
+    let part2_use: u64 = if len2 > 0u64 && body[pos + len2 - 1u64] == 0u8 { len2 - 1u64 } else { len2 }
+    if part2_use > 0u64 {
+        scramble.push_bytes(body[pos..(pos + part2_use)])
+    }
+    pos += len2
+    let auth_plugin: str = ""
+    if (capabilities & CLIENT_PLUGIN_AUTH) != 0u32 {
+        if pos >= n {
+            fail Error.Protocol("missing HandshakeV10 auth_plugin")
+        }
+        let hit: u64 = std.bytes.find_byte(body, pos, n, 0u8)
+        if hit < n {
+            auth_plugin = decode_utf8_protocol(body[pos..hit], "HandshakeV10 auth_plugin")?
+            pos = hit + 1u64
+        } else {
+            // Some MySQL 5.5 servers omit the final NUL byte on auth_plugin_name (Bug #59453).
+            auth_plugin = decode_utf8_protocol(body[pos..n], "HandshakeV10 auth_plugin")?
+            pos = n
+        }
+    }
+    if pos != n {
+        fail Error.Protocol("trailing bytes in HandshakeV10")
+    }
+    HandshakeV10 {
+        protocol_version,
+        server_version,
+        connection_id,
+        scramble,
+        capabilities,
+        charset,
+        status_flags,
+        auth_plugin,
+    }
+}
+
+/// Decodes a MySQL `OK_Packet` (`0x00`, or `0xFE` of length `7..0xFFFFFF` when
+/// `CLIENT_DEPRECATE_EOF` is set in `caps`).
+pub fn decode_ok(body: [u8], caps: u32) -> OkPacket fails { Error } {
+    let n: u64 = body.len()
+    if n == 0u64 {
+        fail Error.Protocol("empty OK packet")
+    }
+    let tag: u8 = body[0u64]
+    if tag != PKT_OK {
+        if !(tag == PKT_EOF && (caps & CLIENT_DEPRECATE_EOF) != 0u32 && n >= 7u64 && n < MAX_FRAME_PAYLOAD) {
+            fail Error.Protocol("expected OK packet")
+        }
+    }
+    let pos: u64 = 1u64
+    let rows_affected: u64 = decode_lenenc_int(body, mut pos)?
+    let last_insert_id: u64 = decode_lenenc_int(body, mut pos)?
+    let status_flags: u16 = 0u16
+    let warnings: u16 = 0u16
+    if (caps & CLIENT_PROTOCOL_41) != 0u32 {
+        ensure_remaining(n, pos, 4u64, "OK status and warnings")?
+        status_flags = std.bytes.load_u16_le(body, pos)
+        warnings = std.bytes.load_u16_le(body, pos + 2u64)
+        pos += 4u64
+    } else if (caps & CLIENT_TRANSACTIONS) != 0u32 {
+        ensure_remaining(n, pos, 2u64, "OK status flags")?
+        status_flags = std.bytes.load_u16_le(body, pos)
+        pos += 2u64
+    }
+    let info: str = if (caps & CLIENT_SESSION_TRACK) != 0u32 {
+        let session_changed: bool = (status_flags & STATUS_SESSION_STATE_CHANGED) != 0u16
+        if pos < n || session_changed {
+            let s: str = decode_lenenc_str(body, mut pos, "OK info")?
+            if session_changed {
+                let _: (u64, u64) = decode_lenenc_bytes_span(body, mut pos)?
+            }
+            if pos != n {
+                fail Error.Protocol("trailing bytes in OK packet")
+            }
+            s
+        } else {
+            ""
+        }
+    } else if pos < n {
+        decode_utf8_protocol(body[pos..n], "OK info")?
+    } else {
+        ""
+    }
+    OkPacket { rows_affected, last_insert_id, status_flags, warnings, info }
+}
+
+/// Decodes a MySQL `ERR_Packet` (`0xFF`). Reads `#XXXXX` SQLSTATE when `CLIENT_PROTOCOL_41` is set
+/// and the `'#'` marker is present.
+pub fn decode_err(body: [u8], caps: u32) -> ServerError fails { Error } {
+    let n: u64 = body.len()
+    if n < 3u64 || body[0u64] != PKT_ERR {
+        fail Error.Protocol("invalid or truncated ERR packet")
+    }
+    let code: u16 = std.bytes.load_u16_le(body, 1u64)
+    let pos: u64 = 3u64
+    let sql_state: str = ""
+    if (caps & CLIENT_PROTOCOL_41) != 0u32 && pos < n && body[pos] == '#' {
+        ensure_remaining(n, pos, 6u64, "ERR SQLSTATE")?
+        sql_state = decode_utf8_protocol(body[(pos + 1u64)..(pos + 6u64)], "ERR SQLSTATE")?
+        pos += 6u64
+    }
+    let message: str = if pos < n { decode_utf8_protocol(body[pos..n], "ERR message")? } else { "" }
+    ServerError { code, sql_state, message }
+}
+
+/// Decodes a MySQL `EOF_Packet` (`0xFE`, 5 bytes in protocol 4.1 or 1 byte pre-4.1; rejects
+/// `>= 9`-byte packets so text-row cells starting with `0xFE` are never mistaken for `EOF`).
+pub fn decode_eof(body: [u8]) -> EofPacket fails { Error } {
+    let n: u64 = body.len()
+    if n == 0u64 || body[0u64] != PKT_EOF || n >= 9u64 {
+        fail Error.Protocol("expected EOF packet")
+    }
+    if n == 5u64 {
+        return EofPacket {
+            warnings: std.bytes.load_u16_le(body, 1u64),
+            status_flags: std.bytes.load_u16_le(body, 3u64),
+        }
+    }
+    if n == 1u64 {
+        return EofPacket { warnings: 0u16, status_flags: 0u16 }
+    }
+    fail Error.Protocol("invalid EOF packet length")
+}
+
+/// Decodes a `ColumnDefinition41` packet body.
+pub fn decode_column_def(body: [u8]) -> ColumnDesc fails { Error } {
+    let n: u64 = body.len()
+    let pos: u64 = 0u64
+    let _: str = decode_lenenc_str(body, mut pos, "ColumnDesc catalog")?
+    let schema: str = decode_lenenc_str(body, mut pos, "ColumnDesc schema")?
+    let table: str = decode_lenenc_str(body, mut pos, "ColumnDesc table")?
+    let org_table: str = decode_lenenc_str(body, mut pos, "ColumnDesc org_table")?
+    let name: str = decode_lenenc_str(body, mut pos, "ColumnDesc name")?
+    let org_name: str = decode_lenenc_str(body, mut pos, "ColumnDesc org_name")?
+    let fixed_len: u64 = decode_lenenc_int(body, mut pos)?
+    if fixed_len != 12u64 {
+        fail Error.Protocol("ColumnDesc fixed-length section must be 12 bytes")
+    }
+    ensure_remaining(n, pos, 12u64, "ColumnDesc fixed fields")?
+    let charset: u16 = std.bytes.load_u16_le(body, pos)
+    let column_length: u32 = std.bytes.load_u32_le(body, pos + 2u64)
+    let field_type: u8 = body[pos + 6u64]
+    let flags: u16 = std.bytes.load_u16_le(body, pos + 7u64)
+    let decimals: u8 = body[pos + 9u64]
+    pos += 12u64
+    if pos != n {
+        fail Error.Protocol("trailing bytes in ColumnDesc")
+    }
+    ColumnDesc {
+        schema,
+        table,
+        org_table,
+        name,
+        org_name,
+        charset,
+        column_length,
+        field_type,
+        flags,
+        decimals,
+    }
+}
+
+priv fn is_ascii_sqlstate(bs: [u8]) -> bool {
+    if bs.len() != 5u64 {
+        return false
+    }
+    for i in 0u64..5u64 {
+        if !std.text.is_ascii_alnum(bs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Decodes a `COM_STMT_PREPARE_OK` response packet body (9-byte base form, 10-byte form with
+/// reserved filler byte, or standard 12-byte form with `warning_count`).
+pub fn decode_stmt_prepare_ok(body: [u8]) -> StmtPrepareOk fails { Error } {
+    let n: u64 = body.len()
+    if n < 9u64 || body[0u64] != PKT_OK || (n != 9u64 && n != 10u64 && n != 12u64) {
+        fail Error.Protocol("invalid COM_STMT_PREPARE_OK packet")
+    }
+    if n >= 10u64 && body[9u64] != 0u8 {
+        fail Error.Protocol("non-zero filler byte in COM_STMT_PREPARE_OK")
+    }
+    let warning_count: u16 = if n == 12u64 { std.bytes.load_u16_le(body, 10u64) } else { 0u16 }
+    StmtPrepareOk {
+        stmt_id: std.bytes.load_u32_le(body, 1u64),
+        num_columns: std.bytes.load_u16_le(body, 5u64),
+        num_params: std.bytes.load_u16_le(body, 7u64),
+        warning_count,
+    }
+}
+
+// --- Unframed `COM_*` command payload encoders ---
+
+/// Appends an unframed `COM_PING` (`0x0E`) payload.
+pub fn encode_com_ping(mut out: std.bytes.Bytes) {
+    out.push_byte(COM_PING)
+}
+
+/// Appends an unframed `COM_QUIT` (`0x01`) payload.
+pub fn encode_com_quit(mut out: std.bytes.Bytes) {
+    out.push_byte(COM_QUIT)
+}
+
+/// Appends an unframed `COM_RESET_CONNECTION` (`0x1F`) payload.
+pub fn encode_com_reset_connection(mut out: std.bytes.Bytes) {
+    out.push_byte(COM_RESET_CONNECTION)
+}
+
+/// Appends an unframed `COM_INIT_DB` (`0x02`) payload, rejecting embedded NUL bytes.
+pub fn encode_com_init_db(database: str, mut out: std.bytes.Bytes) fails { Error } {
+    let bs: [u8] = database
+    if has_nul_byte(bs) {
+        fail Error.Config("NUL byte not allowed in database")
+    }
+    out.push_byte(COM_INIT_DB)
+    out.push_str(database)
+}
+
+/// Appends an unframed `COM_QUERY` (`0x03`) payload.
+pub fn encode_com_query(sql: str, mut out: std.bytes.Bytes) {
+    out.push_byte(COM_QUERY)
+    out.push_str(sql)
+}
+
+/// Appends an unframed `COM_STMT_PREPARE` (`0x16`) payload.
+pub fn encode_com_stmt_prepare(sql: str, mut out: std.bytes.Bytes) {
+    out.push_byte(COM_STMT_PREPARE)
+    out.push_str(sql)
+}
+
+/// Appends an unframed `COM_STMT_EXECUTE` (`0x17`) payload (`flags = 0`, `iteration_count = 1`,
+/// `new_params_bind_flag = 1` when `params` is non-empty).
+pub fn encode_com_stmt_execute(stmt_id: u32, params: [Param], mut out: std.bytes.Bytes) fails { Error } {
+    let start_len: u64 = out.len()
+    errdefer out.truncate_zeroize(start_len)
+    out.push_byte(COM_STMT_EXECUTE)
+    out.push_u32_le(stmt_id)
+    out.push_byte(0u8)
+    out.push_u32_le(1u32)
+    encode_binary_params(params, mut out)?
+}
+
+/// Appends an unframed `COM_STMT_RESET` (`0x1A`) payload.
+pub fn encode_com_stmt_reset(stmt_id: u32, mut out: std.bytes.Bytes) {
+    out.push_byte(COM_STMT_RESET)
+    out.push_u32_le(stmt_id)
+}
+
+/// Appends an unframed `COM_STMT_CLOSE` (`0x19`) payload.
+pub fn encode_com_stmt_close(stmt_id: u32, mut out: std.bytes.Bytes) {
+    out.push_byte(COM_STMT_CLOSE)
+    out.push_u32_le(stmt_id)
+}

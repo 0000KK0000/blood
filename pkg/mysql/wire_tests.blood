@@ -1,0 +1,477 @@
+/// Blood's cryptography and TLS are EARLY PRE-ALPHA and UNAUDITED. Do not use them in production.
+/// Their APIs will change. Auth plugins use `std.crypto` even without TLS.
+///
+/// Unit and golden-vector tests for MySQL packet framing, handshake/response codecs, `OK`/`ERR`/
+/// `EOF`/`ColumnDesc` decoding, `0xFE` disambiguation, and `COM_*` encoders.
+namespace mysql
+
+priv fn push_lenenc_str_test(mut out: std.bytes.Bytes, s: str) {
+    encode_lenenc_bytes(s, mut out)
+}
+
+priv fn make_handshake_v10(
+    version: str,
+    conn_id: u32,
+    part1: [u8; 8],
+    cap_lo: u16,
+    charset: u8,
+    status: u16,
+    cap_hi: u16,
+    auth_len: u8,
+    reserved: [u8; 10],
+    part2: [u8],
+    plugin: str,
+    plugin_nul: bool,
+) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(10u8)
+    b.push_str(version)
+    b.push_byte(0u8)
+    b.push_u32_le(conn_id)
+    b.push_bytes(part1)
+    b.push_byte(0u8)
+    b.push_u16_le(cap_lo)
+    b.push_byte(charset)
+    b.push_u16_le(status)
+    b.push_u16_le(cap_hi)
+    b.push_byte(auth_len)
+    b.push_bytes(reserved)
+    b.push_bytes(part2)
+    b.push_str(plugin)
+    if plugin_nul {
+        b.push_byte(0u8)
+    }
+    b.into_vec()
+}
+
+priv fn err_tag_is_protocol(res: Result<(), Error>) -> bool {
+    match res {
+        .Err(.Protocol(_)) => true,
+        _ => false,
+    }
+}
+
+test "encode_packets and decode_packets small payloads and seq wrap" {
+    // Empty payload emits 1 zero-length packet.
+    let empty: [u8; 0] = []
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let seq: u8 = 0u8
+    encode_packets(empty, mut seq, 1024u64, mut out)?
+    assert seq == 1u8
+    let want_empty: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    assert std.bytes.eq(out.view_of(), want_empty)
+
+    let rseq: u8 = 0u8
+    let rout: std.bytes.Bytes = std.bytes.Bytes.new()
+    let consumed: Option<u64> = decode_packets(out.view_of(), mut rseq, 1024u64, mut rout)?
+    assert consumed == .Some(4u64)
+    assert rseq == 1u8
+    assert rout.len() == 0u64
+
+    // 1-byte payload with sequence wrap 255 -> 0.
+    let one: [u8; 1] = [0x0Eu8]
+    out.clear()
+    let wseq: u8 = 255u8
+    encode_packets(one, mut wseq, 1024u64, mut out)?
+    assert wseq == 0u8
+    let want_one: [u8; 5] = [1u8, 0u8, 0u8, 255u8, 0x0Eu8]
+    assert std.bytes.eq(out.view_of(), want_one)
+
+    // Sequence mismatch fails closed.
+    let bad_seq: u8 = 1u8
+    rout.clear()
+    let bad: Result<Option<u64>, Error> = try { decode_packets(out.view_of(), mut bad_seq, 1024u64, mut rout)? }
+    assert bad is .Err(.Protocol(_))
+    assert rout.len() == 0u64
+
+    // decode_packet_header handles short and valid buffers.
+    assert decode_packet_header(want_one[0u64..3u64]) == .None
+    assert decode_packet_header(want_one) == .Some((1u32, 255u8))
+
+    // Incomplete packet returns None without mutating seq or out.
+    let pseq: u8 = 255u8
+    rout.clear()
+    assert decode_packets(want_one[0u64..4u64], mut pseq, 1024u64, mut rout)? == .None
+    assert pseq == 255u8
+    assert rout.len() == 0u64
+}
+
+test "encode_packets and decode_packets 0xFFFFFE, 0xFFFFFF, and 0x1FFFFFE boundaries" {
+    let lim: u64 = MAX_PACKET_BYTES
+
+    // 0xFFFFFE -> 1 frame (no trailing empty frame).
+    let p1: std.bytes.Bytes = std.bytes.Bytes.zeroed(MAX_FRAME_PAYLOAD - 1u64)
+    p1.set(0u64, 0x11u8)
+    p1.set(p1.len() - 1u64, 0x22u8)
+    let f1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let s1: u8 = 7u8
+    encode_packets(p1.view_of(), mut s1, lim, mut f1)?
+    assert s1 == 8u8
+    assert f1.len() == 4u64 + (MAX_FRAME_PAYLOAD - 1u64)
+    assert decode_packet_header(f1.view_of()) == .Some(((MAX_FRAME_PAYLOAD - 1u64).to_u32(), 7u8))
+
+    // 0xFFFFFF -> 2 frames (0xFFFFFF + trailing 0-byte frame), wrapping seq 255 -> 0 -> 1.
+    let p2: std.bytes.Bytes = std.bytes.Bytes.zeroed(MAX_FRAME_PAYLOAD)
+    p2.set(0u64, 0xAAu8)
+    p2.set(MAX_FRAME_PAYLOAD - 1u64, 0xBBu8)
+    let f2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let s2: u8 = 255u8
+    encode_packets(p2.view_of(), mut s2, lim, mut f2)?
+    assert s2 == 1u8
+    assert f2.len() == 4u64 + MAX_FRAME_PAYLOAD + 4u64
+    let hdr2: Option<(u32, u8)> = decode_packet_header(f2.view_of()[(4u64 + MAX_FRAME_PAYLOAD)..])
+    assert hdr2 == .Some((0u32, 0u8))
+
+    // Reassemble 0xFFFFFF; missing trailing empty frame returns None.
+    let r2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rs2: u8 = 255u8
+    assert decode_packets(f2.view_of()[0u64..(4u64 + MAX_FRAME_PAYLOAD)], mut rs2, lim, mut r2)? == .None
+    assert rs2 == 255u8
+    assert r2.len() == 0u64
+
+    let c2: Option<u64> = decode_packets(f2.view_of(), mut rs2, lim, mut r2)?
+    assert c2 == .Some(f2.len())
+    assert rs2 == 1u8
+    assert r2.len() == MAX_FRAME_PAYLOAD
+    assert r2.byte(0u64) == 0xAAu8
+    assert r2.byte(MAX_FRAME_PAYLOAD - 1u64) == 0xBBu8
+
+    // 0x1FFFFFE (2 * 0xFFFFFF) -> 3 frames (0xFFFFFF + 0xFFFFFF + 0), seq 254 -> 255 -> 0 -> 1.
+    let len3: u64 = MAX_FRAME_PAYLOAD * 2u64
+    let p3: std.bytes.Bytes = std.bytes.Bytes.zeroed(len3)
+    p3.set(len3 - 1u64, 0x5Au8)
+    let f3: std.bytes.Bytes = std.bytes.Bytes.new()
+    let s3: u8 = 254u8
+    encode_packets(p3.view_of(), mut s3, lim, mut f3)?
+    assert s3 == 1u8
+    assert f3.len() == len3 + 12u64
+    let r3: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rs3: u8 = 254u8
+    let c3: Option<u64> = decode_packets(f3.view_of(), mut rs3, lim, mut r3)?
+    assert c3 == .Some(f3.len())
+    assert rs3 == 1u8
+    assert r3.len() == len3
+    assert r3.byte(len3 - 1u64) == 0x5Au8
+
+    // max_packet_bytes overflow on encode and decode.
+    let small: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+    let eout: std.bytes.Bytes = std.bytes.Bytes.new()
+    let eseq: u8 = 0u8
+    assert err_tag_is_protocol(try { encode_packets(small, mut eseq, 4u64, mut eout)? })
+    assert eout.len() == 0u64
+
+    let big_hdr: [u8; 4] = [0x0Au8, 0u8, 0u8, 0u8]
+    let dseq: u8 = 0u8
+    let dout: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dres: Result<Option<u64>, Error> = try { decode_packets(big_hdr, mut dseq, 4u64, mut dout)? }
+    assert dres is .Err(.Protocol(_))
+}
+
+test "lenenc_int round trips and rejects 0xFB, 0xFF, and truncation" {
+    let cases: [u64; 9] = [
+        0u64, 1u64, 0xFAu64, 0xFBu64, 0xFFFFu64, 0x10000u64, 0xFF_FFFFu64, 0x0100_0000u64, std.u64.MAX,
+    ]
+    for i in 0u64..cases.len() {
+        let v: u64 = cases[i]
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_lenenc_int(v, mut b)
+        let pos: u64 = 0u64
+        let got: u64 = decode_lenenc_int(b.view_of(), mut pos)?
+        assert got == v
+        assert pos == b.len()
+    }
+
+    let fb: [u8; 1] = [0xFBu8]
+    let ff: [u8; 1] = [0xFFu8]
+    let empty: [u8; 0] = []
+    let t2: [u8; 2] = [0xFCu8, 0x01u8]
+    let t3: [u8; 3] = [0xFDu8, 0x01u8, 0x02u8]
+    let t8: [u8; 8] = [0xFEu8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    let p: u64 = 0u64
+    assert (try { decode_lenenc_int(fb, mut p)? }) is .Err(.Protocol(_))
+    assert (try { decode_lenenc_int(ff, mut p)? }) is .Err(.Protocol(_))
+    assert (try { decode_lenenc_int(empty, mut p)? }) is .Err(.Protocol(_))
+    assert (try { decode_lenenc_int(t2, mut p)? }) is .Err(.Protocol(_))
+    assert (try { decode_lenenc_int(t3, mut p)? }) is .Err(.Protocol(_))
+    assert (try { decode_lenenc_int(t8, mut p)? }) is .Err(.Protocol(_))
+}
+
+test "decode_handshake_v10 MySQL 8.0/8.4, MariaDB 10.11/11.4, trailing NUL, ERR, and pre-4.1" {
+    let p1: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let p2_std: [u8; 13] = [9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 0u8]
+    let zeros10: [u8; 10] = [0u8; 10]
+    let maria_res: [u8; 10] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x3Fu8, 0x00u8, 0x00u8, 0x00u8]
+    let caps: u32 = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_SSL | CLIENT_DEPRECATE_EOF
+    let cap_lo: u16 = (caps & 0xFFFFu32).to_u16()
+    let cap_hi: u16 = (caps >> 16u32).to_u16()
+
+    // MySQL 8.0 & 8.4
+    let raw80: Vec<u8> = make_handshake_v10("8.0.36", 42u32, p1, cap_lo, 255u8, STATUS_AUTOCOMMIT, cap_hi, 21u8, zeros10, p2_std, "caching_sha2_password", true)
+    let hs80: HandshakeV10 = decode_handshake_v10(raw80.view_of())?
+    assert hs80.protocol_version == 10u8
+    assert hs80.server_version == "8.0.36"
+    assert hs80.connection_id == 42u32
+    assert hs80.scramble.len() == 20u64
+    assert hs80.scramble[0u64] == 1u8 && hs80.scramble[19u64] == 20u8
+    assert hs80.auth_plugin == "caching_sha2_password"
+    assert hs80.capabilities == caps
+
+    let raw84: Vec<u8> = make_handshake_v10("8.4.0", 99u32, p1, cap_lo, 255u8, STATUS_AUTOCOMMIT, cap_hi, 21u8, zeros10, p2_std, "caching_sha2_password", true)
+    let hs84: HandshakeV10 = decode_handshake_v10(raw84.view_of())?
+    assert hs84.server_version == "8.4.0"
+
+    // MariaDB 10.11 & 11.4 with non-zero reserved extended-capability bytes
+    let raw_m10: Vec<u8> = make_handshake_v10("10.11.7-MariaDB", 7u32, p1, cap_lo, 45u8, STATUS_AUTOCOMMIT, cap_hi, 21u8, maria_res, p2_std, "mysql_native_password", true)
+    let hs_m10: HandshakeV10 = decode_handshake_v10(raw_m10.view_of())?
+    assert hs_m10.server_version == "10.11.7-MariaDB"
+    assert hs_m10.auth_plugin == "mysql_native_password"
+    assert hs_m10.scramble.len() == 20u64
+
+    let raw_m11: Vec<u8> = make_handshake_v10("11.4.2-MariaDB", 8u32, p1, cap_lo, 45u8, STATUS_AUTOCOMMIT, cap_hi, 21u8, maria_res, p2_std, "mysql_native_password", false)
+    let hs_m11: HandshakeV10 = decode_handshake_v10(raw_m11.view_of())?
+    assert hs_m11.auth_plugin == "mysql_native_password"
+
+    // Legitimate 0x00 as the 20th scramble byte followed by trailing 0x00 terminator -> exact 20 bytes!
+    let p2_zero20: [u8; 13] = [9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 0u8, 0u8]
+    let raw_z: Vec<u8> = make_handshake_v10("8.4.0", 1u32, p1, cap_lo, 45u8, 0u16, cap_hi, 21u8, zeros10, p2_zero20, "caching_sha2_password", true)
+    let hs_z: HandshakeV10 = decode_handshake_v10(raw_z.view_of())?
+    assert hs_z.scramble.len() == 20u64
+    assert hs_z.scramble[19u64] == 0u8
+
+    // Early 0xFF ERR_Packet -> Error.Server
+    let early_err: std.bytes.Bytes = std.bytes.Bytes.new()
+    early_err.push_byte(0xFFu8)
+    early_err.push_u16_le(1040u16)
+    early_err.push_str("Too many connections")
+    let eres: Result<HandshakeV10, Error> = try { decode_handshake_v10(early_err.view_of())? }
+    assert eres == .Err(.Server(ServerError { code: 1040u16, sql_state: "", message: "Too many connections" }))
+
+    // Protocol version 9 rejected
+    let v9: [u8; 4] = [9u8, '3', 0u8, 0u8]
+    assert (try { decode_handshake_v10(v9)? }) is .Err(.Unsupported(_))
+
+    // Pre-4.1 (protocol 10 without CLIENT_PROTOCOL_41) rejected
+    let raw_old: Vec<u8> = make_handshake_v10("4.0.27", 1u32, p1, 0u16, 8u8, 0u16, 0u16, 0u8, zeros10, [], "", false)
+    assert (try { decode_handshake_v10(raw_old.view_of())? }) is .Err(.Unsupported(_))
+
+    // Missing CLIENT_SECURE_CONNECTION rejected (P1-2)
+    let raw_nosec: Vec<u8> = make_handshake_v10("4.1.0", 1u32, p1, CLIENT_PROTOCOL_41.to_u16(), 45u8, 0u16, 0u16, 0u8, zeros10, [], "", false)
+    assert (try { decode_handshake_v10(raw_nosec.view_of())? }) is .Err(.Unsupported(_))
+
+    // Inconsistent nonzero auth_plugin_data_len in 1..19 rejected (P1-2)
+    let raw_badlen: Vec<u8> = make_handshake_v10("8.0.0", 1u32, p1, cap_lo, 45u8, 0u16, cap_hi, 12u8, zeros10, p2_std, "caching_sha2_password", true)
+    assert (try { decode_handshake_v10(raw_badlen.view_of())? }) is .Err(.Protocol(_))
+
+    // Early 0xFF ERR_Packet with optional #XXXXX SQLSTATE preserved (P2-1)
+    let early_sql: std.bytes.Bytes = std.bytes.Bytes.new()
+    early_sql.push_byte(0xFFu8)
+    early_sql.push_u16_le(1040u16)
+    early_sql.push_str("#08004Too many connections")
+    let esres: Result<HandshakeV10, Error> = try { decode_handshake_v10(early_sql.view_of())? }
+    assert esres == .Err(.Server(ServerError { code: 1040u16, sql_state: "08004", message: "Too many connections" }))
+}
+
+test "capabilities, SSLRequest, and HandshakeResponse41 security checks" {
+    let all_caps: u32 = negotiate_capabilities(0xFFFF_FFFFu32, CapabilityOptions { found_rows: true, has_database: true, use_ssl: true })
+    assert (all_caps & CLIENT_FORBIDDEN_MASK) == 0u32
+    assert (all_caps & CLIENT_SESSION_TRACK) == 0u32
+    assert (all_caps & CLIENT_PROTOCOL_41) != 0u32
+    assert (all_caps & CLIENT_FOUND_ROWS) != 0u32
+    assert (all_caps & CLIENT_CONNECT_WITH_DB) != 0u32
+    assert (all_caps & CLIENT_SSL) != 0u32
+
+    // SSLRequest is 32 bytes and strips forbidden capability bits.
+    let ssl: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_ssl_request(CLIENT_PROTOCOL_41 | CLIENT_SSL | CLIENT_FORBIDDEN_MASK, 16_777_216u32, 45u8, mut ssl)
+    assert ssl.len() == 32u64
+    assert (std.bytes.load_u32_le(ssl.view_of(), 0u64) & CLIENT_FORBIDDEN_MASK) == 0u32
+    assert std.bytes.load_u32_le(ssl.view_of(), 4u64) == 16_777_216u32
+    assert ssl.byte(8u64) == 45u8
+
+    // HandshakeResponse41 rejects forbidden capabilities and NUL bytes.
+    let resp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let auth: [u8; 3] = [0x11u8, 0x22u8, 0x33u8]
+    assert err_tag_is_protocol(try {
+        encode_handshake_response41(CLIENT_PROTOCOL_41 | 0x0000_0080u32, 1024u32, 45u8, "u", auth, "", "", mut resp)?
+    })
+    assert err_tag_is_protocol(try {
+        encode_handshake_response41(CLIENT_PROTOCOL_41 | 0x0001_0000u32, 1024u32, 45u8, "u", auth, "", "", mut resp)?
+    })
+    assert (try {
+        encode_handshake_response41(all_caps, 1024u32, 45u8, "a\0b", auth, "db", "mysql_native_password", mut resp)?
+    }) is .Err(.Config(_))
+    assert (try {
+        encode_handshake_response41(all_caps, 1024u32, 45u8, "a", auth, "d\0b", "mysql_native_password", mut resp)?
+    }) is .Err(.Config(_))
+    assert (try {
+        encode_handshake_response41(all_caps, 1024u32, 45u8, "a", auth, "db", "p\0q", mut resp)?
+    }) is .Err(.Config(_))
+    // Non-UTF-8 collation (e.g. GBK = 28) and missing CLIENT_PROTOCOL_41 rejected (P0-1, P2-6)
+    assert (try {
+        encode_handshake_response41(all_caps, 1024u32, 28u8, "a", auth, "db", "mysql_native_password", mut resp)?
+    }) is .Err(.Config(_))
+    assert (try {
+        encode_handshake_response41(CLIENT_LONG_PASSWORD, 1024u32, 45u8, "a", auth, "", "", mut resp)?
+    }) is .Err(.Protocol(_))
+
+    // Valid HandshakeResponse41 with lenenc auth, db, and plugin.
+    resp.clear()
+    encode_handshake_response41(all_caps, 16_777_216u32, 45u8, "alice", auth, "app", "caching_sha2_password", mut resp)?
+    assert std.bytes.load_u32_le(resp.view_of(), 0u64) == all_caps
+    assert resp.byte(32u64) == 'a'
+    assert resp.byte(37u64) == 0u8
+    assert resp.byte(38u64) == 3u8
+    assert resp.byte(39u64) == 0x11u8
+    assert resp.byte(42u64) == 'a'
+}
+
+test "OK, ERR, EOF, and 0xFE disambiguation with and without CLIENT_DEPRECATE_EOF" {
+    let caps_41: u32 = CLIENT_PROTOCOL_41
+    let caps_dep: u32 = CLIENT_PROTOCOL_41 | CLIENT_DEPRECATE_EOF
+
+    // 5-byte EOF packet (legacy)
+    let eof5: [u8; 5] = [0xFEu8, 2u8, 0u8, 0x03u8, 0x00u8]
+    assert is_eof_packet(eof5)
+    assert is_resultset_end(eof5, caps_41)
+    assert !is_ok_packet(eof5, caps_dep, false)
+    let eof: EofPacket = decode_eof(eof5)?
+    assert eof == EofPacket { warnings: 2u16, status_flags: 3u16 }
+    assert TxStatus.from_status_flags(eof.status_flags) == .InTx
+
+    // 7-byte 0xFE trailing OK_Packet under CLIENT_DEPRECATE_EOF
+    let ok_fe: [u8; 7] = [0xFEu8, 0u8, 0u8, 0x02u8, 0x00u8, 1u8, 0u8]
+    assert is_ok_packet(ok_fe, caps_dep, false)
+    assert !is_ok_packet(ok_fe, caps_dep, true)
+    assert !is_ok_packet(ok_fe, caps_41, false)
+    assert is_resultset_end(ok_fe, caps_dep)
+    let parsed_ok_fe: OkPacket = decode_ok(ok_fe, caps_dep)?
+    assert parsed_ok_fe == OkPacket { rows_affected: 0u64, last_insert_id: 0u64, status_flags: 2u16, warnings: 1u16, info: "" }
+    assert TxStatus.from_status_flags(parsed_ok_fe.status_flags) == .Idle
+
+    // 9-byte 0xFE packet (e.g. non-canonical text row cell) is NOT an EOF packet
+    let cell9: [u8; 9] = [0xFEu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert !is_eof_packet(cell9)
+    assert !is_resultset_end(cell9, caps_41)
+    assert (try { decode_eof(cell9)? }) is .Err(.Protocol(_))
+
+    // Standard 0x00 OK_Packet with info
+    let ok_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    ok_buf.push_byte(0x00u8)
+    encode_lenenc_int(3u64, mut ok_buf)
+    encode_lenenc_int(999u64, mut ok_buf)
+    ok_buf.push_u16_le(STATUS_AUTOCOMMIT)
+    ok_buf.push_u16_le(0u16)
+    ok_buf.push_str("Rows matched: 3")
+    let ok: OkPacket = decode_ok(ok_buf.view_of(), caps_41)?
+    assert ok.rows_affected == 3u64
+    assert ok.last_insert_id == 999u64
+    assert ok.info == "Rows matched: 3"
+
+    // ERR_Packet with and without SQLSTATE + ServerError predicates
+    let err_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    err_buf.push_byte(0xFFu8)
+    err_buf.push_u16_le(1062u16)
+    err_buf.push_str("#23000Duplicate entry")
+    let srv: ServerError = decode_err(err_buf.view_of(), caps_41)?
+    assert srv == ServerError { code: 1062u16, sql_state: "23000", message: "Duplicate entry" }
+    assert srv.is_unique()
+    assert !srv.is_foreign_key()
+    assert (ServerError { code: 1452u16 }).is_foreign_key()
+    assert (ServerError { code: 1048u16 }).is_not_null()
+    assert (ServerError { code: 3819u16 }).is_check()
+    assert (ServerError { code: 4025u16 }).is_check()
+    assert (ServerError { code: 1213u16 }).is_deadlock()
+    assert (ServerError { code: 1205u16 }).is_lock_timeout()
+    assert (ServerError { code: 1045u16 }).is_invalid_password()
+    assert (ServerError { code: 1698u16 }).is_invalid_password()
+
+    // Truncated SQLSTATE fails
+    let bad_err: [u8; 6] = [0xFFu8, 0x26u8, 0x04u8, '#', '2', '3']
+    assert (try { decode_err(bad_err, caps_41)? }) is .Err(.Protocol(_))
+}
+
+test "decode_column_def, decode_stmt_prepare_ok, and COM_* encoders" {
+    let col: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_lenenc_str_test(mut col, "def")
+    push_lenenc_str_test(mut col, "app")
+    push_lenenc_str_test(mut col, "u")
+    push_lenenc_str_test(mut col, "users")
+    push_lenenc_str_test(mut col, "uid")
+    push_lenenc_str_test(mut col, "id")
+    col.push_byte(12u8)
+    col.push_u16_le(CHARSET_BINARY)
+    col.push_u32_le(20u32)
+    col.push_byte(TYPE_LONGLONG)
+    col.push_u16_le(FLAG_NOT_NULL | FLAG_UNSIGNED)
+    col.push_byte(0u8)
+    col.push_u16_le(0u16)
+    let desc: ColumnDesc = decode_column_def(col.view_of())?
+    assert desc.schema == "app" && desc.table == "u" && desc.org_table == "users"
+    assert desc.name == "uid" && desc.org_name == "id"
+    assert desc.charset == CHARSET_BINARY && desc.field_type == TYPE_LONGLONG
+    assert desc.flags == (FLAG_NOT_NULL | FLAG_UNSIGNED)
+
+    // Trailing byte rejected
+    col.push_byte(0u8)
+    assert (try { decode_column_def(col.view_of())? }) is .Err(.Protocol(_))
+
+    // COM_STMT_PREPARE_OK (9-byte, 10-byte, and 12-byte forms; 11-byte rejected)
+    let prep9: std.bytes.Bytes = std.bytes.Bytes.new()
+    prep9.push_byte(0x00u8)
+    prep9.push_u32_le(5u32)
+    prep9.push_u16_le(1u16)
+    prep9.push_u16_le(2u16)
+    assert decode_stmt_prepare_ok(prep9.view_of())? == StmtPrepareOk { stmt_id: 5u32, num_columns: 1u16, num_params: 2u16, warning_count: 0u16 }
+    prep9.push_byte(0x00u8)
+    assert decode_stmt_prepare_ok(prep9.view_of())? == StmtPrepareOk { stmt_id: 5u32, num_columns: 1u16, num_params: 2u16, warning_count: 0u16 }
+    prep9.push_byte(0x00u8)
+    assert (try { decode_stmt_prepare_ok(prep9.view_of())? }) is .Err(.Protocol(_))
+
+    // COM_STMT_PREPARE_OK 12-byte
+    let prep: std.bytes.Bytes = std.bytes.Bytes.new()
+    prep.push_byte(0x00u8)
+    prep.push_u32_le(17u32)
+    prep.push_u16_le(3u16)
+    prep.push_u16_le(2u16)
+    prep.push_byte(0x00u8)
+    prep.push_u16_le(1u16)
+    let pok: StmtPrepareOk = decode_stmt_prepare_ok(prep.view_of())?
+    assert pok == StmtPrepareOk { stmt_id: 17u32, num_columns: 3u16, num_params: 2u16, warning_count: 1u16 }
+    prep.set(9u64, 1u8)
+    assert (try { decode_stmt_prepare_ok(prep.view_of())? }) is .Err(.Protocol(_))
+
+    // COM_* encoders
+    let cmd: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_com_ping(mut cmd)
+    assert cmd.len() == 1u64 && cmd.byte(0u64) == COM_PING
+    cmd.clear()
+    encode_com_quit(mut cmd)
+    assert cmd.len() == 1u64 && cmd.byte(0u64) == COM_QUIT
+    cmd.clear()
+    encode_com_reset_connection(mut cmd)
+    assert cmd.len() == 1u64 && cmd.byte(0u64) == COM_RESET_CONNECTION
+    cmd.clear()
+    encode_com_init_db("app", mut cmd)?
+    assert std.bytes.eq(cmd.view_of(), [COM_INIT_DB, 'a', 'p', 'p'])
+    assert (try { encode_com_init_db("a\0b", mut cmd)? }) is .Err(.Config(_))
+    cmd.clear()
+    encode_com_query("SELECT 1", mut cmd)
+    assert cmd.byte(0u64) == COM_QUERY && cmd.len() == 9u64
+    cmd.clear()
+    encode_com_stmt_prepare("SELECT ?", mut cmd)
+    assert cmd.byte(0u64) == COM_STMT_PREPARE && cmd.len() == 9u64
+    cmd.clear()
+    let no_params: [Param; 0] = []
+    encode_com_stmt_execute(17u32, no_params, mut cmd)?
+    assert cmd.len() == 10u64
+    assert cmd.byte(0u64) == COM_STMT_EXECUTE
+    assert std.bytes.load_u32_le(cmd.view_of(), 1u64) == 17u32
+    assert cmd.byte(5u64) == 0u8
+    assert std.bytes.load_u32_le(cmd.view_of(), 6u64) == 1u32
+    cmd.clear()
+    encode_com_stmt_reset(17u32, mut cmd)
+    assert cmd.len() == 5u64 && cmd.byte(0u64) == COM_STMT_RESET
+    cmd.clear()
+    encode_com_stmt_close(17u32, mut cmd)
+    assert cmd.len() == 5u64 && cmd.byte(0u64) == COM_STMT_CLOSE
+}

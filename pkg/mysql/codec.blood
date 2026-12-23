@@ -1,0 +1,757 @@
+/// Blood's cryptography and TLS are EARLY PRE-ALPHA and UNAUDITED. Do not use them in production.
+/// Their APIs will change. Auth plugins use `std.crypto` even without TLS.
+///
+/// MySQL / MariaDB length-encoded integer/byte codecs, binary prepared-statement parameter
+/// encoding, text and binary row decoders, and backtick identifier quoting.
+namespace mysql
+
+priv const INT24_MIN: i32 = -8_388_608i32
+priv const INT24_MAX: i32 = 8_388_607i32
+priv const UINT24_MAX: u32 = 16_777_215u32
+
+/// Encodes `v` as a MySQL length-encoded integer into `out`.
+pub fn encode_lenenc_int(v: u64, mut out: std.bytes.Bytes) {
+    if v < 251u64 {
+        out.push_byte(v.to_u8())
+    } else if v <= 0xFFFFu64 {
+        out.push_byte(0xFCu8)
+        out.push_u16_le(v.to_u16())
+    } else if v <= 0xFF_FFFFu64 {
+        out.push_byte(0xFDu8)
+        out.push_u24_le(v.to_u32())
+    } else {
+        out.push_byte(0xFEu8)
+        out.push_u64_le(v)
+    }
+}
+
+/// Decodes a MySQL length-encoded integer from `buf` at `pos`, advancing `pos` on success.
+/// Rejects truncated inputs and reserved prefix bytes `0xFB` and `0xFF`.
+pub fn decode_lenenc_int(buf: [u8], mut pos: u64) -> u64 fails { Error } {
+    let n: u64 = buf.len()
+    if pos >= n {
+        fail Error.Protocol("truncated length-encoded integer")
+    }
+    let first: u8 = buf[pos]
+    let cur: u64 = pos + 1u64
+    if first < 0xFBu8 {
+        pos = cur
+        return first.to_u64()
+    }
+    if first == 0xFCu8 {
+        if n - cur < 2u64 {
+            fail Error.Protocol("truncated 2-byte length-encoded integer")
+        }
+        let val: u64 = std.bytes.load_u16_le(buf, cur).to_u64()
+        pos = cur + 2u64
+        return val
+    }
+    if first == 0xFDu8 {
+        if n - cur < 3u64 {
+            fail Error.Protocol("truncated 3-byte length-encoded integer")
+        }
+        let val: u64 = std.bytes.load_u24_le(buf, cur).to_u64()
+        pos = cur + 3u64
+        return val
+    }
+    if first == 0xFEu8 {
+        if n - cur < 8u64 {
+            fail Error.Protocol("truncated 8-byte length-encoded integer")
+        }
+        let val: u64 = std.bytes.load_u64_le(buf, cur)
+        pos = cur + 8u64
+        return val
+    }
+    fail Error.Protocol("invalid length-encoded integer prefix")
+}
+
+/// Appends `data` prefixed by its MySQL length-encoded byte length.
+pub fn encode_lenenc_bytes(data: [u8], mut out: std.bytes.Bytes) {
+    encode_lenenc_int(data.len(), mut out)
+    out.push_bytes(data)
+}
+
+/// Decodes a length-encoded byte span `(start, end)` from `buf` without allocating.
+/// Fails before allocating when the declared length exceeds remaining bytes (including `u64.MAX`).
+priv fn decode_lenenc_bytes_span(buf: [u8], mut pos: u64) -> (u64, u64) fails { Error } {
+    let cur: u64 = pos
+    let len: u64 = decode_lenenc_int(buf, mut cur)?
+    let n: u64 = buf.len()
+    if n - cur < len {
+        fail Error.Protocol("truncated length-encoded bytes")
+    }
+    pos = cur + len
+    (cur, pos)
+}
+
+/// Decodes a length-encoded UTF-8 string from `buf`, reporting `Error.Protocol` on invalid UTF-8.
+priv fn decode_lenenc_str(buf: [u8], mut pos: u64, label: str) -> str fails { Error } {
+    let (s0, s1): (u64, u64) = decode_lenenc_bytes_span(buf, mut pos)?
+    decode_utf8_protocol(buf[s0..s1], label)?
+}
+
+/// Encodes `params` for `COM_STMT_EXECUTE` with `new_params_bind_flag = 1` and request NULL-bitmap
+/// offset `0`. Emits nothing when `params` is empty.
+///
+/// Rejects more than `MAX_PARAMS` (`65_535`) parameters, non-finite `f32`/`f64`, and out-of-range
+/// temporal wire fields. `Param.Json` is tagged `TYPE_VAR_STRING` (`253`) because MariaDB and
+/// MySQL `COM_STMT_EXECUTE` do not accept `TYPE_JSON` (`245`) as an outbound parameter type.
+pub fn encode_binary_params(params: [Param], mut out: std.bytes.Bytes) fails { Error } {
+    let count: u64 = params.len()
+    if count > MAX_PARAMS {
+        fail Error.Codec("parameter count exceeds maximum 65535")
+    }
+    if count == 0u64 {
+        return
+    }
+    let start_len: u64 = out.len()
+    errdefer out.truncate_zeroize(start_len)
+
+    // NULL bitmap (request offset 0).
+    let bitmap_len: u64 = (count + 7u64) / 8u64
+    let bitmap_start: u64 = out.len()
+    out.resize(bitmap_start + bitmap_len, 0u8)
+    for i in 0u64..count {
+        if params[i] is .Null {
+            let byte_idx: u64 = bitmap_start + (i / 8u64)
+            let bit: u8 = 1u8 << (i % 8u64).to_u8()
+            out.set(byte_idx, out.byte(byte_idx) | bit)
+        }
+    }
+
+    // new_params_bind_flag = 1 (always send full type vector).
+    out.push_byte(1u8)
+
+    // Type vector: (field_type: u8, unsigned_flag: 0x00 | 0x80) per parameter.
+    for i in 0u64..count {
+        match params[i] {
+            .Null => { out.push_byte(TYPE_NULL); out.push_byte(0x00u8) },
+            .Bool(_) => { out.push_byte(TYPE_TINY); out.push_byte(0x00u8) },
+            .Int(_) => { out.push_byte(TYPE_LONGLONG); out.push_byte(0x00u8) },
+            .Uint(_) => { out.push_byte(TYPE_LONGLONG); out.push_byte(0x80u8) },
+            .Float(f) => {
+                if !f.is_finite() {
+                    fail Error.Codec("non-finite f32 parameter is not supported by MySQL")
+                }
+                out.push_byte(TYPE_FLOAT)
+                out.push_byte(0x00u8)
+            },
+            .Double(d) => {
+                if !d.is_finite() {
+                    fail Error.Codec("non-finite f64 parameter is not supported by MySQL")
+                }
+                out.push_byte(TYPE_DOUBLE)
+                out.push_byte(0x00u8)
+            },
+            .Text(_) => { out.push_byte(TYPE_VAR_STRING); out.push_byte(0x00u8) },
+            .Bytes(_) => { out.push_byte(TYPE_BLOB); out.push_byte(0x00u8) },
+            .Decimal(_) => { out.push_byte(TYPE_NEWDECIMAL); out.push_byte(0x00u8) },
+            .Json(_) => { out.push_byte(TYPE_VAR_STRING); out.push_byte(0x00u8) },
+            .Date(d) => {
+                check_wire_date(d.year, d.month, d.day)?
+                out.push_byte(TYPE_DATE)
+                out.push_byte(0x00u8)
+            },
+            .Time(t) => {
+                check_wire_time(t.hour, t.minute, t.second, t.microsecond)?
+                out.push_byte(TYPE_TIME)
+                out.push_byte(0x00u8)
+            },
+            .DateTime(dt) => {
+                check_wire_date(dt.year, dt.month, dt.day)?
+                check_wire_time(dt.hour, dt.minute, dt.second, dt.microsecond)?
+                out.push_byte(TYPE_DATETIME)
+                out.push_byte(0x00u8)
+            },
+            .Raw { field_type, unsigned, .. } => {
+                out.push_byte(field_type)
+                out.push_byte(if unsigned { 0x80u8 } else { 0x00u8 })
+            },
+        }
+    }
+
+    // Values for every non-NULL parameter.
+    for i in 0u64..count {
+        match params[i] {
+            .Null => {},
+            .Bool(b) => out.push_byte(if b { 1u8 } else { 0u8 }),
+            .Int(v) => out.push_u64_le(v.to_u64()),
+            .Uint(v) => out.push_u64_le(v),
+            .Float(f) => out.push_u32_le(f.to_bits()),
+            .Double(d) => out.push_u64_le(d.to_bits()),
+            .Text(s) => encode_lenenc_bytes(s, mut out),
+            .Bytes(b) => encode_lenenc_bytes(b.view_of(), mut out),
+            .Decimal(s) => encode_lenenc_bytes(s, mut out),
+            .Json(s) => encode_lenenc_bytes(s, mut out),
+            .Date(d) => {
+                if d.is_zero() {
+                    out.push_byte(0u8)
+                } else {
+                    out.push_byte(4u8)
+                    out.push_u16_le(d.year)
+                    out.push_byte(d.month)
+                    out.push_byte(d.day)
+                }
+            },
+            .Time(t) => {
+                if !t.negative && t.days == 0u32 && t.hour == 0u8 && t.minute == 0u8 && t.second == 0u8 && t.microsecond == 0u32 {
+                    out.push_byte(0u8)
+                } else if t.microsecond == 0u32 {
+                    out.push_byte(8u8)
+                    out.push_byte(if t.negative { 1u8 } else { 0u8 })
+                    out.push_u32_le(t.days)
+                    out.push_byte(t.hour)
+                    out.push_byte(t.minute)
+                    out.push_byte(t.second)
+                } else {
+                    out.push_byte(12u8)
+                    out.push_byte(if t.negative { 1u8 } else { 0u8 })
+                    out.push_u32_le(t.days)
+                    out.push_byte(t.hour)
+                    out.push_byte(t.minute)
+                    out.push_byte(t.second)
+                    out.push_u32_le(t.microsecond)
+                }
+            },
+            .DateTime(dt) => {
+                if dt.is_zero() {
+                    out.push_byte(0u8)
+                } else if dt.hour == 0u8 && dt.minute == 0u8 && dt.second == 0u8 && dt.microsecond == 0u32 {
+                    out.push_byte(4u8)
+                    out.push_u16_le(dt.year)
+                    out.push_byte(dt.month)
+                    out.push_byte(dt.day)
+                } else if dt.microsecond == 0u32 {
+                    out.push_byte(7u8)
+                    out.push_u16_le(dt.year)
+                    out.push_byte(dt.month)
+                    out.push_byte(dt.day)
+                    out.push_byte(dt.hour)
+                    out.push_byte(dt.minute)
+                    out.push_byte(dt.second)
+                } else {
+                    out.push_byte(11u8)
+                    out.push_u16_le(dt.year)
+                    out.push_byte(dt.month)
+                    out.push_byte(dt.day)
+                    out.push_byte(dt.hour)
+                    out.push_byte(dt.minute)
+                    out.push_byte(dt.second)
+                    out.push_u32_le(dt.microsecond)
+                }
+            },
+            .Raw { bytes, .. } => out.push_bytes(bytes.view_of()),
+        }
+    }
+}
+
+priv fn decode_binary_datetime(body: [u8], mut pos: u64) -> DateTime fails { Error } {
+    let n: u64 = body.len()
+    ensure_remaining(n, pos, 1u64, "binary datetime length")?
+    let dlen: u8 = body[pos]
+    pos += 1u64
+    if dlen == 0u8 {
+        return DateTime { year: 0u16, month: 0u8, day: 0u8, hour: 0u8, minute: 0u8, second: 0u8, microsecond: 0u32 }
+    }
+    if dlen != 4u8 && dlen != 7u8 && dlen != 11u8 {
+        fail Error.Codec("invalid binary datetime length")
+    }
+    ensure_remaining(n, pos, dlen.to_u64(), "binary datetime payload")?
+    let year: u16 = std.bytes.load_u16_le(body, pos)
+    let month: u8 = body[pos + 2u64]
+    let day: u8 = body[pos + 3u64]
+    let hour: u8 = 0u8
+    let minute: u8 = 0u8
+    let second: u8 = 0u8
+    let microsecond: u32 = 0u32
+    if dlen >= 7u8 {
+        hour = body[pos + 4u64]
+        minute = body[pos + 5u64]
+        second = body[pos + 6u64]
+    }
+    if dlen == 11u8 {
+        microsecond = std.bytes.load_u32_le(body, pos + 7u64)
+    }
+    pos += dlen.to_u64()
+    check_wire_date(year, month, day)?
+    check_wire_time(hour, minute, second, microsecond)?
+    DateTime { year, month, day, hour, minute, second, microsecond }
+}
+
+priv fn decode_binary_time(body: [u8], mut pos: u64) -> Time fails { Error } {
+    let n: u64 = body.len()
+    ensure_remaining(n, pos, 1u64, "binary time length")?
+    let tlen: u8 = body[pos]
+    pos += 1u64
+    if tlen == 0u8 {
+        return Time { negative: false, days: 0u32, hour: 0u8, minute: 0u8, second: 0u8, microsecond: 0u32 }
+    }
+    if tlen != 8u8 && tlen != 12u8 {
+        fail Error.Codec("invalid binary time length")
+    }
+    ensure_remaining(n, pos, tlen.to_u64(), "binary time payload")?
+    let neg_byte: u8 = body[pos]
+    if neg_byte > 1u8 {
+        fail Error.Codec("invalid binary time sign byte")
+    }
+    let days: u32 = std.bytes.load_u32_le(body, pos + 1u64)
+    let hour: u8 = body[pos + 5u64]
+    let minute: u8 = body[pos + 6u64]
+    let second: u8 = body[pos + 7u64]
+    let microsecond: u32 = if tlen == 12u8 { std.bytes.load_u32_le(body, pos + 8u64) } else { 0u32 }
+    pos += tlen.to_u64()
+    check_wire_time(hour, minute, second, microsecond)?
+    Time { negative: neg_byte == 1u8, days, hour, minute, second, microsecond }
+}
+
+priv fn decode_string_or_bytes(cell: [u8], is_binary: bool) -> Value fails { Error } {
+    if is_binary {
+        .Bytes(slice_to_vec(cell))
+    } else {
+        .Text(decode_utf8_codec(cell, "string column")?)
+    }
+}
+
+/// Decodes a MySQL binary protocol result-set row (`0x00` header + NULL bitmap with offset `+2`).
+///
+/// `TYPE_INT24` is decoded as a 4-byte little-endian integer per the MySQL binary protocol.
+/// String and blob columns use `col.charset == CHARSET_BINARY` (`63`) to select `Value.Bytes`
+/// versus UTF-8 `Value.Text`.
+pub fn decode_binary_row(body: [u8], cols: [ColumnDesc]) -> Vec<Value> fails { Error } {
+    let ncols: u64 = cols.len()
+    if ncols > MAX_COLUMNS {
+        fail Error.Protocol("column count exceeds maximum")
+    }
+    let n: u64 = body.len()
+    if n == 0u64 || body[0u64] != PKT_OK {
+        fail Error.Protocol("binary row must start with 0x00")
+    }
+    let bitmap_len: u64 = (ncols + 9u64) / 8u64
+    ensure_remaining(n, 1u64, bitmap_len, "binary row null bitmap")?
+    let pos: u64 = 1u64 + bitmap_len
+    let out: Vec<Value> = Vec.with_capacity<Value>(ncols)
+    for i in 0u64..ncols {
+        let bit_pos: u64 = i + 2u64
+        let byte_val: u8 = body[1u64 + (bit_pos / 8u64)]
+        let mask: u8 = 1u8 << (bit_pos % 8u64).to_u8()
+        if (byte_val & mask) != 0u8 {
+            out.push(.Null)
+            continue
+        }
+        let ftype: u8 = cols[i].field_type
+        let unsigned: bool = (cols[i].flags & FLAG_UNSIGNED) != 0u16
+        let is_binary: bool = cols[i].charset == CHARSET_BINARY
+        let val: Value = match ftype {
+            TYPE_NULL => fail Error.Protocol("non-NULL payload for NULL column type"),
+            TYPE_TINY => {
+                ensure_remaining(n, pos, 1u64, "binary TINYINT")?
+                let b: u8 = body[pos]
+                pos += 1u64
+                if unsigned { .Uint(b.to_u64()) } else { .Int(b.to_i8().to_i64()) }
+            },
+            TYPE_SHORT => {
+                ensure_remaining(n, pos, 2u64, "binary SMALLINT")?
+                let v: Value = if unsigned {
+                    .Uint(std.bytes.load_u16_le(body, pos).to_u64())
+                } else {
+                    .Int(std.bytes.load_i16_le(body, pos).to_i64())
+                }
+                pos += 2u64
+                v
+            },
+            TYPE_YEAR => {
+                ensure_remaining(n, pos, 2u64, "binary YEAR")?
+                let y: u16 = std.bytes.load_u16_le(body, pos)
+                pos += 2u64
+                .Uint(y.to_u64())
+            },
+            TYPE_INT24 => {
+                ensure_remaining(n, pos, 4u64, "binary INT24")?
+                let v: Value = if unsigned {
+                    let raw: u32 = std.bytes.load_u32_le(body, pos)
+                    if raw > UINT24_MAX {
+                        fail Error.Codec("unsigned binary INT24 overflow")
+                    }
+                    .Uint(raw.to_u64())
+                } else {
+                    let raw: i32 = std.bytes.load_i32_le(body, pos)
+                    if raw < INT24_MIN || raw > INT24_MAX {
+                        fail Error.Codec("binary INT24 overflow")
+                    }
+                    .Int(raw.to_i64())
+                }
+                pos += 4u64
+                v
+            },
+            TYPE_LONG => {
+                ensure_remaining(n, pos, 4u64, "binary INT")?
+                let v: Value = if unsigned {
+                    .Uint(std.bytes.load_u32_le(body, pos).to_u64())
+                } else {
+                    .Int(std.bytes.load_i32_le(body, pos).to_i64())
+                }
+                pos += 4u64
+                v
+            },
+            TYPE_LONGLONG => {
+                ensure_remaining(n, pos, 8u64, "binary BIGINT")?
+                let v: Value = if unsigned {
+                    .Uint(std.bytes.load_u64_le(body, pos))
+                } else {
+                    .Int(std.bytes.load_i64_le(body, pos))
+                }
+                pos += 8u64
+                v
+            },
+            TYPE_FLOAT => {
+                ensure_remaining(n, pos, 4u64, "binary FLOAT")?
+                let bits: u32 = std.bytes.load_u32_le(body, pos)
+                pos += 4u64
+                .Float(std.f32.from_bits(bits))
+            },
+            TYPE_DOUBLE => {
+                ensure_remaining(n, pos, 8u64, "binary DOUBLE")?
+                let bits: u64 = std.bytes.load_u64_le(body, pos)
+                pos += 8u64
+                .Double(std.f64.from_bits(bits))
+            },
+            TYPE_DATE => {
+                let dt: DateTime = decode_binary_datetime(body, mut pos)?
+                if dt.hour != 0u8 || dt.minute != 0u8 || dt.second != 0u8 || dt.microsecond != 0u32 {
+                    fail Error.Codec("non-zero time component in binary DATE")
+                }
+                .Date(Date { year: dt.year, month: dt.month, day: dt.day })
+            },
+            TYPE_DATETIME | TYPE_TIMESTAMP => .DateTime(decode_binary_datetime(body, mut pos)?),
+            TYPE_TIME => .Time(decode_binary_time(body, mut pos)?),
+            TYPE_DECIMAL | TYPE_NEWDECIMAL => {
+                let (s0, s1): (u64, u64) = decode_lenenc_bytes_span(body, mut pos)?
+                .Decimal(decode_utf8_codec(body[s0..s1], "binary decimal")?)
+            },
+            TYPE_JSON => {
+                let (s0, s1): (u64, u64) = decode_lenenc_bytes_span(body, mut pos)?
+                .Json(decode_utf8_codec(body[s0..s1], "binary json")?)
+            },
+            TYPE_BIT | TYPE_GEOMETRY => {
+                let (s0, s1): (u64, u64) = decode_lenenc_bytes_span(body, mut pos)?
+                .Bytes(slice_to_vec(body[s0..s1]))
+            },
+            TYPE_VARCHAR | TYPE_VAR_STRING | TYPE_STRING | TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB
+                | TYPE_LONG_BLOB | TYPE_BLOB | TYPE_ENUM | TYPE_SET => {
+                let (s0, s1): (u64, u64) = decode_lenenc_bytes_span(body, mut pos)?
+                decode_string_or_bytes(body[s0..s1], is_binary)?
+            },
+            _ => fail Error.Unsupported("unsupported MySQL column field type"),
+        }
+        out.push(move val)
+    }
+    if pos != n {
+        fail Error.Protocol("trailing bytes in binary row")
+    }
+    out
+}
+
+priv fn parse_ascii_digits(bs: [u8], pos: u64, count: u64, label: str) -> u64 fails { Error } {
+    if pos > bs.len() || bs.len() - pos < count {
+        fail Error.Codec("truncated ${label}")
+    }
+    let val: u64 = 0u64
+    for i in 0u64..count {
+        let b: u8 = bs[pos + i]
+        if b < '0' || b > '9' {
+            fail Error.Codec("invalid digit in ${label}")
+        }
+        val = val * 10u64 + (b - '0').to_u64()
+    }
+    val
+}
+
+priv fn parse_fractional_micros(bs: [u8], pos: u64, label: str) -> u32 fails { Error } {
+    let n: u64 = bs.len()
+    if pos == n {
+        return 0u32
+    }
+    if bs[pos] != '.' {
+        fail Error.Codec("expected '.' in ${label}")
+    }
+    let start: u64 = pos + 1u64
+    if start >= n {
+        fail Error.Codec("empty fractional seconds in ${label}")
+    }
+    let digits: u64 = n - start
+    if digits > 6u64 {
+        fail Error.Codec("too many fractional digits in ${label}")
+    }
+    let val: u64 = parse_ascii_digits(bs, start, digits, label)?
+    for _ in 0u64..(6u64 - digits) {
+        val *= 10u64
+    }
+    val.to_u32()
+}
+
+priv fn parse_mysql_date(bs: [u8]) -> Date fails { Error } {
+    if bs.len() != 10u64 {
+        fail Error.Codec("date must be YYYY-MM-DD")
+    }
+    if bs[4u64] != '-' || bs[7u64] != '-' {
+        fail Error.Codec("expected '-' in date")
+    }
+    let year: u16 = parse_ascii_digits(bs, 0u64, 4u64, "date")?.to_u16()
+    let month: u8 = parse_ascii_digits(bs, 5u64, 2u64, "date")?.to_u8()
+    let day: u8 = parse_ascii_digits(bs, 8u64, 2u64, "date")?.to_u8()
+    check_wire_date(year, month, day)?
+    Date { year, month, day }
+}
+
+priv fn parse_mysql_datetime(bs: [u8]) -> DateTime fails { Error } {
+    let n: u64 = bs.len()
+    if n < 19u64 {
+        fail Error.Codec("datetime too short")
+    }
+    if bs[4u64] != '-' || bs[7u64] != '-' || (bs[10u64] != ' ' && bs[10u64] != 'T')
+        || bs[13u64] != ':' || bs[16u64] != ':'
+    {
+        fail Error.Codec("invalid datetime separator")
+    }
+    let year: u16 = parse_ascii_digits(bs, 0u64, 4u64, "datetime")?.to_u16()
+    let month: u8 = parse_ascii_digits(bs, 5u64, 2u64, "datetime")?.to_u8()
+    let day: u8 = parse_ascii_digits(bs, 8u64, 2u64, "datetime")?.to_u8()
+    let hour: u8 = parse_ascii_digits(bs, 11u64, 2u64, "datetime")?.to_u8()
+    let minute: u8 = parse_ascii_digits(bs, 14u64, 2u64, "datetime")?.to_u8()
+    let second: u8 = parse_ascii_digits(bs, 17u64, 2u64, "datetime")?.to_u8()
+    let microsecond: u32 = parse_fractional_micros(bs, 19u64, "datetime")?
+    check_wire_date(year, month, day)?
+    check_wire_time(hour, minute, second, microsecond)?
+    DateTime { year, month, day, hour, minute, second, microsecond }
+}
+
+priv fn parse_mysql_time(bs: [u8]) -> Time fails { Error } {
+    let n: u64 = bs.len()
+    if n < 7u64 {
+        fail Error.Codec("time too short")
+    }
+    let pos: u64 = 0u64
+    let negative: bool = false
+    if bs[0u64] == '-' {
+        negative = true
+        pos = 1u64
+    }
+    let colon1: u64 = std.bytes.find_byte(bs, pos, n, ':')
+    if colon1 >= n || colon1 - pos < 1u64 || colon1 - pos > 12u64 {
+        fail Error.Codec("invalid hour in time")
+    }
+    if n - colon1 < 6u64 {
+        fail Error.Codec("truncated time")
+    }
+    let total_hours: u64 = parse_ascii_digits(bs, pos, colon1 - pos, "time")?
+    if bs[colon1 + 3u64] != ':' {
+        fail Error.Codec("expected ':' in time")
+    }
+    let minute: u8 = parse_ascii_digits(bs, colon1 + 1u64, 2u64, "time")?.to_u8()
+    let second: u8 = parse_ascii_digits(bs, colon1 + 4u64, 2u64, "time")?.to_u8()
+    let microsecond: u32 = parse_fractional_micros(bs, colon1 + 6u64, "time")?
+    let days_u64: u64 = total_hours / 24u64
+    if days_u64 > std.u32.MAX.to_u64() {
+        fail Error.Codec("time day count overflow")
+    }
+    let hour: u8 = (total_hours % 24u64).to_u8()
+    check_wire_time(hour, minute, second, microsecond)?
+    Time { negative, days: days_u64.to_u32(), hour, minute, second, microsecond }
+}
+
+priv fn parse_text_int(cell: [u8], ftype: u8, unsigned: bool) -> Value fails { Error } {
+    let s: str = decode_utf8_codec(cell, "integer column")?
+    if unsigned {
+        match ftype {
+            TYPE_TINY => {
+                let v: u8 = try { std.num.parse_u8(s)? } catch {
+                    std.Malformed { .. } => fail Error.Codec("invalid unsigned TINYINT"),
+                    std.Overflow { .. } => fail Error.Codec("unsigned TINYINT overflow"),
+                }
+                .Uint(v.to_u64())
+            },
+            TYPE_SHORT | TYPE_YEAR => {
+                let v: u16 = try { std.num.parse_u16(s)? } catch {
+                    std.Malformed { .. } => fail Error.Codec("invalid unsigned SMALLINT"),
+                    std.Overflow { .. } => fail Error.Codec("unsigned SMALLINT overflow"),
+                }
+                .Uint(v.to_u64())
+            },
+            TYPE_INT24 => {
+                let v: u32 = try { std.num.parse_u32(s)? } catch {
+                    std.Malformed { .. } => fail Error.Codec("invalid unsigned INT24"),
+                    std.Overflow { .. } => fail Error.Codec("unsigned INT24 overflow"),
+                }
+                if v > UINT24_MAX {
+                    fail Error.Codec("unsigned INT24 overflow")
+                }
+                .Uint(v.to_u64())
+            },
+            TYPE_LONG => {
+                let v: u32 = try { std.num.parse_u32(s)? } catch {
+                    std.Malformed { .. } => fail Error.Codec("invalid unsigned INT"),
+                    std.Overflow { .. } => fail Error.Codec("unsigned INT overflow"),
+                }
+                .Uint(v.to_u64())
+            },
+            _ => {
+                let v: u64 = try { std.num.parse_u64(s)? } catch {
+                    std.Malformed { .. } => fail Error.Codec("invalid unsigned BIGINT"),
+                    std.Overflow { .. } => fail Error.Codec("unsigned BIGINT overflow"),
+                }
+                .Uint(v)
+            },
+        }
+    } else {
+        match ftype {
+            TYPE_TINY => {
+                let v: i8 = try { std.num.parse_i8(s)? } catch {
+                    std.Malformed { .. } => fail Error.Codec("invalid TINYINT"),
+                    std.Overflow { .. } => fail Error.Codec("TINYINT overflow"),
+                }
+                .Int(v.to_i64())
+            },
+            TYPE_SHORT => {
+                let v: i16 = try { std.num.parse_i16(s)? } catch {
+                    std.Malformed { .. } => fail Error.Codec("invalid SMALLINT"),
+                    std.Overflow { .. } => fail Error.Codec("SMALLINT overflow"),
+                }
+                .Int(v.to_i64())
+            },
+            TYPE_INT24 => {
+                let v: i32 = try { std.num.parse_i32(s)? } catch {
+                    std.Malformed { .. } => fail Error.Codec("invalid INT24"),
+                    std.Overflow { .. } => fail Error.Codec("INT24 overflow"),
+                }
+                if v < INT24_MIN || v > INT24_MAX {
+                    fail Error.Codec("INT24 overflow")
+                }
+                .Int(v.to_i64())
+            },
+            TYPE_LONG => {
+                let v: i32 = try { std.num.parse_i32(s)? } catch {
+                    std.Malformed { .. } => fail Error.Codec("invalid INT"),
+                    std.Overflow { .. } => fail Error.Codec("INT overflow"),
+                }
+                .Int(v.to_i64())
+            },
+            _ => {
+                let v: i64 = try { std.num.parse_i64(s)? } catch {
+                    std.Malformed { .. } => fail Error.Codec("invalid BIGINT"),
+                    std.Overflow { .. } => fail Error.Codec("BIGINT overflow"),
+                }
+                .Int(v)
+            },
+        }
+    }
+}
+
+/// Decodes a MySQL text protocol result-set row (`0xFB` encodes `NULL`; other cells are
+/// length-encoded strings/bytes).
+pub fn decode_text_row(body: [u8], cols: [ColumnDesc]) -> Vec<Value> fails { Error } {
+    let ncols: u64 = cols.len()
+    if ncols > MAX_COLUMNS {
+        fail Error.Protocol("column count exceeds maximum")
+    }
+    let n: u64 = body.len()
+    let pos: u64 = 0u64
+    let out: Vec<Value> = Vec.with_capacity<Value>(ncols)
+    for i in 0u64..ncols {
+        if pos >= n {
+            fail Error.Protocol("truncated text row")
+        }
+        if body[pos] == 0xFBu8 {
+            pos += 1u64
+            out.push(.Null)
+            continue
+        }
+        let (s0, s1): (u64, u64) = decode_lenenc_bytes_span(body, mut pos)?
+        let cell: [u8] = body[s0..s1]
+        let ftype: u8 = cols[i].field_type
+        let unsigned: bool = (cols[i].flags & FLAG_UNSIGNED) != 0u16
+        let is_binary: bool = cols[i].charset == CHARSET_BINARY
+        let val: Value = match ftype {
+            TYPE_NULL => fail Error.Protocol("non-NULL payload for NULL column type"),
+            TYPE_TINY | TYPE_SHORT | TYPE_INT24 | TYPE_LONG | TYPE_LONGLONG =>
+                parse_text_int(cell, ftype, unsigned)?,
+            TYPE_YEAR => parse_text_int(cell, TYPE_YEAR, true)?,
+            TYPE_FLOAT => {
+                let f: f32 = try { std.num.parse_f32_bytes(cell)? } catch {
+                    std.Malformed { .. } => fail Error.Codec("invalid FLOAT text")
+                }
+                .Float(f)
+            },
+            TYPE_DOUBLE => {
+                let d: f64 = try { std.num.parse_f64_bytes(cell)? } catch {
+                    std.Malformed { .. } => fail Error.Codec("invalid DOUBLE text")
+                }
+                .Double(d)
+            },
+            TYPE_DECIMAL | TYPE_NEWDECIMAL => .Decimal(decode_utf8_codec(cell, "text decimal")?),
+            TYPE_JSON => .Json(decode_utf8_codec(cell, "text json")?),
+            TYPE_DATE => .Date(parse_mysql_date(cell)?),
+            TYPE_DATETIME | TYPE_TIMESTAMP => .DateTime(parse_mysql_datetime(cell)?),
+            TYPE_TIME => .Time(parse_mysql_time(cell)?),
+            TYPE_BIT | TYPE_GEOMETRY => .Bytes(slice_to_vec(cell)),
+            TYPE_VARCHAR | TYPE_VAR_STRING | TYPE_STRING | TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB
+                | TYPE_LONG_BLOB | TYPE_BLOB | TYPE_ENUM | TYPE_SET =>
+                decode_string_or_bytes(cell, is_binary)?,
+            _ => fail Error.Unsupported("unsupported MySQL column field type"),
+        }
+        out.push(move val)
+    }
+    if pos != n {
+        fail Error.Protocol("trailing bytes in text row")
+    }
+    out
+}
+
+/// Validates and backtick-quotes a MySQL identifier (doubling embedded `` ` `` as `` `` ``).
+/// Rejects empty strings, embedded NUL bytes, and ASCII control characters (`< 0x20` or `0x7F`).
+/// Safe only under a UTF-8 connection collation (enforced by `validate_config` and
+/// `encode_handshake_response41` via `is_utf8_collation`).
+pub fn quote_ident(ident: str) -> str fails { Error } {
+    let bs: [u8] = ident
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        fail Error.Config("SQL identifier must not be empty")
+    }
+    let backticks: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = bs[i]
+        if b == 0u8 {
+            fail Error.Config("NUL byte not allowed in SQL identifier")
+        }
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail Error.Config("control character not allowed in SQL identifier")
+        }
+        if b == '`' {
+            backticks += 1u64
+        }
+    }
+    let cap: u64 = try {
+        n.checked_add(backticks)?.checked_add(2u64)?
+    } catch {
+        std.Overflow { .. } => fail Error.Config("SQL identifier too long")
+    }
+    let out: str = std.text.with_capacity(cap)
+    out.push("`")
+    if backticks == 0u64 {
+        out.push(ident)
+    } else {
+        let at: u64 = 0u64
+        while at < n {
+            let hit: u64 = std.bytes.find_byte(bs, at, n, '`')
+            if hit > at {
+                out.push(ident[at..hit])
+            }
+            if hit >= n {
+                break
+            }
+            out.push("``")
+            at = hit + 1u64
+        }
+    }
+    out.push("`")
+    out
+}
