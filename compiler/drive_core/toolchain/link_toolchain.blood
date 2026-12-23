@@ -107,20 +107,360 @@ priv fn resolve_elf_lld(path_env: str, std_dirs: Vec<str>, keg23_dirs: Vec<str>,
     resolve_elf_lld_for(path_env, std_dirs, keg23_dirs, keg_dirs, host_path_style())
 }
 
-/// The ELF `ld.lld` this host has, the one ELF linker that reads ThinLTO bitcode and runs the
-/// backend (`--thinlto-cache-dir`); GNU `ld` (bfd) fails on the object itself.
-pub fn link_elf_lld() -> LinkLld needs { std.os.Libc } {
+/// Default keg-only LLVM / Homebrew `ld.lld` search directories probed after `PATH` / `std_dirs`.
+priv fn default_elf_lld_keg_dirs() -> Vec<str> {
     let keg_dirs: Vec<str> = Vec.with_capacity<str>(LLD_FALLBACK_VERSIONS.len() * 2u64 + 1u64)
     for ver in LLD_FALLBACK_VERSIONS {
         keg_dirs.push("/usr/lib/llvm-$ver/bin")
         keg_dirs.push("/opt/homebrew/opt/lld@$ver/bin")
     }
     keg_dirs.push("/opt/homebrew/opt/lld/bin")
+    keg_dirs
+}
+
+/// The final path component of `path` under `style` (`/` only on POSIX, matching
+/// [[android_ndk_parent_dir]]; [[path_basename]] on Windows).
+priv fn elf_path_leaf(path: str, style: PathStyle) -> str {
+    if style is PathStyle.Windows { return path_basename(path) }
+    let trimmed = android_ndk_trim_seps(path, PathStyle.Posix)
+    let bytes: [u8] = trimmed
+    match std.bytes.rfind_byte(bytes, '/') {
+        Option.None => trimmed
+        Option.Some(slash) => if slash + 1u64 >= trimmed.len() { "" } else { trimmed[slash + 1u64..trimmed.len()].clone() }
+    }
+}
+
+/// Leading positive major component of a dotted-decimal version token (`"21"`, `"21.1"`,
+/// `"21.1.0"`), rejecting empty, zero-major, malformed dots, non-digits, and overflow via
+/// [[link_dotted_decimal]].
+priv fn elf_parse_dotted_major(s: str) -> Option<u64> {
+    if !link_dotted_decimal(s) { return Option.None }
+    let end = 0u64
+    while end < s.len() && s.byte(end) != '.' { end = end + 1u64 }
+    let parsed: Option<u64> = try std.num.parse_u64(s[0u64..end])
+    if parsed is Option.Some(v) && v > 0u64 { Option.Some(v) } else { Option.None }
+}
+
+/// Trailing positive LLVM `(major, suffix)` from a Clang driver leaf (`clang-21`, `clang-21.1`,
+/// `clang-21.1.0`, `clang++-21.1`, `x86_64-linux-gnu-clang-21.1`, optional `.exe`), rejecting
+/// non-driver tools such as `clang-cl-23`, `clang-cpp-18`, and `clang-format-21`.
+priv fn clang_driver_version(name: str) -> Option<(u64, str)> {
+    let stem = ascii_lower(strip_exe_suffix(name))
+    let bytes: [u8] = stem
+    let Option.Some(dash) = std.bytes.rfind_byte(bytes, '-') else { return Option.None }
+    let prefix = stem[0u64..dash]
+    let is_driver = prefix == "clang"
+        || prefix == "clang++"
+        || prefix.ends_with("-clang")
+        || prefix.ends_with("-clang++")
+    if !is_driver { return Option.None }
+    let suffix = stem[dash + 1u64..stem.len()].clone()
+    let Option.Some(major) = elf_parse_dotted_major(suffix) else { return Option.None }
+    Option.Some((major, suffix))
+}
+
+/// Positive LLVM major from a versioned LLD leaf (`ld.lld-18`, `ld.lld-18.1.3`, `lld-18`,
+/// `lld-18.1`, optional `.exe`).
+priv fn elf_lld_leaf_major(leaf: str) -> Option<u64> {
+    let stem = ascii_lower(strip_exe_suffix(leaf))
+    for prefix in ["ld.lld-", "lld-"] {
+        if stem.starts_with(prefix) {
+            return elf_parse_dotted_major(stem[prefix.len()..stem.len()])
+        }
+    }
+    Option.None
+}
+
+/// Positive LLVM major encoded in a versioned toolchain directory name (`llvm-18`, `llvm-18.1`,
+/// `llvm@18`, `llvm18`, `lld-18`, `lld-18.1`, `lld@18`, `lld18`).
+priv fn elf_lld_dir_major(dir_name: str) -> Option<u64> {
+    let low = ascii_lower(dir_name)
+    for prefix in ["llvm", "lld"] {
+        if !low.starts_with(prefix) || low.len() <= prefix.len() { continue }
+        let sep = low.byte(prefix.len())
+        let start = if sep == '-' || sep == '@' { prefix.len() + 1u64 } else { prefix.len() }
+        if elf_parse_dotted_major(low[start..low.len()]) is Option.Some(v) {
+            return Option.Some(v)
+        }
+    }
+    Option.None
+}
+
+/// LLVM major encoded in a canonicalized `ld.lld` target path when unambiguous from the filesystem
+/// alone: a versioned leaf (`ld.lld-18`, `ld.lld-18.1`, `lld-18`), or — when the symlink points
+/// out of `cc_dir` into another toolchain's `bin` directory — that toolchain's versioned parent
+/// directory (`llvm-18/bin`, `llvm-18.1/bin`, `lld@18/bin`, `llvm18/bin`). Does not spawn the
+/// linker.
+priv fn elf_lld_path_major(canon_cand: str, cc_dir: str, style: PathStyle) -> Option<u64> {
+    if elf_lld_leaf_major(elf_path_leaf(canon_cand, style)) is Option.Some(v) { return Option.Some(v) }
+    let cand_dir = android_ndk_parent_dir(canon_cand, style)
+    if cand_dir == "" || cand_dir == cc_dir { return Option.None }
+    if ascii_lower(elf_path_leaf(cand_dir, style)) != "bin" { return Option.None }
+    let parent = android_ndk_parent_dir(cand_dir, style)
+    if parent == "" || parent == cand_dir { return Option.None }
+    elf_lld_dir_major(elf_path_leaf(parent, style))
+}
+
+/// Join sibling linker `name` (appending `.exe` under [[PathStyle.Windows]]) onto `dir`, matching
+/// [[android_ndk_sibling_lld_for]]'s separator rules.
+priv fn elf_sibling_candidate_in(dir: str, name: str, style: PathStyle) -> str {
+    let leaf = if style is PathStyle.Windows { "$name.exe" } else { name.clone() }
+    if style is PathStyle.Windows {
+        path_join_sep(android_ndk_trim_seps(dir, style), leaf)
+    } else {
+        android_ndk_join(dir, leaf, style)
+    }
+}
+
+/// Whether `cand` is an executable sibling `ld.lld` that canonicalizes cleanly and is not an
+/// explicitly older LLVM major than `cc_major` (checking the canonical path, and if its leaf is
+/// unversioned, the direct symlink target leaf; never spawning the linker).
+priv fn elf_lld_sibling_usable(cand: str, cc_dir: str, cc_major: Option<u64>, style: PathStyle) -> bool needs { std.os.Libc } {
+    if !host_tool_candidate_executable(cand, style) { return false }
+    let Option.Some(canon_cand) = android_ndk_try_canonicalize(cand) else { return false }
+    let Option.Some(want_major) = cc_major else { return true }
+    let got: Option<u64> = match elf_lld_path_major(canon_cand, cc_dir, style) {
+        Option.Some(v) => Option.Some(v)
+        Option.None => {
+            let link_target: Option<str> = provide { std.sys.SystemFs } { (try std.sys.Fs.read_link(cand)).ok() }
+            match link_target {
+                Option.Some(target) => elf_lld_leaf_major(elf_path_leaf(target, style))
+                Option.None => Option.None
+            }
+        }
+    }
+    match got {
+        Option.Some(got_major) => got_major >= want_major
+        Option.None => true
+    }
+}
+
+/// Whether canonical `dir` matches any directory in `shared_dirs` (comparing both trimmed and
+/// canonicalized forms so usr-merged `/bin -> /usr/bin` matches).
+priv fn elf_dir_in_shared_dirs(dir: str, shared_dirs: Vec<str>, style: PathStyle) -> bool needs { std.os.Libc } {
+    let norm_dir = android_ndk_trim_seps(dir, style)
+    for raw in shared_dirs {
+        if raw == "" { continue }
+        if android_ndk_trim_seps(raw, style) == norm_dir { return true }
+        if android_ndk_try_canonicalize(raw) is Option.Some(canon_raw) {
+            if android_ndk_trim_seps(canon_raw, style) == norm_dir { return true }
+        }
+    }
+    false
+}
+
+/// Whether `COMPILER_PATH` is set in the process environment (including empty or non-UTF-8 values
+/// on POSIX, matching `x64_linker_env_tag`; non-empty on Windows where empty unsets the variable).
+priv fn elf_compiler_path_set() -> bool needs { std.os.Libc } {
+    if std.os.target() is .Windows { return env_text("COMPILER_PATH") != "" }
+    provide { std.sys.SystemEnv } { std.sys.Env.snapshot().get_bytes("COMPILER_PATH") } is Option.Some(_)
+}
+
+/// Whether `ld_flags` carries a Clang program-search prefix (`-B` / `--prefix`, excluding
+/// standard ELF linker switches like `-Bstatic` and `-Bsymbolic*`) or a response file (`@file`).
+priv fn elf_ld_flags_has_search_or_rsp(ld_flags: Vec<str>) -> bool {
+    for f in ld_flags {
+        if f.starts_with("@") { return true }
+        if f == "-B" || f == "--prefix" || f.starts_with("--prefix=") { return true }
+        if f.starts_with("-B") {
+            let rest = f[2u64..f.len()]
+            if rest != "static" && rest != "dynamic" && rest != "symbolic" && !rest.starts_with("symbolic-")
+                && rest != "no-symbolic" && rest != "group" && rest != "shareable" && rest != "direct" && rest != "local"
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Whether `ld_flags` contains any explicit or candidate `--ld-path=` / `-fuse-ld=` token.
+priv fn elf_ld_flags_have_linker_override(ld_flags: Vec<str>) -> bool {
+    match ld_flags_effective_linker_override(ld_flags) {
+        LinkerSelection.Default => false
+        LinkerSelection.Picked { .. } => true
+        LinkerSelection.Ambiguous { candidates, .. } => candidates.len() > 0u64
+    }
+}
+
+/// When `sel` contains a `-fuse-ld=` override selecting `lld` (so an automatic `--ld-path=` from
+/// sibling resolution would defeat it in Clang), return a non-`--ld-path=` [[LinkLld]] that keeps
+/// `lld` flags active while letting the caller's `-fuse-ld=` win.
+priv fn elf_lld_for_fuse_ld_override(sel: LinkerSelection) -> Option<LinkLld> {
+    match sel {
+        LinkerSelection.Default => Option.None
+        LinkerSelection.Picked { ov } => match ov {
+            LinkerOverride.LdPath { .. } => Option.None
+            LinkerOverride.FuseLd { value } => {
+                if !link_linker_name_is_lld(value) { return Option.None }
+                let low = ascii_lower(strip_exe_suffix(value))
+                if host_tool_major(low, "lld") is Option.Some(ver) && ver > 0u64 {
+                    Option.Some(LinkLld.Versioned { ver })
+                } else {
+                    Option.Some(LinkLld.Lld)
+                }
+            }
+        }
+        LinkerSelection.Ambiguous { candidates, .. } => {
+            for ov in candidates {
+                if ov is LinkerOverride.FuseLd { .. } {
+                    return Option.Some(LinkLld.Lld)
+                }
+            }
+            Option.None
+        }
+    }
+}
+
+/// The compatible sibling `ld.lld` beside a selected non-Android Clang `cc_path` under `style`,
+/// or [[LinkLld.Absent]]. Resolves `cc_path` via [[host_tool_find_in_path_with]], canonicalizes
+/// the compiler through symlinks (requiring both the supplied and canonical names to pass
+/// [[link_cc_is_clang]] so wrappers like `ccache` do not pair with `/usr/bin/ld.lld`), and checks
+/// `ld.lld-<suffix>` (when dotted), `ld.lld-<major>`, then — only outside `shared_dirs` — plain
+/// `ld.lld`, keeping the sibling leaf for `argv[0]` dispatch. Rejects a sibling symlink whose
+/// canonical path or direct target leaf names an older LLVM major than `cc_path`.
+priv fn elf_clang_sibling_lld_in_path_with(
+    cc_path: str,
+    path_env: str,
+    pathext_env: str,
+    extra_win_dirs: Vec<str>,
+    shared_dirs: Vec<str>,
+    style: PathStyle,
+) -> LinkLld needs { std.os.Libc } {
+    if !link_cc_is_clang(cc_path) { return LinkLld.Absent }
+    let extra = if style is PathStyle.Windows { extra_win_dirs } else { [] }
+    let Option.Some(found) = host_tool_find_in_path_with(cc_path, path_env, pathext_env, extra, style) else {
+        return LinkLld.Absent
+    }
+    let Option.Some(canon) = android_ndk_try_canonicalize(found) else {
+        return LinkLld.Absent
+    }
+    if !link_cc_is_clang(canon) { return LinkLld.Absent }
+    let dir = android_ndk_parent_dir(canon, style)
+    if dir == "" { return LinkLld.Absent }
+    let ver_info = match clang_driver_version(elf_path_leaf(canon, style)) {
+        Option.Some(v) => Option.Some(v)
+        Option.None => clang_driver_version(elf_path_leaf(found, style))
+    }
+    let major: Option<u64> = match ver_info {
+        Option.Some((m, _)) => Option.Some(m)
+        Option.None => Option.None
+    }
+    if ver_info is Option.Some((ver, suffix)) {
+        let major_str = "$ver"
+        if suffix != major_str {
+            let exact_cand = elf_sibling_candidate_in(dir, "ld.lld-$suffix", style)
+            if elf_lld_sibling_usable(exact_cand, dir, major, style) {
+                return LinkLld.At { path: exact_cand }
+            }
+        }
+        let ver_cand = elf_sibling_candidate_in(dir, "ld.lld-$ver", style)
+        if elf_lld_sibling_usable(ver_cand, dir, major, style) {
+            return LinkLld.At { path: ver_cand }
+        }
+    }
+    if elf_dir_in_shared_dirs(dir, shared_dirs, style) { return LinkLld.Absent }
+    let plain_cand = elf_sibling_candidate_in(dir, "ld.lld", style)
+    if elf_lld_sibling_usable(plain_cand, dir, major, style) {
+        return LinkLld.At { path: plain_cand }
+    }
+    LinkLld.Absent
+}
+
+/// Convert a resolved sibling `ld.lld` path into an unpinned [[LinkLld]] (`-fuse-ld=lld` or
+/// `-fuse-ld=lld-<ver>`) so Clang preserves `-B` / `--prefix` / `@file` search and override order
+/// while still enabling LTO when only the sibling linker exists. Matches the actual sibling leaf
+/// (`ld.lld` vs `ld.lld-<ver>`); for a dotted leaf (`ld.lld-21.1`) that [[LinkLld]] cannot spell
+/// verbatim, prefers a usable major-matched `ld.lld-21` in the same directory, else `LinkLld.Lld`.
+priv fn elf_unpin_sibling_lld(path: str, style: PathStyle) -> LinkLld needs { std.os.Libc } {
+    let stem = ascii_lower(strip_exe_suffix(elf_path_leaf(path, style)))
+    if stem == "ld.lld" { return LinkLld.Lld }
+    if host_tool_major(stem, "ld.lld") is Option.Some(ver) && ver > 0u64 {
+        return LinkLld.Versioned { ver }
+    }
+    let dir = android_ndk_parent_dir(path, style)
+    if dir != "" {
+        if elf_lld_leaf_major(stem) is Option.Some(ver) {
+            let ver_cand = elf_sibling_candidate_in(dir, "ld.lld-$ver", style)
+            if elf_lld_sibling_usable(ver_cand, dir, Option.Some(ver), style) {
+                return LinkLld.Versioned { ver }
+            }
+        }
+    }
+    LinkLld.Lld
+}
+
+/// Resolve a non-Android ELF `ld.lld` for `cc_path` and `ld_flags`: returns [[LinkLld.Absent]] on
+/// a non-`lld` override, and skips sibling promotion when `COMPILER_PATH` is set (matching the
+/// compile side). When `ld_flags` carries `-B` / `--prefix` or `@file`, tries
+/// [[resolve_elf_lld_for]] first; if that is `Absent` and a compatible sibling exists, returns an
+/// unpinned [[LinkLld]] (`-fuse-ld=lld` or `-fuse-ld=lld-<ver>`, respecting explicit `-fuse-ld=`
+/// overrides and the actual sibling leaf) so ThinLTO and search order both hold. Otherwise a
+/// compatible sibling ([[elf_clang_sibling_lld_in_path_with]], skipping unproven plain `ld.lld`
+/// in `std_dirs`) wins before [[resolve_elf_lld_for]], downgraded when `ld_flags` selects
+/// `-fuse-ld=` for `lld` so an automatic `--ld-path=` never defeats the caller's `-fuse-ld=`.
+priv fn resolve_elf_lld_for_cc_flags_with(
+    cc_path: str,
+    ld_flags: Vec<str>,
+    path_env: str,
+    pathext_env: str,
+    compiler_path_set: bool,
+    extra_win_dirs: Vec<str>,
+    std_dirs: Vec<str>,
+    keg23_dirs: Vec<str>,
+    keg_dirs: Vec<str>,
+    style: PathStyle,
+) -> LinkLld needs { std.os.Libc } {
+    if ld_flags_linker_non_lld(ld_flags) is Option.Some(true) {
+        return LinkLld.Absent
+    }
+    if compiler_path_set {
+        return resolve_elf_lld_for(path_env, std_dirs, keg23_dirs, keg_dirs, style)
+    }
+    let has_search_or_rsp = elf_ld_flags_has_search_or_rsp(ld_flags)
+    if has_search_or_rsp {
+        let fallback = resolve_elf_lld_for(path_env, std_dirs, keg23_dirs, keg_dirs, style)
+        if !(fallback is LinkLld.Absent) { return fallback }
+    }
+    let sibling = elf_clang_sibling_lld_in_path_with(cc_path, path_env, pathext_env, extra_win_dirs, std_dirs, style)
+    if !(sibling is LinkLld.Absent) {
+        let sel = ld_flags_effective_linker_override(ld_flags)
+        if elf_lld_for_fuse_ld_override(sel) is Option.Some(adjusted) {
+            return adjusted
+        }
+        if has_search_or_rsp {
+            if sibling is LinkLld.At { path } {
+                return elf_unpin_sibling_lld(path, style)
+            }
+        }
+        return sibling
+    }
+    if has_search_or_rsp { return LinkLld.Absent }
+    resolve_elf_lld_for(path_env, std_dirs, keg23_dirs, keg_dirs, style)
+}
+
+/// [[resolve_elf_lld_for_cc_flags_with]] with no `ld_flags` and `COMPILER_PATH` unset.
+priv fn resolve_elf_lld_for_cc_with(
+    cc_path: str,
+    path_env: str,
+    pathext_env: str,
+    extra_win_dirs: Vec<str>,
+    std_dirs: Vec<str>,
+    keg23_dirs: Vec<str>,
+    keg_dirs: Vec<str>,
+    style: PathStyle,
+) -> LinkLld needs { std.os.Libc } {
+    resolve_elf_lld_for_cc_flags_with(cc_path, [], path_env, pathext_env, false, extra_win_dirs, std_dirs, keg23_dirs, keg_dirs, style)
+}
+
+/// The ELF `ld.lld` this host has, the one ELF linker that reads ThinLTO bitcode and runs the
+/// backend (`--thinlto-cache-dir`); GNU `ld` (bfd) fails on the object itself.
+pub fn link_elf_lld() -> LinkLld needs { std.os.Libc } {
     resolve_elf_lld(
         env_text("PATH"),
         ["/usr/bin", "/bin"],
         ["/usr/lib/llvm-23/bin", "/opt/homebrew/opt/lld@23/bin"],
-        keg_dirs,
+        default_elf_lld_keg_dirs(),
     )
 }
 
@@ -130,7 +470,11 @@ pub fn link_elf_lld() -> LinkLld needs { std.os.Libc } {
 /// first, and never falling back to a host Homebrew or system linker). A bare default `cc_path`
 /// (`""`, `clang`, `clang.exe`, `/usr/bin/clang`) with `BLOOD_CC` unset returns
 /// [[LinkLld.Absent]] when no Android NDK is found rather than resolving a host `clang` on `PATH`
-/// and pairing its sibling `ld.lld`. Every other ELF target uses [[link_elf_lld]].
+/// and pairing its sibling `ld.lld`. Every other ELF target — when `COMPILER_PATH` is unset —
+/// prefers a compatible sibling `ld.lld` beside the canonical selected Clang binary
+/// (`ld.lld-<suffix>`, `ld.lld-<major>`, then plain `ld.lld` outside `/usr/bin` and `/bin`,
+/// keeping the sibling leaf for `argv[0]` dispatch and rejecting symlink targets naming an older
+/// LLVM major) before falling back to [[link_elf_lld]].
 pub fn link_elf_lld_for(target: Target, cc_path: str) -> LinkLld needs { std.os.Libc } {
     link_elf_lld_for_with_raw(target, cc_path, cc_path)
 }
@@ -139,12 +483,40 @@ pub fn link_elf_lld_for(target: Target, cc_path: str) -> LinkLld needs { std.os.
 /// ([[cc_resolve_for_target]] or `probe_cc_version`): the Android bare-default guard checks the
 /// raw spelling `raw_cc`, while Clang identity and the sibling `ld.lld` lookup use
 /// `resolved_cc`, so compile and link agree on whether an Android host clang has an `ld.lld`
-/// or must keep LTO off.
+/// or must keep LTO off, and non-Android ELF targets pick the same sibling `ld.lld` (or fallback)
+/// across compile, link, and proof checks.
 pub fn link_elf_lld_for_with_raw(target: Target, raw_cc: str, resolved_cc: str) -> LinkLld needs { std.os.Libc } {
+    link_elf_lld_for_flags_with_raw(target, raw_cc, resolved_cc, [])
+}
+
+/// [[link_elf_lld_for_with_raw]] honoring link-time `ld_flags` on non-Android ELF targets: returns
+/// [[LinkLld.Absent]] on a non-`lld` override, tries [[link_elf_lld]] first when `ld_flags` sets
+/// `-B` / `--prefix` or `@file` (unpinning an otherwise-only sibling to `-fuse-ld=lld` or
+/// `-fuse-ld=lld-<ver>` so ThinLTO stays paired while preserving search order), and downgrades a
+/// sibling `LinkLld.At` when `ld_flags` specifies `-fuse-ld=` for `lld` so an automatic
+/// `--ld-path=` never overrides it.
+pub fn link_elf_lld_for_flags_with_raw(target: Target, raw_cc: str, resolved_cc: str, ld_flags: Vec<str>) -> LinkLld needs { std.os.Libc } {
     if target.is_android() {
         return link_elf_lld_for_android_checked(raw_cc, resolved_cc)
     }
-    link_elf_lld()
+    if ld_flags_linker_non_lld(ld_flags) is Option.Some(true) {
+        return LinkLld.Absent
+    }
+    let style = host_path_style()
+    let extra: Vec<str> = if style is PathStyle.Windows { windows_llvm_dirs() } else { [] }
+    let pathext = if style is PathStyle.Windows { env_text("PATHEXT") } else { "" }
+    resolve_elf_lld_for_cc_flags_with(
+        resolved_cc,
+        ld_flags,
+        env_text("PATH"),
+        pathext,
+        elf_compiler_path_set(),
+        extra,
+        ["/usr/bin", "/bin"],
+        ["/usr/lib/llvm-23/bin", "/opt/homebrew/opt/lld@23/bin"],
+        default_elf_lld_keg_dirs(),
+        style,
+    )
 }
 
 priv fn link_elf_lld_for_android_checked(raw_cc: str, resolved_cc: str) -> LinkLld needs { std.os.Libc } {
