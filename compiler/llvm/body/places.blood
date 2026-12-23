@@ -628,11 +628,81 @@ pub fn deref_thin_view_ptr(mut out: str, mut fe: FnEmitter, m: BirModule, move p
     } else { (ptr, ty) }
 }
 
+/// Only an actual C field (or an indexed element of it) uses compact storage.
+/// In particular, an ordinary [Ptr; N] and a local Ptr still have 8-byte strides.
+priv fn compact_field(m: BirModule, memo: AbiMemo, parent: u32, ty: u32) -> Option<u64> {
+    if memo.ptr is PtrWidth.B64 || parent.to_u64() >= m.types.len() { return .None }
+    let BirTypeNode.Struct { def } = m.types[parent.to_u64()] else { return .None }
+    let row = memo_struct_row(memo, def) ?? return .None
+    compact_c_words(m, memo, m.structs[row.to_u64()].repr, ty)
+}
+
+/// A register whose source has a narrower representation must own a copy.
+priv fn compact_place(m: BirModule, memo: AbiMemo, f: BirFunction, place: BirPlace) -> bool {
+    if memo.ptr is PtrWidth.B64 { return false }
+    if place.root.to_u64() >= f.slots.len() { return false }
+    let ty = f.slots[place.root.to_u64()].ty
+    for proj in place.projections {
+        let next = projection_ty(proj)
+        if (proj is BirProj.Field || proj is BirProj.UnionField) && compact_field(m, memo, ty, next) is .Some { return true }
+        ty = next
+    }
+    false
+}
+
+@derive(Copy)
+priv enum CWordCopy { Load, Store }
+
+/// Convert one handle or a fixed array between the record and a Blood cell.
+/// Use a loop for arrays so the amount of IR is independent of the extent.
+priv fn copy_c_words(mut out: str, mut fe: FnEmitter, direction: CWordCopy, count: u64, field: str, cell: str) {
+    if count == 0 { return }
+    let n = fresh_tmp(mut fe)
+    let narrow = field.clone()
+    let wide = cell.clone()
+    if count > 1 {
+        fe.looped = true
+        emit_ir0(mut out, fe, "  br label %cw_pre_~n\ncw_pre_~:  br label %cw_loop_~n\ncw_loop_~:  %cw_i_~n = phi i32 [ 0, %cw_pre_~n ], [ %cw_next_~n, %cw_step_~n ]\n", n)
+        emit_ir2(mut out, fe, "  %cw32_~n = getelementptr nuw i32, ptr ~0, i32 %cw_i_~n\n  %cw64_~n = getelementptr nuw i64, ptr ~1, i32 %cw_i_~n\n", n, field, cell)
+        narrow = ir_id("%cw32_", n)
+        wide = ir_id("%cw64_", n)
+    }
+    match direction {
+        CWordCopy.Load => emit_ir2(mut out, fe, "  %cw_raw_~n = load i32, ptr ~0, align 4\n  %cw_bits_~n = freeze i32 %cw_raw_~n\n  %cw_addr_~n = zext i32 %cw_bits_~n to i64\n  store i64 %cw_addr_~n, ptr ~1, align 8\n", n, narrow, wide)
+        CWordCopy.Store => {
+            emit_ir1(mut out, fe, "  %cw_addr_~n = load i64, ptr ~0, align 8\n  %cw_bad_~n = icmp ugt i64 %cw_addr_~n, 4294967295\n", n, wide)
+            emit_ir0(mut out, fe, "  br i1 %cw_bad_~n, label %cw_trap_~n, label %cw_ok_~n~T\ncw_trap_~:  call void @llvm.trap()\n  unreachable\ncw_ok_~:", n)
+            emit_ir1(mut out, fe, "  %cw_bits_~n = trunc i64 %cw_addr_~n to i32\n  store i32 %cw_bits_~n, ptr ~0, align 4\n", n, narrow)
+        }
+    }
+    if count > 1 {
+        emit_ir1(mut out, fe, "  br label %cw_step_~n\ncw_step_~:  %cw_next_~n = add nuw i32 %cw_i_~n, 1\n  %cw_done_~n = icmp eq i32 %cw_next_~n, ~0\n  br i1 %cw_done_~n, label %cw_end_~n, label %cw_loop_~n\ncw_end_~:", n, ir_id("", count))
+    }
+}
+
+/// A call reading a C field by place needs a Blood-sized argument cell. A
+/// mutable or escaping borrow cannot point into a temporary copy.
+priv fn read_call_place(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace) -> (str, u32) fails { BodyGap } {
+    let (ptr, ty, compact) = walk_storage(mut out, mut fe, c, m, mut memo, place, false)?
+    let .Some(count) = compact else { return (ptr, ty) }
+    let cell = ir_id("%cw_arg_", fresh_tmp(mut fe))
+    c_push_entry_alloca(mut fe, cell, mem_ty(m, mut memo, ty), 8)
+    copy_c_words(mut out, mut fe, CWordCopy.Load, count, ptr, cell)
+    (cell, ty)
+}
+
+pub fn walk_place(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace, mutable: bool) -> (str, u32) fails { BodyGap } {
+    let (ptr, ty, compact) = walk_storage(mut out, mut fe, c, m, mut memo, place, mutable)?
+    if compact is .Some { fail BodyGap { reason: "cannot borrow a 32-bit C pointer field as a 64-bit Blood handle; copy it to a local first" } }
+    (ptr, ty)
+}
+
 /// A niche enum has no `%E_` struct: its one dataful field sits at offset 0, so a variant
 /// projection through it is the enum's own pointer. `variant_idx` and `field_idx` are in range
 /// because `verify_fn` checks every `BirProj.Variant` against the module's enum table
 /// (`VerifyRule.VariantRange`, `VerifyRule.FieldRange`).
-pub fn walk_place(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace, mutable: bool) -> (str, u32) fails { BodyGap } {
+priv fn walk_storage(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, place: BirPlace, mutable: bool) -> (str, u32, Option<u64>) fails { BodyGap } {
+    let compact: Option<u64> = .None
     let root = place.root.to_u64()
     let ty = c.f.slots[root].ty
     let first: u64 = 0
@@ -679,12 +749,15 @@ pub fn walk_place(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut m
     }
     for i in first..place.projections.len() {
         let n = fresh_tmp(mut fe)
+        if compact is .Some && !(place.projections[i] is BirProj.Index) { fail BodyGap { reason: "cannot project through a compact C pointer; copy the handle first" } }
         match place.projections[i] {
             BirProj.Field { field_idx, field_ty } => {
+                compact = compact_field(m, memo.abi, ty, field_ty)
                 ptr = field_gep(mut out, fe, m, mut memo, ty, field_idx, ir_id("%gep_f_", n), ptr)
                 ty = field_ty
             }
             BirProj.UnionField { field_ty, .. } => {
+                compact = compact_field(m, memo.abi, ty, field_ty)
                 ty = field_ty
             }
             BirProj.Variant { variant_idx, field_idx, field_ty } => match m.types[ty.to_u64()] {
@@ -725,7 +798,11 @@ pub fn walk_place(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut m
                 match m.types[ty.to_u64()] {
                     BirTypeNode.Array { elem: _, len } => {
                         if !(bounds is Bounds.Proved) { bounds_branch(mut out, mut fe, idx, ir_id("", len.to_u64())) }
-                        if fe.ptr_width is PtrWidth.B32 {
+                        if compact is .Some {
+                            let words = compact_c_words(m, memo.abi, BirRepr.C { nopad: false }, elem_ty) ?? fail BodyGap { reason: "invalid C pointer array element" }
+                            compact = .Some(words)
+                            emit_ir3(mut out, fe, "  %gepi_a_~n = trunc i64 ~0 to i32\n  %gep_a_~n = getelementptr nuw [~2 x i32], ptr ~1, i32 %gepi_a_~n\n", n, idx, ptr, ir_id("", words))
+                        } else if fe.ptr_width is PtrWidth.B32 {
                             emit_ir1(mut out, fe, "  %gepi_a_~n = trunc i64 ~0 to i32\n", n, idx)
                             out.push("  %gep_a_"); out.push_u64(n); out.push(" = getelementptr nuw "); push_ty_fast(mut out, m, mut memo, ty); out.push(", ptr "); out.push(ptr); out.push(", i32 0, i32 %gepi_a_"); out.push_u64(n); push_inst_end(mut out, fe)
                         } else {
@@ -781,7 +858,7 @@ pub fn walk_place(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut m
             }
         }
     }
-    (ptr, ty)
+    (ptr, ty, compact)
 }
 
 pub fn ssa_slice(fe: FnEmitter, place: BirPlace) -> Option<SlotStorage> {
@@ -959,7 +1036,9 @@ pub fn push_fields(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut 
         }
         let name: str = "%"; name.push(prefix); name.push("_"); name.push_u64(fresh_tmp(mut fe))
         let ptr = field_gep(mut out, fe, m, mut memo, dty, i, name, ir_id("%areg_", dst.to_u64()))
-        init_value(mut out, mut fe, c, m, mut memo, regs[i], ptr, CopyMode.Move)?
+        if compact_field(m, memo.abi, dty, body_reg_ty(c, regs[i])) is .Some(count) {
+            copy_c_words(mut out, mut fe, CWordCopy.Store, count, ptr, ir_id("%areg_", regs[i].to_u64()))
+        } else { init_value(mut out, mut fe, c, m, mut memo, regs[i], ptr, CopyMode.Move)? }
     }
 }
 
@@ -1073,7 +1152,11 @@ pub fn push_place_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             emit_ir3(mut out, fe, "  %lsl0_~n = insertvalue { ptr, i64 } poison, ptr ~0, 0\n  ~1 = insertvalue { ptr, i64 } %lsl0_~n, i64 ~2, 1\n", n, ptr, reg_ssa(fe, dst), len)
         }
     } else {
-        let (ptr, _): (str, u32) = place_ptr(mut out, mut fe, c, m, mut memo, place)?
+        let (ptr, _, compact) = walk_storage(mut out, mut fe, c, m, mut memo, place, false)?
+        if compact is .Some(count) {
+            copy_c_words(mut out, mut fe, CWordCopy.Load, count, ptr, ir_id("%areg_", dst.to_u64()))
+            return
+        }
         let deref_str = dst_is_str && place.projections.len() > 0 && place.projections[place.projections.len() - 1] is BirProj.Deref
         if deref_str {
             let n = fresh_tmp(mut fe)
