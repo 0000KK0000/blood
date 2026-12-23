@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "ui_linux.h"
 
 #define W_PT 480u
@@ -390,6 +391,36 @@ static int smoke_x11_origin(void) {
     return 0;
 }
 
+static uint64_t rss_bytes(void) {
+    unsigned long long total = 0, resident = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    int n = fscanf(f, "%llu %llu", &total, &resident);
+    fclose(f);
+    return n == 2 ? resident * (uint64_t)sysconf(_SC_PAGESIZE) : 0;
+}
+
+// Replaces one 1024x1024 image 400 times (1.6 GB) with no frame between, as an app behind another
+// window does. A software Vulkan driver keeps GPU memory in the process, so its growth shows here.
+static bool replace_unseen(uint64_t host, uint32_t image, uint64_t *grew) {
+    enum { DIM = 1024, TIMES = 400 };
+    size_t len = (size_t)DIM * DIM * 4u;
+    uint8_t *px = malloc(len);
+    uint64_t before = rss_bytes();
+    bool ok = px && before;
+    for (int i = 0; ok && i < TIMES; i++) {
+        memset(px, i & 0xFF, len);
+        ok = blood_linux_image(host, image, px, len, DIM, DIM) == image;
+        // Paced, so a busy machine's driver keeps up.
+        nanosleep(&(struct timespec){ .tv_nsec = 2000000L }, NULL);
+        uint64_t now = rss_bytes();
+        if (now > before && now - before > *grew) *grew = now - before;
+        if (!now || *grew > 384uLL << 20) ok = false;
+    }
+    free(px);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--x11-origin")) return smoke_x11_origin();
     const char *png = NULL;
@@ -428,6 +459,8 @@ int main(int argc, char **argv) {
 
     static const char text[] = "Blood UI on Linux" "serif" "let x = 1";
     uint32_t keys = 0, frames = 0, ticks = 0;
+    uint64_t unseen_grew = 0;
+    bool unseen_ok = false;
     bool quit = false;
     HostEvent ev[8];
     while (!quit && frames < 100000) {
@@ -461,6 +494,11 @@ int main(int argc, char **argv) {
                         .meta = {UINT32_MAX, 0, 0, 0} };
         blood_ui_present_frame(host, quads, 2, &tri, 1, NULL, 0, runs, 5, (const uint8_t *)text, sizeof(text) - 1, strokes, 2, &img, 1, NULL, 0, 2u, 0);
         frames++;
+        // The frames after this one must show the checker, the newest of these uploads.
+        if (frames == 60) {
+            unseen_ok = replace_unseen(host, external, &unseen_grew)
+                && blood_linux_image(host, external, rgba, sizeof(rgba), 64, 64) == external;
+        }
     }
     blood_linux_close(host);
 
@@ -486,10 +524,11 @@ int main(int argc, char **argv) {
     double rest_ink = loaded ? ink_centre(&p, 176, 170, 168, 24, &rx, &ry) : 0;
     double shift_ink = loaded ? ink_centre(&p, 176, 194, 168, 24, &sx, &sy) : 0;
     bool shift_ok = rest_ink > 100 && fabs(shift_ink - rest_ink) < 0.02 * rest_ink && fabs(sx - rx - 0.5) < 0.06 && fabs(sy - ry - 48.25) < 0.06;
-    free(p.px);
-    bool ok = loaded && lit(&p, 394, 24, 12, 12) > 200 && shift_ok && fam_ok == 1 && file_ok == 1 && miss_ok == 0 && image == 1 && again == 1 && spare == 2 && freed == 1
+    printf("smoke_linux: unseen_replace=%s grew=%lluMB\n", unseen_ok ? "ok" : "FAILED", (unsigned long long)(unseen_grew >> 20));
+    bool ok = loaded && unseen_ok && lit(&p, 394, 24, 12, 12) > 200 && shift_ok && fam_ok == 1 && file_ok == 1 && miss_ok == 0 && image == 1 && again == 1 && spare == 2 && freed == 1
         && short_ok == 0 && full == 0 && keys == 6 && ticks > 100 && frames > 100 && loaded
         && pic > 30000 && coloured > 30000 && words > 500 && serif > 200 && lines > 500;
+    free(p.px);
     printf("smoke_linux: family=%llu file=%llu missing=%llu image=%llu replace=%llu spare=%llu freed=%llu short=%llu fullscreen=%llu keys=%u ticks=%u frames=%u png=%zux%zu image_px=%zu coloured=%zu title_px=%zu serif_px=%zu stroke_px=%zu text_shift=%s (%.3f, %.3f) -> %s\n",
            (unsigned long long)fam_ok, (unsigned long long)file_ok, (unsigned long long)miss_ok, (unsigned long long)image,
            (unsigned long long)again, (unsigned long long)spare, (unsigned long long)freed, (unsigned long long)short_ok,

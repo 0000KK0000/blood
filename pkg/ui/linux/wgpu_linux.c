@@ -50,6 +50,10 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 // Image ids are 1..MAX_IMAGES; 0 names none.
 #define MAX_IMAGES      256u
 #define MAX_IMAGE_DIM   16384u
+// Image bytes that may wait for a frame's submit before an upload submits on its own, and what each
+// upload counts beyond its pixels, for the texture and buffer it makes.
+#define MAX_UNSUBMITTED (16uLL * 1024uLL * 1024uLL)
+#define UPLOAD_OVERHEAD (64uLL * 1024uLL)
 
 // One uploaded image: its texture and the bind group image_fs reads it through. Releasing them
 // while a submitted frame still reads them is safe: wgpu keeps a resource alive for its work.
@@ -92,6 +96,7 @@ struct UiGpu {
     WGPUSampler         linear;
     WGPUBindGroup       frame_bg;
     Image               images[MAX_IMAGES + UI_MAX_EXTERNAL];
+    uint64_t            unsubmitted;
     // Headless: the offscreen target every frame draws into and save_png reads.
     WGPUTexture         target_tex;
     WGPUTextureView     target_view;
@@ -268,6 +273,12 @@ static WGPUBuffer make_buffer(UiGpu *g, WGPUBufferUsage usage, uint64_t size) {
     bd.usage = usage | WGPUBufferUsage_CopyDst;
     bd.size = size;
     return wgpuDeviceCreateBuffer(g->device, &bd);
+}
+
+// Every submit also sends the queued writes and frees what earlier, finished submits still held.
+static void submit(UiGpu *g, size_t count, const WGPUCommandBuffer *cbs) {
+    wgpuQueueSubmit(g->queue, count, cbs);
+    g->unsubmitted = 0;
 }
 
 static WGPUTextureFormat srgb_of(WGPUTextureFormat f) {
@@ -618,6 +629,10 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
         slot = image_index(image);
         if (slot == UINT32_MAX) return 0;
     }
+    // A covered window draws nothing, so no frame submits: without one, wgpu keeps every replaced
+    // texture and its staged pixels.
+    uint64_t cost = (((uint64_t)w * 4u + 255u) & ~255uLL) * h + UPLOAD_OVERHEAD;
+    if (g->unsubmitted && g->unsubmitted + cost > MAX_UNSUBMITTED) submit(g, 0, NULL);
     // A new texture every upload: the one a submitted frame still reads is never written.
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
@@ -632,6 +647,7 @@ uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint
     lay.rowsPerImage = h;
     WGPUExtent3D ext = { w, h, 1 };
     wgpuQueueWriteTexture(g->queue, &dst, rgba, (size_t)w * h * 4u, &lay, &ext);
+    g->unsubmitted += cost;
     im.view = wgpuTextureCreateView(im.tex, NULL);
     WGPUBindGroupEntry be[2];
     memset(be, 0, sizeof(be));
@@ -1116,7 +1132,7 @@ uint64_t ui_gpu_render_scene(
         if (!g->headless) { wgpuTextureViewRelease(view); wgpuTextureRelease(frame_tex); }
         return 0;
     }
-    wgpuQueueSubmit(g->queue, 1, &cb);
+    submit(g, 1, &cb);
     wgpuCommandBufferRelease(cb);
     bool presented = true;
     if (!g->headless) {
@@ -1386,7 +1402,7 @@ uint64_t ui_gpu_read_pixels(UiGpu *g, uint8_t *dst, uint64_t dst_cap) {
     WGPUCommandBuffer cb = wgpuCommandEncoderFinish(enc, NULL);
     wgpuCommandEncoderRelease(enc);
     if (!cb) { drop_readback_buf(g); return 0uLL; }
-    wgpuQueueSubmit(g->queue, 1, &cb);
+    submit(g, 1, &cb);
     wgpuCommandBufferRelease(cb);
 
     MapWait *mw = calloc(1, sizeof(*mw));
