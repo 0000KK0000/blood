@@ -9,7 +9,8 @@ program: no MinGW, no POSIX layer, no C shims.
 | Desktop apps with `pkg/ui`, the full test suites, the C ABI proofs | Passed on an earlier compiler. Not run again since its store was rewritten. |
 | Windows on ARM64 | Cross-compiles and passes the ABI checks. Never run on real hardware. |
 
-Releases up to `v0.0.18` have no Windows archive, so you build it yourself.
+If the [latest release](https://github.com/anomalyco/blood/releases/latest) has a `windows-x86_64.zip`,
+[install that](#install-it). Otherwise, build Blood yourself.
 
 ## What you need
 
@@ -24,7 +25,7 @@ Releases up to `v0.0.18` have no Windows archive, so you build it yourself.
 - **A checkout with LF line endings and no symlinks:**
 
   ```powershell
-  git clone -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false <repository-url> blood
+  git clone -c core.autocrlf=false -c core.eol=lf -c core.symlinks=false https://github.com/anomalyco/blood.git
   ```
 
 ## Build it from source

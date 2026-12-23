@@ -51,8 +51,8 @@ trees, `par_walk.blood` provides a descriptor-relative work-stealing walker.
   are recorded in `Walk.all_errors` / `RawWalk.all_errors` while the walk continues.
 - **Parallel work stealing (`par_walk.blood`).** Bounded descriptor-relative traversal up to
   `MAX_WORKERS = 32`, with per-worker FD pin budgeting (`FdPlan`, `compute_fd_plan`,
-  `compute_fd_plan_for`), worker fan-out via `std.tasks.run_workers`, `DirJob` / `ActiveDirJob`,
-  `StealConfig`, `StealShared`, `StealWorker`, and `detach_job_pin`.
+  `compute_fd_plan_for`), `DirJob` / `ActiveDirJob`, `StealConfig`, `StealShared`, `StealWorker`, and
+  `detach_job_pin`. Callers start the workers with `std.tasks.run_workers`.
 
 ## API
 
@@ -71,8 +71,8 @@ trees, `par_walk.blood` provides a descriptor-relative work-stealing walker.
 - `RootIgnore` / `DirIgnore` — `is_ignored_entry` and `entry_verdict` (taking `EntryKind`; `Some(true)` ignored,
   `Some(false)` re-included, `None` unmatched) so a `!` whitelist can also un-hide a dot-entry.
 - `par_walk.blood` — `MAX_WORKERS = 32`, `FdPlan`, `compute_fd_plan`, `compute_fd_plan_for`,
-  `DirJob`, `ActiveDirJob`, `StealConfig`, `StealShared`, `StealWorker`, `detach_job_pin`; worker
-  fan-out uses `std.tasks.run_workers<T>(workers, run_one)`.
+  `DirJob`, `ActiveDirJob`, `StealConfig`, `StealShared`, `StealWorker`, `detach_job_pin`; callers
+  start the workers with `std.tasks.run_workers<T>(workers, run_one)`.
 - `DigBank` — `DigBank.new`, `DigBank.publish`, `DigBank.take`, `DigBank.release`,
   `DigBank.snapshot`, `DigBank.live_slots`, `publish_dig`, `resolve_dig`, `release_dig`,
   `publish_and_release_dig`, `retain_dig`; the one refcounted per-directory `DirIgnore` snapshot bank
@@ -83,4 +83,4 @@ trees, `par_walk.blood` provides a descriptor-relative work-stealing walker.
   `RawWalk.all_errors`, `RawOptions.ignore`, `RawOptions.one_file_system`, `dir_dev`. An explicit
   non-regular root (`/dev/null`, a FIFO) is yielded like `rg --files /dev/null` answers it.
 
-Pure Blood: `package.blood` declares `caps: []` and `test_caps: [.Env, .Fs, .Process, .Scheduler]` (authority follows each function's `needs {}`: `std.sys.Fs`, `std.sys.Env`, `std.os.Libc`, `std.tasks.Tasks`, and `DarwinBulkSys`), no C sources, no `unsafe`, and one macOS-only FFI symbol (`getattrlistbulk(2)` via `DarwinBulkSys` in `darwin_bulk.blood`).
+Pure Blood: `package.blood` declares `caps: [.Env, .Fs]` and `test_caps: [.Env, .Fs, .Process, .Scheduler]` (authority follows each function's `needs {}`: `std.sys.Fs`, `std.sys.Env`, `std.os.Libc`, and `DarwinBulkSys`), no C sources, no `unsafe`, and one macOS-only FFI symbol (`getattrlistbulk(2)` via `DarwinBulkSys` in `darwin_bulk.blood`).

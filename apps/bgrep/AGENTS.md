@@ -83,9 +83,13 @@ pinned UCD 16.0.0 tables.
   (1 KiB, 1 KiB, 8 KiB, then up to `FLUSH_COALESCE_BYTES` = 32 KiB).
 - `--path-separator` rejects bytes at or above `0x80`, `""` resets it, and on Windows it also
   replaces `\`. It never changes `--json` `path.text`.
-- `--hyperlink-format`: every value but `none` maps to `HyperlinkFormat.Default`, so custom
-  hosts and templates are ignored; links are raw `file://<path>` (relative paths unresolved)
-  and only appear when colour is on (`push_path_styled`).
+- `--hyperlink-format`: `hyperlink_value` (`cli.blood`) accepts only `none`, `default`, `file`,
+  `grep+`, `kitty`, `vscode`, `vscode-insiders`, or a `file://` prefix; other values (including
+  unknown preset names and non-`file://` templates) fail with `Fault.Usage` (exit 2). Every
+  accepted value except `none` maps to `HyperlinkFormat.Default`, so custom `file://` hosts and
+  templates are ignored; link targets are percent-encoded `file://<path>` URLs (Windows `\`
+  mapped to `/`, relative paths unresolved, while the displayed path stays verbatim) and only
+  appear when colour is on (`push_path_styled` / `push_osc8_url_byte`).
 - `--sort created` on Linux reads `stat` (not `statx`), so it always sorts by `st_ctim`
   (`main.blood` `stat_time`).
 - `-z` on Windows: a walked bzip2/xz/lz4/`.Z` file goes through `spawn_tool`, which fails with

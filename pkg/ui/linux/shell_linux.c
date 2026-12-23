@@ -287,8 +287,8 @@ UI_LINUX_INTERNAL int32_t clamp_fp16(double v) {
     return (int32_t)llround(scaled);
 }
 
-UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, double x_pt, double y_pt) {
-    push(s, (HostEvent){ .kind = kind, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
+UI_LINUX_INTERNAL void push_point(LinuxShell *s, uint32_t kind, uint32_t mods, double x_pt, double y_pt) {
+    push(s, (HostEvent){ .kind = kind, .mods = mods, .a = clamp_fp16(x_pt), .b = clamp_fp16(y_pt), .t_ns = mono_ns() });
 }
 
 UI_LINUX_INTERNAL float ui_scale_of(const LinuxShell *s) {
@@ -357,6 +357,7 @@ static void wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t
     if (s->wl_surf && s->wl_comp_ver >= 3u && s->wl_buffer_scale != want_bs) {
         wl_surface_set_buffer_scale(s->wl_surf, want_bs);
         s->wl_buffer_scale = want_bs;
+        s->wl_scale_pending = true;
     }
 }
 
@@ -475,6 +476,7 @@ static int32_t named_key_code(xkb_keysym_t sym) {
 }
 
 UI_LINUX_INTERNAL uint32_t xkb_mods(struct xkb_state *st) {
+    if (!st) return 0u;
     uint32_t m = 0;
     if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_PRIMARY;
     if (xkb_state_mod_name_is_active(st, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0) m |= MOD_SHIFT;
@@ -1462,6 +1464,7 @@ static uint64_t present_scene(
     linux_oob_filter_free(&oob_owned);
     // No frame, no commit: the compositor will never answer this request.
     if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
+    if (us > 0) s->wl_scale_pending = false;
     if (s->kind == UI_SURFACE_WAYLAND && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
         shell_die(s);
     }

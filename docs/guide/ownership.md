@@ -1,6 +1,6 @@
 # Ownership and Memory
 
-One writer or many readers, with **no lifetime syntax**: a place is a local or a path into one, and the checker works out where each view came from (its **origins**). There's no hidden reference counting, and you copy with `.clone()`. Exception: `s[a..b]` used as an owned `str` copies the text.
+One writer or many readers, with **no lifetime syntax**: a place is a local or a path into one, and the checker works out where each view came from (its **origins**). There's no hidden reference counting, and you copy with `.clone()`. A slice `s[a..b]` is a view too, even as a `str`. You can return a slice of a borrowed parameter; to keep an owned `str`, in a field or a `Vec<str>`, write `s[a..b].clone()`.
 
 ## Words
 - **Owner**: frees; `.clone()` duplicates. `.to_owned()` turns a `view str`/`view T` into an owner; a slice uses `.to_vec()`.

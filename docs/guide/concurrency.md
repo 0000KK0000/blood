@@ -1,6 +1,6 @@
 # Concurrency and Parallelism
 
-Task code `needs { std.tasks.Tasks }`; a root or test provides `std.tasks.PoolTasks` (threads) or `std.tasks.Tasks.Deterministic` (fibers; add `std.tasks.SimClock` for virtual time).
+Task code `needs { std.tasks.Tasks }`. `main` or a test provides `std.tasks.PoolTasks` (threads) or `std.tasks.Tasks.Deterministic` (fibers; add `std.tasks.SimClock` for virtual time), and `main` leaves `Tasks` out of its `needs`.
 
 ## Scoped tasks
 - `scope { ... }` / `scope(max_concurrency = N) { ... }` bounds children, joins on exit. A `fork` waiting for a slot may run a queued child itself.

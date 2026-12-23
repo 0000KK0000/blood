@@ -91,6 +91,16 @@ BLOOD_CC="$PWD/wgpu-cc" blood build ui.smoke.main -o smoke
 ./smoke --headless-render out.png --frames 2
 ```
 
+### Linux: use less GPU memory
+
+The official wgpu-native v29 builds reserve GPU memory in large blocks, starting at 128 MiB on the device and 64 MiB visible to the CPU, however small the window. The C API cannot change this. To reserve less, build wgpu-native from source with this line in `src/conv.rs` in place of `memory_hints: Default::default(),`:
+
+```rust
+memory_hints: wgt::MemoryHints::MemoryUsage,
+```
+
+The first blocks are then 8 MiB and 4 MiB.
+
 ## Layout
 
 Containers take a key, a `ui.Box` and a block with the children. A key names a node among its siblings. Use the same key each frame so the node keeps its state, such as focus and animation.
@@ -246,7 +256,7 @@ test "clicking Add counts up" {
 - On the desktop, only the left mouse button reaches your app. Right and middle clicks are not delivered.
 - Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
 - The `frost` style works only on macOS. It needs `overlay: true` and a fill that is not fully opaque, and at most 8 frosted nodes draw per frame.
-- On Linux there is no screen reader support, no input method under Wayland, and no horizontal scrolling. Wheel events carry no modifier keys, and triangle edges are not antialiased.
+- On Linux there is no screen reader support, no input method under Wayland, and no horizontal scrolling. Triangle edges are not antialiased.
 
 ## Further reading
 

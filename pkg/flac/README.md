@@ -4,7 +4,6 @@ Read and write native [FLAC streams](https://www.rfc-editor.org/rfc/rfc9639.html
 Add `Dep { name: "flac" }` to a workspace package. The caller owns file I/O.
 
 ```blood
-// Supports mono or stereo 16- or 24-bit inputs (other decoded formats return Unsupported on encode).
 fn transcode(file: [u8], byte_limit: u64) -> Vec<u8> fails { flac.Error } {
     let audio = flac.decode(file, byte_limit)?
     flac.encode(audio.format, audio.pcm_le)?
@@ -16,8 +15,11 @@ channel. A count of zero means unknown. The probe skips optional metadata in pla
 it checks the block directory, padding, seek table length and comment lengths
 without decoding tags or audio.
 
-`flac.decode` returns signed, interleaved little-endian PCM. Each sample takes one
-(signed `i8`, `[-128, 127]`), two (`i16`), or three (`i24`) bytes in standard FLAC
+`flac.decode` returns signed, interleaved little-endian PCM. Each sample occupies
+`ceil(bits_per_sample / 8)` bytes — one (`4–8` bits, signed `i8`), two (`9–16` bits,
+`i16`), three (`17–24` bits, `i24`), or four (`25–32` bits, `i32`) — with
+non-byte-multiple depths sign-extended to the next whole byte (matching the
+RFC 9639 §8.2 MD5 input layout), in standard FLAC
 encoded channel order (RFC 9639 §9.1.3; `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` in
 Vorbis comments is not parsed, §8.6.2). `audio.format.frame_bytes()` gives this
 stride. The byte limit applies
@@ -25,15 +27,18 @@ to decoded PCM, including streams with an unknown sample count. The decoder also
 uses up to one block of scratch per channel. `flac.decode_into(file, byte_limit,
 mut pcm)` reuses a `Vec<u8>` and returns the format. The vector is empty on error.
 
-- **Input:** one `fLaC` stream, 8-, 16-, or 24-bit with one to eight channels and a constant format
+- **Input:** one `fLaC` stream, 4–32 bits per sample with one to eight channels and a constant format
   and a nonzero sample rate. Both fixed and variable block sizes work, including
   the earlier sample-number convention in RFC 9639 Appendix B.1. The decoder
   handles constant, verbatim, fixed and LPC subframes, partitioned Rice coding
-  with both parameter widths, escape codes, wasted bits and stereo decorrelation.
+  with both parameter widths, escape codes, wasted bits and stereo decorrelation
+  (including 33-bit side subframes for 32-bit stereo).
   It checks frame numbering, block and frame sizes, header and frame CRCs, and
   the STREAMINFO sample count and MD5 when present.
-- **Output:** supply one or more complete mono or stereo 16- or 24-bit PCM frames
-  (other channel counts and 8-bit input return `Error.Unsupported`). The encoder writes STREAMINFO
+- **Output:** supply one or more complete signed 8-, 16-, 24-, or 32-bit PCM frames
+  across one to eight channels (in standard FLAC channel order; 8-bit is signed
+  `[-128, 127]`, and stereo uses decorrelation while 3–8 channels code
+  independently). The encoder writes STREAMINFO
   with the sample count and MD5, then blocks of 4,096 samples per channel with
   a possibly shorter final block. It selects constant, verbatim, fixed (orders
   0–4) or linear (orders 8 and 12) subframes. Both linear fits share a
@@ -55,9 +60,10 @@ mut pcm)` reuses a `Vec<u8>` and returns the format. The vector is empty on erro
   that divide the block and leave at least 16 samples per partition. It falls
   back to one partition when none qualifies and may choose a coarser partition
   from that search. The full 20-bit sample rate is available through
-  STREAMINFO. Some rates are outside the FLAC streamable subset. Re-encoding supported mono
-  or stereo 16- or 24-bit streams preserves the samples; tags and artwork are
-  omitted.
+  STREAMINFO. Some sample rates are outside the FLAC streamable subset (RFC 9639 §7); 32-bit streams emit explicit frame-header depth code `0b111`. Re-encoding 8-, 16-, 24-, or 32-bit
+  streams (1–8 channels) preserves the samples; tags and artwork are
+  omitted (non-byte-multiple depths are not yet accepted by `encode` or
+  `Encoder.new` and return `Error.Unsupported`).
 
 For standalone frames extracted from a container, construct a reusable `flac.Decoder`
 with `Decoder.from_streaminfo` (raw 34-byte STREAMINFO body),
@@ -73,6 +79,19 @@ calls verify that the frame lies within `total` and that a block shorter than
 `min_block` is allowed). Single-frame calls reject trailing bytes and do not
 verify the stream-wide MD5.
 
-Container parsing, seeking, sample-rate conversion, encoding of 8-bit or
-multi-channel streams, and other bit depths (such as 12-, 20-, or 32-bit) are
-outside this API.
+For streaming or container-framed encoding, construct a reusable `flac.Encoder`
+with `Encoder.new(format)` and call `encode_frame` or `encode_frame_into` (which
+reuses `packet` and performs no heap allocations once `packet` has capacity
+`max_encoded_frame_bytes()`). Feed `block_size()` (4,096) samples per channel
+for each full frame, ending with an optional shorter final frame (`1..4,096`
+samples); passing another frame after a short frame returns `Error.InvalidInput`
+without modifying encoder state. `streaminfo()` (34 bytes), `stream_header()`
+(42 bytes, `fLaC` + `STREAMINFO`, for native headers or Matroska `A_FLAC`
+`CodecPrivate`), and `dfla()` (42 bytes, ISO BMFF `dfLa` full-box payload, RFC
+9639 §10.3) return the header reflecting all frames encoded so far (with
+`min_frame`, `max_frame`, `total`, and the MD5 signature zero before the first
+frame) without mutating the encoder. Prepending `stream_header()` (after encoding the final frame) to the
+concatenated frames matches `flac.encode` byte-for-byte.
+
+Container parsing, seeking, sample-rate conversion, and encoding
+non-byte-multiple bit depths (outside `{8, 16, 24, 32}`) are outside this API.

@@ -9,14 +9,55 @@ WebSocket handshakes use `std.crypto` even without TLS.
 
 ## HTTP/1.1 client
 
-`http.Client` is `shareable`; depend on `needs { http.Client }`. `http.ClientFetch(config)` is the network provider; `http.Client.Stub(move config)` (`ClientStubConfig.empty()`) answers offline with no host services. `ClientRequest` has `get`/`post`/`put`/`patch`/`delete`/`head`/`new` and `with_*` builders. `Client.execute(req)?` buffers a `ClientResponse` up to `req.max_response_bytes` (default `CLIENT_DEFAULT_MAX_RESPONSE_BYTES`, 8 MiB). `Client.execute_all(reqs, max_in_flight)` returns one result per request in input order: `0` uses the reactor's default upper bound of 256 in flight (`ClientFetch` and `Client.Stub` ignore `max_in_flight` and execute one request at a time), `Client.Reactor` caps per-host connections at 64 (or `cfg.max_conns_per_host`), and 256 MiB bounds bodies kept or in flight. `Client.open(req)?` returns a linear `OpenedResponse`.
+Run `blood pkg add http`, paste the lines it prints into the `deps` and `grants` lists in `package.blood` (in a workspace, `grants` go in `workspace.blood`), then run `blood pkg lock`. [Packages](../../docs/guide/packages.md) explains them.
+
+This program prints a GitHub repository's star count, and its test runs the same code without the network:
 
 ```blood
-let req: http.ClientRequest = http.ClientRequest.get("https://example.com/api")
-let resp: http.ClientResponse = provide { http.ClientFetch(http.ClientFetchConfig.default()) } {
-    http.Client.execute(req)?
+namespace app
+
+@derive(std.Json)
+struct Repo { full_name: str, stargazers_count: u64 }
+
+fn fetch_repo(name: str) -> Repo needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.get("https://api.github.com/repos/$name")
+    http.Client.execute(req)?.filter_status_ok()?.json<Repo>()?
+}
+
+pub fn main() fails { http.ClientError, std.sys.IoError } {
+    provide { http.Client.Host } {
+        let repo = fetch_repo("anomalyco/blood")?
+        std.sys.Stdio.write_out("${repo.full_name} has ${repo.stargazers_count} stars\n")?
+    }
+}
+
+test "a repository is read from the response" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/repos/ada/engine", 200, r#"{"full_name": "ada/engine", "stargazers_count": 5}"#)
+        assert fetch_repo("ada/engine")?.stargazers_count == 5
+    }
 }
 ```
+
+`http.Client.Host` is for `main`: it brings the network, DNS, certificates, a task pool and the rest of `std.sys.Host`. Other functions only declare `needs { http.Client }`. In a test, `http.Client.Stub(.empty())` needs no host services. It answers with the replies you add through `http.ClientStubCtrl`, or list in its `ClientStubConfig`. A request that matches none of them gets the stub's default reply, or fails if you didn't set one. `filter_status_ok` turns any status outside 200 to 299 into an error.
+
+Timeouts and size limits belong to the request. To send single requests without a task pool, provide `ClientFetch` instead of `http.Client.Host`:
+
+```blood
+namespace app
+
+pub fn main() fails { http.ClientError, std.sys.IoError } {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+        let req = http.ClientRequest.get("https://example.com/")
+            .with_timeout(http.ClientTimeout { total_ms: 5_000 })
+            .with_max_response_bytes(64 * 1024)
+        let resp = http.Client.execute(req)?
+        std.sys.Stdio.write_out("${resp.status}\n")?
+    }
+}
+```
+
+`http.Client` is `shareable`. `ClientRequest` has `get`/`post`/`put`/`patch`/`delete`/`head`/`new` and `with_*` builders. `Client.execute(req)?` buffers a `ClientResponse` up to `req.max_response_bytes` (default `CLIENT_DEFAULT_MAX_RESPONSE_BYTES`, 8 MiB). `Client.execute_all(reqs, max_in_flight)` returns one result per request in input order: `0` uses the reactor's default upper bound of 256 in flight (`ClientFetch` and `Client.Stub` ignore `max_in_flight` and execute one request at a time), `Client.Reactor` caps per-host connections at 64 (or `cfg.max_conns_per_host`), and 256 MiB bounds bodies kept or in flight. `Client.open(req)?` returns a linear `OpenedResponse`.
 
 - **ClientFetch:** each `open` runs one single-hop HTTP/1.1 exchange on a fresh connection (no pooling or keep-alive reuse) and buffers the body. `ClientTimeout` (10 s connect, 30 s headers, 60 s total, 30 s idle; `0` disables a phase) enforces `connect_ms` (DNS, dial, and TLS), `headers_ms` (request send and response head), and `idle_ms` (each body read) independently, each capped by `total_ms` (falling back to `CLIENT_FETCH_NO_TIMEOUT_MS` when both the active phase and `total_ms` are `0`), reporting the expiring `TimeoutPhase`. Task-scope cancellation fails `RequestError.Cancelled`.
 - **Reactor and policy:** `http.Client.Reactor(config)` (`ClientReactorConfig.default()`) adds streaming, keep-alive pooling and per-phase timeouts over one `std.sys.Poller`; `max_idle_per_host: 0` or `idle_pool_timeout_ms: 0` disables pooling and emits `Connection: close`. Defaults refuse cleartext `http://` with `RequestError.Insecure` unless `allow_http: true`, and private addresses unless `allow_private_ips: true`; resolved addresses must pass strict `http.parse_ip` and be global RFC 6890 (`http.is_private`). The dialer connects to IPv4 only.
@@ -24,6 +65,107 @@ let resp: http.ClientResponse = provide { http.ClientFetch(http.ClientFetchConfi
 - **Streaming:** `http.HttpStream` streams HTTP/1.1 bodies and WHATWG §9.2.6 SSE over `http.Tls` or plain TCP `std.os.Fd`, with per-phase deadlines, task-scope cancellation and optional `std.tasks.CancelToken` abort. `StreamConfig.max_body_bytes` defaults to `None`; close linear streams with `defer http.HttpStream.close(move s)`.
 
 ## HTTP/1.1 server
+
+Write the API as a `service`. `@derive(http.Api)` generates its router and a typed client, and a layer answers the calls. This program keeps notes in memory:
+
+```blood
+namespace app
+
+@derive(std.Json, Eq, Show)
+struct Note { id: u64, text: str }
+
+@derive(std.Json)
+struct NewNote { text: str }
+
+@derive(http.Api)
+service Notes {
+    @http.get(path: "/notes")
+    fn list() -> Vec<Note>
+
+    @http.get(path: "/notes/{id}")
+    fn get(id: u64) -> Note fails { std.NotFound }
+
+    @http.post(path: "/notes", status: 201)
+    @http.body(note)
+    fn add(note: NewNote) -> Note
+}
+
+layer NotesInMemory: Notes {
+    let notes: std.sync.Shared<std.sync.Mutex<Vec<Note>>> = std.sync.Shared.new_mutex<Vec<Note>>([])
+
+    fn list() -> Vec<Note> { std.sync.Shared.with_mutex(notes, { ns => ns.clone() }) }
+
+    fn get(id: u64) -> Note fails { std.NotFound } {
+        let found = std.sync.Shared.with_mutex(notes, { ns => ns.find({ n => n.id == id }) })
+        found ?? fail std.NotFound {}
+    }
+
+    fn add(note: NewNote) -> Note {
+        std.sync.Shared.with_mutex(notes, { mut ns =>
+            let made = Note { id: ns.len() + 1, text: note.text.clone() }
+            ns.push(made.clone())
+            made
+        })
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, NotesInMemory, Notes.App } {
+        std.sys.Stdio.eprintln("http://localhost:8080/notes")
+        http.serve(8080)?
+    }
+}
+
+test "a new note can be read back" {
+    provide { NotesInMemory, Notes.App, http.Call.Loopback } {
+        let api = Notes.Client { base: "http://local" }
+        let made = api.add(NewNote { text: "milk" })?
+        assert api.get(made.id)? == made
+        assert api.list()?.len() == 1
+    }
+}
+```
+
+- **Errors:** `std.NotFound` answers 404, and a body that isn't the expected JSON answers 422. For your own error type, write an `impl http.Status`.
+- **Tests:** `http.Call.Loopback` hands the client's requests straight to the app, without a socket. `http.call(.Get, "/notes")` does the same for a raw request.
+- **Address:** `http.serve` listens on `127.0.0.1` only. To listen on every IPv4 address of the machine, call `http.serve_with(8080, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?`. The server calls the last argument while it runs, and stops once it returns `.Stop`. `blood show http.ServeOptions` says how often.
+
+To stop cleanly on Ctrl-C or when a container is stopped, let `main` watch for the signals. Open requests then get up to 5 seconds to finish (`drain_ms` in `ServeOptions`). `http.listen` takes connections from this machine only, so in a container write `http.listen_on(http.ANY_ADDR, 8080)?`:
+
+```blood
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, NotesInMemory, Notes.App } {
+        let listener = http.listen(8080)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+    }
+}
+```
+
+To read requests and build responses yourself, write an `http.App` layer. `routes` gives each path a number, and `handle` answers it:
+
+```blood
+layer Hello: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/hello/{name}", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        match req.route_id {
+            1 => http.Response.text(200, "hello ${req.param(0) ?? "you"}\n")
+            _ => http.Response.text(200, "try /hello/ada\n")
+        }
+    }
+}
+```
+
+`main` provides it the same way: `provide { std.sys.Host, Hello } { http.serve(8080)? }`.
+
+### Handlers and limits
 
 `serve_handler` drives a `Handler` through the poll reactor. `check_head` runs once per request; a refusal closes the connection before the body is buffered. An accepted incomplete request with `Expect: 100-continue` gets one interim response after framing and size checks; its original read deadline holds across partial writes. `handle` receives a contiguous body, including for chunked input; use `header_in(rx, req.trailers, name)` for trailers and `req.wire_len()` for the pipeline boundary.
 
@@ -52,7 +194,7 @@ Call `socket.next(deadline)` until streams complete; match replies by stream ID.
 
 ## TLS 1.3, package shape and tests
 
-TLS 1.3 comes from `pkg/tls` and `pkg/tls/io`, used by `ClientFetch`, `HttpStream` (via `http.Tls`/`http.tls.Live`), `H2Socket`, `http.accept_tls` and `BoundServer.run_tls`/`run_tls_on_signals`; `http.TlsNone` omits native TLS. `pkg/http` declares `caps: [.Net]` and depends on `schedule`, `tls` and `tls.io`. Explore with `blood map pkg/http` / `blood show <sym>`.
+TLS 1.3 comes from `pkg/tls` and `pkg/tls/io`, used by `ClientFetch`, `HttpStream` (via `http.Tls`/`http.tls.Live`), `H2Socket`, `http.accept_tls` and `BoundServer.run_tls`/`run_tls_on_signals`; `http.TlsNone` omits native TLS. `pkg/http` declares `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]` and depends on `schedule`, `tls` and `tls.io`. Explore with `blood map pkg/http` / `blood show <sym>`.
 
 ```sh
 blood test pkg/http/

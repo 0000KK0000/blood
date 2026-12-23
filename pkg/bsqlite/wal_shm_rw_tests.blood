@@ -905,3 +905,181 @@ test "wal shm map: shm_pin_append wide scan handles alignment phases and wrap-ar
         }
     }
 }
+
+/// Seed a WAL-mode database and remove `-wal` and `-shm` after clean close,
+/// matching stock `sqlite3` closing the last connection to an empty WAL DB.
+priv fn wr_seed_wal_without_sidecars(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let seed = Database.open_rw(path)?
+    let res = try seed.exec("PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); PRAGMA wal_checkpoint(TRUNCATE)")
+    Database.close(move seed)
+    if res is .Err(e) { fail e }
+    if (try std.sys.Fs.stat("$path-wal")) is .Ok(_) { std.sys.Fs.remove("$path-wal")? }
+    if (try std.sys.Fs.stat("$path-shm")) is .Ok(_) { std.sys.Fs.remove("$path-shm")? }
+}
+
+priv fn wr_peer_insert_once(path: str, val: i64) needs { std.sys.Fs } fails { Error } {
+    let peer = Database.open_rw(path)?
+    defer Database.close(move peer)
+    let _ = peer.exec("INSERT INTO t VALUES($val)")?
+}
+
+test "wal shm map: shared writer adopts empty -wal created after open_rw across autocommit, deferred tx, checkpoint, and mode switch (#655)" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-ext-reader-655")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // 1. Autocommit writes after an external reader creates an empty 0-byte -wal (#655 exact flow).
+        let p1 = "$dir/d1.db"
+        wr_seed_wal_without_sidecars(p1)?
+        let db1 = Database.open_rw(p1)?
+        defer Database.close(move db1)
+        assert db1.session.pager.lease.access is .SharedWriter
+        assert db1.session.pager.files.wal is .None
+        std.sys.Fs.write("$p1-wal", [])?
+        for i in 1i64..6i64 {
+            let _ = db1.exec("INSERT INTO t VALUES($i)")?
+            assert !(db1.session.pager.phase is .Poisoned)
+        }
+        assert db1.session.pager.files.wal is .Some
+        assert wr_int(mut db1, "SELECT count(*) FROM t")? == 5
+        assert wr_int(mut db1, "SELECT sum(x) FROM t")? == 15
+        assert wr_text(mut db1, "PRAGMA integrity_check", "ok")?
+
+        // 2. synchronous=FULL + BEGIN IMMEDIATE after an empty 0-byte -wal appears.
+        let p2 = "$dir/d2.db"
+        wr_seed_wal_without_sidecars(p2)?
+        let db2 = Database.open_rw(p2)?
+        defer Database.close(move db2)
+        let _ = db2.exec("PRAGMA synchronous=FULL")?
+        std.sys.Fs.write("$p2-wal", [])?
+        let _ = db2.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(42); COMMIT")?
+        assert !(db2.session.pager.phase is .Poisoned)
+        assert wr_int(mut db2, "SELECT sum(x) FROM t")? == 42
+
+        // 3. Deferred read-to-write transaction upgrade when 0-byte -wal appears mid-transaction.
+        let p3 = "$dir/d3.db"
+        wr_seed_wal_without_sidecars(p3)?
+        let db3 = Database.open_rw(p3)?
+        defer Database.close(move db3)
+        let _ = db3.exec("BEGIN")?
+        assert wr_int(mut db3, "SELECT count(*) FROM t")? == 0
+        std.sys.Fs.write("$p3-wal", [])?
+        let _ = db3.exec("INSERT INTO t VALUES(77); COMMIT")?
+        assert !(db3.session.pager.phase is .Poisoned)
+        assert wr_int(mut db3, "SELECT sum(x) FROM t")? == 77
+
+        // 4. Checkpoint (PASSIVE + TRUNCATE) and journal_mode=DELETE after 0-byte -wal appears.
+        let p4 = "$dir/d4.db"
+        wr_seed_wal_without_sidecars(p4)?
+        let db4 = Database.open_rw(p4)?
+        defer Database.close(move db4)
+        std.sys.Fs.write("$p4-wal", [])?
+        let _ = db4.exec("PRAGMA wal_checkpoint(PASSIVE)")?
+        let _ = db4.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        assert wr_text(mut db4, "PRAGMA journal_mode=DELETE", "delete")?
+        let _ = db4.exec("INSERT INTO t VALUES(88)")?
+        assert !(db4.session.pager.phase is .Poisoned)
+        assert wr_int(mut db4, "SELECT sum(x) FROM t")? == 88
+        assert wr_text(mut db4, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+test "wal shm map: peer WAL write between open_rw and first write refreshes cleanly, and Busy write contention recovers without poisoning (#655)" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-ext-writer-655")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/shared.db"
+        wr_seed_wal_without_sidecars(path)?
+
+        let w1 = Database.open_rw(path)?
+        defer Database.close(move w1)
+        assert w1.session.pager.files.wal is .None
+
+        // Another connection creates -wal and commits a row before w1's first write.
+        wr_peer_insert_once(path, 100)?
+        let _ = w1.exec("INSERT INTO t VALUES(200)")?
+        let _ = w1.exec("INSERT INTO t VALUES(300)")?
+        assert !(w1.session.pager.phase is .Poisoned)
+        assert wr_int(mut w1, "SELECT count(*) FROM t")? == 3
+        assert wr_int(mut w1, "SELECT sum(x) FROM t")? == 600
+
+        // Genuine concurrent writer holding WAL_WRITE_LOCK returns Busy without poisoning w1,
+        // and w1 recovers cleanly once the peer commits.
+        let peer = Database.open_rw(path)?
+        defer Database.close(move peer)
+        let _ = peer.exec("BEGIN IMMEDIATE; INSERT INTO t VALUES(400)")?
+        assert (try w1.exec("INSERT INTO t VALUES(500)")) is .Err(.Busy)
+        assert !(w1.session.pager.phase is .Poisoned)
+        let _ = peer.exec("COMMIT")?
+
+        let _ = w1.exec("INSERT INTO t VALUES(500)")?
+        let _ = w1.exec("INSERT INTO t VALUES(600)")?
+        assert !(w1.session.pager.phase is .Poisoned)
+        assert wr_int(mut w1, "SELECT count(*) FROM t")? == 6
+        assert wr_int(mut w1, "SELECT sum(x) FROM t")? == 2100
+        assert wr_text(mut w1, "PRAGMA integrity_check", "ok")?
+    }
+}
+
+priv fn wr_has_stock_sqlite3() -> bool needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "sqlite3")
+    std.sys.arg(mut cmd, "-version")
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(o) => o.status is std.sys.Exit.Code { code: 0 },
+        .Err(_) => false,
+    }
+}
+
+priv fn wr_run_stock_sqlite3(db: str, sql: str) -> str needs { std.sys.Process } fails { Error } {
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/env")
+    std.sys.arg(mut cmd, "sqlite3")
+    std.sys.arg(mut cmd, "-batch")
+    std.sys.arg(mut cmd, "-tabs")
+    std.sys.arg(mut cmd, db)
+    std.sys.arg(mut cmd, sql)
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { _ => fail Error.Io }
+    if !(out.status is std.sys.Exit.Code { code: 0 }) { fail Error.Io }
+    out.stdout
+}
+
+test "wal shm map: cross-process stock sqlite3 read and write between open_rw and first write succeed without locking or poisoning (#655)" {
+    if std.os.target_os() != 0u8 && std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if !wr_has_stock_sqlite3() { return }
+        let tmp = std.r#test.TempDir.with_prefix("bsq-wal-stock-proc-655")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // 1. Exact #655 cross-process repro: sqlite3 creates WAL DB (removing sidecars on close),
+        //    bsqlite calls open_rw, child sqlite3 runs SELECT (leaving 0-byte -wal), bsqlite writes 5x.
+        let p_ro = "$dir/stock_ro.db"
+        assert wr_run_stock_sqlite3(p_ro, "PRAGMA journal_mode=WAL; CREATE TABLE t(x INT);")? == "wal\n"
+        let db_ro = Database.open_rw(p_ro)?
+        defer Database.close(move db_ro)
+        assert db_ro.session.pager.files.wal is .None
+        assert wr_run_stock_sqlite3(p_ro, "SELECT count(*) FROM t;")? == "0\n"
+        for i in 1i64..6i64 {
+            let _ = db_ro.exec("INSERT INTO t VALUES($i)")?
+            assert !(db_ro.session.pager.phase is .Poisoned)
+        }
+        assert wr_run_stock_sqlite3(p_ro, "SELECT count(*), sum(x) FROM t; PRAGMA integrity_check;")? == "5\t15\nok\n"
+
+        // 2. Cross-process stock sqlite3 write between open_rw and bsqlite's first write.
+        let p_rw = "$dir/stock_rw.db"
+        assert wr_run_stock_sqlite3(p_rw, "PRAGMA journal_mode=WAL; CREATE TABLE t(x INT);")? == "wal\n"
+        let db_rw = Database.open_rw(p_rw)?
+        defer Database.close(move db_rw)
+        assert db_rw.session.pager.files.wal is .None
+        let _ = wr_run_stock_sqlite3(p_rw, "INSERT INTO t VALUES(100);")?
+        let _ = db_rw.exec("INSERT INTO t VALUES(25)")?
+        let _ = db_rw.exec("INSERT INTO t VALUES(50)")?
+        assert !(db_rw.session.pager.phase is .Poisoned)
+        assert wr_int(mut db_rw, "SELECT sum(x) FROM t")? == 175
+        assert wr_run_stock_sqlite3(p_rw, "SELECT count(*), sum(x) FROM t; PRAGMA integrity_check;")? == "3\t175\nok\n"
+    }
+}

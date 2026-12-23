@@ -115,6 +115,14 @@ pub struct Wave {
     // is scheduled on the old graph's say-so, demand revalidates each read top-down, and no memo or
     // frame is staged.
     publication: Publication = .WhenClean
+    // True when this check wave evaluates settled `const` definitions through `Phase.Bake`.
+    priv bake_consts: bool = false
+    priv bake_workspace: bool = false
+    priv bake_library_skip: bool = false
+    priv bake_explicit_members: Set<blood_core.DefId> = Set.new()
+    priv bake_skip_pkgs: Set<str> = Set.new()
+    priv bake_skip_ids: Set<blood_core.DefId> = Set.new()
+    priv const_bakes: Vec<blood_core.Product> = []
 }
 
 /// Returns an empty wave for `domains` with no resident memos or task facets.
@@ -1294,12 +1302,23 @@ priv fn wake_readonly_changed(mut cache: Cache, mut wave: Wave, probe: blood_cor
     }
 }
 
+priv fn demand_only_in(wave: Wave, product: blood_core.Product) -> bool {
+    if product.phase is .Bake && wave.bake_workspace && product.specialization is .None {
+        if product.subject is .Member(id) {
+            if wave.bake_library_skip && id.hi == LIBRARY_WRITER { return true }
+            if wave.bake_skip_ids.contains(id) { return true }
+            return false
+        }
+    }
+    demand_only(product.phase)
+}
+
 priv fn wake_task(mut wave: Wave, product: blood_core.Product) {
     if product.subject is .Member(id) && wave.removed.contains(id) { return }
     if !wave.invalidated.insert(product) { return }
     wave.cut = .None
     if wave.publication is .ReadOnly || wave.selection { return }
-    if demand_only(product.phase) { wave.deferred.push(product); return }
+    if demand_only_in(wave, product) { wave.deferred.push(product); return }
     if wave.scheduled.insert(product) { wave.pending.push(product) }
 }
 
@@ -2353,6 +2372,7 @@ priv fn wave_roots(mut cache: Cache, mut owner: blood.store_v2.Session, request:
                 } else { include.insert(id, false) }
             }
             if include.get_cloned(id) ?? false { kept.push(p) }
+            else { let _ = wave.bake_skip_ids.insert(id) }
         }
         return kept
     }
@@ -2677,6 +2697,10 @@ priv fn reserve_cold(mut cache: Cache, mut wave: Wave, roots: u64) {
 /// One wave on one pin. Rings come from the recorded peer graph, so groups are solved in
 /// dependency order and every later wake only enqueues work this same wave answers.
 pub fn run_wave<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Cache, mut owner: blood.store_v2.Session, stage: S, request: QueryRequest, publication: Publication, move pin: blood_core.SnapshotView) -> Wave needs { std.sys.Fs } fails { QueryFault } {
+    run_wave_seeded(mut cache, mut owner, stage, request, request.scope, request.durable.view_of(), publication, move pin)?
+}
+
+fn run_wave_seeded<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Cache, mut owner: blood.store_v2.Session, stage: S, request: QueryRequest, bake_scope: QueryScope, bake_durable: [str], publication: Publication, move pin: blood_core.SnapshotView) -> Wave needs { std.sys.Fs } fails { QueryFault } {
     if pin.fence != cache.pin.fence || cache.pin != CacheStamp.of(owner) { fail QueryFault.Source(.Superseded) }
     cache.read_only = publication is .ReadOnly
     cache.stats.prof.on = (provide { std.sys.SystemEnv } { std.sys.env_knob("QUERY_PROFILE") } ?? "") == "1"
@@ -2747,6 +2771,30 @@ pub fn run_wave<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Cache, 
     wave.ranked = cache.parent is .Some(_) && !parent_unverified_ranks && !cache.options_changed && !cache.instance_changed &&
         !wave.reconcile && wave.removed.len() == 0 &&
         ((publication is .WhenClean && workspace_roots(request.scope)) || roots_ranked)
+    let bakes_consts = wave_bakes_consts(request, bake_scope, wave)
+    wave.bake_consts = bakes_consts
+    wave.bake_workspace = bakes_consts && workspace_roots(bake_scope)
+    if bakes_consts {
+        match bake_scope {
+            .Default(skip) => {
+                for pkg in skip { let _ = wave.bake_skip_pkgs.insert(pkg.clone()) }
+                wave.bake_library_skip = cache.library != 0 && skip.view_of() == bake_durable
+            }
+            .Workspace(products) => for p in products {
+                if p.phase is .Access && p.subject is .Member(id) {
+                    let _ = wave.bake_explicit_members.insert(id)
+                }
+            }
+            .Roots(products) => {
+                wave.bake_library_skip = cache.library != 0
+                for p in products {
+                    if p.phase is .Access && p.subject is .Member(id) {
+                        let _ = wave.bake_explicit_members.insert(id)
+                    }
+                }
+            }
+        }
+    }
     let fresh_ordinals = cache.ordinals.from_ord.len() == 0 && cache.ordinals.prefix == 0 && cache.ordinals.frames.len() == 0
     let seeded = wave_roots(mut cache, mut owner, request, publication, move pin, mut wave)?
     let seeds = if wave.removed.len() == 0 { move seeded } else {
@@ -2794,8 +2842,18 @@ pub fn run_wave<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Cache, 
                 let _ = owner.swap_table(move front)
             }
         }
+        if wave.bake_workspace && wave.target_affected.len() != 0 {
+            for p in wave.target_affected.items_view() {
+                if p.phase is .Bake && p.specialization is .None && p.subject is .Member(id) && !wave.removed.contains(id) {
+                    if !wave_skip_const_bake(mut cache, mut owner, mut wave, id)? {
+                        if wave.scheduled.insert(p) { wave.pending.push(p) }
+                    }
+                }
+            }
+        }
     }
     populate_exact_roots(cache, request, delta_empty, seeds.view_of(), mut wave)
+    if wave.exact_roots.len() != 0 { wave.bake_consts = false }
     // A scoped request can also advance edits to the workspace. Settle
     // the directly dirtied readers first. An explicit question can then
     // cut off at their equal projections, rather than speculating that an
@@ -2823,10 +2881,15 @@ pub fn run_wave<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Cache, 
         cache.read_only = was_ro
         if retired is .Err(fault) { fail QueryFault.Cache(fault) }
     }
-    if seed_retire && seeds.len() != 0 && wave.issues.len() == 0 && wave.gap is .None {
+    if seed_retire && (seeds.len() != 0 || wave.const_bakes.len() != 0) && wave.issues.len() == 0 && wave.gap is .None {
         let was_ro = cache.read_only
         cache.read_only = false
-        let retired = try retire_unclean_seeds(mut cache, mut wave, seeds.view_of())
+        let retired = try {
+            retire_unclean_seeds(mut cache, mut wave, seeds.view_of())?
+            if wave.const_bakes.len() != 0 {
+                retire_unclean_seeds(mut cache, mut wave, wave.const_bakes.view_of())?
+            }
+        }
         cache.read_only = was_ro
         if retired is .Err(fault) { fail QueryFault.Cache(fault) }
     }
@@ -4523,7 +4586,9 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
     // gap or a refusal settles, the rest of the wave runs on the barrier loop below. Only a wave
     // whose install renumbers its ordinals canonically may (`canonical_cold`).
     if canonical_cold(cache, wave) && width >= 2 && dag_pool_width() >= 2 {
-        if run_frontier_dag(mut f, mut cache, mut owner, mut wave, stage, width, mut questions)? { return }
+        if run_frontier_dag(mut f, mut cache, mut owner, mut wave, stage, width, mut questions)? {
+            if !schedule_checked_const_bakes(mut cache, mut owner, mut wave)? { return }
+        }
     }
     let tile = frontier_tile(width)
     loop {
@@ -4564,6 +4629,129 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
             questions.clear()
         } else if wave.deferred.len() != 0 {
             try { retire_deferred(mut cache, mut wave)? } catch { fault => fail QueryFault.Cache(fault) }
+        } else if schedule_checked_const_bakes(mut cache, mut owner, mut wave)? {
+            ()
         } else { break }
     }
 }
+
+priv fn wave_bakes_consts(request: QueryRequest, bake_scope: QueryScope, wave: Wave) -> bool {
+    if request.collect_dependencies { return false }
+    if !wave.parameters.contains(host_triple_key()) || !wave.parameters.contains(runtime_target_key()) { return false }
+    workspace_roots(bake_scope) || access_only_roots(bake_scope)
+}
+
+priv fn access_outputs_ready_for_const(outs: [blood_core.Output]) -> bool {
+    let has_unit = false
+    for out in outs {
+        if refused(out.answer) is .Some(_) { return false }
+        if out.facet is .CheckedUnit && out.answer is .Ready(_) { has_unit = true }
+    }
+    has_unit
+}
+
+priv fn wave_skip_const_bake(mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, id: blood_core.DefId) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    if wave.bake_explicit_members.contains(id) { return false }
+    if wave.bake_skip_ids.contains(id) { return true }
+    if wave.bake_library_skip {
+        let high = try { is_library(mut cache, id)? } catch { fault => fail QueryFault.Cache(fault) }
+        if high { return true }
+    }
+    if wave.bake_skip_pkgs.len() == 0 { return false }
+    if wave.shared_front.bindings.get_view(id) is .Some(hot) {
+        if hot.name is .Some(name) {
+            let skip = wave.bake_skip_pkgs.contains(name.pkg)
+            if skip { let _ = wave.bake_skip_ids.insert(id) }
+            return skip
+        }
+    }
+    if wave.memo.bindings.get_view(id) is .Some(hot) {
+        if hot.name is .Some(name) {
+            let skip = wave.bake_skip_pkgs.contains(name.pkg)
+            if skip { let _ = wave.bake_skip_ids.insert(id) }
+            return skip
+        }
+    }
+    let fence = owner.view().fence()
+    let binding = fetch_input(mut owner, fence, blood.store_v2.member(id, .Binding))?
+    if binding.bytes is .Some(bytes) {
+        if (try decode_answer<blood_core.DefName>(bytes)).ok() is .Some(name) {
+            let skip = wave.bake_skip_pkgs.contains(name.pkg)
+            if skip { let _ = wave.bake_skip_ids.insert(id) }
+            return skip
+        }
+    }
+    false
+}
+
+priv fn wave_is_const_member(mut cache: Cache, wave: Wave, id: blood_core.DefId) -> bool needs { std.sys.Fs } {
+    if wave.shared_front.signatures.get_view(id) is .Some(pair) {
+        return pair.1.row.sig.node is .Const
+    }
+    if wave.memo.signatures.get_view(id) is .Some(hot) {
+        return hot.row.row.sig.node is .Const
+    }
+    let contract = member_product(id, .Contract)
+    if wave.computed.get_view(contract) is .Some(outs) {
+        for out in outs.view_of() {
+            if out.facet is .Signature && out.answer is .Ready(bytes) {
+                return match (try signature_row_bytes(id, bytes.view_of())).ok() {
+                    .Some(shell) => shell.row.sig.node is .Const
+                    .None => false
+                }
+            }
+        }
+    }
+    let probe = blood_core.Probe { domain: wave.domains.contract, product: contract }
+    if (try read_memo(mut cache, probe)).ok() is .Some(.Some(memo)) {
+        for cached in memo.outputs {
+            if cached.facet is .Signature {
+                if (try read_blob(mut cache, output_key(contract, cached.facet), cached.blob)).ok() is .Some(out) {
+                    if out.answer is .Ready(bytes) {
+                        return match (try signature_row_bytes(id, bytes.view_of())).ok() {
+                            .Some(shell) => shell.row.sig.node is .Const
+                            .None => false
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn cmp_def_id_order(a: blood_core.DefId, b: blood_core.DefId) -> Ordering {
+    if a.hi != b.hi { return a.hi.cmp(b.hi) }
+    a.lo.cmp(b.lo)
+}
+
+priv fn schedule_checked_const_bakes(mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave) -> bool needs { std.sys.Fs } fails { QueryFault } {
+    if !wave.bake_consts || wave.gap is .Some(_) { return false }
+    let candidates: Vec<blood_core.DefId> = []
+    for i in 0..wave.computed.len() {
+        let p = wave.computed.keys_view()[i]
+        if !(p.phase is .Access) || p.specialization is .Some(_) { continue }
+        let .Member(id) = p.subject else { continue }
+        if wave.removed.contains(id) { continue }
+        let bake = member_product(id, .Bake)
+        if wave.scheduled.contains(bake) || wave.computed.contains(bake) { continue }
+        let .Some(outs) = wave.computed.get_view(p) else { continue }
+        if !access_outputs_ready_for_const(outs.view_of()) { continue }
+        candidates.push(id)
+    }
+    if candidates.len() == 0 { return false }
+    candidates.sort_unstable_by(cmp_def_id_order)
+    let added = false
+    for id in candidates {
+        if wave_skip_const_bake(mut cache, mut owner, mut wave, id)? { continue }
+        if !wave_is_const_member(mut cache, wave, id) { continue }
+        let bake = member_product(id, .Bake)
+        if wave.scheduled.insert(bake) {
+            wave.pending.push(bake)
+            wave.const_bakes.push(bake)
+            added = true
+        }
+    }
+    added
+}
+
