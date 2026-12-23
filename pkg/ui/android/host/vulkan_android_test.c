@@ -1,5 +1,6 @@
-// Host-runnable C23 unit tests for the Android Vulkan text pass (-DTEST_VK_TEXT) and
-// the Android Vulkan renderer present/resize/metrics paths (-DTEST_VK_RENDERER).
+// Host-runnable C23 unit tests for the Android JNI text backend (-DTEST_ANDROID_TEXT),
+// Vulkan text pass (-DTEST_VK_TEXT), and renderer present/resize/metrics paths
+// (-DTEST_VK_RENDERER).
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -18,7 +19,596 @@
         }                                                                    \
     } while (0)
 
-#if defined(TEST_VK_TEXT)
+#if defined(TEST_ANDROID_TEXT)
+
+#include <math.h>
+#include <stdarg.h>
+#include "text_android.h"
+
+// Minimal host JNI implementation. The fake Paint models Android's non-linear hinted
+// advances without LINEAR_TEXT_FLAG and exact size-proportional advances with it.
+typedef struct FakeObject FakeObject;
+typedef FakeObject *jobject;
+typedef jobject jclass;
+typedef jobject jstring;
+typedef jobject jintArray;
+typedef int32_t jint;
+typedef int32_t jsize;
+typedef uint16_t jchar;
+typedef float jfloat;
+typedef uint8_t jboolean;
+typedef struct _jmethodID *jmethodID;
+typedef struct _jfieldID *jfieldID;
+typedef const struct JNINativeInterface_ *JNIEnv;
+
+#define JNI_FALSE 0u
+#define JNI_OK 0
+#define JNI_EDETACHED (-2)
+#define JNI_VERSION_1_6 0x00010006
+
+struct JNIInvokeInterface_ {
+    jint (*GetEnv)(JavaVM *, void **, jint);
+    jint (*AttachCurrentThread)(JavaVM *, JNIEnv **, void *);
+    jint (*DetachCurrentThread)(JavaVM *);
+};
+
+struct JNINativeInterface_ {
+    jboolean (*ExceptionCheck)(JNIEnv *);
+    void (*ExceptionClear)(JNIEnv *);
+    void (*DeleteLocalRef)(JNIEnv *, jobject);
+    void (*DeleteGlobalRef)(JNIEnv *, jobject);
+    jobject (*NewGlobalRef)(JNIEnv *, jobject);
+    jclass (*FindClass)(JNIEnv *, const char *);
+    jstring (*NewString)(JNIEnv *, const jchar *, jsize);
+    jmethodID (*GetMethodID)(JNIEnv *, jclass, const char *, const char *);
+    jmethodID (*GetStaticMethodID)(JNIEnv *, jclass, const char *, const char *);
+    jfieldID (*GetFieldID)(JNIEnv *, jclass, const char *, const char *);
+    jfieldID (*GetStaticFieldID)(JNIEnv *, jclass, const char *, const char *);
+    jobject (*NewObject)(JNIEnv *, jclass, jmethodID, ...);
+    void (*CallVoidMethod)(JNIEnv *, jobject, jmethodID, ...);
+    jobject (*CallObjectMethod)(JNIEnv *, jobject, jmethodID, ...);
+    jobject (*CallStaticObjectMethod)(JNIEnv *, jclass, jmethodID, ...);
+    jfloat (*CallFloatMethod)(JNIEnv *, jobject, jmethodID, ...);
+    jobject (*GetStaticObjectField)(JNIEnv *, jclass, jfieldID);
+    jboolean (*IsSameObject)(JNIEnv *, jobject, jobject);
+    jfloat (*GetFloatField)(JNIEnv *, jobject, jfieldID);
+    jint (*GetIntField)(JNIEnv *, jobject, jfieldID);
+    jintArray (*NewIntArray)(JNIEnv *, jsize);
+    void (*GetIntArrayRegion)(JNIEnv *, jintArray, jsize, jsize, jint *);
+};
+
+#include "text_android.c"
+
+typedef enum FakeKind {
+    FK_CLASS,
+    FK_PAINT,
+    FK_FONT_METRICS,
+    FK_TYPEFACE,
+    FK_RECT,
+    FK_BITMAP,
+    FK_CONFIG,
+    FK_CANVAS,
+    FK_STRING,
+    FK_INT_ARRAY,
+} FakeKind;
+
+typedef enum FakeMethod {
+    FM_PAINT_INIT = 1,
+    FM_PAINT_SET_COLOR,
+    FM_PAINT_SET_TEXT_SIZE,
+    FM_PAINT_SET_TYPEFACE,
+    FM_PAINT_SET_FEATURES,
+    FM_PAINT_MEASURE_TEXT,
+    FM_PAINT_GET_FONT_METRICS,
+    FM_PAINT_GET_TEXT_BOUNDS,
+    FM_FONT_METRICS_INIT,
+    FM_TYPEFACE_CREATE_WEIGHT,
+    FM_TYPEFACE_CREATE_FAMILY,
+    FM_RECT_INIT,
+    FM_BITMAP_CREATE,
+    FM_BITMAP_GET_PIXELS,
+    FM_BITMAP_RECYCLE,
+    FM_CANVAS_INIT,
+    FM_CANVAS_DRAW_TEXT,
+} FakeMethod;
+
+typedef enum FakeField {
+    FF_ASCENT = 1,
+    FF_DESCENT,
+    FF_LEADING,
+    FF_TF_DEFAULT,
+    FF_TF_SANS_SERIF,
+    FF_TF_MONOSPACE,
+    FF_RECT_LEFT,
+    FF_RECT_TOP,
+    FF_RECT_RIGHT,
+    FF_RECT_BOTTOM,
+    FF_CONFIG_ARGB_8888,
+} FakeField;
+
+struct FakeObject {
+    FakeKind kind;
+    uint32_t refs;
+    bool immortal;
+    union {
+        struct { jint flags; float size; } paint;
+        struct { jfloat ascent, descent, leading; } metrics;
+        struct { jint left, top, right, bottom; } rect;
+        struct { jint width, height; jint *pixels; } bitmap;
+        struct { FakeObject *bitmap; } canvas;
+        struct { jsize len; } string;
+        struct { jsize len; jint *values; } array;
+    } as;
+};
+
+static FakeObject g_paint_class = { .kind = FK_CLASS, .immortal = true };
+static FakeObject g_metrics_class = { .kind = FK_CLASS, .immortal = true };
+static FakeObject g_typeface_class = { .kind = FK_CLASS, .immortal = true };
+static FakeObject g_rect_class = { .kind = FK_CLASS, .immortal = true };
+static FakeObject g_bitmap_class = { .kind = FK_CLASS, .immortal = true };
+static FakeObject g_config_class = { .kind = FK_CLASS, .immortal = true };
+static FakeObject g_canvas_class = { .kind = FK_CLASS, .immortal = true };
+static FakeObject g_default_typeface = { .kind = FK_TYPEFACE, .immortal = true };
+static FakeObject g_sans_typeface = { .kind = FK_TYPEFACE, .immortal = true };
+static FakeObject g_mono_typeface = { .kind = FK_TYPEFACE, .immortal = true };
+static FakeObject g_argb_config = { .kind = FK_CONFIG, .immortal = true };
+static FakeObject *g_fake_paint = NULL;
+static JNIEnv g_fake_env;
+static jint g_created_paint_flags = 0;
+static jint g_bounds_left = 0;
+static jint g_bounds_right_overhang = 0;
+static int g_last_ink_x = -1;
+static int g_live_objects = 0;
+
+static FakeObject *fake_new(FakeKind kind) {
+    FakeObject *o = (FakeObject *)calloc(1u, sizeof(*o));
+    if (o == NULL) return NULL;
+    o->kind = kind;
+    o->refs = 1u;
+    g_live_objects++;
+    return o;
+}
+
+static void fake_delete(JNIEnv *env, jobject obj) {
+    (void)env;
+    if (obj == NULL || obj->immortal) return;
+    if (obj->refs > 1u) {
+        obj->refs--;
+        return;
+    }
+    if (obj->kind == FK_BITMAP) free(obj->as.bitmap.pixels);
+    if (obj->kind == FK_INT_ARRAY) free(obj->as.array.values);
+    free(obj);
+    g_live_objects--;
+}
+
+static jboolean fake_ExceptionCheck(JNIEnv *env) {
+    (void)env;
+    return JNI_FALSE;
+}
+
+static void fake_ExceptionClear(JNIEnv *env) {
+    (void)env;
+}
+
+static jobject fake_NewGlobalRef(JNIEnv *env, jobject obj) {
+    (void)env;
+    if (obj != NULL && !obj->immortal) obj->refs++;
+    return obj;
+}
+
+static jclass fake_FindClass(JNIEnv *env, const char *name) {
+    (void)env;
+    if (strcmp(name, "android/graphics/Paint") == 0) return &g_paint_class;
+    if (strcmp(name, "android/graphics/Paint$FontMetrics") == 0) return &g_metrics_class;
+    if (strcmp(name, "android/graphics/Typeface") == 0) return &g_typeface_class;
+    if (strcmp(name, "android/graphics/Rect") == 0) return &g_rect_class;
+    if (strcmp(name, "android/graphics/Bitmap") == 0) return &g_bitmap_class;
+    if (strcmp(name, "android/graphics/Bitmap$Config") == 0) return &g_config_class;
+    if (strcmp(name, "android/graphics/Canvas") == 0) return &g_canvas_class;
+    return NULL;
+}
+
+static jstring fake_NewString(JNIEnv *env, const jchar *chars, jsize len) {
+    (void)env;
+    (void)chars;
+    FakeObject *s = fake_new(FK_STRING);
+    if (s != NULL) s->as.string.len = len;
+    return s;
+}
+
+static jmethodID fake_GetMethodID(
+    JNIEnv *env, jclass cls, const char *name, const char *sig) {
+    (void)env;
+    (void)cls;
+    (void)sig;
+    FakeMethod id = 0;
+    if (strcmp(name, "<init>") == 0 && strcmp(sig, "(I)V") == 0) id = FM_PAINT_INIT;
+    else if (strcmp(name, "<init>") == 0 && strcmp(sig, "()V") == 0 && cls == &g_metrics_class) id = FM_FONT_METRICS_INIT;
+    else if (strcmp(name, "<init>") == 0 && strcmp(sig, "()V") == 0 && cls == &g_rect_class) id = FM_RECT_INIT;
+    else if (strcmp(name, "<init>") == 0) id = FM_CANVAS_INIT;
+    else if (strcmp(name, "setColor") == 0) id = FM_PAINT_SET_COLOR;
+    else if (strcmp(name, "setTextSize") == 0) id = FM_PAINT_SET_TEXT_SIZE;
+    else if (strcmp(name, "setTypeface") == 0) id = FM_PAINT_SET_TYPEFACE;
+    else if (strcmp(name, "setFontFeatureSettings") == 0) id = FM_PAINT_SET_FEATURES;
+    else if (strcmp(name, "measureText") == 0) id = FM_PAINT_MEASURE_TEXT;
+    else if (strcmp(name, "getFontMetrics") == 0) id = FM_PAINT_GET_FONT_METRICS;
+    else if (strcmp(name, "getTextBounds") == 0) id = FM_PAINT_GET_TEXT_BOUNDS;
+    else if (strcmp(name, "getPixels") == 0) id = FM_BITMAP_GET_PIXELS;
+    else if (strcmp(name, "recycle") == 0) id = FM_BITMAP_RECYCLE;
+    else if (strcmp(name, "drawText") == 0) id = FM_CANVAS_DRAW_TEXT;
+    return (jmethodID)(uintptr_t)id;
+}
+
+static jmethodID fake_GetStaticMethodID(
+    JNIEnv *env, jclass cls, const char *name, const char *sig) {
+    (void)env;
+    (void)cls;
+    (void)name;
+    FakeMethod id = strcmp(sig, "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;") == 0
+        ? FM_BITMAP_CREATE
+        : (strstr(sig, "Ljava/lang/String;") != NULL ? FM_TYPEFACE_CREATE_FAMILY : FM_TYPEFACE_CREATE_WEIGHT);
+    return (jmethodID)(uintptr_t)id;
+}
+
+static jfieldID fake_GetFieldID(
+    JNIEnv *env, jclass cls, const char *name, const char *sig) {
+    (void)env;
+    (void)cls;
+    (void)sig;
+    FakeField id = 0;
+    if (strcmp(name, "ascent") == 0) id = FF_ASCENT;
+    else if (strcmp(name, "descent") == 0) id = FF_DESCENT;
+    else if (strcmp(name, "leading") == 0) id = FF_LEADING;
+    else if (strcmp(name, "left") == 0) id = FF_RECT_LEFT;
+    else if (strcmp(name, "top") == 0) id = FF_RECT_TOP;
+    else if (strcmp(name, "right") == 0) id = FF_RECT_RIGHT;
+    else if (strcmp(name, "bottom") == 0) id = FF_RECT_BOTTOM;
+    return (jfieldID)(uintptr_t)id;
+}
+
+static jfieldID fake_GetStaticFieldID(
+    JNIEnv *env, jclass cls, const char *name, const char *sig) {
+    (void)env;
+    (void)cls;
+    (void)sig;
+    FakeField id = 0;
+    if (strcmp(name, "DEFAULT") == 0) id = FF_TF_DEFAULT;
+    else if (strcmp(name, "SANS_SERIF") == 0) id = FF_TF_SANS_SERIF;
+    else if (strcmp(name, "MONOSPACE") == 0) id = FF_TF_MONOSPACE;
+    else if (strcmp(name, "ARGB_8888") == 0) id = FF_CONFIG_ARGB_8888;
+    return (jfieldID)(uintptr_t)id;
+}
+
+static jobject fake_NewObject(JNIEnv *env, jclass cls, jmethodID mid, ...) {
+    (void)env;
+    (void)cls;
+    va_list ap;
+    va_start(ap, mid);
+    FakeObject *o = NULL;
+    switch ((FakeMethod)(uintptr_t)mid) {
+        case FM_PAINT_INIT:
+            o = fake_new(FK_PAINT);
+            if (o != NULL) {
+                o->as.paint.flags = va_arg(ap, jint);
+                o->as.paint.size = 1.0f;
+                g_created_paint_flags = o->as.paint.flags;
+                g_fake_paint = o;
+            }
+            break;
+        case FM_FONT_METRICS_INIT: o = fake_new(FK_FONT_METRICS); break;
+        case FM_RECT_INIT: o = fake_new(FK_RECT); break;
+        case FM_CANVAS_INIT:
+            o = fake_new(FK_CANVAS);
+            if (o != NULL) o->as.canvas.bitmap = va_arg(ap, FakeObject *);
+            break;
+        default: break;
+    }
+    va_end(ap);
+    return o;
+}
+
+static float fake_measure(const FakeObject *paint, const FakeObject *string) {
+    float per_glyph = paint->as.paint.size * 0.52f;
+    if ((paint->as.paint.flags & BLOOD_PAINT_LINEAR_TEXT_FLAG) == 0) {
+        per_glyph = roundf(per_glyph);
+    }
+    return per_glyph * (float)string->as.string.len;
+}
+
+static void fake_text_bounds(const FakeObject *paint, const FakeObject *string, FakeObject *rect) {
+    rect->as.rect.left = g_bounds_left;
+    rect->as.rect.top = (jint)-ceilf(paint->as.paint.size * 0.75f);
+    rect->as.rect.right = (jint)ceilf(fake_measure(paint, string)) + g_bounds_right_overhang;
+    rect->as.rect.bottom = (jint)ceilf(paint->as.paint.size * 0.25f);
+}
+
+static jobject fake_CallStaticObjectMethod(JNIEnv *env, jclass cls, jmethodID mid, ...) {
+    (void)env;
+    (void)cls;
+    va_list ap;
+    va_start(ap, mid);
+    FakeObject *o = NULL;
+    if ((FakeMethod)(uintptr_t)mid == FM_BITMAP_CREATE) {
+        jint width = va_arg(ap, jint);
+        jint height = va_arg(ap, jint);
+        (void)va_arg(ap, jobject);
+        o = fake_new(FK_BITMAP);
+        if (o != NULL) {
+            o->as.bitmap.width = width;
+            o->as.bitmap.height = height;
+            o->as.bitmap.pixels = (jint *)calloc((size_t)width * (size_t)height, sizeof(jint));
+            if (o->as.bitmap.pixels == NULL) {
+                fake_delete(env, o);
+                o = NULL;
+            }
+        }
+    } else {
+        o = fake_new(FK_TYPEFACE);
+    }
+    va_end(ap);
+    return o;
+}
+
+static jobject fake_CallObjectMethod(JNIEnv *env, jobject obj, jmethodID mid, ...) {
+    (void)env;
+    (void)obj;
+    (void)mid;
+    return &g_default_typeface;
+}
+
+static jobject fake_GetStaticObjectField(JNIEnv *env, jclass cls, jfieldID fid) {
+    (void)env;
+    (void)cls;
+    switch ((FakeField)(uintptr_t)fid) {
+        case FF_TF_DEFAULT: return &g_default_typeface;
+        case FF_TF_SANS_SERIF: return &g_sans_typeface;
+        case FF_TF_MONOSPACE: return &g_mono_typeface;
+        case FF_CONFIG_ARGB_8888: return &g_argb_config;
+        default: return NULL;
+    }
+}
+
+static jboolean fake_IsSameObject(JNIEnv *env, jobject a, jobject b) {
+    (void)env;
+    return a == b ? 1u : JNI_FALSE;
+}
+
+static void fake_draw_text(FakeObject *canvas, jstring string, float x, FakeObject *paint) {
+    FakeObject *bitmap = canvas->as.canvas.bitmap;
+    FakeObject bounds = { .kind = FK_RECT };
+    fake_text_bounds(paint, string, &bounds);
+    int x0 = (int)floorf(x + (float)bounds.as.rect.left);
+    int x1 = (int)ceilf(x + (float)bounds.as.rect.right);
+    g_last_ink_x = x1 - 1;
+    int clipped_x0 = x0 < 0 ? 0 : x0;
+    int clipped_x1 = x1 > bitmap->as.bitmap.width ? bitmap->as.bitmap.width : x1;
+    for (jint y = 0; y < bitmap->as.bitmap.height; ++y) {
+        for (int px = clipped_x0; px < clipped_x1; ++px) {
+            jint alpha = px == x1 - 1 ? 0x20000000 : 0x40000000;
+            bitmap->as.bitmap.pixels[(size_t)y * (size_t)bitmap->as.bitmap.width + (size_t)px] = alpha;
+        }
+    }
+}
+
+static void fake_CallVoidMethod(JNIEnv *env, jobject obj, jmethodID mid, ...) {
+    (void)env;
+    va_list ap;
+    va_start(ap, mid);
+    switch ((FakeMethod)(uintptr_t)mid) {
+        case FM_PAINT_SET_TEXT_SIZE:
+            obj->as.paint.size = (float)va_arg(ap, double);
+            break;
+        case FM_PAINT_GET_TEXT_BOUNDS: {
+            FakeObject *string = va_arg(ap, FakeObject *);
+            (void)va_arg(ap, jint);
+            (void)va_arg(ap, jint);
+            FakeObject *rect = va_arg(ap, FakeObject *);
+            fake_text_bounds(obj, string, rect);
+            break;
+        }
+        case FM_CANVAS_DRAW_TEXT: {
+            FakeObject *string = va_arg(ap, FakeObject *);
+            float x = (float)va_arg(ap, double);
+            (void)va_arg(ap, double);
+            FakeObject *paint = va_arg(ap, FakeObject *);
+            fake_draw_text(obj, string, x, paint);
+            break;
+        }
+        case FM_BITMAP_GET_PIXELS: {
+            FakeObject *array = va_arg(ap, FakeObject *);
+            jint offset = va_arg(ap, jint);
+            jint stride = va_arg(ap, jint);
+            (void)va_arg(ap, jint);
+            jint y = va_arg(ap, jint);
+            jint width = va_arg(ap, jint);
+            jint height = va_arg(ap, jint);
+            for (jint row = 0; row < height; ++row) {
+                for (jint col = 0; col < width; ++col) {
+                    array->as.array.values[offset + row * stride + col]
+                        = obj->as.bitmap.pixels[(y + row) * obj->as.bitmap.width + col];
+                }
+            }
+            break;
+        }
+        default: break;
+    }
+    va_end(ap);
+}
+
+static jfloat fake_CallFloatMethod(JNIEnv *env, jobject obj, jmethodID mid, ...) {
+    (void)env;
+    va_list ap;
+    va_start(ap, mid);
+    jfloat result = 0.0f;
+    if ((FakeMethod)(uintptr_t)mid == FM_PAINT_MEASURE_TEXT) {
+        FakeObject *string = va_arg(ap, FakeObject *);
+        result = fake_measure(obj, string);
+    } else if ((FakeMethod)(uintptr_t)mid == FM_PAINT_GET_FONT_METRICS) {
+        FakeObject *metrics = va_arg(ap, FakeObject *);
+        metrics->as.metrics.ascent = -obj->as.paint.size * 0.8f;
+        metrics->as.metrics.descent = obj->as.paint.size * 0.2f;
+        metrics->as.metrics.leading = 0.0f;
+    }
+    va_end(ap);
+    return result;
+}
+
+static jfloat fake_GetFloatField(JNIEnv *env, jobject obj, jfieldID fid) {
+    (void)env;
+    switch ((FakeField)(uintptr_t)fid) {
+        case FF_ASCENT: return obj->as.metrics.ascent;
+        case FF_DESCENT: return obj->as.metrics.descent;
+        case FF_LEADING: return obj->as.metrics.leading;
+        default: return 0.0f;
+    }
+}
+
+static jint fake_GetIntField(JNIEnv *env, jobject obj, jfieldID fid) {
+    (void)env;
+    switch ((FakeField)(uintptr_t)fid) {
+        case FF_RECT_LEFT: return obj->as.rect.left;
+        case FF_RECT_TOP: return obj->as.rect.top;
+        case FF_RECT_RIGHT: return obj->as.rect.right;
+        case FF_RECT_BOTTOM: return obj->as.rect.bottom;
+        default: return 0;
+    }
+}
+
+static jintArray fake_NewIntArray(JNIEnv *env, jsize len) {
+    (void)env;
+    FakeObject *array = fake_new(FK_INT_ARRAY);
+    if (array == NULL) return NULL;
+    array->as.array.len = len;
+    array->as.array.values = (jint *)calloc((size_t)len, sizeof(jint));
+    if (array->as.array.values == NULL) {
+        fake_delete(env, array);
+        return NULL;
+    }
+    return array;
+}
+
+static void fake_GetIntArrayRegion(
+    JNIEnv *env, jintArray array, jsize start, jsize len, jint *out) {
+    (void)env;
+    memcpy(out, array->as.array.values + start, (size_t)len * sizeof(jint));
+}
+
+static jint fake_GetEnv(JavaVM *vm, void **out, jint version) {
+    (void)vm;
+    (void)version;
+    *out = &g_fake_env;
+    return JNI_OK;
+}
+
+static jint fake_AttachCurrentThread(JavaVM *vm, JNIEnv **out, void *args) {
+    (void)vm;
+    (void)args;
+    *out = &g_fake_env;
+    return JNI_OK;
+}
+
+static jint fake_DetachCurrentThread(JavaVM *vm) {
+    (void)vm;
+    return JNI_OK;
+}
+
+static const struct JNINativeInterface_ g_fake_env_table = {
+    .ExceptionCheck = fake_ExceptionCheck,
+    .ExceptionClear = fake_ExceptionClear,
+    .DeleteLocalRef = fake_delete,
+    .DeleteGlobalRef = fake_delete,
+    .NewGlobalRef = fake_NewGlobalRef,
+    .FindClass = fake_FindClass,
+    .NewString = fake_NewString,
+    .GetMethodID = fake_GetMethodID,
+    .GetStaticMethodID = fake_GetStaticMethodID,
+    .GetFieldID = fake_GetFieldID,
+    .GetStaticFieldID = fake_GetStaticFieldID,
+    .NewObject = fake_NewObject,
+    .CallVoidMethod = fake_CallVoidMethod,
+    .CallObjectMethod = fake_CallObjectMethod,
+    .CallStaticObjectMethod = fake_CallStaticObjectMethod,
+    .CallFloatMethod = fake_CallFloatMethod,
+    .GetStaticObjectField = fake_GetStaticObjectField,
+    .IsSameObject = fake_IsSameObject,
+    .GetFloatField = fake_GetFloatField,
+    .GetIntField = fake_GetIntField,
+    .NewIntArray = fake_NewIntArray,
+    .GetIntArrayRegion = fake_GetIntArrayRegion,
+};
+static const struct JNIInvokeInterface_ g_fake_vm_table = {
+    .GetEnv = fake_GetEnv,
+    .AttachCurrentThread = fake_AttachCurrentThread,
+    .DetachCurrentThread = fake_DetachCurrentThread,
+};
+static JavaVM g_fake_vm = &g_fake_vm_table;
+
+static bool nearf(float a, float b) {
+    return fabsf(a - b) <= 0.0002f;
+}
+
+static int run_android_text_tests(void) {
+    static const uint8_t sample[] = "Row number 3";
+    g_fake_env = &g_fake_env_table;
+    BloodAndroidText *text = blood_android_text_create(&g_fake_vm);
+    CHECK(text != NULL);
+    CHECK(g_created_paint_flags
+        == (BLOOD_PAINT_ANTI_ALIAS_FLAG | BLOOD_PAINT_LINEAR_TEXT_FLAG | BLOOD_PAINT_SUBPIXEL_TEXT_FLAG));
+
+    // The fake's hinted mode reproduces the original mismatch at 420 dpi (2.625x).
+    g_fake_paint->as.paint.flags &= ~BLOOD_PAINT_LINEAR_TEXT_FLAG;
+    float old_measure = blood_android_text_measure(text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u);
+    BloodAndroidTextBitmap old_bmp;
+    CHECK(blood_android_text_rasterize(
+        text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u, 2.625f, &old_bmp));
+    CHECK(old_bmp.advance_dp * 2.625f > old_measure * 2.625f + 1.0f);
+    blood_android_text_free_bitmap(&old_bmp);
+    g_fake_paint->as.paint.flags |= BLOOD_PAINT_LINEAR_TEXT_FLAG;
+
+    const float scales[] = { 1.0f, 2.0f, 2.625f, 2.75f, 3.0f };
+    for (size_t i = 0; i < sizeof(scales) / sizeof(scales[0]); ++i) {
+        float scale = scales[i];
+        float measured = blood_android_text_measure(text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u);
+        BloodAndroidTextBitmap bmp;
+        CHECK(blood_android_text_rasterize(
+            text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u, scale, &bmp));
+        CHECK(nearf(measured, bmp.advance_dp));
+        CHECK(g_last_ink_x >= 0 && (uint32_t)g_last_ink_x < bmp.width);
+        // A TextRun using the measured advance as its tight right clip contains all ink.
+        float tight_clip_right = ceilf(measured * scale);
+        CHECK((float)g_last_ink_x < tight_clip_right);
+        CHECK(bmp.alpha[(size_t)(bmp.height / 2u) * bmp.width + bmp.width - 1u] == 0x20u);
+        blood_android_text_free_bitmap(&bmp);
+    }
+
+    // Italic-style negative left and positive right bearings must not trim either edge.
+    g_bounds_left = -1;
+    g_bounds_right_overhang = 2;
+    float measured = blood_android_text_measure(text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u);
+    BloodAndroidTextBitmap overhang;
+    CHECK(blood_android_text_rasterize(
+        text, sample, sizeof(sample) - 1u, 19.5f, 0u, NULL, 0u, 2.625f, &overhang));
+    CHECK(nearf(measured, overhang.advance_dp));
+    CHECK(overhang.offset_x == -1);
+    CHECK((uint32_t)g_last_ink_x == overhang.width - 1u);
+    CHECK(overhang.alpha[(size_t)(overhang.height / 2u) * overhang.width] != 0u);
+    CHECK(overhang.alpha[(size_t)(overhang.height / 2u) * overhang.width + overhang.width - 1u] == 0x20u);
+    blood_android_text_free_bitmap(&overhang);
+    g_bounds_left = 0;
+    g_bounds_right_overhang = 0;
+
+    blood_android_text_destroy(text);
+    CHECK(g_live_objects == 0);
+    printf("vulkan_android_test[android-text]: ok\n");
+    return 0;
+}
+
+int main(void) {
+    return run_android_text_tests();
+}
+
+#elif defined(TEST_VK_TEXT)
 
 static bool g_fail_malloc = false;
 
@@ -2101,5 +2691,5 @@ int main(void) {
 }
 
 #else
-#error "define TEST_VK_TEXT or TEST_VK_RENDERER"
+#error "define TEST_ANDROID_TEXT, TEST_VK_TEXT, or TEST_VK_RENDERER"
 #endif
