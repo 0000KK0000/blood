@@ -38,6 +38,13 @@ function linToSrgbByte(c) {
   return Math.min(255, Math.max(0, Math.round(255 * s)))
 }
 
+function decodePremulColor(data, off) {
+  const rawA = decodeHalf(data.getUint16(off + 6, true))
+  if (!(rawA > 0) || !Number.isFinite(rawA)) return 'transparent'
+  const a = Math.min(1, rawA)
+  return `rgba(${linToSrgbByte(decodeHalf(data.getUint16(off, true)) / rawA)},${linToSrgbByte(decodeHalf(data.getUint16(off + 2, true)) / rawA)},${linToSrgbByte(decodeHalf(data.getUint16(off + 4, true)) / rawA)},${a})`
+}
+
 function finiteNonNeg(v) {
   return Number.isFinite(v) && v > 0 ? v : 0
 }
@@ -60,6 +67,15 @@ function instClipOk(flags, clipCount) {
 
 const quadBand = flags => (flags & QUAD_OVERLAY_BAND_MASK) >>> QUAD_OVERLAY_BAND_SHIFT
 const runBand = r => (r && Number.isInteger(r.band) && r.band >= 0 && r.band <= 255) ? r.band : 0
+
+// StrokeInst (64 bytes): ctrl/endW float32x4, arc/ink float16x4, meta u32x4.
+const STROKE = { ctrl: 0, endW: 16, arc: 32, ink: 40, meta: 48 }
+const STROKE_LINE = 0, STROKE_BEZIER = 1, STROKE_ARC = 2
+const STROKE_CAP_ROUND = 1, STROKE_CAP_DASH = 16
+
+function strokeClipOk(clipIx, clipCount) {
+  return clipIx === NO_CLIP || clipIx < clipCount
+}
 
 function hasRunBand(info, b) {
   return info.count > 0 && (info.present ? info.present[b] !== 0 : b === 0)
@@ -261,6 +277,51 @@ function scanQuads(quads, count, clipCount, field = null, pointerFocus = null) {
   return { baseCount, overlayCount, direct, baseMaxBand, ovMaxBand, baseCounts, ovCounts }
 }
 
+function scanStrokes(strokes, count, clipCount) {
+  if (!count) {
+    return { baseCount: 0, overlayCount: 0, direct: true, baseMaxBand: 0, ovMaxBand: 0, baseCounts: null, ovCounts: null }
+  }
+  const data = new DataView(strokes.buffer, strokes.byteOffset, count * STRIDE.stroke)
+  let baseCount = 0
+  let overlayCount = 0
+  let seenOverlay = false
+  let direct = true
+  let baseMaxBand = 0, ovMaxBand = 0
+  let baseCounts = null, ovCounts = null
+  for (let i = 0; i < count; i++) {
+    const off = i * STRIDE.stroke
+    const clipIx = data.getUint32(off + STROKE.meta, true)
+    if (!strokeClipOk(clipIx, clipCount)) {
+      direct = false
+      continue
+    }
+    const caps = data.getUint32(off + STROKE.meta + 8, true)
+    const b = quadBand(caps)
+    if (caps & QUAD_OVERLAY) {
+      seenOverlay = true
+      if (b < ovMaxBand) direct = false
+      else if (b > ovMaxBand) ovMaxBand = b
+      if (b > 0 && !ovCounts) {
+        ovCounts = new Uint32Array(256)
+        ovCounts[0] = overlayCount
+      }
+      if (ovCounts) ovCounts[b]++
+      overlayCount++
+    } else {
+      if (b < baseMaxBand) direct = false
+      else if (b > baseMaxBand) baseMaxBand = b
+      if (b > 0 && !baseCounts) {
+        baseCounts = new Uint32Array(256)
+        baseCounts[0] = baseCount
+      }
+      if (baseCounts) baseCounts[b]++
+      baseCount++
+      if (seenOverlay) direct = false
+    }
+  }
+  return { baseCount, overlayCount, direct, baseMaxBand, ovMaxBand, baseCounts, ovCounts }
+}
+
 function scanRuns(runs, wantOverlay) {
   const info = { count: 0, minBand: 256, maxBand: 0, ordered: true, present: null }
   if (!runs || !runs.length) return info
@@ -327,12 +388,7 @@ export function hasOverlayQuads(frame) {
 function createQuadPainter(ctx, frame, data, fbClipCount, field, pointerFocus, scale) {
   const half = p => decodeHalf(data.getUint16(p, true))
   // Canvas expects straight sRGB; the GPU records contain premultiplied linear color.
-  function color(p) {
-    const rawA = half(p + 6)
-    if (!(rawA > 0) || !Number.isFinite(rawA)) return 'transparent'
-    const a = Math.min(1, rawA)
-    return `rgba(${linToSrgbByte(half(p) / rawA)},${linToSrgbByte(half(p + 2) / rawA)},${linToSrgbByte(half(p + 4) / rawA)},${a})`
-  }
+  const color = p => decodePremulColor(data, p)
   return function drawOne(p, flags) {
     if ((field || pointerFocus) && isSuppressedQuad(data, p, field, pointerFocus)) return
     const x = data.getFloat32(p + QUAD.rect, true)
@@ -470,6 +526,200 @@ export function drawQuads2d(ctx, frame, width, height, scale, layer = 'all', cle
   }
 }
 
+// Canvas 2D quadratic Bezier arc-length helpers matching stroke_fs on the GPU.
+function bezierSpeedInt(x, d2, eps) {
+  const r = Math.sqrt(x * x + d2)
+  let lt = 0
+  if (d2 > eps) {
+    lt = d2 * Math.sign(x) * Math.log(Math.max((Math.abs(x) + r) / Math.sqrt(d2), 1))
+  }
+  return 0.5 * (x * r + lt)
+}
+
+function bezierArcLen(ax, ay, bx, by, t) {
+  const c2 = ax * ax + ay * ay
+  const a2 = bx * bx + by * by
+  if (a2 <= 1e-4 * c2) return t * Math.hypot(ax + 0.5 * t * bx, ay + 0.5 * t * by)
+  const sa = Math.sqrt(a2)
+  const u0 = (ax * bx + ay * by) / sa
+  const u1 = u0 + sa * t
+  const d2 = Math.max(c2 - u0 * u0, 0)
+  const eps = 1e-10 * Math.max(c2, a2)
+  return Math.max((bezierSpeedInt(u1, d2, eps) - bezierSpeedInt(u0, d2, eps)) / sa, 0)
+}
+
+function bezierTForS(ax, ay, bx, by, total, sNorm) {
+  if (sNorm <= 0 || sNorm >= 1 || total <= 1e-6) return sNorm
+  const goal = sNorm * total
+  let lo = 0
+  let hi = 1
+  let t = sNorm
+  for (let i = 0; i < 6; i++) {
+    const err = bezierArcLen(ax, ay, bx, by, t) - goal
+    if (Math.abs(err) <= 1e-5 * total) return t
+    if (err < 0) lo = t
+    else hi = t
+    const spd = Math.hypot(ax + t * bx, ay + t * by)
+    const mid = 0.5 * (lo + hi)
+    const cand = spd > 1e-5 ? t - err / spd : mid
+    t = cand > lo && cand < hi ? cand : mid
+  }
+  return t
+}
+
+function subdivideQuadBezier(x0, y0, cx, cy, x1, y1, t0, t1) {
+  const lerp = (a, b, t) => a + (b - a) * t
+  const ax = lerp(x0, cx, t0), ay = lerp(y0, cy, t0)
+  const bx = lerp(cx, x1, t0), by = lerp(cy, y1, t0)
+  const px = lerp(ax, bx, t0), py = lerp(ay, by, t0)
+  const t = t0 >= 1 ? 0 : (t1 - t0) / (1 - t0)
+  const c1x = lerp(px, bx, t), c1y = lerp(py, by, t)
+  const r2x = lerp(bx, x1, t), r2y = lerp(by, y1, t)
+  return [px, py, c1x, c1y, lerp(c1x, r2x, t), lerp(c1y, r2y, t)]
+}
+
+function pathBezier2d(ctx, x0, y0, cx, cy, x1, y1, lo, hi) {
+  if (lo === 0 && hi === 1) {
+    ctx.moveTo(x0, y0)
+    ctx.quadraticCurveTo(cx, cy, x1, y1)
+    return
+  }
+  const ax = cx - x0, ay = cy - y0
+  const bx = x0 - 2 * cx + x1, by = y0 - 2 * cy + y1
+  let curved = false
+  let total = 0
+  if (bx * bx + by * by > 1e-4 * (ax * ax + ay * ay)) {
+    total = bezierArcLen(ax, ay, bx, by, 1)
+    curved = total > 1e-6
+  }
+  const t0 = curved ? bezierTForS(ax, ay, bx, by, total, lo) : lo
+  const t1 = curved ? bezierTForS(ax, ay, bx, by, total, hi) : hi
+  const [sx0, sy0, scx, scy, sx1, sy1] = subdivideQuadBezier(x0, y0, cx, cy, x1, y1, t0, t1)
+  ctx.moveTo(sx0, sy0)
+  ctx.quadraticCurveTo(scx, scy, sx1, sy1)
+}
+
+// Canvas 2D omits the per-pixel curve-length feather alpha gradient that WebGPU's stroke_fs applies.
+function createStrokePainter(ctx, frame, data, fbClipCount) {
+  return function drawOne(p) {
+    const clipIx = data.getUint32(p + STROKE.meta, true)
+    if (!strokeClipOk(clipIx, fbClipCount)) return
+    const kind = data.getUint32(p + STROKE.meta + 12, true)
+    if (kind !== STROKE_LINE && kind !== STROKE_BEZIER && kind !== STROKE_ARC) return
+    const x0 = data.getFloat32(p + STROKE.ctrl, true)
+    const y0 = data.getFloat32(p + STROKE.ctrl + 4, true)
+    const cx = data.getFloat32(p + STROKE.ctrl + 8, true)
+    const cy = data.getFloat32(p + STROKE.ctrl + 12, true)
+    const x1 = data.getFloat32(p + STROKE.endW, true)
+    const y1 = data.getFloat32(p + STROKE.endW + 4, true)
+    const hw = data.getFloat32(p + STROKE.endW + 8, true)
+    const lenPt = data.getFloat32(p + STROKE.endW + 12, true)
+    if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(hw) || !(hw > 0)) return
+    if (kind === STROKE_ARC) {
+      if (!Number.isFinite(x1) || x1 < 0 || !Number.isFinite(cy - cx)) return
+    } else if (!Number.isFinite(x1) || !Number.isFinite(y1)) return
+    const s0 = decodeHalf(data.getUint16(p + STROKE.arc, true))
+    const s1 = decodeHalf(data.getUint16(p + STROKE.arc + 2, true))
+    const _feather = decodeHalf(data.getUint16(p + STROKE.arc + 4, true))
+    const period = decodeHalf(data.getUint16(p + STROKE.arc + 6, true))
+    if (!Number.isFinite(s0) || !Number.isFinite(s1) || !(s1 > s0)) return
+    const lo = Math.max(0, s0)
+    const hi = Math.min(1, s1)
+    if (!(hi > lo)) return
+    const col = decodePremulColor(data, p + STROKE.ink)
+    if (col === 'transparent') return
+    const dutyQ8 = data.getUint32(p + STROKE.meta + 4, true)
+    const caps = data.getUint32(p + STROKE.meta + 8, true)
+    const dashed = (caps & STROKE_CAP_DASH) !== 0 && Number.isFinite(period) && period > 0.01
+    let duty = 1
+    if (dashed) {
+      duty = Math.max(0, Math.min(255, dutyQ8)) / 255
+      if (duty <= 0) return
+    }
+    ctx.save()
+    try {
+      reset2dPaintState(ctx)
+      if (clipIx !== NO_CLIP) {
+        const c = readClipSlot(frame.clips, fbClipCount, clipIx)
+        clip(ctx, c.rect, c.radii)
+      }
+      ctx.strokeStyle = col
+      ctx.lineWidth = hw * 2
+      ctx.lineCap = (caps & STROKE_CAP_ROUND) ? 'round' : 'butt'
+      ctx.lineJoin = 'round'
+      ctx.lineDashOffset = 0
+      if (dashed && duty < 1) {
+        ctx.setLineDash?.([period * duty, period * (1 - duty)])
+        if (lo > 0 && Number.isFinite(lenPt) && lenPt > 0) ctx.lineDashOffset = (lo * lenPt) % period
+      }
+      ctx.beginPath()
+      if (kind === STROKE_LINE) {
+        ctx.moveTo(x0 + (x1 - x0) * lo, y0 + (y1 - y0) * lo)
+        ctx.lineTo(x0 + (x1 - x0) * hi, y0 + (y1 - y0) * hi)
+      } else if (kind === STROKE_BEZIER) {
+        pathBezier2d(ctx, x0, y0, cx, cy, x1, y1, lo, hi)
+      } else {
+        const sweep = cy - cx
+        if (sweep === 0) return
+        const start = cx + sweep * lo
+        let end = cx + sweep * hi
+        if (Math.abs(end - start) >= Math.PI * 2 - 1e-6) end = start + (sweep > 0 ? Math.PI * 2 : -Math.PI * 2)
+        ctx.arc(x0, y0, x1, start, end, sweep < 0)
+      }
+      ctx.stroke()
+    } finally {
+      ctx.restore()
+    }
+  }
+}
+
+// Strokes for browsers without WebGPU. 'layer' selects 'all' (base then overlay), 'base', or
+// 'overlay'; 'band' accepts the same filter values as drawQuads2d.
+export function drawStrokes2d(ctx, frame, width, height, scale, layer = 'all', clear = true, band = -1) {
+  ctx.setTransform(scale, 0, 0, scale, 0, 0)
+  if (clear) ctx.clearRect(0, 0, width, height)
+  const wantBand = parseBandFilter(band)
+  if (wantBand === -2) return
+  const count = validCount(frame.strokes, frame.strokeCount, STRIDE.stroke)
+  if (!count) return
+  const fbClipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
+  const data = new DataView(frame.strokes.buffer, frame.strokes.byteOffset, count * STRIDE.stroke)
+  const drawOne = createStrokePainter(ctx, frame, data, fbClipCount)
+  const passes = layer === 'base' ? [false] : layer === 'overlay' ? [true] : [false, true]
+  if (wantBand >= 0) {
+    for (const wantOverlay of passes) {
+      for (let i = 0; i < count; i++) {
+        const p = STRIDE.stroke * i
+        const caps = data.getUint32(p + STROKE.meta + 8, true)
+        if (((caps & QUAD_OVERLAY) !== 0) !== wantOverlay) continue
+        if (!strokeClipOk(data.getUint32(p + STROKE.meta, true), fbClipCount)) continue
+        if (quadBand(caps) !== wantBand) continue
+        drawOne(p)
+      }
+    }
+    return
+  }
+  const part = scanStrokes(frame.strokes, count, fbClipCount)
+  if (!part.baseCount && !part.overlayCount) return
+  const order = part.direct ? null : buildStrokeBuckets(data, count, fbClipCount, part).order
+  for (const wantOverlay of passes) {
+    const layerCount = wantOverlay ? part.overlayCount : part.baseCount
+    if (!layerCount) continue
+    if (order) {
+      const start = wantOverlay ? part.baseCount : 0
+      for (let i = 0; i < layerCount; i++) drawOne(order[start + i])
+    } else {
+      for (let i = 0; i < count; i++) {
+        const p = STRIDE.stroke * i
+        const caps = data.getUint32(p + STROKE.meta + 8, true)
+        if (((caps & QUAD_OVERLAY) !== 0) !== wantOverlay) continue
+        if (!strokeClipOk(data.getUint32(p + STROKE.meta, true), fbClipCount)) continue
+        drawOne(p)
+      }
+    }
+  }
+}
+
 function buildQuadOffsets(part) {
   const baseFirst = part.baseCounts && part.baseMaxBand > 0
     ? buildBandOffsets(part.baseCounts, part.baseMaxBand, 0)
@@ -501,6 +751,33 @@ function buildQuadBuckets(data, count, clipCount, field, pointerFocus, part) {
   const { baseFirst, ovFirst } = buildQuadOffsets(part)
   const order = new Uint32Array(part.baseCount + part.overlayCount)
   scatterQuadsByBand(data, count, clipCount, field, pointerFocus, part, baseFirst, ovFirst, (slot, off) => {
+    order[slot] = off
+  })
+  return { order, baseFirst, ovFirst }
+}
+
+function scatterStrokesByBand(data, count, clipCount, part, baseFirst, ovFirst, emit) {
+  const baseCur = baseFirst ? baseFirst.slice() : null
+  const ovCur = ovFirst ? ovFirst.slice() : null
+  let baseSlot = 0
+  let ovSlot = part.baseCount
+  for (let i = 0; i < count; i++) {
+    const off = i * STRIDE.stroke
+    const clipIx = data.getUint32(off + STROKE.meta, true)
+    if (!strokeClipOk(clipIx, clipCount)) continue
+    const caps = data.getUint32(off + STROKE.meta + 8, true)
+    const b = quadBand(caps)
+    const slot = (caps & QUAD_OVERLAY)
+      ? (ovCur ? ovCur[b]++ : ovSlot++)
+      : (baseCur ? baseCur[b]++ : baseSlot++)
+    emit(slot, off)
+  }
+}
+
+function buildStrokeBuckets(data, count, clipCount, part) {
+  const { baseFirst, ovFirst } = buildQuadOffsets(part)
+  const order = new Uint32Array(part.baseCount + part.overlayCount)
+  scatterStrokesByBand(data, count, clipCount, part, baseFirst, ovFirst, (slot, off) => {
     order[slot] = off
   })
   return { order, baseFirst, ovFirst }
@@ -538,18 +815,37 @@ export async function renderer(back, fail, overlay = null) {
         const showShapes = targets?.showShapes !== false
         const showLabels = targets?.showLabels !== false
         const prep = passApi.prepare(frame, w, h, scale)
-        const { part, baseFirst, ovFirst } = prep
-        // When a quad in a higher band sits above an earlier text run in the same layer, each
+        const { part, baseFirst, ovFirst, strokePart, strokeBaseFirst, strokeOvFirst } = prep
+        const baseShapes = part.baseCount + strokePart.baseCount
+        const ovShapes = part.overlayCount + strokePart.overlayCount
+        const baseBandMax = Math.max(part.baseMaxBand, strokePart.baseMaxBand)
+        const ovBandMax = Math.max(part.ovMaxBand, strokePart.ovMaxBand)
+        const makeLayer = wantOverlay => ({
+          qBase: wantOverlay ? part.baseCount : 0,
+          qFirst: wantOverlay ? ovFirst : baseFirst,
+          qCounts: wantOverlay ? part.ovCounts : part.baseCounts,
+          qTotal: wantOverlay ? part.overlayCount : part.baseCount,
+          qMax: wantOverlay ? part.ovMaxBand : part.baseMaxBand,
+          sBase: wantOverlay ? strokePart.baseCount : 0,
+          sFirst: wantOverlay ? strokeOvFirst : strokeBaseFirst,
+          sCounts: wantOverlay ? strokePart.ovCounts : strokePart.baseCounts,
+          sTotal: wantOverlay ? strokePart.overlayCount : strokePart.baseCount,
+          sMax: wantOverlay ? strokePart.ovMaxBand : strokePart.baseMaxBand,
+        })
+        const baseLayer = makeLayer(false)
+        const ovLayer = makeLayer(true)
+        const bandCount = (counts, total, b) => counts ? counts[b] : (b === 0 ? total : 0)
+        // When a shape in a higher band sits above an earlier text run in the same layer, each
         // active band is rendered to the layer's WebGPU canvas and composited onto the 2D labels
         // canvas (drawImage) before that band's text runs, then the WebGPU canvas is cleared so it
         // does not double-show behind #labels. This leaves surface.children and the 2-context limit
         // unchanged; WebGPU<->2D compositing occurs in sRGB matching the 2D text canvas.
-        const compositeBands = (canvas, view, inkCtx, layerBase, firstArr, countsArr, totalCount, maxQuadBand, runsInfo, runBuckets) => {
-          const top = Math.max(maxQuadBand, runsInfo.maxBand)
-          let pendingFirst = -1
-          let pendingCount = 0
-          const submitBand = (first, count) => {
-            passApi.submitPass(view, first, count)
+        const compositeBands = (canvas, view, inkCtx, layer, runsInfo, runBuckets) => {
+          const top = Math.max(layer.qMax, layer.sMax, runsInfo.maxBand)
+          let pendingLo = -1
+          let pendingHi = -1
+          const submitRange = (lo, hi) => {
+            passApi.submitLayers(view, [{ ...layer, loBand: lo, hiBand: hi }])
             if ((canvas.width ?? 1) > 0 && (canvas.height ?? 1) > 0) {
               inkCtx.save()
               try {
@@ -562,49 +858,50 @@ export async function renderer(back, fail, overlay = null) {
             }
           }
           const flush = () => {
-            if (pendingCount <= 0) return
-            submitBand(pendingFirst, pendingCount)
-            pendingFirst = -1
-            pendingCount = 0
+            if (pendingLo < 0) return
+            submitRange(pendingLo, pendingHi)
+            pendingLo = -1
+            pendingHi = -1
           }
-          const appendBand = (first, count) => {
-            if (pendingCount > 0 && first !== pendingFirst + pendingCount) flush()
-            if (pendingCount === 0) pendingFirst = first
-            pendingCount += count
+          const include = b => {
+            if (pendingLo < 0) pendingLo = b
+            pendingHi = b
           }
           for (let b = 0; b <= top; b++) {
-            const qn = countsArr ? countsArr[b] : (b === 0 ? totalCount : 0)
+            const qn = bandCount(layer.qCounts, layer.qTotal, b)
+            const sn = bandCount(layer.sCounts, layer.sTotal, b)
+            const hasShapes = qn > 0 || sn > 0
             if (hasRunBand(runsInfo, b)) {
-              if (qn > 0) appendBand(firstArr ? firstArr[b] : layerBase, qn)
+              if (hasShapes) include(b)
               flush()
               paintRunBand(inkCtx, runBuckets?.[b], scale)
-            } else if (qn > 0) {
-              appendBand(firstArr ? firstArr[b] : layerBase, qn)
+            } else if (hasShapes) {
+              include(b)
             }
           }
           flush()
         }
-        const compositeLayer = (canvas, view, inkCtx, layerBase, firstArr, counts, totalCount, maxQuadBand, runsInfo, runBuckets) => {
+        const compositeLayer = (canvas, view, inkCtx, layer, runsInfo, runBuckets) => {
           inkCtx.setTransform(scale, 0, 0, scale, 0, 0)
           inkCtx.clearRect(0, 0, w, h)
-          compositeBands(canvas, view, inkCtx, layerBase, firstArr, counts, totalCount, maxQuadBand, runsInfo, runBuckets)
-          passApi.submitPass(view, 0, 0)
+          compositeBands(canvas, view, inkCtx, layer, runsInfo, runBuckets)
+          passApi.submitPass(view, [])
         }
         const baseRuns = baseInk ? scanRuns(frame.runs, false) : null
-        const baseInterleave = needsInterleave(part.baseCount, part.baseMaxBand, baseRuns)
+        const baseInterleave = needsInterleave(baseShapes, baseBandMax, baseRuns)
         if (overlayGpu) {
           const ovRuns = overlayInk ? scanRuns(frame.runs, true) : null
-          const ovInterleave = needsInterleave(part.overlayCount, part.ovMaxBand, ovRuns)
+          const ovInterleave = needsInterleave(ovShapes, ovBandMax, ovRuns)
           const doBase = showShapes && showLabels && baseInterleave
           const doOv = showShapes && showLabels && ovInterleave
           if (!doBase && !doOv) {
             const baseView = gpu.getCurrentTexture().createView({ format: target })
-            const hasOv = part.overlayCount > 0
+            const hasOv = ovShapes > 0
             const command = device.createCommandEncoder()
-            passApi.encodePass(command, baseView, 0, part.baseCount)
+            passApi.encodeLayers(command, baseView, [baseLayer])
             if (hasOv || overlayDirty) {
               const ovView = overlayGpu.getCurrentTexture().createView({ format: target })
-              passApi.encodePass(command, ovView, part.baseCount, part.overlayCount)
+              passApi.encodeLayers(command, ovView, [ovLayer])
             }
             device.queue.submit([command.finish()])
             overlayDirty = hasOv
@@ -614,21 +911,21 @@ export async function renderer(back, fail, overlay = null) {
             const baseView = gpu.getCurrentTexture().createView({ format: target })
             if (doBase) {
               const baseRunBuckets = bucketRunsByBand(frame.runs, false, baseRuns)
-              compositeLayer(back, baseView, baseInk, 0, baseFirst, part.baseCounts, part.baseCount, part.baseMaxBand, baseRuns, baseRunBuckets)
+              compositeLayer(back, baseView, baseInk, baseLayer, baseRuns, baseRunBuckets)
             } else {
-              passApi.submitPass(baseView, 0, part.baseCount)
+              passApi.submitLayers(baseView, [baseLayer])
               if (baseInk) labels(baseInk, frame.runs, w, h, scale, 'base', true)
             }
             if (doOv) {
               const ovView = overlayGpu.getCurrentTexture().createView({ format: target })
               const ovRunBuckets = bucketRunsByBand(frame.runs, true, ovRuns)
-              compositeLayer(overlay, ovView, overlayInk, part.baseCount, ovFirst, part.ovCounts, part.overlayCount, part.ovMaxBand, ovRuns, ovRunBuckets)
+              compositeLayer(overlay, ovView, overlayInk, ovLayer, ovRuns, ovRunBuckets)
               overlayDirty = false
             } else {
-              const hasOv = part.overlayCount > 0
+              const hasOv = ovShapes > 0
               if (hasOv || overlayDirty) {
                 const ovView = overlayGpu.getCurrentTexture().createView({ format: target })
-                passApi.submitPass(ovView, part.baseCount, part.overlayCount)
+                passApi.submitLayers(ovView, [ovLayer])
                 overlayDirty = hasOv
               }
               if (overlayInk) labels(overlayInk, frame.runs, w, h, scale, 'overlay', true)
@@ -638,18 +935,18 @@ export async function renderer(back, fail, overlay = null) {
         }
         const baseView = gpu.getCurrentTexture().createView({ format: target })
         const ovRuns = baseInk ? scanRuns(frame.runs, true) : null
-        const ovInterleave = needsInterleave(part.overlayCount, part.ovMaxBand, ovRuns)
-        const crossLayer = crossesLayer(baseRuns, part.overlayCount)
+        const ovInterleave = needsInterleave(ovShapes, ovBandMax, ovRuns)
+        const crossLayer = crossesLayer(baseRuns, ovShapes)
         if (showShapes && showLabels && baseInk && (baseInterleave || ovInterleave || crossLayer)) {
           const baseRunBuckets = bucketRunsByBand(frame.runs, false, baseRuns)
           const ovRunBuckets = bucketRunsByBand(frame.runs, true, ovRuns)
           baseInk.setTransform(scale, 0, 0, scale, 0, 0)
           baseInk.clearRect(0, 0, w, h)
-          compositeBands(back, baseView, baseInk, 0, baseFirst, part.baseCounts, part.baseCount, part.baseMaxBand, baseRuns, baseRunBuckets)
-          compositeBands(back, baseView, baseInk, part.baseCount, ovFirst, part.ovCounts, part.overlayCount, part.ovMaxBand, ovRuns, ovRunBuckets)
-          passApi.submitPass(baseView, 0, 0)
+          compositeBands(back, baseView, baseInk, baseLayer, baseRuns, baseRunBuckets)
+          compositeBands(back, baseView, baseInk, ovLayer, ovRuns, ovRunBuckets)
+          passApi.submitPass(baseView, [])
         } else {
-          passApi.submitPass(baseView, 0, part.baseCount + part.overlayCount)
+          passApi.submitLayers(baseView, [baseLayer, ovLayer])
           if (baseInk) labels(baseInk, frame.runs, w, h, scale, 'all', true)
         }
         return baseInterleave || ovInterleave || crossLayer
@@ -687,27 +984,74 @@ export async function renderer(back, fail, overlay = null) {
     const showShapes = targets?.showShapes !== false
     const showLabels = targets?.showLabels !== false
     const count = validCount(frame.quads, frame.count, STRIDE.quad)
+    const strokeCount = validCount(frame.strokes, frame.strokeCount, STRIDE.stroke)
     const fbClipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
     const [field, pointerFocus] = suppressionTargets(frame)
     const part = scanQuads(frame.quads, count, fbClipCount, field, pointerFocus)
+    const strokePart = scanStrokes(frame.strokes, strokeCount, fbClipCount)
     const data = count > 0 ? new DataView(frame.quads.buffer, frame.quads.byteOffset, count * STRIDE.quad) : null
+    const strokeData = strokeCount > 0 ? new DataView(frame.strokes.buffer, frame.strokes.byteOffset, strokeCount * STRIDE.stroke) : null
+    const baseShapeCount = part.baseCount + strokePart.baseCount
+    const ovShapeCount = part.overlayCount + strokePart.overlayCount
+    const baseBandMax = Math.max(part.baseMaxBand, strokePart.baseMaxBand)
+    const ovBandMax = Math.max(part.ovMaxBand, strokePart.ovMaxBand)
     let quadBuckets = null
     const ensureQuadBuckets = () => {
       if (!quadBuckets && data) quadBuckets = buildQuadBuckets(data, count, fbClipCount, field, pointerFocus, part)
       return quadBuckets
     }
-    const composite2dLayer = (inkCtx, layerBase, firstArr, qCounts, totalQ, maxQ, runsInfo, runBuckets) => {
-      const top = Math.max(maxQ, runsInfo.maxBand)
+    let strokeBuckets = null
+    const ensureStrokeBuckets = () => {
+      if (!strokeBuckets && strokeData) strokeBuckets = buildStrokeBuckets(strokeData, strokeCount, fbClipCount, strokePart)
+      return strokeBuckets
+    }
+    const bandCount = (counts, total, b) => counts ? counts[b] : (b === 0 ? total : 0)
+    const drawShapes2dLayer = (target, layer, clear) => {
+      if (strokeCount === 0) {
+        drawQuads2d(target, frame, w, h, scale, layer, clear)
+        return
+      }
+      target.setTransform(scale, 0, 0, scale, 0, 0)
+      if (clear) target.clearRect(0, 0, w, h)
+      const passes = layer === 'base' ? [false] : layer === 'overlay' ? [true] : [false, true]
+      for (const wantOverlay of passes) {
+        const qCounts = wantOverlay ? part.ovCounts : part.baseCounts
+        const qTotal = wantOverlay ? part.overlayCount : part.baseCount
+        const qMax = wantOverlay ? part.ovMaxBand : part.baseMaxBand
+        const sCounts = wantOverlay ? strokePart.ovCounts : strokePart.baseCounts
+        const sTotal = wantOverlay ? strokePart.overlayCount : strokePart.baseCount
+        const sMax = wantOverlay ? strokePart.ovMaxBand : strokePart.baseMaxBand
+        if (!qTotal && !sTotal) continue
+        const top = Math.max(qMax, sMax)
+        for (let b = 0; b <= top; b++) {
+          if (bandCount(qCounts, qTotal, b) > 0) {
+            drawQuads2d(target, frame, w, h, scale, wantOverlay ? 'overlay' : 'base', false, b)
+          }
+          if (bandCount(sCounts, sTotal, b) > 0) {
+            drawStrokes2d(target, frame, w, h, scale, wantOverlay ? 'overlay' : 'base', false, b)
+          }
+        }
+      }
+    }
+    const composite2dLayer = (inkCtx, qBase, firstArr, qCounts, totalQ, maxQ, sBase, sFirst, sCounts, totalS, maxS, runsInfo, runBuckets) => {
+      const top = Math.max(maxQ, maxS, runsInfo.maxBand)
       const drawOne = data ? createQuadPainter(inkCtx, frame, data, fbClipCount, field, pointerFocus, scale) : null
+      const drawStroke = strokeData ? createStrokePainter(inkCtx, frame, strokeData, fbClipCount) : null
       const order = quadBuckets?.order
+      const strokeOrder = strokeBuckets?.order
       for (let b = 0; b <= top; b++) {
         const qn = qCounts ? qCounts[b] : (b === 0 ? totalQ : 0)
         if (qn > 0 && drawOne && order) {
-          const start = firstArr ? firstArr[b] : layerBase
+          const start = firstArr ? firstArr[b] : qBase
           for (let k = 0; k < qn; k++) {
             const p = order[start + k]
             drawOne(p, data.getUint32(p + QUAD.flags, true))
           }
+        }
+        const sn = sCounts ? sCounts[b] : (b === 0 ? totalS : 0)
+        if (sn > 0 && drawStroke && strokeOrder) {
+          const start = sFirst ? sFirst[b] : sBase
+          for (let k = 0; k < sn; k++) drawStroke(strokeOrder[start + k])
         }
         if (hasRunBand(runsInfo, b)) paintRunBand(inkCtx, runBuckets?.[b], scale)
       }
@@ -715,8 +1059,8 @@ export async function renderer(back, fail, overlay = null) {
     if (ovCtx) {
       const baseRuns = baseInk ? scanRuns(frame.runs, false) : null
       const ovRuns = overlayInk ? scanRuns(frame.runs, true) : null
-      const baseInterleave = needsInterleave(part.baseCount, part.baseMaxBand, baseRuns)
-      const ovInterleave = needsInterleave(part.overlayCount, part.ovMaxBand, ovRuns)
+      const baseInterleave = needsInterleave(baseShapeCount, baseBandMax, baseRuns)
+      const ovInterleave = needsInterleave(ovShapeCount, ovBandMax, ovRuns)
       if (showShapes && showLabels && baseInterleave) {
         if (baseDirty) {
           ctx.setTransform(scale, 0, 0, scale, 0, 0)
@@ -726,11 +1070,12 @@ export async function renderer(back, fail, overlay = null) {
         baseInk.setTransform(scale, 0, 0, scale, 0, 0)
         baseInk.clearRect(0, 0, w, h)
         const qb = ensureQuadBuckets()
+        const sb = ensureStrokeBuckets()
         const baseRunBuckets = bucketRunsByBand(frame.runs, false, baseRuns)
-        composite2dLayer(baseInk, 0, qb?.baseFirst ?? null, part.baseCounts, part.baseCount, part.baseMaxBand, baseRuns, baseRunBuckets)
+        composite2dLayer(baseInk, 0, qb?.baseFirst ?? null, part.baseCounts, part.baseCount, part.baseMaxBand, 0, sb?.baseFirst ?? null, strokePart.baseCounts, strokePart.baseCount, strokePart.baseMaxBand, baseRuns, baseRunBuckets)
       } else {
-        drawQuads2d(ctx, frame, w, h, scale, 'base', true)
-        baseDirty = part.baseCount > 0
+        drawShapes2dLayer(ctx, 'base', true)
+        baseDirty = baseShapeCount > 0
         if (baseInk) labels(baseInk, frame.runs, w, h, scale, 'base', true)
       }
       if (showShapes && showLabels && ovInterleave) {
@@ -742,12 +1087,13 @@ export async function renderer(back, fail, overlay = null) {
         overlayInk.setTransform(scale, 0, 0, scale, 0, 0)
         overlayInk.clearRect(0, 0, w, h)
         const qb = ensureQuadBuckets()
+        const sb = ensureStrokeBuckets()
         const ovRunBuckets = bucketRunsByBand(frame.runs, true, ovRuns)
-        composite2dLayer(overlayInk, part.baseCount, qb?.ovFirst ?? null, part.ovCounts, part.overlayCount, part.ovMaxBand, ovRuns, ovRunBuckets)
+        composite2dLayer(overlayInk, part.baseCount, qb?.ovFirst ?? null, part.ovCounts, part.overlayCount, part.ovMaxBand, strokePart.baseCount, sb?.ovFirst ?? null, strokePart.ovCounts, strokePart.overlayCount, strokePart.ovMaxBand, ovRuns, ovRunBuckets)
       } else {
-        const hasOv = part.overlayCount > 0
+        const hasOv = ovShapeCount > 0
         if (hasOv || overlayDirty) {
-          drawQuads2d(ovCtx, frame, w, h, scale, 'overlay', true)
+          drawShapes2dLayer(ovCtx, 'overlay', true)
           overlayDirty = hasOv
         }
         if (overlayInk) labels(overlayInk, frame.runs, w, h, scale, 'overlay', true)
@@ -756,12 +1102,12 @@ export async function renderer(back, fail, overlay = null) {
     }
     const baseRuns = baseInk ? scanRuns(frame.runs, false) : null
     const ovRuns = baseInk ? scanRuns(frame.runs, true) : null
-    const baseInterleave = needsInterleave(part.baseCount, part.baseMaxBand, baseRuns)
-    const ovInterleave = needsInterleave(part.overlayCount, part.ovMaxBand, ovRuns)
-    const crossLayer = crossesLayer(baseRuns, part.overlayCount)
+    const baseInterleave = needsInterleave(baseShapeCount, baseBandMax, baseRuns)
+    const ovInterleave = needsInterleave(ovShapeCount, ovBandMax, ovRuns)
+    const crossLayer = crossesLayer(baseRuns, ovShapeCount)
     if (!baseInk) {
-      drawQuads2d(ctx, frame, w, h, scale, 'all', true)
-      baseDirty = (part.baseCount + part.overlayCount) > 0
+      drawShapes2dLayer(ctx, 'all', true)
+      baseDirty = (baseShapeCount + ovShapeCount) > 0
       return false
     }
     if (showShapes && showLabels && (baseInterleave || ovInterleave || crossLayer)) {
@@ -773,13 +1119,14 @@ export async function renderer(back, fail, overlay = null) {
       baseInk.setTransform(scale, 0, 0, scale, 0, 0)
       baseInk.clearRect(0, 0, w, h)
       const qb = ensureQuadBuckets()
+      const sb = ensureStrokeBuckets()
       const baseRunBuckets = bucketRunsByBand(frame.runs, false, baseRuns)
       const ovRunBuckets = bucketRunsByBand(frame.runs, true, ovRuns)
-      composite2dLayer(baseInk, 0, qb?.baseFirst ?? null, part.baseCounts, part.baseCount, part.baseMaxBand, baseRuns, baseRunBuckets)
-      composite2dLayer(baseInk, part.baseCount, qb?.ovFirst ?? null, part.ovCounts, part.overlayCount, part.ovMaxBand, ovRuns, ovRunBuckets)
+      composite2dLayer(baseInk, 0, qb?.baseFirst ?? null, part.baseCounts, part.baseCount, part.baseMaxBand, 0, sb?.baseFirst ?? null, strokePart.baseCounts, strokePart.baseCount, strokePart.baseMaxBand, baseRuns, baseRunBuckets)
+      composite2dLayer(baseInk, part.baseCount, qb?.ovFirst ?? null, part.ovCounts, part.overlayCount, part.ovMaxBand, strokePart.baseCount, sb?.ovFirst ?? null, strokePart.ovCounts, strokePart.overlayCount, strokePart.ovMaxBand, ovRuns, ovRunBuckets)
     } else {
-      drawQuads2d(ctx, frame, w, h, scale, 'all', true)
-      baseDirty = (part.baseCount + part.overlayCount) > 0
+      drawShapes2dLayer(ctx, 'all', true)
+      baseDirty = (baseShapeCount + ovShapeCount) > 0
       labels(baseInk, frame.runs, w, h, scale, 'all', true)
     }
     return baseInterleave || ovInterleave || crossLayer
@@ -904,6 +1251,11 @@ async function quadPass(device, code, format) {
     vertex: { module, entryPoint: 'quad_vs' },
     fragment: { module, entryPoint: 'quad_fs', targets: [{ format, blend: { color: over, alpha: over } }] },
   })
+  const strokePipeline = await device.createRenderPipelineAsync({
+    layout: 'auto',
+    vertex: { module, entryPoint: 'stroke_vs' },
+    fragment: { module, entryPoint: 'stroke_fs', targets: [{ format, blend: { color: over, alpha: over } }] },
+  })
   const allocate = (size, usage) => device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST })
   const uniforms = allocate(STRIDE.uniforms, GPUBufferUsage.UNIFORM)
   const uniformBuf = new ArrayBuffer(STRIDE.uniforms)
@@ -922,13 +1274,25 @@ async function quadPass(device, code, format) {
     ],
   })
   let group = bind()
+  let strokeCap = 0, strokeStorage = null, strokeStaging = new Uint8Array(0), strokeGroup = null
+  const bindStrokes = () => device.createBindGroup({
+    layout: strokePipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: BINDING.uniforms, resource: { buffer: uniforms } },
+      { binding: BINDING.clips, resource: { buffer: clips } },
+      { binding: BINDING.strokes, resource: { buffer: strokeStorage } },
+    ],
+  })
 
   const prepare = (frame, width, height, scale) => {
     const quadCount = validCount(frame.quads, frame.count, STRIDE.quad)
+    const strokeCount = validCount(frame.strokes, frame.strokeCount, STRIDE.stroke)
     const fbClipCount = validCount(frame.clips, frame.clipCount, STRIDE.clip)
     const [field, pointerFocus] = suppressionTargets(frame)
     const part = scanQuads(frame.quads, quadCount, fbClipCount, field, pointerFocus)
+    const strokePart = scanStrokes(frame.strokes, strokeCount, fbClipCount)
     const validQuads = part.baseCount + part.overlayCount
+    const validStrokes = strokePart.baseCount + strokePart.overlayCount
 
     let rebind = false
     if (validQuads > quadCap) {
@@ -937,13 +1301,29 @@ async function quadPass(device, code, format) {
       storage = allocate(quadCap * STRIDE.quad, GPUBufferUsage.STORAGE)
       rebind = true
     }
+    let clipsGrew = false
     if (fbClipCount > clipCap) {
       while (clipCap < fbClipCount) clipCap *= 2
       clips.destroy()
       clips = allocate(clipCap * STRIDE.clip, GPUBufferUsage.STORAGE)
       rebind = true
+      clipsGrew = true
     }
     if (rebind) group = bind()
+
+    let rebindStrokes = false
+    if (validStrokes > 0) {
+      if (validStrokes > strokeCap) {
+        strokeCap = Math.max(64, strokeCap)
+        while (strokeCap < validStrokes) strokeCap *= 2
+        strokeStorage?.destroy?.()
+        strokeStorage = allocate(strokeCap * STRIDE.stroke, GPUBufferUsage.STORAGE)
+        rebindStrokes = true
+      }
+      if (rebindStrokes || clipsGrew) strokeGroup = bindStrokes()
+    } else if (clipsGrew && strokeStorage) {
+      strokeGroup = bindStrokes()
+    }
 
     uniformF32[0] = width
     uniformF32[1] = height
@@ -952,6 +1332,7 @@ async function quadPass(device, code, format) {
     device.queue.writeBuffer(uniforms, 0, uniformBuf)
 
     const { baseFirst, ovFirst } = buildQuadOffsets(part)
+    const { baseFirst: strokeBaseFirst, ovFirst: strokeOvFirst } = buildQuadOffsets(strokePart)
 
     if (validQuads > 0) {
       if (part.direct) {
@@ -971,34 +1352,110 @@ async function quadPass(device, code, format) {
         device.queue.writeBuffer(storage, 0, staging.buffer, 0, totalBytes)
       }
     }
+    if (validStrokes > 0) {
+      if (strokePart.direct) {
+        device.queue.writeBuffer(strokeStorage, 0, frame.strokes.buffer, frame.strokes.byteOffset, validStrokes * STRIDE.stroke)
+      } else {
+        const totalBytes = validStrokes * STRIDE.stroke
+        if (strokeStaging.byteLength < totalBytes) {
+          let cap = Math.max(64 * STRIDE.stroke, strokeStaging.byteLength)
+          while (cap < totalBytes) cap *= 2
+          strokeStaging = new Uint8Array(cap)
+        }
+        const data = new DataView(frame.strokes.buffer, frame.strokes.byteOffset, strokeCount * STRIDE.stroke)
+        const srcBytes = new Uint8Array(frame.strokes.buffer, frame.strokes.byteOffset, strokeCount * STRIDE.stroke)
+        scatterStrokesByBand(data, strokeCount, fbClipCount, strokePart, strokeBaseFirst, strokeOvFirst, (slot, srcOff) => {
+          strokeStaging.set(srcBytes.subarray(srcOff, srcOff + STRIDE.stroke), slot * STRIDE.stroke)
+        })
+        device.queue.writeBuffer(strokeStorage, 0, strokeStaging.buffer, 0, totalBytes)
+      }
+    }
     if (fbClipCount > 0) {
       device.queue.writeBuffer(clips, 0, frame.clips.buffer, frame.clips.byteOffset, fbClipCount * STRIDE.clip)
     }
-    return { part, baseFirst, ovFirst }
+    return { part, baseFirst, ovFirst, strokePart, strokeBaseFirst, strokeOvFirst }
   }
 
-  const encodePass = (command, view, first, count) => {
+  const bandCount = (counts, total, b) => counts ? counts[b] : (b === 0 ? total : 0)
+
+  const encodeLayers = (command, view, layers) => {
     const pass = command.beginRenderPass({ colorAttachments: [{
       view, loadOp: 'clear', clearValue: [0, 0, 0, 0], storeOp: 'store',
     }] })
-    if (count > 0) {
-      pass.setPipeline(pipeline)
-      pass.setBindGroup(0, group)
-      pass.draw(6, count, 0, first)
+    let activePipe = null
+    let pendingQ = null
+    let pendingS = null
+    const flushQ = () => {
+      if (!pendingQ) return
+      if (activePipe !== 'quad') {
+        pass.setPipeline(pipeline)
+        pass.setBindGroup(0, group)
+        activePipe = 'quad'
+      }
+      pass.draw(6, pendingQ.count, 0, pendingQ.first)
+      pendingQ = null
     }
+    const flushS = () => {
+      if (!pendingS) return
+      if (activePipe !== 'stroke') {
+        pass.setPipeline(strokePipeline)
+        pass.setBindGroup(0, strokeGroup)
+        activePipe = 'stroke'
+      }
+      pass.draw(6, pendingS.count, 0, pendingS.first)
+      pendingS = null
+    }
+    const queueQ = (first, count) => {
+      if (!(count > 0)) return
+      if (pendingS) flushS()
+      if (pendingQ && pendingQ.first + pendingQ.count === first) pendingQ.count += count
+      else {
+        if (pendingQ) flushQ()
+        pendingQ = { first, count }
+      }
+    }
+    const queueS = (first, count) => {
+      if (!(count > 0)) return
+      if (pendingQ) flushQ()
+      if (pendingS && pendingS.first + pendingS.count === first) pendingS.count += count
+      else {
+        if (pendingS) flushS()
+        pendingS = { first, count }
+      }
+    }
+    for (const layer of layers) {
+      if (!layer) continue
+      const qMax = layer.qMax ?? 0
+      const sMax = layer.sMax ?? 0
+      const max = Math.max(qMax, sMax)
+      const lo = layer.loBand ?? 0
+      const hi = Math.min(layer.hiBand ?? max, max, 255)
+      if (lo > hi) continue
+      for (let b = lo; b <= hi; b++) {
+        const qn = bandCount(layer.qCounts, layer.qTotal, b)
+        if (qn > 0) queueQ(layer.qFirst ? layer.qFirst[b] : layer.qBase, qn)
+        const sn = bandCount(layer.sCounts, layer.sTotal, b)
+        if (sn > 0) queueS(layer.sFirst ? layer.sFirst[b] : layer.sBase, sn)
+      }
+    }
+    flushQ()
+    flushS()
     pass.end()
   }
 
-  const submitPass = (view, first, count) => {
+  const submitLayers = (view, layers) => {
     const command = device.createCommandEncoder()
-    encodePass(command, view, first, count)
+    encodeLayers(command, view, layers)
     device.queue.submit([command.finish()])
   }
+
+  const submitPass = (view, layers = []) => submitLayers(view, layers)
 
   const destroy = () => {
     try { uniforms.destroy?.() } catch {}
     try { storage.destroy?.() } catch {}
     try { clips.destroy?.() } catch {}
+    try { strokeStorage?.destroy?.() } catch {}
   }
-  return { prepare, encodePass, submitPass, destroy }
+  return { prepare, encodeLayers, submitLayers, submitPass, destroy }
 }
