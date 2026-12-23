@@ -787,21 +787,13 @@ priv fn link_objects_staged(plan: LinkPlan, inputs: LinkInputs, raw_cc: str, res
             } else { Option.None }
             let (cmd, used_inline_objs) = match direct {
                 .Some((command, inlined)) => (command, inlined)
-                .None => {
-                    let android_sysroot: Option<str> = if musl.len() == 0u64 && elf && is_clang && target.is_android() && !cc_flags_have_sysroot(eff_inputs.ld_flags) {
-                        android_ndk_sysroot_for(cc_prog)
-                    } else { Option.None }
-                    let argv = if wasm { link_wasm_argv(linked, eff_inputs, scratch.rsp, link_out) }
-                        else { link_argv_with_android_sysroot(linked, eff_inputs, scratch.rsp, link_out, lld, linked.knobs, scratch.ver, android_sysroot) }
-                    if musl.len() > 0 {
-                        musl.append_move(move argv)
-                        argv = musl
-                    }
-                    if apple && is_clang && target.os() is compiler.TargetOsKind.MacOs && !cc_flags_have_apple_sysroot(eff_inputs.ld_flags) {
-                        argv = cc_flags_with_apple_sysroot(move argv, macos_link_sdk_for(cc_prog))
-                    }
-                    (link_cc_command(cc_prog, argv, elf && !is_clang && target == host_target()), false)
-                }
+                .None => (
+                    link_build_driver_command(
+                        linked, eff_inputs, scratch.rsp, link_out, scratch.ver,
+                        lld, cc_prog, is_clang, move musl, physical_host_target(),
+                    ),
+                    false,
+                )
             }
             try {
                 if !used_inline_objs {
@@ -856,10 +848,154 @@ priv fn link_objects_staged(plan: LinkPlan, inputs: LinkInputs, raw_cc: str, res
     LinkReceipt { bin_path: plan.out_path.clone(), objects: plan.objects.len() + native_count, link_ms: (std.rt.monotonic_ns() - started_ns) / 1000000 }
 }
 
+/// Whether `flags` specifies a non-blank Clang target override (`--target=<triple>`,
+/// `--target <triple>`, or `-target <triple>`) in option position, skipping operands of
+/// two-argument driver flags so forwarded tokens such as `-Xlinker --target=foo` do not match.
+priv fn link_flags_have_target(flags: Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < flags.len() {
+        let f = flags[i]
+        if f == "--target" || f == "-target" {
+            if i + 1u64 < flags.len() {
+                if flags[i + 1u64].trim() != "" { return true }
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if f.starts_with("--target=") {
+            if f[9u64..f.len()].trim() != "" { return true }
+            i += 1u64
+            continue
+        }
+        if cc_driver_flag_takes_next_arg(f) && i + 1u64 < flags.len() {
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Remove only the first option-position occurrence of Blood's synthesized `synth_flag` from
+/// `argv`, skipping operands of two-argument driver flags so an output path or `-Xlinker` operand
+/// is never dropped and any later explicit `--target=` from `ld_flags` stays intact.
+priv fn link_argv_drop_synthesized_target(move argv: Vec<str>, synth_flag: str) -> Vec<str> {
+    if synth_flag == "" { return argv }
+    let out: Vec<str> = Vec.with_capacity(argv.len())
+    let skip_next: bool = false
+    let dropped: bool = false
+    for a in move argv {
+        if skip_next {
+            skip_next = false
+            out.push(move a)
+            continue
+        }
+        if !dropped && a == synth_flag {
+            dropped = true
+            continue
+        }
+        if cc_driver_flag_takes_next_arg(a) { skip_next = true }
+        out.push(move a)
+    }
+    out
+}
+
+/// Whether a Clang link for `target` on physical `host` (`physical_host_target()`, ignoring
+/// `BLOOD_NATIVE_TARGET`) may probe `cc_prog -dumpmachine` before omitting Blood's synthesized
+/// canonical `--target=`. Cross-arch targets, Android, non-Linux hosts, non-Clang drivers, and
+/// links with an explicit target override in `ld_flags` return `false` without spawning `cc_prog`.
+/// `Gnu` vs `Musl` is checked against `cc_prog -dumpmachine` so Alpine musl hosts match while
+/// musl-on-glibc and glibc-on-musl links keep `--target=`.
+priv fn link_elf_clang_may_omit_target(target: Target, host: Target, is_clang: bool, ld_flags: Vec<str>) -> bool {
+    is_clang && host.is_linux() && target.is_linux() && target.arch() == host.arch() && !link_flags_have_target(ld_flags)
+}
+
+/// Whether `driver_default_triple` (raw `cc_prog -dumpmachine` output) is a single-token Linux
+/// triple parsing to the exact same canonical `Target` as `target` (including `Gnu` vs `Musl`).
+/// When true, Blood omits its synthesized `--target=<triple>` so Clang retains its own default
+/// vendor triple (for example `x86_64-redhat-linux-gnu` on Fedora or `x86_64-alpine-linux-musl` on
+/// Alpine) when resolving per-target `compiler-rt` archives such as `libclang_rt.profile.a`.
+/// Missing, blank, multi-token, non-triple short names, or unrecognized spellings fail closed.
+priv fn link_should_omit_elf_clang_target(
+    target: Target, host: Target, is_clang: bool, ld_flags: Vec<str>, driver_default_triple: Option<str>,
+) -> bool {
+    if !link_elf_clang_may_omit_target(target, host, is_clang, ld_flags) { return false }
+    let Option.Some(raw) = driver_default_triple else { return false }
+    let trimmed = raw.trim()
+    if trimmed == "" || !trimmed.contains("-linux") { return false }
+    for i: u64 in 0u64..trimmed.len() {
+        if trimmed.byte(i) <= ' ' { return false }
+    }
+    if (try Target.parse(trimmed)).ok() is Option.Some(parsed) {
+        parsed == target
+    } else {
+        false
+    }
+}
+
+/// Query `cc_prog -dumpmachine` with the inherited environment, returning stdout on exit 0 or
+/// `None` on spawn failure or nonzero exit.
+priv fn link_probe_driver_triple(cc_prog: str) -> Option<str> needs { std.os.Libc } {
+    if cc_prog == "" { return Option.None }
+    let cmd = std.sys.command(cc_prog)
+    std.sys.arg(mut cmd, "-dumpmachine")
+    let out: std.sys.Output = provide { std.sys.SystemProcess } {
+        try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return Option.None }
+    }
+    if exit_code(out.status) != 0u32 { return Option.None }
+    Option.Some(out.stdout)
+}
+
+/// Whether a Clang link for `target` on physical `host` should omit Blood's synthesized canonical
+/// `--target=<triple>` flag.
+priv fn link_elf_clang_omit_target_for(
+    target: Target, host: Target, cc_prog: str, is_clang: bool, ld_flags: Vec<str>,
+) -> bool needs { std.os.Libc } {
+    if !link_elf_clang_may_omit_target(target, host, is_clang, ld_flags) { return false }
+    link_should_omit_elf_clang_target(target, host, is_clang, ld_flags, link_probe_driver_triple(cc_prog))
+}
+
+/// Assemble the driver `std.sys.Command` for a link that bypasses direct-linker recipes. Native
+/// same-architecture Linux ELF Clang links drop only Blood's synthesized `--target=<triple>` when
+/// the selected driver's default `-dumpmachine` target already matches `linked.target` and
+/// `eff_inputs.ld_flags` carries no explicit target override; canonical `LinkPlan.target`,
+/// `link_argv`, cross targets, and explicit overrides remain unchanged.
+priv fn link_build_driver_command(
+    linked: LinkPlan, eff_inputs: LinkInputs, rsp: str, link_out: str, ver_path: str,
+    lld: LinkLld, cc_prog: str, is_clang: bool, move musl: Vec<str>, host: Target,
+) -> std.sys.Command needs { std.os.Libc } {
+    let target = linked.target
+    let fmt = target.obj_format()
+    let wasm = fmt is compiler.ObjFormat.Wasm
+    let apple = fmt is compiler.ObjFormat.MachO
+    let elf = fmt is compiler.ObjFormat.Elf
+    let android_sysroot: Option<str> = if musl.len() == 0u64 && elf && is_clang && target.is_android() && !cc_flags_have_sysroot(eff_inputs.ld_flags) {
+        android_ndk_sysroot_for(cc_prog)
+    } else { Option.None }
+    let argv = if wasm { link_wasm_argv(linked, eff_inputs, rsp, link_out) }
+        else { link_argv_with_android_sysroot(linked, eff_inputs, rsp, link_out, lld, linked.knobs, ver_path, android_sysroot) }
+    if elf && link_elf_clang_omit_target_for(target, host, cc_prog, is_clang, eff_inputs.ld_flags) {
+        argv = link_argv_drop_synthesized_target(move argv, link_effective_target_flag(target))
+    }
+    if musl.len() > 0u64 {
+        let prefixed = move musl
+        prefixed.append_move(move argv)
+        argv = move prefixed
+    }
+    if apple && is_clang && target.os() is compiler.TargetOsKind.MacOs && !cc_flags_have_apple_sysroot(eff_inputs.ld_flags) {
+        argv = cc_flags_with_apple_sysroot(move argv, macos_link_sdk_for(cc_prog))
+    }
+    link_cc_command(cc_prog, argv, elf && !is_clang && target == host_target())
+}
+
 /// Build the `std.sys.Command` for spawning the linker/compiler. Leaves `cmd.env` as `Option.None`
 /// so `std.sys.SystemProcess` inherits the full parent environment, preserving `LIB`, `LIBPATH`,
 /// `VCINSTALLDIR`, `VCToolsInstallDir`, `WindowsSdkDir`, `WindowsSDKVersion`, `UniversalCRTSdkDir`,
-/// `UCRTVersion`, `SystemRoot`, `TEMP`, `TMP`, and `PATH` on Windows.
+/// `UCRTVersion`, `SystemRoot`, `TEMP`, `TMP`, and `PATH` on Windows. `omit_native_target` is used
+/// for non-Clang native ELF drivers (which reject `--target=`); Clang native Linux ELF links omit
+/// only Blood's synthesized `--target=` in [[link_build_driver_command]].
 priv fn link_cc_command(cc_prog: str, argv: Vec<str>, omit_native_target: bool) -> std.sys.Command {
     let cmd = std.sys.command(cc_prog)
     let skip_next: bool = false
