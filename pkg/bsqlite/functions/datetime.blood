@@ -111,6 +111,36 @@ priv fn dt_parse_uint(b: [u8], from: u64, want: u64) -> Option<(i64, u64)> {
     .Some((v, from + want))
 }
 
+@inline
+priv fn dt_is_ws(c: u8) -> bool {
+    c == ' ' || (c >= 9u8 && c <= 13u8)
+}
+
+priv fn dt_skip_ws(b: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i < b.len && dt_is_ws(b[i]) { i += 1 }
+    i
+}
+
+priv fn dt_is_leap_year(y: i64) -> bool {
+    dt_rem_floor(y, 4) == 0 && (dt_rem_floor(y, 100) != 0 || dt_rem_floor(y, 400) == 0)
+}
+
+priv fn dt_days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        return if dt_is_leap_year(y) { 29 } else { 28 }
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    31
+}
+
+/// Day-of-month overflow (`nFloor` in SQLite `date.c`) before Julian-day normalization.
+priv fn dt_compute_floor(y: i64, m: i64, d: i64) -> i64 {
+    if d <= 28 { return 0 }
+    let dim: i64 = dt_days_in_month(y, m)
+    if d > dim { d - dim } else { 0 }
+}
+
 priv fn dt_skip_space(b: [u8], from: u64) -> u64 {
     let i: u64 = from
     while i < b.len && is_space(b[i]) { i += 1 }
@@ -134,25 +164,48 @@ priv fn dt_parse_hms(b: [u8], from: u64) -> Option<(i64, i64, i64, i64, u64)> {
         if pos < b.len && b[pos] == '.' {
             pos += 1
             let start: u64 = pos
-            let frac: f64 = 0.0
-            let scale: f64 = 0.1
+            let ms: f64 = 0.0
+            let r_scale: f64 = 1.0
             while pos < b.len && is_digit(b[pos]) {
-                frac += (b[pos] - '0').to_f64() * scale
-                scale *= 0.1
+                if r_scale < 1.0e300 {
+                    ms = ms * 10.0 + (b[pos] - '0').to_f64()
+                    r_scale *= 10.0
+                }
                 pos += 1
             }
             if pos == start { return .None }
-            milli = std.f64.round(frac * 1000.0).to_i64()
-            if milli > 999 { milli = 999 }
+            ms /= r_scale
+            if ms > 0.999 { ms = 0.999 }
+            let sec_ms: i64 = ((second.to_f64() + ms) * 1000.0 + 0.5).to_i64()
+            milli = sec_ms - second * 1000
         }
     }
     .Some((h, mi, second, milli, pos))
 }
 
-priv fn dt_parse_iso_bytes(b0: [u8], now_ms: i64) -> Option<i64> {
+/// Parses `HH:MM[:SS[.fff]]` (with optional trailing whitespace, no timezone)
+/// for a shift modifier and returns its time-of-day offset in `0..=DT_MS_DAY` ms.
+priv fn dt_parse_shift_hms(b: [u8], from: u64) -> Option<i64> {
+    let .Some((h, mi, se, ml, q)) = dt_parse_hms(b, from) else { return .None }
+    if h == 24 {
+        if mi != 0 || se != 0 || ml != 0 { return .None }
+        if q > from + 8u64 && b[from + 8u64] == '.' {
+            let k: u64 = from + 9u64
+            while k < q {
+                if b[k] != '0' { return .None }
+                k += 1u64
+            }
+        }
+    }
+    let pos: u64 = dt_skip_ws(b, q)
+    if pos != b.len { return .None }
+    .Some((h * 3600 + mi * 60 + se) * 1000 + ml)
+}
+
+priv fn dt_parse_iso_bytes(b0: [u8], now_ms: i64) -> Option<(i64, i64)> {
     let b: [u8] = b0
     if b.len == 0 { return .None }
-    if dt_eq_ci(b, "now") { return .Some(now_ms) }
+    if dt_eq_ci(b, "now") { return .Some((now_ms, 0)) }
     let pos: u64 = 0
     let year: i64 = 0
     let month: i64 = 0
@@ -213,10 +266,11 @@ priv fn dt_parse_iso_bytes(b0: [u8], now_ms: i64) -> Option<i64> {
     }
     pos = dt_skip_space(b, pos)
     if pos != b.len { return .None }
+    let n_floor: i64 = if mut_have_date { dt_compute_floor(year, month, day) } else { 0 }
     let days: i64 = dt_days_from_civil(year, month, day)
     let total: i64 = days * DT_MS_DAY + (hour * 3600 + minute * 60 + second) * 1000 + milli - tz_off_ms
     if !dt_year_in_range(total) { return .None }
-    .Some(total)
+    .Some((total, n_floor))
 }
 
 priv fn dt_eq_ci_str(a: str, b: str) -> bool {
@@ -266,28 +320,100 @@ priv fn dt_parse_number(s: str) -> Option<(f64, u64)> {
     .Some((if neg { 0.0 - val } else { val }, i))
 }
 
-priv fn dt_apply_modifier(ms0: i64, subsec0: bool, zone_offset_s: i64, mod: str) -> Option<(i64, bool)> {
+/// Parses and applies a `±YYYY-MM-DD[ HH:MM[:SS[.fff]]]` (or 5-digit year `00000..=14712`)
+/// date-shift modifier, returning `(new_ms, new_n_floor)`.
+priv fn dt_try_shift_ymd(ms: i64, b: [u8]) -> Option<(i64, i64)> {
+    if b.len < 11u64 || (b[0u64] != '+' && b[0u64] != '-') { return .None }
+    let sign: i64 = if b[0u64] == '-' { -1 } else { 1 }
+    let mut_yy: i64 = 0
+    let mut_pos: u64 = 0u64
+    if b[5u64] == '-' {
+        let .Some((y4, p1)) = dt_parse_uint(b, 1u64, 4u64) else { return .None }
+        mut_yy = y4
+        mut_pos = p1
+    } else if b.len >= 12u64 && b[6u64] == '-' {
+        let .Some((y5, p1)) = dt_parse_uint(b, 1u64, 5u64) else { return .None }
+        if y5 > 14712 { return .None }
+        mut_yy = y5
+        mut_pos = p1
+    } else {
+        return .None
+    }
+    let .Some((mm, p2)) = dt_parse_uint(b, mut_pos + 1u64, 2u64) else { return .None }
+    if mm >= 12 || p2 >= b.len || b[p2] != '-' { return .None }
+    let .Some((dd, p3)) = dt_parse_uint(b, p2 + 1u64, 2u64) else { return .None }
+    if dd >= 31 { return .None }
+    let mut_tod_ms: i64 = 0
+    if p3 < b.len {
+        if !dt_is_ws(b[p3]) || p3 + 1u64 >= b.len || !is_digit(b[p3 + 1u64]) { return .None }
+        let .Some(t_ms) = dt_parse_shift_hms(b, p3 + 1u64) else { return .None }
+        mut_tod_ms = t_ms
+    }
+    let p = dt_parts(ms)
+    let cur_tod: i64 = dt_rem_floor(ms, DT_MS_DAY)
+    let total_months: i64 = (p.year + sign * mut_yy) * 12 + (p.month - 1 + sign * mm)
+    let ny: i64 = dt_div_floor(total_months, 12)
+    let nm: i64 = dt_rem_floor(total_months, 12) + 1
+    let new_floor: i64 = dt_compute_floor(ny, nm, p.day)
+    let ym_days: i64 = dt_days_from_civil(ny, nm, p.day)
+    let ym_ms: i64 = ym_days * DT_MS_DAY + cur_tod
+    if !dt_year_in_range(ym_ms) { return .None }
+    let .Some(after_days) = dt_add_bounded(ym_ms, sign * dd * DT_MS_DAY) else { return .None }
+    let .Some(after_time) = dt_add_bounded(after_days, sign * mut_tod_ms) else { return .None }
+    if !dt_year_in_range(after_time) { return .None }
+    .Some((after_time, new_floor))
+}
+
+/// Parses and applies a `[+/-]HH:MM[:SS[.fff]]` time-shift modifier.
+priv fn dt_try_shift_hms(ms: i64, b: [u8]) -> Option<i64> {
+    if b.len < 5u64 { return .None }
+    let mut_sign: i64 = 1
+    let mut_at: u64 = 0u64
+    if b[0u64] == '+' || b[0u64] == '-' {
+        if b[0u64] == '-' { mut_sign = -1 }
+        mut_at = 1u64
+    }
+    if mut_at + 5u64 > b.len || b[mut_at + 2u64] != ':' { return .None }
+    let .Some(tod_ms) = dt_parse_shift_hms(b, mut_at) else { return .None }
+    dt_add_bounded(ms, mut_sign * tod_ms)
+}
+
+priv fn dt_apply_modifier(ms0: i64, subsec0: bool, n_floor0: i64, zone_offset_s: i64, mod: str) -> Option<(i64, bool, i64)> {
     let b: [u8] = mod
+    if dt_eq_ci(b, "floor") {
+        let .Some(next) = dt_add_bounded(ms0, 0 - n_floor0 * DT_MS_DAY) else { return .None }
+        return .Some((next, subsec0, 0))
+    }
+    if dt_eq_ci(b, "ceiling") {
+        return .Some((ms0, subsec0, 0))
+    }
+    if dt_try_shift_ymd(ms0, b) is .Some((next, nf)) {
+        return .Some((next, subsec0, nf))
+    }
+    if dt_try_shift_hms(ms0, b) is .Some(next) {
+        return .Some((next, subsec0, 0))
+    }
     let s: [u8] = dt_trim(b)
     let mut_ms: i64 = ms0
     let mut_sub: bool = subsec0
-    if dt_eq_ci(s, "subsec") { mut_sub = true; return .Some((mut_ms, mut_sub)) }
-    if dt_eq_ci(s, "unixepoch") || dt_eq_ci(s, "auto") { return .Some((mut_ms, mut_sub)) }
-    if dt_eq_ci(s, "utc") { mut_ms = dt_to_utc(mut_ms, zone_offset_s); return .Some((mut_ms, mut_sub)) }
-    if dt_eq_ci(s, "localtime") { mut_ms = dt_to_local(mut_ms, zone_offset_s); return .Some((mut_ms, mut_sub)) }
+    if dt_eq_ci(s, "subsec") { mut_sub = true; return .Some((mut_ms, mut_sub, n_floor0)) }
+    if dt_eq_ci(s, "unixepoch") || dt_eq_ci(s, "auto") { return .Some((mut_ms, mut_sub, n_floor0)) }
+    if dt_eq_ci(s, "utc") { mut_ms = dt_to_utc(mut_ms, zone_offset_s); return .Some((mut_ms, mut_sub, n_floor0)) }
+    if dt_eq_ci(s, "localtime") { mut_ms = dt_to_local(mut_ms, zone_offset_s); return .Some((mut_ms, mut_sub, n_floor0)) }
     if dt_eq_ci(s, "start of day") {
+        // SQLite 3.55 preserves pending n_floor across start of day (time-of-day only).
         let d: i64 = dt_div_floor(mut_ms, DT_MS_DAY) * DT_MS_DAY
-        return .Some((d, mut_sub))
+        return .Some((d, mut_sub, n_floor0))
     }
     if dt_eq_ci(s, "start of month") {
         let p = dt_parts(mut_ms)
         let days: i64 = dt_days_from_civil(p.year, p.month, 1)
-        return .Some((days * DT_MS_DAY, mut_sub))
+        return .Some((days * DT_MS_DAY, mut_sub, 0))
     }
     if dt_eq_ci(s, "start of year") {
         let p = dt_parts(mut_ms)
         let days: i64 = dt_days_from_civil(p.year, 1, 1)
-        return .Some((days * DT_MS_DAY, mut_sub))
+        return .Some((days * DT_MS_DAY, mut_sub, 0))
     }
     if s.len >= 9 && dt_eq_ci(s[0..7], "weekday") {
         let rest: [u8] = dt_trim(s[7..s.len])
@@ -298,7 +424,7 @@ priv fn dt_apply_modifier(ms0: i64, subsec0: bool, zone_offset_s: i64, mod: str)
         let wd: i64 = dt_rem_floor(days + 4, 7)
         let advance: i64 = dt_rem_floor(target - wd + 7, 7)
         let .Some(next) = dt_add_bounded(mut_ms, advance * DT_MS_DAY) else { return .None }
-        return .Some((next, mut_sub))
+        return .Some((next, mut_sub, 0))
     }
     // Numeric offset: [+/-]N unit
     if s.len == 0 || (s[0] != '+' && s[0] != '-' && (s[0] < '0' || s[0] > '9')) { return .None }
@@ -312,33 +438,33 @@ priv fn dt_apply_modifier(ms0: i64, subsec0: bool, zone_offset_s: i64, mod: str)
     let unit: str = std.text.from_utf8_slice(rest) ?? ""
     if dt_eq_ci_str(unit, "years") || dt_eq_ci_str(unit, "year") {
         if std.f64.abs(num) > DT_MOD_YEARS { return .None }
-        let .Some(next) = dt_shift_months(mut_ms, num, 12.0) else { return .None }
-        return .Some((next, mut_sub))
+        let .Some((next, nf)) = dt_shift_months_with_floor(mut_ms, num, 12.0) else { return .None }
+        return .Some((next, mut_sub, nf))
     }
     if dt_eq_ci_str(unit, "months") || dt_eq_ci_str(unit, "month") {
         if std.f64.abs(num) > DT_MOD_MONTHS { return .None }
-        let .Some(next) = dt_shift_months(mut_ms, num, 1.0) else { return .None }
-        return .Some((next, mut_sub))
+        let .Some((next, nf)) = dt_shift_months_with_floor(mut_ms, num, 1.0) else { return .None }
+        return .Some((next, mut_sub, nf))
     }
     if dt_eq_ci_str(unit, "days") || dt_eq_ci_str(unit, "day") {
         if std.f64.abs(num) > DT_MOD_DAYS { return .None }
         let .Some(next) = dt_shift_fixed(mut_ms, num * 86400000.0) else { return .None }
-        return .Some((next, mut_sub))
+        return .Some((next, mut_sub, 0))
     }
     if dt_eq_ci_str(unit, "hours") || dt_eq_ci_str(unit, "hour") {
         if std.f64.abs(num) > DT_MOD_HOURS { return .None }
         let .Some(next) = dt_shift_fixed(mut_ms, num * 3600000.0) else { return .None }
-        return .Some((next, mut_sub))
+        return .Some((next, mut_sub, 0))
     }
     if dt_eq_ci_str(unit, "minutes") || dt_eq_ci_str(unit, "minute") {
         if std.f64.abs(num) > DT_MOD_MINUTES { return .None }
         let .Some(next) = dt_shift_fixed(mut_ms, num * 60000.0) else { return .None }
-        return .Some((next, mut_sub))
+        return .Some((next, mut_sub, 0))
     }
     if dt_eq_ci_str(unit, "seconds") || dt_eq_ci_str(unit, "second") {
         if std.f64.abs(num) > DT_MOD_SECONDS { return .None }
         let .Some(next) = dt_shift_fixed(mut_ms, num * 1000.0) else { return .None }
-        return .Some((next, mut_sub))
+        return .Some((next, mut_sub, 0))
     }
     .None
 }
@@ -356,7 +482,7 @@ priv fn dt_shift_fixed(ms: i64, delta_f: f64) -> Option<i64> {
     dt_add_bounded(ms, delta)
 }
 
-priv fn dt_shift_months(ms: i64, num: f64, months_per_unit: f64) -> Option<i64> {
+priv fn dt_shift_months_with_floor(ms: i64, num: f64, months_per_unit: f64) -> Option<(i64, i64)> {
     if std.f64.is_nan(num) || std.f64.is_infinite(num) { return .None }
     let p = dt_parts(ms)
     let time_of_day: i64 = dt_rem_floor(ms, DT_MS_DAY)
@@ -366,12 +492,20 @@ priv fn dt_shift_months(ms: i64, num: f64, months_per_unit: f64) -> Option<i64> 
     let total_months: i64 = p.year * 12 + (p.month - 1) + whole_months
     let ny: i64 = dt_div_floor(total_months, 12)
     let nm: i64 = dt_rem_floor(total_months, 12) + 1
+    let new_floor: i64 = dt_compute_floor(ny, nm, p.day)
     let days: i64 = dt_days_from_civil(ny, nm, p.day)
     let base: i64 = days * DT_MS_DAY + time_of_day
+    if !dt_year_in_range(base) { return .None }
     // SQLite converts fractional years and months at 365 and 30 days.
     let frac_days: f64 = if months_per_unit > 1.0 { frac * 365.0 } else { frac * 30.0 }
     let frac_ms: i64 = std.f64.round(frac_days * 86400000.0).to_i64()
-    dt_add_bounded(base, frac_ms)
+    let .Some(next) = dt_add_bounded(base, frac_ms) else { return .None }
+    .Some((next, new_floor))
+}
+
+priv fn dt_shift_months(ms: i64, num: f64, months_per_unit: f64) -> Option<i64> {
+    let .Some((next, _)) = dt_shift_months_with_floor(ms, num, months_per_unit) else { return .None }
+    .Some(next)
 }
 
 /// Fixed local-time offset in milliseconds (clamped to ±24 h); positive east
@@ -402,24 +536,29 @@ priv fn dt_numeric_to_ms(x: f64, mode: u8) -> Option<i64> {
     dt_jd_to_ms(x)
 }
 
-priv fn dt_parse_input(v: Val, buf: Buf, now_ms: i64, mode: u8) -> Option<i64> {
+priv fn dt_numeric_to_ms_floor(x: f64, mode: u8) -> Option<(i64, i64)> {
+    let .Some(ms) = dt_numeric_to_ms(x, mode) else { return .None }
+    .Some((ms, 0))
+}
+
+priv fn dt_parse_input(v: Val, buf: Buf, now_ms: i64, mode: u8) -> Option<(i64, i64)> {
     // mode: 0 = julian day, 1 = unixepoch, 2 = auto
     if v is .Null { return .None }
-    if v is .Int(i) { return dt_numeric_to_ms(i.to_f64(), mode) }
-    if v is .Real(f) { return dt_numeric_to_ms(f, mode) }
+    if v is .Int(i) { return dt_numeric_to_ms_floor(i.to_f64(), mode) }
+    if v is .Real(f) { return dt_numeric_to_ms_floor(f, mode) }
     let bytes: [u8] = val_bytes(v, buf)
     let text: str = std.text.from_utf8_slice(until_nul(bytes)) ?? ""
     if text.len == 0 { return .None }
     if mode != 1 {
-        if dt_eq_ci_str(text, "now") { return .Some(now_ms) }
+        if dt_eq_ci_str(text, "now") { return .Some((now_ms, 0)) }
         if dt_parse_iso_bytes(text, now_ms) is .Some(iso) { return .Some(iso) }
     }
     let trimmed: str = text.trim()
     if trimmed.len == 0 { return .None }
     let parsed: Option<Val> = parse_numeric(trimmed, true)
     match parsed {
-        .Some(.Int(i)) => dt_numeric_to_ms(i.to_f64(), mode),
-        .Some(.Real(f)) => dt_numeric_to_ms(f, mode),
+        .Some(.Int(i)) => dt_numeric_to_ms_floor(i.to_f64(), mode),
+        .Some(.Real(f)) => dt_numeric_to_ms_floor(f, mode),
         _ => .None,
     }
 }
@@ -494,10 +633,11 @@ priv fn dt_parse_args(q: Query, row: RowView, args: [ExprId], first: u64, mut tm
         mi += 1
     }
     let tbuf: Buf = row.buf(q, tmp)
-    let .Some(base) = dt_parse_input(time, tbuf, now_ms, mode) else { return .None }
+    let .Some((base, base_floor)) = dt_parse_input(time, tbuf, now_ms, mode) else { return .None }
     let mut_ms: i64 = base
     let mut_sub: bool = subsec0
     let mut_h24: bool = raw_h24
+    let mut_floor: i64 = base_floor
     for m in mods {
         let mstr: str = std.text.from_utf8_slice(m.view_of()) ?? ""
         let mt: str = mstr.trim()
@@ -508,9 +648,10 @@ priv fn dt_parse_args(q: Query, row: RowView, args: [ExprId], first: u64, mut tm
             }
             mut_h24 = false
         }
-        let .Some((next, sub)) = dt_apply_modifier(mut_ms, mut_sub, zone_offset_s, mstr) else { return .None }
+        let .Some((next, sub, nf)) = dt_apply_modifier(mut_ms, mut_sub, mut_floor, zone_offset_s, mstr) else { return .None }
         mut_ms = next
         mut_sub = sub
+        mut_floor = nf
     }
     if !dt_year_in_range(mut_ms) { return .None }
     .Some((mut_ms, mut_sub, mut_h24))
@@ -823,9 +964,9 @@ priv fn eval_date(q: Query, row: RowView, f: DateFn, args: [ExprId], mut tmp: st
         if strict && (dt_is_now_val(first, b0) || dt_is_now_val(second, b0)) {
             fail Error.Sql { at: 0 }
         }
-        let .Some(am) = dt_parse_input(first, b0, now_ms, 0) else { return Val.Null }
+        let .Some((am, _)) = dt_parse_input(first, b0, now_ms, 0) else { return Val.Null }
         let b1: Buf = row.buf(q, tmp)
-        let .Some(bm) = dt_parse_input(second, b1, now_ms, 0) else { return Val.Null }
+        let .Some((bm, _)) = dt_parse_input(second, b1, now_ms, 0) else { return Val.Null }
         let neg: bool = am < bm
         let lo: i64 = if neg { am } else { bm }
         let hi: i64 = if neg { bm } else { am }
