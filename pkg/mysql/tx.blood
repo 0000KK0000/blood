@@ -1,0 +1,261 @@
+/// Blood's cryptography and TLS are EARLY PRE-ALPHA and UNAUDITED. Do not use them in production.
+/// Their APIs will change. Auth plugins use `std.crypto` even without TLS; TLS 1.3 upgrades are
+/// optional.
+///
+/// Scoped MySQL / MariaDB transaction and savepoint helpers with automatic rollback on failure.
+namespace mysql
+
+/// MySQL / MariaDB transaction isolation level.
+@derive(Copy, Eq, Show)
+pub enum Isolation {
+    ReadUncommitted,
+    ReadCommitted,
+    RepeatableRead,
+    Serializable,
+}
+
+/// Options controlling `Conn.tx_with`.
+///
+/// When `isolation` is `None` and `read_only` is `false`, the separate `SET TRANSACTION` round
+/// trip is skipped and the server's session default isolation level is used.
+@derive(Copy, Eq, Show)
+pub struct TxOptions {
+    pub isolation: Option<Isolation> = .None,
+    pub read_only: bool = false,
+    /// Emits `START TRANSACTION WITH CONSISTENT SNAPSHOT` when `true`.
+    pub consistent_snapshot: bool = false,
+}
+
+priv fn format_set_transaction_sql(options: TxOptions) -> Option<str> {
+    if options.isolation is .None && !options.read_only {
+        return .None
+    }
+    let out: str = "SET TRANSACTION "
+    if options.isolation is .Some(iso) {
+        let level: str = match iso {
+            .ReadUncommitted => "ISOLATION LEVEL READ UNCOMMITTED",
+            .ReadCommitted => "ISOLATION LEVEL READ COMMITTED",
+            .RepeatableRead => "ISOLATION LEVEL REPEATABLE READ",
+            .Serializable => "ISOLATION LEVEL SERIALIZABLE",
+        }
+        out.push(level)
+        if options.read_only {
+            out.push(", READ ONLY")
+        }
+    } else {
+        out.push("READ ONLY")
+    }
+    .Some(out)
+}
+
+priv fn format_start_transaction_sql(options: TxOptions) -> str {
+    if options.consistent_snapshot {
+        "START TRANSACTION WITH CONSISTENT SNAPSHOT"
+    } else {
+        "START TRANSACTION"
+    }
+}
+
+priv fn tx_require_idle(c: Conn) fails { Error } {
+    if c.is_closed() { fail .Closed }
+    if c.in_tx_scope || c.savepoint_depth > 0u64 || c.tx_aborted || !(c.tx_status() is .Idle) {
+        fail Error.Protocol("cannot start transaction while connection is not idle")
+    }
+}
+
+priv fn tx_begin(mut c: Conn, options: TxOptions) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    tx_require_idle(c)?
+    let set_sent: bool = false
+    if format_set_transaction_sql(options) is .Some(set_sql) {
+        let _ = conn_run_text_query_internal(mut c, set_sql, false, false)?
+        set_sent = true
+    }
+    let start_sql: str = format_start_transaction_sql(options)
+    let started: Result<(), Error> = try {
+        let _ = conn_run_text_query_internal(mut c, start_sql, false, false)?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    if started is .Err(err) {
+        if set_sent {
+            // One-shot `SET TRANSACTION` characteristics stay armed until the next transaction;
+            // close the connection so they cannot leak onto a pooled reuse.
+            conn_mark_closed(mut c)
+        }
+        fail err
+    }
+    if !(c.tx_status() is .InTx) {
+        fail conn_protocol_err(mut c, "START TRANSACTION did not enter a transaction")
+    }
+    c.in_tx_scope = true
+    c.tx_aborted = false
+}
+
+priv fn tx_rollback_or_close(mut c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let was_aborted: bool = c.tx_aborted
+    c.in_tx_scope = false
+    c.tx_aborted = false
+    if c.is_closed() || (!was_aborted && (c.tx_status() is .Idle)) { return }
+    // Always issue an explicit ROLLBACK when unwinding an aborted scope: even if InnoDB already
+    // rolled back a deadlock, a synthesized `SIGNAL` with the same error code leaves the server
+    // transaction open.
+    let res: Result<QueryResult, Error> = try conn_run_text_query_internal(mut c, "ROLLBACK AND NO CHAIN NO RELEASE", false, true)
+    match res {
+        .Ok(_) => {
+            if !(c.tx_status() is .Idle) {
+                conn_mark_closed(mut c)
+            }
+        }
+        .Err(_) => conn_mark_closed(mut c),
+    }
+}
+
+priv fn tx_commit_checked(mut c: Conn) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.is_closed() { fail .Closed }
+    if c.tx_aborted {
+        fail Error.Protocol("transaction was rolled back by the server before COMMIT")
+    }
+    if !(c.tx_status() is .InTx) {
+        fail Error.Protocol("transaction ended before COMMIT")
+    }
+    let _ = conn_run_text_query_internal(mut c, "COMMIT AND NO CHAIN NO RELEASE", false, false)?
+    if !(c.tx_status() is .Idle) {
+        fail conn_protocol_err(mut c, "COMMIT left connection outside idle state")
+    }
+    c.in_tx_scope = false
+    c.tx_aborted = false
+}
+
+priv fn savepoint_begin(mut c: Conn, qname: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.is_closed() { fail .Closed }
+    if c.tx_aborted || !(c.tx_status() is .InTx) {
+        fail Error.Protocol("cannot create savepoint outside an active transaction")
+    }
+    let _ = conn_run_text_query_internal(mut c, "SAVEPOINT ${qname}", false, false)?
+    if c.tx_aborted || !(c.tx_status() is .InTx) {
+        fail conn_protocol_err(mut c, "SAVEPOINT did not remain inside an active transaction")
+    }
+    c.savepoint_depth += 1u64
+}
+
+priv fn savepoint_rollback_or_close(mut c: Conn, qname: str) needs { std.sys.Net, std.sys.Poll } {
+    if c.savepoint_depth > 0u64 {
+        c.savepoint_depth -= 1u64
+    }
+    let outermost: bool = !c.in_tx_scope && c.savepoint_depth == 0u64
+    if c.is_closed() {
+        if outermost { c.tx_aborted = false }
+        return
+    }
+    if c.tx_aborted {
+        if !outermost { return }
+        // Outermost standalone savepoint scope: restore readiness with an explicit ROLLBACK
+        // (matching `tx_rollback_or_close` so synthesized `SIGNAL` codes cannot leak an open tx).
+        c.tx_aborted = false
+        let res: Result<QueryResult, Error> = try conn_run_text_query_internal(mut c, "ROLLBACK AND NO CHAIN NO RELEASE", false, true)
+        match res {
+            .Ok(_) => if !(c.tx_status() is .Idle) { conn_mark_closed(mut c) },
+            .Err(_) => conn_mark_closed(mut c),
+        }
+        return
+    }
+    if c.tx_status() is .Idle { return }
+    let rb: Result<QueryResult, Error> = try conn_run_text_query_internal(mut c, "ROLLBACK TO SAVEPOINT ${qname}", false, false)
+    if rb is .Err(_) {
+        conn_mark_closed(mut c)
+        if outermost { c.tx_aborted = false }
+        return
+    }
+    let rel: Result<QueryResult, Error> = try conn_run_text_query_internal(mut c, "RELEASE SAVEPOINT ${qname}", false, false)
+    if rel is .Err(_) {
+        conn_mark_closed(mut c)
+        if outermost { c.tx_aborted = false }
+    }
+}
+
+priv fn savepoint_release_checked(mut c: Conn, qname: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.is_closed() { fail .Closed }
+    if c.tx_aborted {
+        fail Error.Protocol("transaction was rolled back by the server before RELEASE SAVEPOINT")
+    }
+    if !(c.tx_status() is .InTx) {
+        fail Error.Protocol("transaction ended before RELEASE SAVEPOINT")
+    }
+    let _ = conn_run_text_query_internal(mut c, "RELEASE SAVEPOINT ${qname}", false, false)?
+    if c.savepoint_depth > 0u64 {
+        c.savepoint_depth -= 1u64
+    }
+}
+
+/// Runs `body` inside `START TRANSACTION` ... `COMMIT`. Requires `Conn.tx_status()` to be `Idle`
+/// on entry. Automatically issues `ROLLBACK` on error or failed commit, marking `c` closed if
+/// rollback fails or leaves `STATUS_IN_TRANS` set, without masking the original error `E`.
+///
+/// Inlines the guard directly rather than forwarding `body` to `tx_with`, because block-taking
+/// `@inline` callees cannot forward closure parameters as values during CFG expansion.
+@inline
+pub fn Conn.tx<T>(
+    mut c: Conn,
+    body: (mut Conn) -> T from { body } fails E,
+) -> T needs { std.sys.Net, std.sys.Poll } fails { Error, E } {
+    tx_begin(mut c, TxOptions {})?
+    let committed: bool = false
+    defer {
+        if !committed {
+            tx_rollback_or_close(mut c)
+        }
+    }
+    let out: T = body(mut c)?
+    tx_commit_checked(mut c)?
+    committed = true
+    out
+}
+
+/// Runs `body` inside a transaction started with `options`. Emits `SET TRANSACTION ...` before
+/// `START TRANSACTION` only when `options.isolation` is `Some` or `options.read_only` is `true`.
+/// If `START TRANSACTION` fails after `SET TRANSACTION`, marks `c` closed so the pending one-shot
+/// transaction characteristics cannot leak onto a later statement or pooled reuse.
+@inline
+pub fn Conn.tx_with<T>(
+    mut c: Conn,
+    options: TxOptions,
+    body: (mut Conn) -> T from { body } fails E,
+) -> T needs { std.sys.Net, std.sys.Poll } fails { Error, E } {
+    tx_begin(mut c, options)?
+    let committed: bool = false
+    defer {
+        if !committed {
+            tx_rollback_or_close(mut c)
+        }
+    }
+    let out: T = body(mut c)?
+    tx_commit_checked(mut c)?
+    committed = true
+    out
+}
+
+/// Runs `body` inside a named `SAVEPOINT` (validated and backtick-quoted via `quote_ident`).
+/// Releases the savepoint on normal return; on error issues `ROLLBACK TO SAVEPOINT` followed by
+/// `RELEASE SAVEPOINT` (MySQL retains the savepoint after `ROLLBACK TO`), marking `c` closed if
+/// either fails without masking the original error `E`.
+@inline
+pub fn Conn.savepoint<T>(
+    mut c: Conn,
+    name: str,
+    body: (mut Conn) -> T from { body } fails E,
+) -> T needs { std.sys.Net, std.sys.Poll } fails { Error, E } {
+    if c.is_closed() { fail .Closed }
+    let qname: str = quote_ident(name)?
+    savepoint_begin(mut c, qname)?
+    let released: bool = false
+    defer {
+        if !released {
+            savepoint_rollback_or_close(mut c, qname)
+        }
+    }
+    let out: T = body(mut c)?
+    savepoint_release_checked(mut c, qname)?
+    released = true
+    out
+}

@@ -1,0 +1,1665 @@
+/// Blood's cryptography and TLS are EARLY PRE-ALPHA and UNAUDITED. Do not use them in production.
+/// Their APIs will change. Auth plugins use `std.crypto` even without TLS; TLS 1.3 upgrades are
+/// optional.
+///
+/// Buffered MySQL / MariaDB client connection with optional TLS 1.3 (`SSLRequest`) upgrade,
+/// Unix-domain socket support (`connect_unix`), `mysql_native_password` and `caching_sha2_password`
+/// authentication, explicit prepared statements, collision-checked LRU prepared-statement caching,
+/// and zero-RTT idle health probing (`check_idle`).
+namespace mysql
+
+priv const COMPACT_THRESHOLD: u64 = 4_096u64
+priv const NO_LRU: u32 = 0xFFFF_FFFFu32
+priv const MAX_EFFECTIVE_CACHED_STMTS: u64 = 0xFFFF_FFFEu64
+priv const MAX_AUTH_ROUNDS: u8 = 8u8
+
+priv const ER_ERROR_DURING_COMMIT: u16 = 1_180u16
+priv const ER_ERROR_DURING_ROLLBACK: u16 = 1_181u16
+priv const ER_LOCK_WAIT_TIMEOUT: u16 = 1_205u16
+priv const ER_LOCK_TABLE_FULL: u16 = 1_206u16
+priv const ER_LOCK_DEADLOCK: u16 = 1_213u16
+priv const ER_UNSUPPORTED_PS: u16 = 1_295u16
+priv const ER_MAX_PREPARED_STMT_COUNT_REACHED: u16 = 1_461u16
+priv const ER_NEED_REPREPARE: u16 = 1_615u16
+priv const ER_ERROR_ON_SOURCE: u16 = 3_100u16
+priv const ER_RUN_HOOK_ERROR: u16 = 3_101u16
+
+/// Summary returned by `Conn.exec` and `Conn.exec_stmt`.
+@derive(Eq, Show)
+pub struct ExecResult {
+    pub rows_affected: u64,
+    pub last_insert_id: u64,
+    pub warnings: u16,
+    pub info: str,
+}
+
+/// Full result returned by `Conn.simple_query`, `Conn.query`, and `Conn.query_stmt`.
+///
+/// For non-row-returning statements (an `OK_Packet`), `columns` and `rows` are empty.
+@derive(Eq, Show)
+pub struct QueryResult {
+    pub columns: Vec<ColumnDesc>,
+    pub rows: Vec<Vec<Value>>,
+    pub rows_affected: u64,
+    pub last_insert_id: u64,
+    pub warnings: u16,
+    pub info: str,
+}
+
+/// Handle to an explicitly prepared statement (`Conn.prepare`).
+///
+/// Carries the owning connection's runtime-unique ID and `reset_epoch`, so passing a handle to a
+/// different `Conn` or after `Conn.reset` fails with `Error.Codec` without sending a stale
+/// statement ID over the wire.
+@derive(Eq, Show)
+pub struct PreparedStmt {
+    priv id: u32,
+    priv conn_id: u64,
+    priv reset_epoch: u64,
+    priv num_params: u16,
+    priv invalidates_cache: bool,
+    priv is_call: bool,
+    pub params: Vec<ColumnDesc>,
+    pub columns: Vec<ColumnDesc>,
+}
+
+@derive(Copy)
+priv struct CacheLruNode {
+    priv key: u64,
+    priv prev: u32,
+    priv next: u32,
+}
+
+priv struct CachedStmt {
+    priv server_stmt_id: u32,
+    priv sql: str,
+    priv num_params: u16,
+    priv lru_slot: u32,
+}
+
+/// Live MySQL / MariaDB connection. Linear: callers must release it with `Conn.close`.
+pub linear struct Conn {
+    priv transport: Transport,
+    priv conn_id: u64,
+    priv reset_epoch: u64,
+    priv tls: bool,
+    priv secure_channel: bool,
+    priv capabilities: u32,
+    priv max_packet_bytes: u64,
+    priv connection_id: u32,
+    priv server_version: str,
+    priv status_flags: u16,
+    priv in_tx_scope: bool,
+    priv savepoint_depth: u64,
+    priv tx_aborted: bool,
+    priv last_result_started: bool,
+    priv rx: std.bytes.Bytes,
+    priv rx_pos: u64,
+    priv tx: std.bytes.Bytes,
+    priv payload: std.bytes.Bytes,
+    priv packet: std.bytes.Bytes,
+    priv cache: Map<u64, CachedStmt>,
+    priv pending_closes: Vec<u32>,
+    priv max_cached_stmts: u64,
+    priv prepare: PrepareMode,
+    priv lru_nodes: Vec<CacheLruNode>,
+    priv lru_free: Vec<u32>,
+    priv lru_head: u32,
+    priv lru_tail: u32,
+    priv closed: bool,
+}
+
+priv fn next_conn_id() -> u64 {
+    let id: u64 = std.sync.next_unique_id()
+    if id == 0u64 { std.sync.next_unique_id() } else { id }
+}
+
+priv fn conn_mark_closed(mut c: Conn) {
+    c.closed = true
+}
+
+priv fn conn_protocol_err(mut c: Conn, msg: str) -> Error {
+    c.closed = true
+    Error.Protocol(msg.clone())
+}
+
+priv fn conn_require_ready(c: Conn) fails { Error } {
+    if c.closed { fail .Closed }
+    if c.tx_aborted {
+        fail Error.Protocol("scoped transaction was aborted by the server; rollback required")
+    }
+    if (c.in_tx_scope || c.savepoint_depth > 0u64) && !(c.tx_status() is .InTx) {
+        fail Error.Protocol("scoped transaction ended unexpectedly")
+    }
+}
+
+/// Current transaction status derived from the server's latest `STATUS_IN_TRANS` flag.
+pub fn Conn.tx_status(c: Conn) -> TxStatus {
+    TxStatus.from_status_flags(c.status_flags)
+}
+
+/// Raw server status flags from the most recent `OK_Packet` or `EOF_Packet`.
+pub fn Conn.status_flags(c: Conn) -> u16 { c.status_flags }
+
+/// True once the connection hit an unrecoverable I/O, framing, or protocol error (or failed
+/// `check_idle` / `START TRANSACTION` after `SET TRANSACTION`).
+pub fn Conn.is_closed(c: Conn) -> bool { c.closed }
+
+/// True when the connection was upgraded to TLS 1.3 via `SSLRequest`.
+pub fn Conn.is_tls(c: Conn) -> bool { c.tls }
+
+/// Server-assigned thread/connection ID reported in `HandshakeV10`.
+pub fn Conn.connection_id(c: Conn) -> u32 { c.connection_id }
+
+/// Server version string reported in `HandshakeV10`.
+pub fn Conn.server_version(c: Conn) -> view str from { c } { c.server_version }
+
+/// Number of prepared statements currently retained in the connection's LRU cache.
+pub fn Conn.cached_stmt_count(c: Conn) -> u64 { c.cache.len() }
+
+/// Clears the per-connection prepared-statement cache, queueing `COM_STMT_CLOSE` packets to be
+/// flushed before the next outbound command.
+pub fn Conn.clear_stmt_cache(mut c: Conn) {
+    let vals: [CachedStmt] = c.cache.values_view()
+    for i in 0u64..vals.len() {
+        c.pending_closes.push(vals[i].server_stmt_id)
+    }
+    c.cache.clear()
+    cache_lru_clear(mut c)
+}
+
+/// Non-blocking zero-RTT health check for an idle connection.
+///
+/// MySQL defines no unsolicited asynchronous server-to-client messages, so any unread buffered
+/// byte, readable application byte, peer EOF, or `POLLERR`/`POLLHUP` marks `c` closed and returns
+/// `false`. Over TLS 1.3, complete post-handshake control records (such as `NewSessionTicket`) are
+/// absorbed transparently when they yield no application data or error.
+pub fn Conn.check_idle(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if c.closed { return false }
+    if c.rx_pos < c.rx.len() {
+        c.closed = true
+        return false
+    }
+    let idle: bool = transport_check_idle(mut c.transport)
+    if !idle {
+        c.closed = true
+    }
+    idle
+}
+
+// --- LRU prepared-statement cache helpers ---
+
+priv fn cache_lru_clear(mut c: Conn) {
+    c.lru_nodes.clear()
+    c.lru_free.clear()
+    c.lru_head = NO_LRU
+    c.lru_tail = NO_LRU
+}
+
+priv fn lru_unlink(mut c: Conn, slot: u32) {
+    let idx: u64 = slot.to_u64()
+    let prev: u32 = c.lru_nodes[idx].prev
+    let next: u32 = c.lru_nodes[idx].next
+    if prev == NO_LRU {
+        c.lru_head = next
+    } else {
+        c.lru_nodes[prev.to_u64()].next = next
+    }
+    if next == NO_LRU {
+        c.lru_tail = prev
+    } else {
+        c.lru_nodes[next.to_u64()].prev = prev
+    }
+    c.lru_nodes[idx].prev = NO_LRU
+    c.lru_nodes[idx].next = NO_LRU
+}
+
+priv fn lru_push_front_slot(mut c: Conn, slot: u32) {
+    let idx: u64 = slot.to_u64()
+    c.lru_nodes[idx].prev = NO_LRU
+    c.lru_nodes[idx].next = c.lru_head
+    if c.lru_head != NO_LRU {
+        c.lru_nodes[c.lru_head.to_u64()].prev = slot
+    } else {
+        c.lru_tail = slot
+    }
+    c.lru_head = slot
+}
+
+priv fn lru_touch(mut c: Conn, slot: u32) {
+    if slot == NO_LRU || slot == c.lru_head { return }
+    lru_unlink(mut c, slot)
+    lru_push_front_slot(mut c, slot)
+}
+
+priv fn lru_insert_front(mut c: Conn, key: u64) -> u32 {
+    let slot: u32 = if c.lru_free.len() > 0u64 {
+        let reused: u32 = c.lru_free.pop() ?? NO_LRU
+        if reused != NO_LRU {
+            c.lru_nodes[reused.to_u64()] = CacheLruNode { key, prev: NO_LRU, next: NO_LRU }
+            reused
+        } else {
+            let fresh: u32 = c.lru_nodes.len().to_u32()
+            c.lru_nodes.push(CacheLruNode { key, prev: NO_LRU, next: NO_LRU })
+            fresh
+        }
+    } else {
+        let fresh: u32 = c.lru_nodes.len().to_u32()
+        c.lru_nodes.push(CacheLruNode { key, prev: NO_LRU, next: NO_LRU })
+        fresh
+    }
+    lru_push_front_slot(mut c, slot)
+    slot
+}
+
+priv fn lru_remove_slot(mut c: Conn, slot: u32) {
+    if slot == NO_LRU { return }
+    lru_unlink(mut c, slot)
+    c.lru_free.push(slot)
+}
+
+@inline
+priv fn cache_can_use(c: Conn, stmt_id: u64, prepare: PrepareMode) -> bool {
+    stmt_id != 0u64 && (c.prepare is .Auto) && (prepare is .Auto) && c.max_cached_stmts > 0u64
+}
+
+@derive(Copy, Eq)
+priv enum CacheLookup {
+    Miss,
+    Collision,
+    Hit { server_stmt_id: u32, num_params: u16, lru_slot: u32 },
+}
+
+priv fn cache_lookup(c: Conn, stmt_id: u64, sql: str) -> CacheLookup {
+    if c.cache.get_view(stmt_id) is .Some(entry) {
+        if entry.sql == sql {
+            .Hit {
+                server_stmt_id: entry.server_stmt_id,
+                num_params: entry.num_params,
+                lru_slot: entry.lru_slot,
+            }
+        } else {
+            .Collision
+        }
+    } else {
+        .Miss
+    }
+}
+
+priv fn cache_remove_key(mut c: Conn, key: u64) {
+    if c.cache.remove(key) is .Some(ev) {
+        lru_remove_slot(mut c, ev.lru_slot)
+        c.pending_closes.push(ev.server_stmt_id)
+    }
+}
+
+priv fn cache_evict_lru(mut c: Conn) {
+    if c.lru_tail == NO_LRU { return }
+    let key: u64 = c.lru_nodes[c.lru_tail.to_u64()].key
+    cache_remove_key(mut c, key)
+}
+
+priv fn cache_insert(mut c: Conn, key: u64, server_stmt_id: u32, sql: str, num_params: u16) {
+    if c.max_cached_stmts == 0u64 {
+        c.pending_closes.push(server_stmt_id)
+        return
+    }
+    if c.cache.contains(key) {
+        cache_remove_key(mut c, key)
+    }
+    while c.cache.len() >= c.max_cached_stmts && c.lru_tail != NO_LRU {
+        cache_evict_lru(mut c)
+    }
+    let slot: u32 = lru_insert_front(mut c, key)
+    c.cache.insert(key, CachedStmt { server_stmt_id, sql: sql.clone(), num_params, lru_slot: slot })
+}
+
+// --- Buffered framing I/O ---
+
+priv fn conn_compact_rx(mut c: Conn) {
+    if c.rx_pos == c.rx.len() && c.rx_pos > 0u64 {
+        c.rx.clear()
+        c.rx_pos = 0u64
+    } else if c.rx_pos >= COMPACT_THRESHOLD {
+        c.rx.consume(c.rx_pos)
+        c.rx_pos = 0u64
+    }
+}
+
+priv fn conn_read_into_rx(mut c: Conn, deadline_ns: Option<u64>, timeout_msg: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    conn_compact_rx(mut c)
+    let n: u64 = try {
+        match deadline_ns {
+            .None => transport_read_some(mut c.transport, mut c.rx, READ_CHUNK)?,
+            .Some(dl) => transport_read_some_deadline(mut c.transport, mut c.rx, READ_CHUNK, dl, timeout_msg)?,
+        }
+    } catch {
+        err => {
+            c.closed = true
+            fail err
+        }
+    }
+    if n == 0u64 {
+        c.closed = true
+        fail Error.Io("unexpected EOF from MySQL server")
+    }
+}
+
+priv fn conn_read_into_rx_blocking(mut c: Conn) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_compact_rx(mut c)
+    let n: u64 = try {
+        transport_read_some(mut c.transport, mut c.rx, READ_CHUNK)?
+    } catch {
+        err => {
+            c.closed = true
+            fail err
+        }
+    }
+    if n == 0u64 {
+        c.closed = true
+        fail Error.Io("unexpected EOF from MySQL server")
+    }
+}
+
+priv fn conn_take_rx_to_packet(mut c: Conn, want: u64) -> u64 {
+    let avail: u64 = c.rx.len() - c.rx_pos
+    let take: u64 = std.num.min<u64>(want, avail)
+    if take > 0u64 {
+        let start: u64 = c.rx_pos
+        let end: u64 = start + take
+        c.packet.push_bytes(c.rx.view_of()[start..end])
+        c.rx_pos = end
+        if c.rx_pos == c.rx.len() {
+            c.rx.clear()
+            c.rx_pos = 0u64
+        }
+    }
+    take
+}
+
+priv fn conn_consume_header(mut c: Conn) -> (u32, u8) fails { Error } {
+    let p: u64 = c.rx_pos
+    let hdr_opt: Option<(u32, u8)> = decode_packet_header(c.rx.view_of()[p..(p + PACKET_HEADER_LEN)])
+    let .Some((raw_len, hdr_seq)) = hdr_opt else {
+        fail conn_protocol_err(mut c, "truncated MySQL packet header")
+    }
+    c.rx_pos = p + PACKET_HEADER_LEN
+    if c.rx_pos == c.rx.len() {
+        c.rx.clear()
+        c.rx_pos = 0u64
+    }
+    (raw_len, hdr_seq)
+}
+
+/// Reads one complete logical MySQL packet (including `0xFFFFFF` continuations) into `c.packet`,
+/// verifying wrapping sequence IDs starting at `seq` and enforcing `c.max_packet_bytes`.
+/// Marks `c` closed on any I/O, EOF, framing, sequence, or size-limit error.
+priv fn conn_read_packet(mut c: Conn, mut seq: u8) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.packet.clear()
+    let cur_seq: u8 = seq
+    let total: u64 = 0u64
+    while true {
+        while c.rx.len() - c.rx_pos < PACKET_HEADER_LEN {
+            conn_read_into_rx_blocking(mut c)?
+        }
+        let (raw_len, hdr_seq): (u32, u8) = conn_consume_header(mut c)?
+        if hdr_seq != cur_seq {
+            fail conn_protocol_err(mut c, "MySQL packet sequence ID mismatch")
+        }
+        let chunk_len: u64 = raw_len.to_u64()
+        if c.max_packet_bytes < total || c.max_packet_bytes - total < chunk_len {
+            fail conn_protocol_err(mut c, "reassembled packet exceeds max_packet_bytes")
+        }
+        if chunk_len > 0u64 {
+            c.packet.reserve(chunk_len)
+            let rem: u64 = chunk_len
+            while rem > 0u64 {
+                if c.rx.len() == c.rx_pos {
+                    conn_read_into_rx_blocking(mut c)?
+                }
+                let took: u64 = conn_take_rx_to_packet(mut c, rem)
+                rem -= took
+            }
+            total += chunk_len
+        }
+        cur_seq = wrapping_inc_u8(cur_seq)
+        if chunk_len < MAX_FRAME_PAYLOAD {
+            break
+        }
+    }
+    seq = cur_seq
+}
+
+/// Deadline-bounded variant of `conn_read_packet` used during the authentication handshake.
+priv fn conn_read_packet_deadline(
+    mut c: Conn,
+    mut seq: u8,
+    deadline_ns: u64,
+    timeout_msg: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    c.packet.clear()
+    let cur_seq: u8 = seq
+    let total: u64 = 0u64
+    let dl_opt: Option<u64> = if deadline_ns == std.u64.MAX { .None } else { .Some(deadline_ns) }
+    while true {
+        while c.rx.len() - c.rx_pos < PACKET_HEADER_LEN {
+            conn_read_into_rx(mut c, dl_opt, timeout_msg)?
+        }
+        let (raw_len, hdr_seq): (u32, u8) = conn_consume_header(mut c)?
+        if hdr_seq != cur_seq {
+            fail conn_protocol_err(mut c, "MySQL packet sequence ID mismatch")
+        }
+        let chunk_len: u64 = raw_len.to_u64()
+        if c.max_packet_bytes < total || c.max_packet_bytes - total < chunk_len {
+            fail conn_protocol_err(mut c, "reassembled packet exceeds max_packet_bytes")
+        }
+        if chunk_len > 0u64 {
+            c.packet.reserve(chunk_len)
+            let rem: u64 = chunk_len
+            while rem > 0u64 {
+                if c.rx.len() == c.rx_pos {
+                    conn_read_into_rx(mut c, dl_opt, timeout_msg)?
+                }
+                let took: u64 = conn_take_rx_to_packet(mut c, rem)
+                rem -= took
+            }
+            total += chunk_len
+        }
+        cur_seq = wrapping_inc_u8(cur_seq)
+        if chunk_len < MAX_FRAME_PAYLOAD {
+            break
+        }
+    }
+    seq = cur_seq
+}
+
+/// Encodes all queued `COM_STMT_CLOSE` packets (each starting at `seq = 0`) plus the optional
+/// trailing command currently staged in `c.payload` (also starting at `seq = 0`) into `c.tx`, then
+/// writes `c.tx` in a single flush.
+///
+/// Encoding errors clear `c.tx` without writing to the socket or marking `c` closed (leaving
+/// `c.pending_closes` intact). Write errors mark `c` closed and clear `c.pending_closes`.
+/// Returns the next expected response sequence ID for the command in `c.payload`.
+priv fn conn_send_staged(mut c: Conn, flush_closes: bool, has_cmd: bool) -> u8 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.tx.clear()
+    defer c.tx.zeroize()
+    let enc_res: Result<u8, Error> = try {
+        if flush_closes {
+            let close_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
+            for i in 0u64..c.pending_closes.len() {
+                close_buf.clear()
+                encode_com_stmt_close(c.pending_closes[i], mut close_buf)
+                let close_seq: u8 = 0u8
+                encode_packets(close_buf.view_of(), mut close_seq, c.max_packet_bytes, mut c.tx)?
+            }
+        }
+        let cmd_seq: u8 = 0u8
+        if has_cmd {
+            encode_packets(c.payload.view_of(), mut cmd_seq, c.max_packet_bytes, mut c.tx)?
+        }
+        .Ok(cmd_seq)
+    } catch {
+        err => .Err(err)
+    }
+    let next_seq: u8 = match move enc_res {
+        .Ok(s) => s,
+        .Err(err) => fail err,
+    }
+    let write_res: Result<(), Error> = try {
+        transport_write_all(mut c.transport, c.tx.view_of())?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    match move write_res {
+        .Ok(()) => {
+            if flush_closes {
+                c.pending_closes.clear()
+            }
+            next_seq
+        }
+        .Err(err) => {
+            c.closed = true
+            c.pending_closes.clear()
+            fail err
+        }
+    }
+}
+
+// --- Connection handshake ---
+
+priv fn validate_tls_host(config: Config) -> Option<tls.ServerName> fails { Error } {
+    if config.sslmode is .Disable {
+        return .None
+    }
+    let name: tls.ServerName = try { tls.ServerName.parse(config.host)? } catch {
+        tls.BadServerName {} => fail Error.Tls("invalid TLS server name: ${config.host}")
+    }
+    if config.sslmode is .VerifyFull {
+        if !(name is tls.ServerName.Dns { .. }) {
+            fail Error.Tls("sslmode=verify-full requires a DNS hostname, not an IP literal")
+        }
+    }
+    .Some(name)
+}
+
+priv linear enum GreetingStep {
+    Plain {
+        tcp: TcpTransport,
+        greeting: HandshakeV10,
+        client_caps: u32,
+        plugin: AuthPlugin,
+        seq: u8,
+    },
+    Upgrade {
+        tcp: TcpTransport,
+        server_name: tls.ServerName,
+        greeting: HandshakeV10,
+        client_caps: u32,
+        plugin: AuthPlugin,
+        seq: u8,
+    },
+}
+
+priv fn negotiate_greeting(
+    config: Config,
+    move stream: TcpTransport,
+    allow_tls: bool,
+    deadline_ns: u64,
+) -> GreetingStep needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    errdefer stream.close()
+    validate_config(config)?
+    let maybe_name: Option<tls.ServerName> = if allow_tls {
+        validate_tls_host(config)?
+    } else {
+        .None
+    }
+    let seq: u8 = 0u8
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    tcp_read_exact_packet_deadline(
+        stream,
+        mut seq,
+        config.max_packet_bytes,
+        deadline_ns,
+        "handshake timed out waiting for server greeting",
+        mut body,
+    )?
+    let greeting: HandshakeV10 = decode_handshake_v10(body.view_of())?
+    let server_has_ssl: bool = (greeting.capabilities & CLIENT_SSL) != 0u32
+    let want_tls: bool = if !allow_tls {
+        false
+    } else {
+        match config.sslmode {
+            .Disable => false,
+            .Prefer => server_has_ssl,
+            .Require | .VerifyFull => {
+                if !server_has_ssl {
+                    fail Error.Tls("server does not support TLS (CLIENT_SSL not advertised)")
+                }
+                true
+            }
+        }
+    }
+    let plugin: AuthPlugin = if (greeting.capabilities & CLIENT_PLUGIN_AUTH) != 0u32 {
+        AuthPlugin.from_name(greeting.auth_plugin)?
+    } else {
+        .NativePassword
+    }
+    let client_caps: u32 = negotiate_capabilities(
+        greeting.capabilities,
+        CapabilityOptions {
+            found_rows: config.found_rows,
+            has_database: config.database.len() > 0u64,
+            use_ssl: want_tls,
+        },
+    )
+    if config.database.len() > 0u64 && (client_caps & CLIENT_CONNECT_WITH_DB) == 0u32 {
+        fail Error.Unsupported("server does not support selecting a database during handshake")
+    }
+    if want_tls {
+        let .Some(server_name) = move maybe_name else {
+            fail Error.Tls("missing TLS server name")
+        }
+        let ssl_payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        encode_ssl_request(client_caps, config.max_packet_bytes.to_u32(), config.collation, mut ssl_payload)
+        let ssl_frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36u64)
+        encode_packets(ssl_payload.view_of(), mut seq, config.max_packet_bytes, mut ssl_frame)?
+        // Once `SSLRequest` is transmitted, never downgrade to plaintext on any error.
+        tcp_write_all_deadline(stream, ssl_frame.view_of(), deadline_ns, "SSLRequest timed out")?
+        .Upgrade { tcp: move stream, server_name, greeting, client_caps, plugin, seq }
+    } else {
+        .Plain { tcp: move stream, greeting, client_caps, plugin, seq }
+    }
+}
+
+priv fn finish_connect(
+    config: Config,
+    move transport: Transport,
+    is_tls: bool,
+    secure_channel: bool,
+    move greeting: HandshakeV10,
+    client_caps: u32,
+    plugin: AuthPlugin,
+    initial_seq: u8,
+    deadline_ns: u64,
+) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let conn: Conn = Conn {
+        transport,
+        conn_id: next_conn_id(),
+        reset_epoch: 0u64,
+        tls: is_tls,
+        secure_channel,
+        capabilities: client_caps,
+        max_packet_bytes: config.max_packet_bytes,
+        connection_id: greeting.connection_id,
+        server_version: greeting.server_version,
+        status_flags: greeting.status_flags,
+        in_tx_scope: false,
+        savepoint_depth: 0u64,
+        tx_aborted: false,
+        last_result_started: false,
+        rx: std.bytes.Bytes.new(),
+        rx_pos: 0u64,
+        tx: std.bytes.Bytes.new(),
+        payload: std.bytes.Bytes.new(),
+        packet: std.bytes.Bytes.new(),
+        cache: Map.new<u64, CachedStmt>(),
+        pending_closes: [],
+        max_cached_stmts: std.num.min<u64>(config.max_cached_stmts, MAX_EFFECTIVE_CACHED_STMTS),
+        prepare: config.prepare,
+        lru_nodes: [],
+        lru_free: [],
+        lru_head: NO_LRU,
+        lru_tail: NO_LRU,
+        closed: false,
+    }
+    let auth_res: Result<(), Error> = try {
+        run_handshake_auth(
+            mut conn,
+            config,
+            greeting.scramble.view_of(),
+            client_caps,
+            plugin,
+            initial_seq,
+            deadline_ns,
+        )?
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    match move auth_res {
+        .Ok(()) => move conn,
+        .Err(err) => {
+            conn.closed = true
+            conn.close()
+            fail err
+        }
+    }
+}
+
+priv fn run_handshake_auth(
+    mut conn: Conn,
+    config: Config,
+    scramble: [u8],
+    client_caps: u32,
+    plugin: AuthPlugin,
+    initial_seq: u8,
+    deadline_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let pw_bs: [u8] = config.password
+    let seq: u8 = initial_seq
+
+    let auth_resp: std.bytes.Bytes = std.bytes.Bytes.new()
+    defer auth_resp.zeroize()
+    let hs_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    defer hs_payload.zeroize()
+    let hs_frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    defer hs_frame.zeroize()
+
+    encode_auth_response(plugin, pw_bs, scramble, mut auth_resp)?
+    encode_handshake_response41(
+        client_caps,
+        config.max_packet_bytes.to_u32(),
+        config.collation,
+        config.user,
+        auth_resp.view_of(),
+        config.database,
+        plugin.name(),
+        mut hs_payload,
+    )?
+    auth_resp.zeroize()
+    encode_packets(hs_payload.view_of(), mut seq, config.max_packet_bytes, mut hs_frame)?
+    hs_payload.zeroize()
+    transport_write_all_deadline(mut conn.transport, hs_frame.view_of(), deadline_ns, "authentication timed out")?
+    hs_frame.zeroize()
+
+    let state: AuthState = AuthState.new(plugin, conn.secure_channel)
+    let reply_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    defer reply_payload.zeroize()
+    let reply_frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    defer reply_frame.zeroize()
+    defer conn.packet.zeroize()
+
+    let rounds: u8 = 0u8
+    while true {
+        if rounds >= MAX_AUTH_ROUNDS {
+            fail Error.Auth("exceeded maximum authentication round trips")
+        }
+        rounds += 1u8
+        conn_read_packet_deadline(mut conn, mut seq, deadline_ns, "authentication timed out")?
+        reply_payload.zeroize()
+        let step: AuthStep = state.step(conn.packet.view_of(), client_caps, pw_bs, mut reply_payload)?
+        match move step {
+            .Complete(ok) => {
+                conn.status_flags = ok.status_flags
+                return
+            }
+            .AwaitMore => (),
+            .SendResponse => {
+                reply_frame.zeroize()
+                encode_packets(reply_payload.view_of(), mut seq, config.max_packet_bytes, mut reply_frame)?
+                reply_payload.zeroize()
+                transport_write_all_deadline(mut conn.transport, reply_frame.view_of(), deadline_ns, "authentication timed out")?
+                reply_frame.zeroize()
+            }
+        }
+    }
+}
+
+priv fn finish_tls_upgrade(
+    config: Config,
+    move tcp: TcpTransport,
+    move server_name: tls.ServerName,
+    move roots: tls.TrustStore,
+    move greeting: HandshakeV10,
+    client_caps: u32,
+    plugin: AuthPlugin,
+    seq: u8,
+    deadline_ns: u64,
+) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if roots.len() == 0u64 {
+        tcp.close()
+        fail Error.Tls("TLS trust store is empty")
+    }
+    let tls_t: TlsTransport = upgrade_tls(move tcp, move server_name, move roots, deadline_ns)?
+    finish_connect(config, .Tls(move tls_t), true, true, move greeting, client_caps, plugin, seq, deadline_ns)?
+}
+
+priv fn connect_with_stream_deadline(
+    config: Config,
+    move stream: TcpTransport,
+    deadline_ns: u64,
+) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    match negotiate_greeting(config, move stream, true, deadline_ns)? {
+        .Plain { tcp, greeting, client_caps, plugin, seq } => {
+            finish_connect(config, .Plain(move tcp), false, false, move greeting, client_caps, plugin, seq, deadline_ns)?
+        }
+        .Upgrade { tcp, server_name, greeting, client_caps, plugin, seq } => {
+            let roots_res: Result<tls.TrustStore, tls.Error> = try {
+                .Ok(tls.TrustStore.system()?)
+            } catch {
+                err => .Err(err)
+            }
+            let roots: tls.TrustStore = match move roots_res {
+                .Ok(r) => r,
+                .Err(err) => {
+                    tcp.close()
+                    fail Error.Tls("failed to load system trust roots: ${err}")
+                }
+            }
+            finish_tls_upgrade(config, move tcp, move server_name, move roots, move greeting, client_caps, plugin, seq, deadline_ns)?
+        }
+    }
+}
+
+priv fn connect_with_stream_roots_deadline(
+    config: Config,
+    move stream: TcpTransport,
+    move roots: tls.TrustStore,
+    deadline_ns: u64,
+) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    match negotiate_greeting(config, move stream, true, deadline_ns)? {
+        .Plain { tcp, greeting, client_caps, plugin, seq } => {
+            finish_connect(config, .Plain(move tcp), false, false, move greeting, client_caps, plugin, seq, deadline_ns)?
+        }
+        .Upgrade { tcp, server_name, greeting, client_caps, plugin, seq } => {
+            finish_tls_upgrade(config, move tcp, move server_name, move roots, move greeting, client_caps, plugin, seq, deadline_ns)?
+        }
+    }
+}
+
+/// Dials a MySQL / MariaDB server over IPv4 or IPv6 TCP using `config`, performs optional TLS 1.3
+/// (`SSLRequest`) upgrade according to `config.sslmode` (loading system trust roots on demand via
+/// `std.sys.TlsRoots`), and completes the authentication handshake.
+pub fn connect(config: Config) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    validate_config(config)?
+    let _ = validate_tls_host(config)?
+    let deadline_ns: u64 = compute_deadline_ns(config.connect_timeout_ms)
+    let stream: TcpTransport = dial_tcp_deadline(config.host, config.port, deadline_ns)?
+    connect_with_stream_deadline(config, move stream, deadline_ns)?
+}
+
+/// Dials a MySQL / MariaDB server over TCP using `config` and an explicit `tls.TrustStore`
+/// (does not require `std.sys.TlsRoots`).
+pub fn connect_with_roots(config: Config, move roots: tls.TrustStore) -> Conn needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    validate_config(config)?
+    let _ = validate_tls_host(config)?
+    let deadline_ns: u64 = compute_deadline_ns(config.connect_timeout_ms)
+    let stream: TcpTransport = dial_tcp_deadline(config.host, config.port, deadline_ns)?
+    connect_with_stream_roots_deadline(config, move stream, move roots, deadline_ns)?
+}
+
+/// Runs the MySQL / MariaDB handshake (including optional TLS 1.3 `SSLRequest` upgrade using
+/// `tls.TrustStore.system()` on demand) over an already-open `TcpTransport`.
+/// Always closes `stream` on error.
+pub fn connect_with_stream(config: Config, move stream: TcpTransport) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { Error } {
+    let deadline_ns: u64 = compute_deadline_ns(config.connect_timeout_ms)
+    connect_with_stream_deadline(config, move stream, deadline_ns)?
+}
+
+/// Runs the MySQL / MariaDB handshake using an explicit `tls.TrustStore` over an already-open
+/// `TcpTransport`. Always closes `stream` on error.
+pub fn connect_with_stream_roots(config: Config, move stream: TcpTransport, move roots: tls.TrustStore) -> Conn needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline_ns: u64 = compute_deadline_ns(config.connect_timeout_ms)
+    connect_with_stream_roots_deadline(config, move stream, move roots, deadline_ns)?
+}
+
+/// Connects to a local MySQL / MariaDB server over a Unix-domain stream socket at `path`.
+///
+/// Marks the channel confidential (`secure_channel = true`) so `caching_sha2_password` full
+/// authentication (`AuthMoreData [0x04]`) succeeds without TLS. Never runs TLS over the Unix
+/// socket (`config.sslmode` must be `Disable` or `Prefer`; `Require` and `VerifyFull` fail with
+/// `Error.Unsupported`). `config.host` is still validated (for example `"localhost"`).
+/// Note: `std.sys.Unix.connect` has no kernel connect timeout, so `connect_timeout_ms` applies
+/// to the greeting and authentication exchange after the socket connects, not to `connect(2)`.
+pub fn connect_unix(config: Config, path: str) -> Conn needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { Error } {
+    validate_config(config)?
+    if config.sslmode is .Require | .VerifyFull {
+        fail Error.Unsupported("TLS is not supported over Unix domain sockets; use sslmode=disable or prefer")
+    }
+    let deadline_ns: u64 = compute_deadline_ns(config.connect_timeout_ms)
+    let stream: TcpTransport = dial_unix(path)?
+    match negotiate_greeting(config, move stream, false, deadline_ns)? {
+        .Plain { tcp, greeting, client_caps, plugin, seq } => {
+            finish_connect(config, .Plain(move tcp), false, true, move greeting, client_caps, plugin, seq, deadline_ns)?
+        }
+        .Upgrade { tcp, .. } => {
+            tcp.close()
+            fail Error.Protocol("unexpected TLS upgrade on Unix domain socket")
+        }
+    }
+}
+
+// --- Response decoding helpers ---
+
+priv fn is_whole_tx_rollback_err(code: u16) -> bool {
+    code == ER_LOCK_WAIT_TIMEOUT
+        || code == ER_LOCK_TABLE_FULL
+        || code == ER_LOCK_DEADLOCK
+        || code == ER_ERROR_DURING_COMMIT
+        || code == ER_ERROR_DURING_ROLLBACK
+        || code == ER_ERROR_ON_SOURCE
+        || code == ER_RUN_HOOK_ERROR
+}
+
+priv fn conn_decode_err_packet(mut c: Conn) -> Error {
+    let res: Result<ServerError, Error> = try {
+        .Ok(decode_err(c.packet.view_of(), c.capabilities)?)
+    } catch {
+        err => .Err(err)
+    }
+    match move res {
+        .Ok(srv) => {
+            // `ERR_Packet` carries no `status_flags`. Inside a scoped transaction, latch
+            // `tx_aborted` on whole-transaction rollback errors so a catching callback cannot emit
+            // further autocommitted writes or succeed with a no-op `COMMIT`. Unwinding still
+            // sends an explicit `ROLLBACK` in case the error number was raised via `SIGNAL`.
+            if is_whole_tx_rollback_err(srv.code) && (c.in_tx_scope || c.savepoint_depth > 0u64) {
+                c.tx_aborted = true
+            }
+            Error.Server(move srv)
+        }
+        .Err(err) => {
+            c.closed = true
+            err
+        }
+    }
+}
+
+priv fn conn_read_ok_or_err(mut c: Conn, mut seq: u8) -> OkPacket needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_read_packet(mut c, mut seq)?
+    let n: u64 = c.packet.len()
+    if n == 0u64 {
+        fail conn_protocol_err(mut c, "empty response packet")
+    }
+    let tag: u8 = c.packet.view_of()[0u64]
+    if tag == PKT_ERR {
+        fail conn_decode_err_packet(mut c)
+    }
+    if tag != PKT_OK {
+        fail conn_protocol_err(mut c, "expected OK or ERR packet")
+    }
+    let ok: OkPacket = try { decode_ok(c.packet.view_of(), c.capabilities)? } catch {
+        err => {
+            c.closed = true
+            fail err
+        }
+    }
+    if (ok.status_flags & STATUS_MORE_RESULTS_EXISTS) != 0u16 {
+        fail conn_protocol_err(mut c, "unexpected multi-result response")
+    }
+    c.status_flags = ok.status_flags
+    ok
+}
+
+priv fn conn_read_eof_or_err(mut c: Conn, mut seq: u8) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_read_packet(mut c, mut seq)?
+    let n: u64 = c.packet.len()
+    if n == 0u64 {
+        fail conn_protocol_err(mut c, "empty packet where EOF expected")
+    }
+    if c.packet.view_of()[0u64] == PKT_ERR {
+        fail conn_decode_err_packet(mut c)
+    }
+    let eof: EofPacket = try { decode_eof(c.packet.view_of())? } catch {
+        err => {
+            c.closed = true
+            fail err
+        }
+    }
+    if (eof.status_flags & STATUS_MORE_RESULTS_EXISTS) != 0u16 {
+        fail conn_protocol_err(mut c, "unexpected multi-result response")
+    }
+    c.status_flags = eof.status_flags
+}
+
+priv fn conn_read_columns(mut c: Conn, mut seq: u8, count: u64) -> Vec<ColumnDesc> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let cols: Vec<ColumnDesc> = Vec.with_capacity<ColumnDesc>(count)
+    for _ in 0u64..count {
+        conn_read_packet(mut c, mut seq)?
+        let col: ColumnDesc = try { decode_column_def(c.packet.view_of())? } catch {
+            err => {
+                c.closed = true
+                fail err
+            }
+        }
+        cols.push(move col)
+    }
+    cols
+}
+
+priv fn conn_read_resultset(mut c: Conn, mut seq: u8, is_binary: bool, want_rows: bool) -> QueryResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    c.last_result_started = false
+    conn_read_packet(mut c, mut seq)?
+    let n: u64 = c.packet.len()
+    if n == 0u64 {
+        fail conn_protocol_err(mut c, "empty query response packet")
+    }
+    let tag: u8 = c.packet.view_of()[0u64]
+    if tag == PKT_ERR {
+        fail conn_decode_err_packet(mut c)
+    }
+    if tag == PKT_OK {
+        let ok: OkPacket = try { decode_ok(c.packet.view_of(), c.capabilities)? } catch {
+            err => {
+                c.closed = true
+                fail err
+            }
+        }
+        if (ok.status_flags & STATUS_MORE_RESULTS_EXISTS) != 0u16 {
+            fail conn_protocol_err(mut c, "unexpected multi-result response")
+        }
+        c.status_flags = ok.status_flags
+        return QueryResult {
+            columns: [],
+            rows: [],
+            rows_affected: ok.rows_affected,
+            last_insert_id: ok.last_insert_id,
+            warnings: ok.warnings,
+            info: ok.info,
+        }
+    }
+    if tag == PKT_LOCAL_INFILE {
+        fail conn_protocol_err(mut c, "server requested LOCAL INFILE despite CLIENT_LOCAL_FILES being disabled")
+    }
+    let pos: u64 = 0u64
+    let col_count: u64 = try { decode_lenenc_int(c.packet.view_of(), mut pos)? } catch {
+        err => {
+            c.closed = true
+            fail err
+        }
+    }
+    if pos != n {
+        fail conn_protocol_err(mut c, "trailing bytes in resultset column count")
+    }
+    if col_count == 0u64 || col_count > MAX_COLUMNS {
+        fail conn_protocol_err(mut c, "resultset column count out of range")
+    }
+    c.last_result_started = true
+    let columns: Vec<ColumnDesc> = conn_read_columns(mut c, mut seq, col_count)?
+    let deprecate_eof: bool = (c.capabilities & CLIENT_DEPRECATE_EOF) != 0u32
+    if !deprecate_eof {
+        conn_read_eof_or_err(mut c, mut seq)?
+    }
+    let rows: Vec<Vec<Value>> = []
+    while true {
+        conn_read_packet(mut c, mut seq)?
+        let rn: u64 = c.packet.len()
+        if rn == 0u64 {
+            fail conn_protocol_err(mut c, "empty row packet")
+        }
+        if c.packet.view_of()[0u64] == PKT_ERR {
+            fail conn_decode_err_packet(mut c)
+        }
+        if is_resultset_end(c.packet.view_of(), c.capabilities) {
+            if deprecate_eof {
+                let ok: OkPacket = try { decode_ok(c.packet.view_of(), c.capabilities)? } catch {
+                    err => {
+                        c.closed = true
+                        fail err
+                    }
+                }
+                if (ok.status_flags & STATUS_MORE_RESULTS_EXISTS) != 0u16 {
+                    fail conn_protocol_err(mut c, "unexpected multi-result response")
+                }
+                c.status_flags = ok.status_flags
+                return QueryResult {
+                    columns,
+                    rows,
+                    rows_affected: ok.rows_affected,
+                    last_insert_id: ok.last_insert_id,
+                    warnings: ok.warnings,
+                    info: ok.info,
+                }
+            } else {
+                let eof: EofPacket = try { decode_eof(c.packet.view_of())? } catch {
+                    err => {
+                        c.closed = true
+                        fail err
+                    }
+                }
+                if (eof.status_flags & STATUS_MORE_RESULTS_EXISTS) != 0u16 {
+                    fail conn_protocol_err(mut c, "unexpected multi-result response")
+                }
+                c.status_flags = eof.status_flags
+                return QueryResult {
+                    columns,
+                    rows,
+                    rows_affected: 0u64,
+                    last_insert_id: 0u64,
+                    warnings: eof.warnings,
+                    info: "",
+                }
+            }
+        }
+        if want_rows {
+            let row: Vec<Value> = try {
+                if is_binary {
+                    decode_binary_row(c.packet.view_of(), columns.view_of())?
+                } else {
+                    decode_text_row(c.packet.view_of(), columns.view_of())?
+                }
+            } catch {
+                err => {
+                    // Remaining row packets stay unread on the wire; fail closed.
+                    c.closed = true
+                    fail err
+                }
+            }
+            rows.push(move row)
+        }
+    }
+    QueryResult { columns: [], rows: [], rows_affected: 0u64, last_insert_id: 0u64, warnings: 0u16, info: "" }
+}
+
+priv fn query_result_to_exec(move res: QueryResult) -> ExecResult {
+    ExecResult {
+        rows_affected: res.rows_affected,
+        last_insert_id: res.last_insert_id,
+        warnings: res.warnings,
+        info: res.info,
+    }
+}
+
+@inline
+priv fn is_sql_ident_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_' || b == '$'
+}
+
+/// Advances `pos` past ASCII whitespace and non-executable SQL comments. Returns `true` if a
+/// MySQL (`!`) or MariaDB (`M!` / `m!`) executable block comment is encountered so callers can
+/// take the conservative path.
+priv fn sql_skip_trivia(bs: [u8], mut pos: u64) -> bool {
+    let n: u64 = bs.len()
+    let i: u64 = pos
+    while i < n {
+        let b: u8 = bs[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8 {
+            i += 1u64
+        } else if n - i >= 2u64 && b == '/' && bs[i + 1u64] == '*' {
+            if n - i >= 3u64 && bs[i + 2u64] == '!' {
+                pos = i
+                return true
+            }
+            if n - i >= 4u64 && (bs[i + 2u64] == 'M' || bs[i + 2u64] == 'm') && bs[i + 3u64] == '!' {
+                pos = i
+                return true
+            }
+            i += 2u64
+            while i + 1u64 < n && !(bs[i] == '*' && bs[i + 1u64] == '/') {
+                i += 1u64
+            }
+            if i + 1u64 < n {
+                i += 2u64
+            } else {
+                pos = n
+                return true
+            }
+        } else if n - i >= 2u64 && b == '-' && bs[i + 1u64] == '-' {
+            while i < n && bs[i] != '\n' { i += 1u64 }
+        } else if b == '#' {
+            while i < n && bs[i] != '\n' { i += 1u64 }
+        } else {
+            break
+        }
+    }
+    pos = i
+    false
+}
+
+/// Checks whether the token at `pos` matches lowercase ASCII `kw` case-insensitively and ends at
+/// a non-identifier boundary, returning the offset just past the token when matched.
+priv fn sql_match_keyword(bs: [u8], pos: u64, kw: str) -> Option<u64> {
+    let kbs: [u8] = kw
+    let klen: u64 = kbs.len()
+    if bs.len() < pos || bs.len() - pos < klen {
+        return .None
+    }
+    for j in 0u64..klen {
+        let b: u8 = bs[pos + j]
+        let lb: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != kbs[j] {
+            return .None
+        }
+    }
+    let end: u64 = pos + klen
+    if end < bs.len() && is_sql_ident_byte(bs[end]) {
+        return .None
+    }
+    .Some(end)
+}
+
+/// Returns `true` when a successful `sql` statement may alter session schema, parsing semantics
+/// (`sql_mode`, charset, time zone), or server-side prepared statements, or starts with a
+/// MySQL/MariaDB executable comment. Skips `SET TRANSACTION` so `tx_with` does not flush the
+/// LRU cache on every transaction.
+priv fn sql_invalidates_stmt_cache(sql: str) -> bool {
+    let bs: [u8] = sql
+    let pos: u64 = 0u64
+    if sql_skip_trivia(bs, mut pos) { return true }
+    if pos >= bs.len() { return false }
+    if sql_match_keyword(bs, pos, "use") is .Some(_) { return true }
+    if sql_match_keyword(bs, pos, "deallocate") is .Some(_) { return true }
+    if sql_match_keyword(bs, pos, "execute") is .Some(_) { return true }
+    if sql_match_keyword(bs, pos, "call") is .Some(_) { return true }
+    if sql_match_keyword(bs, pos, "set") is .Some(after_set) {
+        let next: u64 = after_set
+        if sql_skip_trivia(bs, mut next) { return true }
+        if sql_match_keyword(bs, next, "transaction") is .Some(_) { return false }
+        return true
+    }
+    false
+}
+
+/// Returns `true` when `sql` invokes a stored procedure (`CALL`) or begins with a MySQL/MariaDB
+/// executable comment, excluding it from transparent `ER_NEED_REPREPARE` (`1615`) replay.
+priv fn sql_is_call_stmt(sql: str) -> bool {
+    let bs: [u8] = sql
+    let pos: u64 = 0u64
+    if sql_skip_trivia(bs, mut pos) { return true }
+    (sql_match_keyword(bs, pos, "call") is .Some(_))
+        || (sql_match_keyword(bs, pos, "execute") is .Some(_))
+}
+
+priv fn conn_run_text_query_internal(mut c: Conn, sql: str, want_rows: bool, allow_aborted: bool) -> QueryResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if allow_aborted {
+        if c.closed { fail .Closed }
+    } else {
+        conn_require_ready(c)?
+    }
+    c.payload.clear()
+    defer c.payload.zeroize()
+    encode_com_query(sql, mut c.payload)
+    let invalidates: bool = sql_invalidates_stmt_cache(sql)
+    let is_call: bool = sql_is_call_stmt(sql)
+    let seq: u8 = conn_send_staged(mut c, true, true)?
+    c.payload.zeroize()
+    let res: Result<QueryResult, Error> = try {
+        .Ok(conn_read_resultset(mut c, mut seq, false, want_rows)?)
+    } catch {
+        err => .Err(err)
+    }
+    if invalidates && !c.closed {
+        c.clear_stmt_cache()
+    }
+    match move res {
+        .Ok(qr) => move qr,
+        .Err(err) => {
+            if is_call && (c.in_tx_scope || c.savepoint_depth > 0u64) && (err is Error.Server(_)) {
+                c.tx_aborted = true
+            }
+            fail err
+        }
+    }
+}
+
+priv fn conn_run_text_query(mut c: Conn, sql: str, want_rows: bool) -> QueryResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_run_text_query_internal(mut c, sql, want_rows, false)?
+}
+
+priv fn conn_prepare_raw(mut c: Conn, sql: str) -> PreparedStmt needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_require_ready(c)?
+    c.payload.clear()
+    defer c.payload.zeroize()
+    encode_com_stmt_prepare(sql, mut c.payload)
+    let seq: u8 = conn_send_staged(mut c, true, true)?
+    c.payload.zeroize()
+    conn_read_packet(mut c, mut seq)?
+    let n: u64 = c.packet.len()
+    if n == 0u64 {
+        fail conn_protocol_err(mut c, "empty COM_STMT_PREPARE response")
+    }
+    if c.packet.view_of()[0u64] == PKT_ERR {
+        fail conn_decode_err_packet(mut c)
+    }
+    let ok: StmtPrepareOk = try { decode_stmt_prepare_ok(c.packet.view_of())? } catch {
+        err => {
+            c.closed = true
+            fail err
+        }
+    }
+    let deprecate_eof: bool = (c.capabilities & CLIENT_DEPRECATE_EOF) != 0u32
+    let params: Vec<ColumnDesc> = if ok.num_params > 0u16 {
+        let ps: Vec<ColumnDesc> = conn_read_columns(mut c, mut seq, ok.num_params.to_u64())?
+        if !deprecate_eof {
+            conn_read_eof_or_err(mut c, mut seq)?
+        }
+        ps
+    } else {
+        []
+    }
+    let columns: Vec<ColumnDesc> = if ok.num_columns > 0u16 {
+        let cs: Vec<ColumnDesc> = conn_read_columns(mut c, mut seq, ok.num_columns.to_u64())?
+        if !deprecate_eof {
+            conn_read_eof_or_err(mut c, mut seq)?
+        }
+        cs
+    } else {
+        []
+    }
+    PreparedStmt {
+        id: ok.stmt_id,
+        conn_id: c.conn_id,
+        reset_epoch: c.reset_epoch,
+        num_params: ok.num_params,
+        invalidates_cache: sql_invalidates_stmt_cache(sql),
+        is_call: sql_is_call_stmt(sql),
+        params,
+        columns,
+    }
+}
+
+priv fn conn_execute_raw(
+    mut c: Conn,
+    server_stmt_id: u32,
+    expected_params: u64,
+    params: [Param],
+    want_rows: bool,
+    invalidates_cache: bool,
+    is_call: bool,
+) -> QueryResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_require_ready(c)?
+    if params.len() != expected_params {
+        fail Error.Codec("parameter count mismatch for prepared statement")
+    }
+    c.payload.clear()
+    defer c.payload.zeroize()
+    encode_com_stmt_execute(server_stmt_id, params, mut c.payload)?
+    let seq: u8 = conn_send_staged(mut c, true, true)?
+    c.payload.zeroize()
+    let res: Result<QueryResult, Error> = try {
+        .Ok(conn_read_resultset(mut c, mut seq, true, want_rows)?)
+    } catch {
+        err => .Err(err)
+    }
+    if invalidates_cache && !c.closed {
+        c.clear_stmt_cache()
+    }
+    match move res {
+        .Ok(qr) => move qr,
+        .Err(err) => {
+            if is_call && (c.in_tx_scope || c.savepoint_depth > 0u64) && (err is Error.Server(_)) {
+                c.tx_aborted = true
+            }
+            fail err
+        }
+    }
+}
+
+priv fn conn_prepare_or_fallback(
+    mut c: Conn,
+    sql: str,
+    allow_text_fallback: bool,
+) -> Option<PreparedStmt> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let evicted_on_limit: bool = false
+    while true {
+        let prep_res: Result<PreparedStmt, Error> = try {
+            .Ok(conn_prepare_raw(mut c, sql)?)
+        } catch {
+            err => .Err(err)
+        }
+        match move prep_res {
+            .Ok(stmt) => return .Some(move stmt),
+            .Err(err) => {
+                if !c.closed {
+                    let is_unsupported: bool = if err is Error.Server(srv) {
+                        srv.code == ER_UNSUPPORTED_PS
+                    } else {
+                        false
+                    }
+                    if allow_text_fallback && is_unsupported {
+                        return .None
+                    }
+                    let is_stmt_limit: bool = if err is Error.Server(srv) {
+                        srv.code == ER_MAX_PREPARED_STMT_COUNT_REACHED
+                    } else {
+                        false
+                    }
+                    if is_stmt_limit && !evicted_on_limit && c.cache.len() > 0u64 {
+                        // Evict one LRU entry and retry `COM_STMT_PREPARE` once (flushing its
+                        // `COM_STMT_CLOSE` before the retry) when the server hit
+                        // `max_prepared_stmt_count` (`1461`).
+                        cache_evict_lru(mut c)
+                        evicted_on_limit = true
+                        continue
+                    }
+                }
+                fail err
+            }
+        }
+    }
+    .None
+}
+
+priv fn conn_run_statement(
+    mut c: Conn,
+    sql: str,
+    params: [Param],
+    stmt_id: u64,
+    prepare: PrepareMode,
+    want_rows: bool,
+) -> QueryResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_require_ready(c)?
+    if params.len() == 0u64 && stmt_id == 0u64 {
+        return conn_run_text_query(mut c, sql, want_rows)?
+    }
+    let allow_text_fallback: bool = params.len() == 0u64
+    let invalidates: bool = sql_invalidates_stmt_cache(sql)
+    let is_call: bool = sql_is_call_stmt(sql)
+    let use_cache: bool = cache_can_use(c, stmt_id, prepare)
+    if use_cache {
+        match cache_lookup(c, stmt_id, sql) {
+            .Hit { server_stmt_id, num_params, lru_slot } => {
+                lru_touch(mut c, lru_slot)
+                let exec_res: Result<QueryResult, Error> = try {
+                    .Ok(conn_execute_raw(mut c, server_stmt_id, num_params.to_u64(), params, want_rows, invalidates, is_call)?)
+                } catch {
+                    err => .Err(err)
+                }
+                match move exec_res {
+                    .Ok(res) => return move res,
+                    .Err(err) => {
+                        let is_reprepare: bool = if !c.last_result_started && !is_call {
+                            if err is Error.Server(srv) {
+                                srv.code == ER_NEED_REPREPARE && srv.sql_state == "HY000"
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                        if !is_reprepare || c.closed {
+                            fail err
+                        }
+                        // Retry `ER_NEED_REPREPARE` (1615, SQLSTATE HY000) once for a cached entry,
+                        // only on the initial response packet (before resultset metadata) and never
+                        // for `CALL` or executable comments.
+                        cache_remove_key(mut c, stmt_id)
+                        let fresh: PreparedStmt = match conn_prepare_or_fallback(mut c, sql, allow_text_fallback)? {
+                            .Some(s) => move s,
+                            .None => return conn_run_text_query(mut c, sql, want_rows)?,
+                        }
+                        let new_id: u32 = fresh.id
+                        let new_params: u16 = fresh.num_params
+                        cache_insert(mut c, stmt_id, new_id, sql, new_params)
+                        let retry_res: Result<QueryResult, Error> = try {
+                            .Ok(conn_execute_raw(mut c, new_id, new_params.to_u64(), params, want_rows, invalidates, is_call)?)
+                        } catch {
+                            err2 => .Err(err2)
+                        }
+                        match move retry_res {
+                            .Ok(res2) => return move res2,
+                            .Err(err2) => {
+                                if !c.last_result_started {
+                                    let again: bool = if err2 is Error.Server(srv2) {
+                                        srv2.code == ER_NEED_REPREPARE && srv2.sql_state == "HY000"
+                                    } else {
+                                        false
+                                    }
+                                    if again && !c.closed {
+                                        cache_remove_key(mut c, stmt_id)
+                                    }
+                                }
+                                fail err2
+                            }
+                        }
+                    }
+                }
+            }
+            .Miss => {
+                let prepared: PreparedStmt = match conn_prepare_or_fallback(mut c, sql, allow_text_fallback)? {
+                    .Some(s) => move s,
+                    .None => return conn_run_text_query(mut c, sql, want_rows)?,
+                }
+                let new_id: u32 = prepared.id
+                let new_params: u16 = prepared.num_params
+                cache_insert(mut c, stmt_id, new_id, sql, new_params)
+                return conn_execute_raw(mut c, new_id, new_params.to_u64(), params, want_rows, invalidates, is_call)?
+            }
+            .Collision => {
+                // Execute uncached without disturbing or evicting the colliding cached entry.
+            }
+        }
+    }
+    let prepared: PreparedStmt = match conn_prepare_or_fallback(mut c, sql, allow_text_fallback)? {
+        .Some(s) => move s,
+        .None => return conn_run_text_query(mut c, sql, want_rows)?,
+    }
+    let temp_id: u32 = prepared.id
+    let temp_params: u64 = prepared.num_params.to_u64()
+    defer {
+        if !c.closed {
+            c.pending_closes.push(temp_id)
+        }
+    }
+    conn_execute_raw(mut c, temp_id, temp_params, params, want_rows, invalidates, is_call)?
+}
+
+priv fn check_stmt_owner(c: Conn, stmt: PreparedStmt) fails { Error } {
+    if stmt.conn_id == 0u64 || stmt.conn_id != c.conn_id || stmt.reset_epoch != c.reset_epoch {
+        fail Error.Codec("prepared statement belongs to another connection or was invalidated by reset")
+    }
+}
+
+// --- Public command API ---
+
+/// Sends `COM_PING` (`0x0E`) and waits for the server's `OK_Packet`.
+pub fn Conn.ping(mut c: Conn) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.closed { fail .Closed }
+    c.payload.clear()
+    defer c.payload.zeroize()
+    encode_com_ping(mut c.payload)
+    let seq: u8 = conn_send_staged(mut c, true, true)?
+    c.payload.zeroize()
+    let _ = conn_read_ok_or_err(mut c, mut seq)?
+}
+
+/// Switches the active schema using `COM_INIT_DB` (`0x02`), clearing the prepared-statement cache
+/// on success so statements prepared against the previous default database are never reused.
+pub fn Conn.use_database(mut c: Conn, database: str) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_require_ready(c)?
+    c.payload.clear()
+    defer c.payload.zeroize()
+    encode_com_init_db(database, mut c.payload)?
+    let seq: u8 = conn_send_staged(mut c, true, true)?
+    c.payload.zeroize()
+    let _ = conn_read_ok_or_err(mut c, mut seq)?
+    c.clear_stmt_cache()
+}
+
+/// Resets server session state via `COM_RESET_CONNECTION` (`0x1F`), clearing the prepared-statement
+/// cache (and pending closes) and bumping the connection's `reset_epoch` so previously issued
+/// `PreparedStmt` handles are rejected locally.
+pub fn Conn.reset(mut c: Conn) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.closed { fail .Closed }
+    if c.in_tx_scope || c.savepoint_depth > 0u64 || c.tx_aborted {
+        fail Error.Protocol("cannot reset connection inside an active or aborted transaction scope")
+    }
+    c.payload.clear()
+    defer c.payload.zeroize()
+    encode_com_reset_connection(mut c.payload)
+    // `COM_RESET_CONNECTION` releases all server-side prepared statements on success; clear
+    // `pending_closes` only after the server replies `OK`.
+    let seq: u8 = conn_send_staged(mut c, false, true)?
+    c.payload.zeroize()
+    let _ = conn_read_ok_or_err(mut c, mut seq)?
+    c.cache.clear()
+    cache_lru_clear(mut c)
+    c.pending_closes.clear()
+    c.in_tx_scope = false
+    c.savepoint_depth = 0u64
+    c.tx_aborted = false
+    c.reset_epoch = c.reset_epoch.wrapping_add(1u64)
+}
+
+/// Executes a single SQL statement via the text protocol (`COM_QUERY`, `0x03`).
+///
+/// Rejects `LOCAL INFILE` (`0xFB`) requests with `Error.Protocol` and marks `c` closed.
+pub fn Conn.simple_query(mut c: Conn, sql: str) -> QueryResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_run_text_query(mut c, sql, true)?
+}
+
+/// Executes `sql` with `params` and returns its `ExecResult` (draining any returned rows to keep
+/// the wire stream synchronized).
+///
+/// Parameterless calls with `stmt_id == 0` use `COM_QUERY` in 1 RTT. When `params` is empty and
+/// `stmt_id != 0`, `ER_UNSUPPORTED_PS` (`1295`) falls back to `COM_QUERY` without caching; calls
+/// with non-empty `params` never fall back to `COM_QUERY`. When `prepare` (and `Config.prepare`)
+/// is `Auto`, `max_cached_stmts > 0`, and `stmt_id != 0`, the statement is cached in the bounded
+/// LRU cache (verified against exact `sql`; hash collisions execute uncached), and a cached hit
+/// failing with `ER_NEED_REPREPARE` (`1615`) is re-prepared and retried once.
+pub fn Conn.exec(
+    mut c: Conn,
+    sql: str,
+    params: [Param],
+    stmt_id: u64 = 0u64,
+    prepare: PrepareMode = .Auto,
+) -> ExecResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let res: QueryResult = conn_run_statement(mut c, sql, params, stmt_id, prepare, false)?
+    query_result_to_exec(move res)
+}
+
+/// Executes `sql` with `params` and returns its `QueryResult`.
+///
+/// Follows the same `COM_QUERY` fast path, `ER_UNSUPPORTED_PS` (`1295`) parameterless fallback,
+/// bounded LRU caching, and single `ER_NEED_REPREPARE` (`1615`) retry rules as `Conn.exec`.
+pub fn Conn.query(
+    mut c: Conn,
+    sql: str,
+    params: [Param],
+    stmt_id: u64 = 0u64,
+    prepare: PrepareMode = .Auto,
+) -> QueryResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_run_statement(mut c, sql, params, stmt_id, prepare, true)?
+}
+
+/// Prepares `sql` via `COM_STMT_PREPARE` (`0x16`) and returns an owned `PreparedStmt` handle bound
+/// to this connection and its current `reset_epoch`.
+pub fn Conn.prepare(mut c: Conn, sql: str) -> PreparedStmt needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    match conn_prepare_or_fallback(mut c, sql, false)? {
+        .Some(stmt) => move stmt,
+        .None => fail Error.Unsupported("statement cannot be prepared"),
+    }
+}
+
+/// Executes an explicit `PreparedStmt` via `COM_STMT_EXECUTE` (`0x17`) and returns `ExecResult`.
+pub fn Conn.exec_stmt(mut c: Conn, stmt: PreparedStmt, params: [Param]) -> ExecResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_require_ready(c)?
+    check_stmt_owner(c, stmt)?
+    let res: QueryResult = conn_execute_raw(mut c, stmt.id, stmt.num_params.to_u64(), params, false, stmt.invalidates_cache, stmt.is_call)?
+    query_result_to_exec(move res)
+}
+
+/// Executes an explicit `PreparedStmt` via `COM_STMT_EXECUTE` (`0x17`) and returns `QueryResult`.
+pub fn Conn.query_stmt(mut c: Conn, stmt: PreparedStmt, params: [Param]) -> QueryResult needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    conn_require_ready(c)?
+    check_stmt_owner(c, stmt)?
+    conn_execute_raw(mut c, stmt.id, stmt.num_params.to_u64(), params, true, stmt.invalidates_cache, stmt.is_call)?
+}
+
+/// Resets server-side data on an explicit `PreparedStmt` via `COM_STMT_RESET` (`0x1A`).
+pub fn Conn.reset_stmt(mut c: Conn, stmt: PreparedStmt) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.closed { fail .Closed }
+    check_stmt_owner(c, stmt)?
+    c.payload.clear()
+    defer c.payload.zeroize()
+    encode_com_stmt_reset(stmt.id, mut c.payload)
+    let seq: u8 = conn_send_staged(mut c, true, true)?
+    c.payload.zeroize()
+    let _ = conn_read_ok_or_err(mut c, mut seq)?
+}
+
+/// Closes an explicit `PreparedStmt` immediately via `COM_STMT_CLOSE` (`0x19`, no server reply),
+/// flushing any previously queued cache closes alongside it.
+pub fn Conn.close_stmt(mut c: Conn, move stmt: PreparedStmt) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    if c.closed { fail .Closed }
+    check_stmt_owner(c, stmt)?
+    c.payload.clear()
+    defer c.payload.zeroize()
+    encode_com_stmt_close(stmt.id, mut c.payload)
+    let _ = conn_send_staged(mut c, true, true)?
+    c.payload.zeroize()
+}
+
+/// Sends `COM_QUIT` (`0x01`) when the connection is still healthy, wipes retained scratch
+/// buffers, and closes the transport.
+pub fn Conn.close(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let Conn { transport, rx, tx, payload, packet, closed, .. } = move c
+    rx.zeroize()
+    tx.zeroize()
+    payload.zeroize()
+    packet.zeroize()
+    let failed: bool = if closed {
+        true
+    } else {
+        let quit: [u8; 5] = [1u8, 0u8, 0u8, 0u8, COM_QUIT]
+        let sent: Result<(), Error> = try {
+            transport_write_all(mut transport, quit)?
+            .Ok(())
+        } catch {
+            err => .Err(err)
+        }
+        sent is .Err(_)
+    }
+    transport_close(move transport, failed)
+}

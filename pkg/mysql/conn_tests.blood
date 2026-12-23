@@ -1,0 +1,1748 @@
+/// Hermetic connection, transport, prepared-statement, and transaction tests for `pkg/mysql`.
+///
+/// Uses `std.sim.SimNet` for deterministic in-memory framing/auth/cache/tx tests (verifying zero
+/// leaked sockets via `std.sim.NetCtrl.open_socket_count()`) and real loopback TCP / Unix-domain
+/// sockets with `std.tasks.PoolTasks` for full TLS 1.3 upgrade and `connect_unix` tests.
+namespace mysql
+
+priv const TEST_SCRAMBLE: [u8; 20] = [
+    0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8,
+    0x39u8, 0x30u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8,
+    0x47u8, 0x48u8, 0x49u8, 0x4au8,
+]
+
+priv const TEST_SCRAMBLE_2: [u8; 20] = [
+    0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8,
+    0x69u8, 0x6au8, 0x6bu8, 0x6cu8, 0x6du8, 0x6eu8, 0x6fu8, 0x70u8,
+    0x71u8, 0x72u8, 0x73u8, 0x74u8,
+]
+
+priv const BASE_SERVER_CAPS: u32 =
+    CLIENT_LONG_PASSWORD
+    | CLIENT_FOUND_ROWS
+    | CLIENT_LONG_FLAG
+    | CLIENT_CONNECT_WITH_DB
+    | CLIENT_PROTOCOL_41
+    | CLIENT_TRANSACTIONS
+    | CLIENT_SECURE_CONNECTION
+    | CLIENT_PLUGIN_AUTH
+    | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
+    | CLIENT_DEPRECATE_EOF
+
+// Ed25519 test CA and leaf certificate for `example.test` (valid 2026-12-10..2036-12-07).
+priv const TLS_TEST_LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const TLS_TEST_ROOT: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+priv const TLS_TEST_KEY: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+
+priv fn conn_test_hex(s: str) -> Vec<u8> { std.text.from_hex(s) ?? [] }
+
+priv fn test_roots() -> tls.TrustStore fails { tls.CertRejected } {
+    let roots: tls.TrustStore = tls.TrustStore.new()
+    let root: Vec<u8> = conn_test_hex(TLS_TEST_ROOT)
+    roots.insert_der(root.view_of())?
+    roots
+}
+
+priv fn test_tls_server() -> tls.TlsServer fails { tls.ServerConfigError } {
+    let raw_key: Vec<u8> = conn_test_hex(TLS_TEST_KEY)
+    let key: tls.ServerKey = tls.ServerKey.ed25519(tls.array32(raw_key.view_of()))
+    std.crypto.Wipe.wipe_in_place(mut raw_key)
+    tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [conn_test_hex(TLS_TEST_LEAF)], key, names: ["example.test"] }],
+        fallback: .Some(0u64),
+        alpn: [],
+    })?
+}
+
+priv fn sim_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let client_fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let server_fd: std.os.Fd = try { std.sys.Net.accept(listener)? } catch {
+        err => {
+            std.sys.Net.close_quiet(move client_fd)
+            fail err
+        }
+    }
+    (client_fd, server_fd)
+}
+
+priv fn srv_send(sfd: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    let res: Result<(), std.sys.IoError> = try { std.sys.Net.send(sfd, data)?; .Ok(()) } catch { err => .Err(err) }
+    assert res is .Ok(())
+}
+
+priv fn srv_read_avail(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while std.sys.Net.readable(fd)? > 0u64 {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+        if n == 0u64 { break }
+    }
+    buf.into_vec()
+}
+
+priv struct RawPacket {
+    seq: u8,
+    body: Vec<u8>,
+}
+
+priv fn parse_raw_packets(raw: [u8]) -> Vec<RawPacket> {
+    let out: Vec<RawPacket> = []
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        assert raw.len() - pos >= 4u64
+        let plen: u64 = std.bytes.load_u24_le(raw, pos).to_u64()
+        let seq: u8 = raw[pos + 3u64]
+        pos += 4u64
+        assert raw.len() - pos >= plen
+        out.push(RawPacket { seq, body: std.slice.to_vec(raw[pos..(pos + plen)]) })
+        pos += plen
+    }
+    out
+}
+
+priv fn push_frame(payload: [u8], mut seq: u8, mut out: std.bytes.Bytes) {
+    out.push_u24_le(payload.len().to_u32())
+    out.push_byte(seq)
+    out.push_bytes(payload)
+    seq = wrapping_inc_u8(seq)
+}
+
+priv fn push_handshake(
+    version: str,
+    conn_id: u32,
+    caps: u32,
+    scramble: [u8],
+    plugin: str,
+    mut out: std.bytes.Bytes,
+) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(PROTOCOL_VERSION)
+    b.push_str(version)
+    b.push_byte(0u8)
+    b.push_u32_le(conn_id)
+    b.push_bytes(scramble[0u64..8u64])
+    b.push_byte(0u8)
+    b.push_u16_le((caps & 0xFFFFu32).to_u16())
+    b.push_byte(UTF8MB4_GENERAL_CI)
+    b.push_u16_le(STATUS_AUTOCOMMIT)
+    b.push_u16_le((caps >> 16u32).to_u16())
+    b.push_byte(if (caps & CLIENT_PLUGIN_AUTH) != 0u32 { 21u8 } else { 0u8 })
+    let pad: u64 = b.len()
+    b.resize(pad + 10u64, 0u8)
+    b.push_bytes(scramble[8u64..20u64])
+    b.push_byte(0u8)
+    if (caps & CLIENT_PLUGIN_AUTH) != 0u32 {
+        b.push_str(plugin)
+        b.push_byte(0u8)
+    }
+    let seq: u8 = 0u8
+    push_frame(b.view_of(), mut seq, mut out)
+}
+
+priv fn push_ok(
+    affected: u64,
+    last_id: u64,
+    status: u16,
+    warnings: u16,
+    info: str,
+    mut seq: u8,
+    mut out: std.bytes.Bytes,
+) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(PKT_OK)
+    encode_lenenc_int(affected, mut b)
+    encode_lenenc_int(last_id, mut b)
+    b.push_u16_le(status)
+    b.push_u16_le(warnings)
+    if info.len() > 0u64 { b.push_str(info) }
+    push_frame(b.view_of(), mut seq, mut out)
+}
+
+priv fn push_ok_eof_tag(status: u16, warnings: u16, mut seq: u8, mut out: std.bytes.Bytes) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(PKT_EOF)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u16_le(status)
+    b.push_u16_le(warnings)
+    push_frame(b.view_of(), mut seq, mut out)
+}
+
+priv fn push_eof(warnings: u16, status: u16, mut seq: u8, mut out: std.bytes.Bytes) {
+    let b: [u8; 5] = [
+        PKT_EOF,
+        (warnings & 0xFFu16).to_u8(),
+        (warnings >> 8u16).to_u8(),
+        (status & 0xFFu16).to_u8(),
+        (status >> 8u16).to_u8(),
+    ]
+    push_frame(b, mut seq, mut out)
+}
+
+priv fn push_err(code: u16, state: str, msg: str, mut seq: u8, mut out: std.bytes.Bytes) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(PKT_ERR)
+    b.push_u16_le(code)
+    if state.len() == 5u64 {
+        b.push_byte('#')
+        b.push_str(state)
+    }
+    b.push_str(msg)
+    push_frame(b.view_of(), mut seq, mut out)
+}
+
+priv fn push_col_def(name: str, charset: u16, ftype: u8, flags: u16, mut seq: u8, mut out: std.bytes.Bytes) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_lenenc_bytes("def", mut b)
+    encode_lenenc_bytes("app", mut b)
+    encode_lenenc_bytes("t", mut b)
+    encode_lenenc_bytes("t", mut b)
+    encode_lenenc_bytes(name, mut b)
+    encode_lenenc_bytes(name, mut b)
+    encode_lenenc_int(12u64, mut b)
+    b.push_u16_le(charset)
+    b.push_u32_le(20u32)
+    b.push_byte(ftype)
+    b.push_u16_le(flags)
+    b.push_byte(0u8)
+    b.push_u16_le(0u16)
+    push_frame(b.view_of(), mut seq, mut out)
+}
+
+priv fn push_prepare_ok(
+    stmt_id: u32,
+    num_cols: u16,
+    num_params: u16,
+    deprecate_eof: bool,
+    mut seq: u8,
+    mut out: std.bytes.Bytes,
+) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(PKT_OK)
+    b.push_u32_le(stmt_id)
+    b.push_u16_le(num_cols)
+    b.push_u16_le(num_params)
+    b.push_byte(0u8)
+    b.push_u16_le(0u16)
+    push_frame(b.view_of(), mut seq, mut out)
+    for _ in 0u64..num_params.to_u64() {
+        push_col_def("?", 45u16, TYPE_LONGLONG, 0u16, mut seq, mut out)
+    }
+    if num_params > 0u16 && !deprecate_eof {
+        push_eof(0u16, STATUS_AUTOCOMMIT, mut seq, mut out)
+    }
+    for _ in 0u64..num_cols.to_u64() {
+        push_col_def("v", 45u16, TYPE_LONGLONG, 0u16, mut seq, mut out)
+    }
+    if num_cols > 0u16 && !deprecate_eof {
+        push_eof(0u16, STATUS_AUTOCOMMIT, mut seq, mut out)
+    }
+}
+
+priv fn base_config(max_cached: u64) -> Config {
+    Config {
+        host: "127.0.0.1",
+        user: "alice",
+        password: "secret",
+        database: "app",
+        sslmode: .Disable,
+        max_cached_stmts: max_cached,
+    }
+}
+
+priv fn open_ready_conn_caps(max_cached: u64, caps: u32) -> (Conn, std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError, Error } {
+    let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_handshake("8.4.0-test", 77u32, caps, TEST_SCRAMBLE, AUTH_PLUGIN_NATIVE, mut wire)
+    let seq: u8 = 2u8
+    push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut seq, mut wire)
+    srv_send(sfd, wire.view_of())
+    let conn: Conn = try { connect_with_stream(base_config(max_cached), TcpTransport.new(move cfd))? } catch {
+        err => {
+            std.sys.Net.close_quiet(move sfd)
+            fail err
+        }
+    }
+    let _ = srv_read_avail(sfd) ?? []
+    (conn, sfd)
+}
+
+priv fn open_ready_conn(max_cached: u64) -> (Conn, std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { std.sys.IoError, Error } {
+    open_ready_conn_caps(max_cached, BASE_SERVER_CAPS)?
+}
+
+priv fn body_str(pkt: RawPacket) -> str {
+    std.bytes.to_str(pkt.body.view_of()[1u64..]) ?? ""
+}
+
+test "plain native handshake, getters, close COM_QUIT, and early ERR_Packet" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_handshake("8.4.1", 4242u32, BASE_SERVER_CAPS, TEST_SCRAMBLE, AUTH_PLUGIN_NATIVE, mut wire)
+            let seq: u8 = 2u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut seq, mut wire)
+            srv_send(sfd, wire.view_of())
+
+            {
+                let conn: Conn = connect_with_stream(base_config(8u64), TcpTransport.new(move cfd))?
+                defer conn.close()
+                assert conn.connection_id() == 4242u32
+                assert conn.server_version() == "8.4.1"
+                assert conn.tx_status() == .Idle
+                assert !conn.is_tls()
+                assert !conn.is_closed()
+                assert conn.cached_stmt_count() == 0u64
+
+                let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+                assert sent.len() == 1u64
+                assert sent[0u64].seq == 1u8
+                let caps: u32 = std.bytes.load_u32_le(sent[0u64].body.view_of(), 0u64)
+                assert (caps & CLIENT_FORBIDDEN_MASK) == 0u32
+                assert (caps & CLIENT_SSL) == 0u32
+                assert (caps & CLIENT_PROTOCOL_41) != 0u32
+            }
+            let quit: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            assert quit.len() == 1u64
+            assert quit[0u64].seq == 0u8
+            assert quit[0u64].body.len() == 1u64 && quit[0u64].body[0u64] == COM_QUIT
+        }
+
+        // Early 0xFF ERR_Packet during greeting fails Error.Server with zero bytes sent.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+            let seq: u8 = 0u8
+            push_err(1040u16, "08004", "Too many connections", mut seq, mut wire)
+            srv_send(sfd, wire.view_of())
+
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(base_config(0u64), TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { err => .Err(err) }
+            match res {
+                .Err(.Server(srv)) => {
+                    assert srv.code == 1040u16
+                    assert srv.sql_state == "08004"
+                }
+                _ => assert false,
+            }
+            assert srv_read_avail(sfd)?.len() == 0u64
+        }
+
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "caching_sha2_password fast auth, plaintext full-auth refusal, AuthSwitch, and loop cap" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        // Fast auth [0x01, 0x03] -> OK succeeds over plaintext TCP.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_handshake("8.4.0", 1u32, BASE_SERVER_CAPS, TEST_SCRAMBLE, AUTH_PLUGIN_CACHING_SHA2, mut wire)
+            let seq: u8 = 2u8
+            let fast_ok: [u8; 2] = [PKT_AUTH_MORE_DATA, AUTH_MORE_FAST_OK]
+            push_frame(fast_ok, mut seq, mut wire)
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut seq, mut wire)
+            srv_send(sfd, wire.view_of())
+            let conn: Conn = connect_with_stream(base_config(0u64), TcpTransport.new(move cfd))?
+            conn.close()
+        }
+
+        // Full auth [0x01, 0x04] over plaintext TCP fails closed Error.Auth (only HandshakeResponse41 sent).
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_handshake("8.4.0", 2u32, BASE_SERVER_CAPS, TEST_SCRAMBLE, AUTH_PLUGIN_CACHING_SHA2, mut wire)
+            let seq: u8 = 2u8
+            let full_auth: [u8; 2] = [PKT_AUTH_MORE_DATA, AUTH_MORE_FULL_AUTH]
+            push_frame(full_auth, mut seq, mut wire)
+            srv_send(sfd, wire.view_of())
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(base_config(0u64), TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { err => .Err(err) }
+            assert res is .Err(.Auth(_))
+            let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            assert sent.len() == 1u64
+        }
+
+        // AuthSwitchRequest from caching_sha2_password -> mysql_native_password succeeds.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_handshake("8.4.0", 3u32, BASE_SERVER_CAPS, TEST_SCRAMBLE, AUTH_PLUGIN_CACHING_SHA2, mut wire)
+            let seq: u8 = 2u8
+            let sw: std.bytes.Bytes = std.bytes.Bytes.new()
+            sw.push_byte(PKT_EOF)
+            sw.push_str(AUTH_PLUGIN_NATIVE)
+            sw.push_byte(0u8)
+            sw.push_bytes(TEST_SCRAMBLE_2)
+            sw.push_byte(0u8)
+            push_frame(sw.view_of(), mut seq, mut wire)
+            let ok_seq: u8 = 4u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut ok_seq, mut wire)
+            srv_send(sfd, wire.view_of())
+            let conn: Conn = connect_with_stream(base_config(0u64), TcpTransport.new(move cfd))?
+            defer conn.close()
+            let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            assert sent.len() == 2u64
+            assert sent[1u64].seq == 3u8
+            let expected: Vec<u8> = native_password_response("secret", TEST_SCRAMBLE_2)?
+            assert sent[1u64].body.view_of().eq(expected.view_of())
+        }
+
+        // Exceeding MAX_AUTH_SWITCHES (2) fails with Error.Auth.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_handshake("8.4.0", 4u32, BASE_SERVER_CAPS, TEST_SCRAMBLE, AUTH_PLUGIN_NATIVE, mut wire)
+            for round in 0u64..3u64 {
+                let sseq: u8 = (2u64 + round * 2u64).to_u8()
+                let sw: std.bytes.Bytes = std.bytes.Bytes.new()
+                sw.push_byte(PKT_EOF)
+                sw.push_str(AUTH_PLUGIN_NATIVE)
+                sw.push_byte(0u8)
+                sw.push_bytes(TEST_SCRAMBLE_2)
+                sw.push_byte(0u8)
+                push_frame(sw.view_of(), mut sseq, mut wire)
+            }
+            srv_send(sfd, wire.view_of())
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(base_config(0u64), TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { err => .Err(err) }
+            assert res is .Err(.Auth(_))
+        }
+
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "SSLRequest negotiation, no-downgrade, TLS 1.3 error mapping, and handshake timeout" {
+    // Explicit #177 mapping for VersionDowngrade and ProtocolVersion alert (70).
+    let vd: Error = map_tls_err(tls.Error.Protocol { rule: tls.Rule.VersionDowngrade, at: tls.Phase.ServerHello })
+    match vd {
+        .Tls(msg) => {
+            assert msg.contains("TLS 1.3")
+            assert msg.contains("#177")
+        }
+        _ => assert false,
+    }
+    let pa: Error = map_tls_err(tls.Error.Alert { code: tls.Alert.ProtocolVersion.code(), at: tls.Phase.ServerHello })
+    match pa {
+        .Tls(msg) => {
+            assert msg.contains("TLS 1.3")
+            assert msg.contains("#177")
+        }
+        _ => assert false,
+    }
+
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        // Prefer without CLIENT_SSL stays plaintext.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_handshake("8.4.0", 10u32, BASE_SERVER_CAPS, TEST_SCRAMBLE, AUTH_PLUGIN_NATIVE, mut wire)
+            let seq: u8 = 2u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut seq, mut wire)
+            srv_send(sfd, wire.view_of())
+            let config: Config = base_config(0u64)
+            config.sslmode = .Prefer
+            let conn: Conn = connect_with_stream(config, TcpTransport.new(move cfd))?
+            assert !conn.is_tls()
+            conn.close()
+        }
+
+        // Prefer with CLIENT_SSL + pipelined TLS protocol_version alert fails Error.Tls (no downgrade,
+        // and proves zero speculative over-read of HandshakeV10).
+        {
+            let roots: tls.TrustStore = test_roots()?
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_handshake("8.4.0", 11u32, BASE_SERVER_CAPS | CLIENT_SSL, TEST_SCRAMBLE, AUTH_PLUGIN_NATIVE, mut wire)
+            // TLS fatal alert record: protocol_version (70 = 0x46).
+            let alert: [u8; 7] = [0x15u8, 0x03u8, 0x03u8, 0x00u8, 0x02u8, 0x02u8, 0x46u8]
+            wire.push_bytes(alert)
+            srv_send(sfd, wire.view_of())
+            let config: Config = base_config(0u64)
+            config.host = "example.test"
+            config.sslmode = .Prefer
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream_roots(config, TcpTransport.new(move cfd), move roots)?
+                c.close()
+                .Ok(())
+            } catch { err => .Err(err) }
+            match res {
+                .Err(.Tls(msg)) => {
+                    assert msg.contains("TLS 1.3")
+                    assert msg.contains("#177")
+                }
+                _ => assert false,
+            }
+            let sent: Vec<u8> = srv_read_avail(sfd)?
+            // 36-byte SSLRequest (len=32, seq=1) immediately followed by TLS ClientHello (0x16 0x03 0x01).
+            assert sent.len() > 40u64
+            assert sent[0u64] == 32u8 && sent[1u64] == 0u8 && sent[2u64] == 0u8 && sent[3u64] == 1u8
+            let ssl_caps: u32 = std.bytes.load_u32_le(sent.view_of(), 4u64)
+            assert (ssl_caps & CLIENT_SSL) != 0u32
+            assert sent[36u64] == 0x16u8 && sent[37u64] == 0x03u8 && sent[38u64] == 0x01u8
+        }
+
+        // Require when server omits CLIENT_SSL fails Error.Tls without sending password.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_handshake("8.4.0", 12u32, BASE_SERVER_CAPS, TEST_SCRAMBLE, AUTH_PLUGIN_NATIVE, mut wire)
+            srv_send(sfd, wire.view_of())
+            let config: Config = base_config(0u64)
+            config.sslmode = .Require
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(config, TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { err => .Err(err) }
+            assert res is .Err(.Tls(_))
+            assert srv_read_avail(sfd)?.len() == 0u64
+        }
+
+        // VerifyFull rejects IP literal before reading or writing.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let config: Config = base_config(0u64)
+            config.host = "127.0.0.1"
+            config.sslmode = .VerifyFull
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(config, TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { err => .Err(err) }
+            assert res is .Err(.Tls(_))
+            assert srv_read_avail(sfd)?.len() == 0u64
+        }
+
+        // Handshake timeout on silent server maps to Error.Timeout.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let config: Config = base_config(0u64)
+            config.connect_timeout_ms = 25u64
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(config, TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { err => .Err(err) }
+            assert res is .Err(.Timeout(_))
+        }
+
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "simple_query with and without CLIENT_DEPRECATE_EOF, LOCAL INFILE refusal, and sequence mismatch" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        // With CLIENT_DEPRECATE_EOF.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+            let seq: u8 = 1u8
+            let cc: [u8; 1] = [1u8]
+            push_frame(cc, mut seq, mut wire)
+            push_col_def("name", 45u16, TYPE_VAR_STRING, 0u16, mut seq, mut wire)
+            let row: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_lenenc_bytes("alice", mut row)
+            push_frame(row.view_of(), mut seq, mut wire)
+            push_ok_eof_tag(STATUS_AUTOCOMMIT, 0u16, mut seq, mut wire)
+            srv_send(sfd, wire.view_of())
+
+            let res: QueryResult = conn.simple_query("SELECT 'alice' AS name")?
+            assert res.columns.len() == 1u64 && res.columns[0u64].name == "name"
+            assert res.rows.len() == 1u64
+            assert res.rows[0u64][0u64] == Value.Text("alice")
+        }
+
+        // Without CLIENT_DEPRECATE_EOF (both intermediate and trailing EOF_Packet).
+        {
+            let legacy_caps: u32 = BASE_SERVER_CAPS & (CLIENT_DEPRECATE_EOF ^ 0xFFFF_FFFFu32)
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_caps(0u64, legacy_caps)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+            let seq: u8 = 1u8
+            let cc: [u8; 1] = [1u8]
+            push_frame(cc, mut seq, mut wire)
+            push_col_def("n", 63u16, TYPE_LONG, 0u16, mut seq, mut wire)
+            push_eof(0u16, STATUS_AUTOCOMMIT, mut seq, mut wire)
+            let row: std.bytes.Bytes = std.bytes.Bytes.new()
+            encode_lenenc_bytes("42", mut row)
+            push_frame(row.view_of(), mut seq, mut wire)
+            push_eof(1u16, STATUS_AUTOCOMMIT, mut seq, mut wire)
+            srv_send(sfd, wire.view_of())
+
+            let res: QueryResult = conn.simple_query("SELECT 42 AS n")?
+            assert res.warnings == 1u16
+            assert res.rows.len() == 1u64
+            assert res.rows[0u64][0u64] == Value.Int(42i64)
+        }
+
+        // LOCAL INFILE (0xFB) fails Error.Protocol and marks Conn closed.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+            let seq: u8 = 1u8
+            let li: std.bytes.Bytes = std.bytes.Bytes.new()
+            li.push_byte(PKT_LOCAL_INFILE)
+            li.push_str("/etc/passwd")
+            push_frame(li.view_of(), mut seq, mut wire)
+            srv_send(sfd, wire.view_of())
+
+            let r1: Result<QueryResult, Error> = try { .Ok(conn.simple_query("LOAD DATA LOCAL INFILE '/etc/passwd' INTO TABLE t")?) } catch { err => .Err(err) }
+            assert r1 is .Err(.Protocol(_))
+            assert conn.is_closed()
+            let r2: Result<(), Error> = try { conn.ping()?; .Ok(()) } catch { err => .Err(err) }
+            assert r2 is .Err(.Closed)
+        }
+
+        // Sequence ID mismatch fails Error.Protocol and marks Conn closed.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+            let bad_seq: u8 = 7u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut bad_seq, mut wire)
+            srv_send(sfd, wire.view_of())
+            let r: Result<(), Error> = try { conn.ping()?; .Ok(()) } catch { err => .Err(err) }
+            assert r is .Err(.Protocol(_))
+            assert conn.is_closed()
+        }
+
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "exec, binary query, LRU cache hit/collision/eviction, ER_NEED_REPREPARE, and ER_UNSUPPORTED_PS" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(2u64)?
+        defer std.sys.Net.close_quiet(move sfd)
+        defer conn.close()
+
+        // Parameterless exec uses COM_QUERY in 1 RTT and returns last_insert_id + rows_affected.
+        {
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: u8 = 1u8
+            push_ok(3u64, 99u64, STATUS_AUTOCOMMIT, 2u16, "ok", mut s, mut w)
+            srv_send(sfd, w.view_of())
+            let er: ExecResult = conn.exec("INSERT INTO t VALUES (1)", [])?
+            assert er.rows_affected == 3u64 && er.last_insert_id == 99u64 && er.warnings == 2u16 && er.info == "ok"
+            let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            assert sent.len() == 1u64 && sent[0u64].body[0u64] == COM_QUERY
+        }
+
+        // Cached query miss (stmt_id=10 -> server id 1), returning binary row int 7.
+        {
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s1: u8 = 1u8
+            push_prepare_ok(1u32, 1u16, 1u16, true, mut s1, mut w)
+            let s2: u8 = 1u8
+            let cc: [u8; 1] = [1u8]
+            push_frame(cc, mut s2, mut w)
+            push_col_def("v", 63u16, TYPE_LONGLONG, 0u16, mut s2, mut w)
+            let row: std.bytes.Bytes = std.bytes.Bytes.new()
+            row.push_byte(0u8)
+            row.push_byte(0u8)
+            row.push_u64_le(7u64)
+            push_frame(row.view_of(), mut s2, mut w)
+            push_ok_eof_tag(STATUS_AUTOCOMMIT, 0u16, mut s2, mut w)
+            srv_send(sfd, w.view_of())
+
+            let qr: QueryResult = conn.query("SELECT ?", [Param.int(7i64)], 10u64)?
+            assert qr.rows.len() == 1u64 && qr.rows[0u64][0u64] == Value.Int(7i64)
+            assert conn.cached_stmt_count() == 1u64
+            let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            assert sent.len() == 2u64
+            assert sent[0u64].body[0u64] == COM_STMT_PREPARE
+            assert sent[1u64].body[0u64] == COM_STMT_EXECUTE
+            assert std.bytes.load_u32_le(sent[1u64].body.view_of(), 1u64) == 1u32
+        }
+
+        // Insert second cached entry (stmt_id=20 -> server id 2).
+        {
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s1: u8 = 1u8
+            push_prepare_ok(2u32, 0u16, 1u16, true, mut s1, mut w)
+            let s2: u8 = 1u8
+            push_ok(1u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s2, mut w)
+            srv_send(sfd, w.view_of())
+            let _ = conn.exec("UPDATE t SET a = ?", [Param.int(1i64)], 20u64)?
+            assert conn.cached_stmt_count() == 2u64
+            let _ = srv_read_avail(sfd)?
+        }
+
+        // Cache hit on stmt_id=10 (touches it so stmt_id=20 becomes LRU).
+        {
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s, mut w)
+            srv_send(sfd, w.view_of())
+            let _ = conn.exec("SELECT ?", [Param.int(8i64)], 10u64)?
+            let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            assert sent.len() == 1u64 && sent[0u64].body[0u64] == COM_STMT_EXECUTE
+        }
+
+        // Collision on stmt_id=10 with different SQL runs uncached and keeps stmt_id=10 intact.
+        {
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s1: u8 = 1u8
+            push_prepare_ok(99u32, 0u16, 1u16, true, mut s1, mut w)
+            let s2: u8 = 1u8
+            push_ok(1u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s2, mut w)
+            srv_send(sfd, w.view_of())
+            let _ = conn.exec("DELETE FROM t WHERE id = ?", [Param.int(5i64)], 10u64)?
+            assert conn.cached_stmt_count() == 2u64
+            let _ = srv_read_avail(sfd)?
+        }
+
+        // Insert third cached entry (stmt_id=30 -> server id 3): flushes close(99) before PREPARE,
+        // evicts LRU stmt_id=20 (server id 2), and flushes close(2) before EXECUTE.
+        {
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s1: u8 = 1u8
+            push_prepare_ok(3u32, 0u16, 1u16, true, mut s1, mut w)
+            let s2: u8 = 1u8
+            push_ok(1u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s2, mut w)
+            srv_send(sfd, w.view_of())
+            let _ = conn.exec("INSERT INTO t(a) VALUES(?)", [Param.int(3i64)], 30u64)?
+            assert conn.cached_stmt_count() == 2u64
+            let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            assert sent.len() == 4u64
+            assert sent[0u64].body[0u64] == COM_STMT_CLOSE && sent[0u64].seq == 0u8
+            assert std.bytes.load_u32_le(sent[0u64].body.view_of(), 1u64) == 99u32
+            assert sent[1u64].body[0u64] == COM_STMT_PREPARE
+            assert sent[2u64].body[0u64] == COM_STMT_CLOSE && sent[2u64].seq == 0u8
+            assert std.bytes.load_u32_le(sent[2u64].body.view_of(), 1u64) == 2u32
+            assert sent[3u64].body[0u64] == COM_STMT_EXECUTE
+            assert std.bytes.load_u32_le(sent[3u64].body.view_of(), 1u64) == 3u32
+        }
+
+        // ER_NEED_REPREPARE (1615) on cached hit stmt_id=10 evicts 1, re-prepares as 4, retries once.
+        {
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s1: u8 = 1u8
+            push_err(1615u16, "HY000", "Prepared statement needs to be re-prepared", mut s1, mut w)
+            let s2: u8 = 1u8
+            push_prepare_ok(4u32, 0u16, 1u16, true, mut s2, mut w)
+            let s3: u8 = 1u8
+            push_ok(1u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s3, mut w)
+            srv_send(sfd, w.view_of())
+            let er: ExecResult = conn.exec("SELECT ?", [Param.int(1i64)], 10u64)?
+            assert er.rows_affected == 1u64
+            let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            assert sent.len() == 4u64
+            assert sent[0u64].body[0u64] == COM_STMT_EXECUTE
+            assert sent[1u64].body[0u64] == COM_STMT_CLOSE
+            assert std.bytes.load_u32_le(sent[1u64].body.view_of(), 1u64) == 1u32
+            assert sent[2u64].body[0u64] == COM_STMT_PREPARE
+            assert sent[3u64].body[0u64] == COM_STMT_EXECUTE
+            assert std.bytes.load_u32_le(sent[3u64].body.view_of(), 1u64) == 4u32
+        }
+
+        // ER_NEED_REPREPARE (1615) failing twice does not loop infinitely.
+        {
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s1: u8 = 1u8
+            push_err(1615u16, "HY000", "reprepare 1", mut s1, mut w)
+            let s2: u8 = 1u8
+            push_prepare_ok(5u32, 0u16, 1u16, true, mut s2, mut w)
+            let s3: u8 = 1u8
+            push_err(1615u16, "HY000", "reprepare 2", mut s3, mut w)
+            srv_send(sfd, w.view_of())
+            let res: Result<ExecResult, Error> = try { .Ok(conn.exec("SELECT ?", [Param.int(1i64)], 10u64)?) } catch { err => .Err(err) }
+            assert res is .Err(.Server(ServerError { code: 1615u16, .. }))
+            let _ = srv_read_avail(sfd)?
+        }
+
+        // ER_UNSUPPORTED_PS (1295) falls back to COM_QUERY when params is empty (without caching).
+        {
+            let before_count: u64 = conn.cached_stmt_count()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s1: u8 = 1u8
+            push_err(1295u16, "HY000", "This command is not supported in the prepared statement protocol yet", mut s1, mut w)
+            let s2: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s2, mut w)
+            srv_send(sfd, w.view_of())
+            let _ = conn.exec("SHOW WARNINGS", [], 77u64)?
+            assert conn.cached_stmt_count() == before_count
+            let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            // Preceded by queued COM_STMT_CLOSE(5) from the evicted second-1615 entry.
+            assert sent.len() == 3u64
+            assert sent[0u64].body[0u64] == COM_STMT_CLOSE
+            assert std.bytes.load_u32_le(sent[0u64].body.view_of(), 1u64) == 5u32
+            assert sent[1u64].body[0u64] == COM_STMT_PREPARE
+            assert sent[2u64].body[0u64] == COM_QUERY
+        }
+
+        // ER_UNSUPPORTED_PS (1295) with non-empty params never falls back to COM_QUERY.
+        {
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s1: u8 = 1u8
+            push_err(1295u16, "HY000", "unsupported", mut s1, mut w)
+            srv_send(sfd, w.view_of())
+            let res: Result<ExecResult, Error> = try { .Ok(conn.exec("CALL foo(?)", [Param.int(1i64)], 88u64)?) } catch { err => .Err(err) }
+            assert res is .Err(.Server(ServerError { code: 1295u16, .. }))
+            let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            assert sent.len() == 1u64 && sent[0u64].body[0u64] == COM_STMT_PREPARE
+        }
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "explicit PreparedStmt lifecycle, stale epoch/conn rejection, use_database, and reset" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        {
+            let (c1, s1): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move s1)
+            defer c1.close()
+            let (c2, s2): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move s2)
+            defer c2.close()
+
+            // use_database rejects NUL locally without closing.
+            let bad_db: Result<(), Error> = try { c1.use_database("a\0b")?; .Ok(()) } catch { err => .Err(err) }
+            assert bad_db is .Err(.Config(_)) && !c1.is_closed()
+
+            // prepare stmt on c1.
+            let wp: std.bytes.Bytes = std.bytes.Bytes.new()
+            let sq: u8 = 1u8
+            push_prepare_ok(12u32, 1u16, 1u16, true, mut sq, mut wp)
+            srv_send(s1, wp.view_of())
+            let stmt: PreparedStmt = c1.prepare("SELECT ?")?
+            let _ = srv_read_avail(s1)?
+
+            // Parameter count mismatch fails Error.Codec without closing.
+            let bad_cnt: Result<ExecResult, Error> = try { .Ok(c1.exec_stmt(stmt, [])?) } catch { err => .Err(err) }
+            assert bad_cnt is .Err(.Codec(_)) && !c1.is_closed()
+            assert srv_read_avail(s1)?.len() == 0u64
+
+            // Cross-connection reuse fails Error.Codec without sending anything.
+            let cross: Result<ExecResult, Error> = try { .Ok(c2.exec_stmt(stmt, [Param.int(1i64)])?) } catch { err => .Err(err) }
+            assert cross is .Err(.Codec(_)) && !c2.is_closed()
+            assert srv_read_avail(s2)?.len() == 0u64
+
+            // query_stmt, reset_stmt, and close_stmt.
+            let wq: std.bytes.Bytes = std.bytes.Bytes.new()
+            let sq2: u8 = 1u8
+            push_frame([1u8], mut sq2, mut wq)
+            push_col_def("v", 63u16, TYPE_LONGLONG, 0u16, mut sq2, mut wq)
+            let brow: std.bytes.Bytes = std.bytes.Bytes.new()
+            brow.push_byte(0u8)
+            brow.push_byte(0u8)
+            brow.push_u64_le(55u64)
+            push_frame(brow.view_of(), mut sq2, mut wq)
+            push_ok_eof_tag(STATUS_AUTOCOMMIT, 0u16, mut sq2, mut wq)
+            srv_send(s1, wq.view_of())
+            let qr: QueryResult = c1.query_stmt(stmt, [Param.int(55i64)])?
+            assert qr.rows[0u64][0u64] == Value.Int(55i64)
+            let _ = srv_read_avail(s1)?
+
+            let wr: std.bytes.Bytes = std.bytes.Bytes.new()
+            let sq3: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut sq3, mut wr)
+            srv_send(s1, wr.view_of())
+            c1.reset_stmt(stmt)?
+            let rs: Vec<RawPacket> = parse_raw_packets(srv_read_avail(s1)?.view_of())
+            assert rs.len() == 1u64 && rs[0u64].body[0u64] == COM_STMT_RESET
+
+            // Clone handle to test stale reset_epoch after reset(), then close original.
+            let stale: PreparedStmt = stmt.clone()
+            c1.close_stmt(move stmt)?
+            let cs: Vec<RawPacket> = parse_raw_packets(srv_read_avail(s1)?.view_of())
+            assert cs.len() == 1u64 && cs[0u64].body[0u64] == COM_STMT_CLOSE
+            assert std.bytes.load_u32_le(cs[0u64].body.view_of(), 1u64) == 12u32
+
+            let wrst: std.bytes.Bytes = std.bytes.Bytes.new()
+            let sq4: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut sq4, mut wrst)
+            srv_send(s1, wrst.view_of())
+            c1.reset()?
+            let _ = srv_read_avail(s1)?
+
+            let after_reset: Result<(), Error> = try { c1.reset_stmt(stale)?; .Ok(()) } catch { err => .Err(err) }
+            assert after_reset is .Err(.Codec(_)) && !c1.is_closed()
+            assert srv_read_avail(s1)?.len() == 0u64
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+@derive(Copy)
+priv struct UserBoom {}
+
+test "tx commit/rollback, rollback failure, tx_with isolation leak guard, and savepoint" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        // tx commit + savepoint commit and rollback.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_IN_TRANS, 0u16, "", mut s, mut w) // START TRANSACTION
+            s = 1u8
+            push_ok(0u64, 0u64, STATUS_IN_TRANS, 0u16, "", mut s, mut w) // SAVEPOINT `sp1`
+            s = 1u8
+            push_ok(0u64, 0u64, STATUS_IN_TRANS, 0u16, "", mut s, mut w) // RELEASE SAVEPOINT `sp1`
+            s = 1u8
+            push_ok(0u64, 0u64, STATUS_IN_TRANS, 0u16, "", mut s, mut w) // SAVEPOINT `sp2`
+            s = 1u8
+            push_ok(0u64, 0u64, STATUS_IN_TRANS, 0u16, "", mut s, mut w) // ROLLBACK TO SAVEPOINT `sp2`
+            s = 1u8
+            push_ok(0u64, 0u64, STATUS_IN_TRANS, 0u16, "", mut s, mut w) // RELEASE SAVEPOINT `sp2`
+            s = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s, mut w) // COMMIT
+            srv_send(sfd, w.view_of())
+
+            let val: u64 = conn.tx { c =>
+                assert c.tx_status() == .InTx
+                let _ = c.savepoint("sp1") { _ => () }?
+                let sp_boomed: bool = false
+                try {
+                    c.savepoint("sp2") { _ => fail UserBoom {} }?
+                } catch {
+                    UserBoom {} => sp_boomed = true,
+                    err => {
+                        let _ = err
+                        assert false
+                    }
+                }
+                assert sp_boomed
+                123u64
+            }?
+            assert val == 123u64 && conn.tx_status() == .Idle
+            let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            assert sent.len() == 7u64
+            assert body_str(sent[0u64]) == "START TRANSACTION"
+            assert body_str(sent[1u64]) == "SAVEPOINT `sp1`"
+            assert body_str(sent[2u64]) == "RELEASE SAVEPOINT `sp1`"
+            assert body_str(sent[3u64]) == "SAVEPOINT `sp2`"
+            assert body_str(sent[4u64]) == "ROLLBACK TO SAVEPOINT `sp2`"
+            assert body_str(sent[5u64]) == "RELEASE SAVEPOINT `sp2`"
+            assert body_str(sent[6u64]) == "COMMIT AND NO CHAIN NO RELEASE"
+        }
+
+        // tx rollback on body error; rollback failure marks Conn closed without masking original error.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_IN_TRANS, 0u16, "", mut s, mut w) // START TRANSACTION
+            s = 1u8
+            push_err(1213u16, "40001", "rollback failed", mut s, mut w) // ROLLBACK ERR
+            srv_send(sfd, w.view_of())
+            let boomed: bool = false
+            try {
+                conn.tx { _ => fail UserBoom {} }?
+            } catch {
+                UserBoom {} => boomed = true,
+                err => {
+                    let _ = err
+                    assert false
+                }
+            }
+            assert boomed && conn.is_closed()
+        }
+
+        // tx_with failure between SET TRANSACTION and START TRANSACTION marks Conn closed.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s, mut w) // SET TRANSACTION
+            s = 1u8
+            push_err(1792u16, "25006", "cannot start", mut s, mut w) // START TRANSACTION
+            srv_send(sfd, w.view_of())
+            let opts: TxOptions = TxOptions {
+                isolation: .Some(.Serializable),
+                read_only: true,
+                consistent_snapshot: true,
+            }
+            let res: Result<(), Error> = try {
+                conn.tx_with(opts) { _ => () }?
+                .Ok(())
+            } catch { err => .Err(err) }
+            assert res is .Err(.Server(ServerError { code: 1792u16, .. }))
+            assert conn.is_closed()
+            let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            assert sent.len() == 2u64
+            assert body_str(sent[0u64]) == "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY"
+            assert body_str(sent[1u64]) == "START TRANSACTION WITH CONSISTENT SNAPSHOT"
+        }
+
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "check_idle returns true when idle and false (closing Conn) on peer EOF or stray bytes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        // Idle -> true; peer EOF -> false and closed.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer conn.close()
+            assert conn.check_idle()
+            assert !conn.is_closed()
+            std.sys.Net.close_quiet(move sfd)
+            assert !conn.check_idle()
+            assert conn.is_closed()
+            assert !conn.check_idle()
+        }
+
+        // Stray byte -> false and closed.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            assert conn.check_idle()
+            let stray: [u8; 1] = [0x00u8]
+            srv_send(sfd, stray)
+            assert !conn.check_idle()
+            assert conn.is_closed()
+        }
+
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+priv fn live_read_exact(fd: std.os.Fd, n: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    while out.len() < n {
+        let got: u64 = std.sys.Net.recv_upto(fd, mut out, n - out.len())?
+        if got == 0u64 { fail std.sys.io(.UnexpectedEof, "mock") }
+    }
+    out.into_vec()
+}
+
+priv fn live_read_packet(fd: std.os.Fd) -> RawPacket needs { std.sys.Net } fails { std.sys.IoError } {
+    let hdr: Vec<u8> = live_read_exact(fd, 4u64)?
+    let plen: u64 = std.bytes.load_u24_le(hdr.view_of(), 0u64).to_u64()
+    let seq: u8 = hdr[3u64]
+    let body: Vec<u8> = live_read_exact(fd, plen)?
+    RawPacket { seq, body }
+}
+
+priv fn tls_srv_drive_open(move hs: tls.io.Handshake, mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop (cur: tls.io.Handshake = hs) {
+        let step: tls.io.Drive = try { cur.advance()? } catch { err => fail map_tls_err(err) }
+        match step {
+            tls.io.Drive.Open { stream } => break stream,
+            tls.io.Drive.Waiting { hs: next } => {
+                let want: std.sys.Interest = if next.wants_write() {
+                    std.sys.Interest.of(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                }
+                let ok: Result<(), Error> = try {
+                    poll_wait_ready(next.borrow_fd(), mut poll, mut events, want)?
+                    .Ok(())
+                } catch { err => .Err(err) }
+                if ok is .Err(err) {
+                    next.close()
+                    fail err
+                }
+                continue(next)
+            }
+        }
+    }
+}
+
+priv fn tls_srv_write(mut t: TlsTransport, data: [u8]) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    tls_write_all(mut t, data)?
+}
+
+priv fn tls_srv_read_packet(mut t: TlsTransport, mut rx: std.bytes.Bytes, mut pos: u64) -> RawPacket needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    while rx.len() - pos < 4u64 {
+        let n: u64 = tls_read_some(mut t, mut rx)?
+        if n == 0u64 { fail Error.Io("eof") }
+    }
+    let plen: u64 = std.bytes.load_u24_le(rx.view_of()[pos..(pos + 4u64)], 0u64).to_u64()
+    let seq: u8 = rx.view_of()[pos + 3u64]
+    pos += 4u64
+    while rx.len() - pos < plen {
+        let n: u64 = tls_read_some(mut t, mut rx)?
+        if n == 0u64 { fail Error.Io("eof") }
+    }
+    let body: Vec<u8> = std.slice.to_vec(rx.view_of()[pos..(pos + plen)])
+    pos += plen
+    if pos == rx.len() {
+        rx.clear()
+        pos = 0u64
+    }
+    RawPacket { seq, body }
+}
+
+test "connect_unix supports caching_sha2_password full auth and rejects Require/VerifyFull" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Unix.Live, std.sys.SystemFs, std.tasks.PoolTasks } {
+        let bad_config: Config = base_config(0u64)
+        bad_config.sslmode = .Require
+        let bad_res: Result<(), Error> = try {
+            let c: Conn = connect_unix(bad_config, "/tmp/nonexistent_mysql.sock")?
+            c.close()
+            .Ok(())
+        } catch { err => .Err(err) }
+        assert bad_res is .Err(.Unsupported(_))
+        bad_config.sslmode = .VerifyFull
+        let bad_res2: Result<(), Error> = try {
+            let c: Conn = connect_unix(bad_config, "/tmp/nonexistent_mysql.sock")?
+            c.close()
+            .Ok(())
+        } catch { err => .Err(err) }
+        assert bad_res2 is .Err(.Unsupported(_))
+
+        let path: str = "/tmp/b2_mysql_test_${std.sync.next_unique_id()}.sock"
+        let listener: std.os.Fd = std.sys.Unix.listen(path, 2)?
+        defer { std.sys.Fs.remove(path) ?? () }
+        let lch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+        defer std.sync.Channel.close_drain(move lch) { move fd => std.sys.Net.close_quiet(move fd) }
+        match lch.try_send(move listener) {
+            .Ok(()) => (),
+            .Err(.Full { item }) => { std.sys.Net.close_quiet(move item); assert false },
+            .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); assert false },
+        }
+
+        let received_pw: str = ""
+        scope {
+            let srv = fork {
+                let lfd: std.os.Fd = try { lch.recv()? } catch { _ => fail std.sys.io(.Other { code: std.os.EPIPE }, "chan") }
+                defer std.sys.Net.close_quiet(move lfd)
+                let sfd: std.os.Fd = std.sys.Unix.accept(lfd)?
+                defer std.sys.Net.close_quiet(move sfd)
+                let w: std.bytes.Bytes = std.bytes.Bytes.new()
+                push_handshake("8.4.0-unix", 5u32, BASE_SERVER_CAPS | CLIENT_SSL, TEST_SCRAMBLE, AUTH_PLUGIN_CACHING_SHA2, mut w)
+                std.sys.Net.send(sfd, w.view_of())?
+                let p1: RawPacket = live_read_packet(sfd)?
+                assert p1.seq == 1u8
+                let w2: std.bytes.Bytes = std.bytes.Bytes.new()
+                let s: u8 = 2u8
+                let full_auth: [u8; 2] = [PKT_AUTH_MORE_DATA, AUTH_MORE_FULL_AUTH]
+                push_frame(full_auth, mut s, mut w2)
+                std.sys.Net.send(sfd, w2.view_of())?
+                let p2: RawPacket = live_read_packet(sfd)?
+                assert p2.seq == 3u8
+                let w3: std.bytes.Bytes = std.bytes.Bytes.new()
+                let s3: u8 = 4u8
+                push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s3, mut w3)
+                std.sys.Net.send(sfd, w3.view_of())?
+                let _ = (try live_read_packet(sfd)).ok()
+                std.bytes.to_str(p2.body.view_of()) ?? ""
+            }
+            let client_config: Config = base_config(0u64)
+            client_config.sslmode = .Prefer
+            let client_res: Result<(), Error> = try {
+                let conn: Conn = connect_unix(client_config, path)?
+                assert !conn.is_tls()
+                conn.close()
+                .Ok(())
+            } catch { err => .Err(err) }
+            if client_res is .Err(err) {
+                std.tasks.Task.cancel(move srv)
+                fail err
+            }
+            received_pw = std.tasks.Task.join(move srv)?
+        }
+        assert received_pw == "secret\0"
+    }
+}
+
+test "full TLS 1.3 upgrade, seq=2 after SSLRequest, full auth [0x04], and TLS check_idle" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 2 })?
+        let port: u16 = try { std.sys.Net.local_port(listener)? } catch {
+            err => {
+                std.sys.Net.close_quiet(move listener)
+                fail err
+            }
+        }
+        let lch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(1u64)
+        defer std.sync.Channel.close_drain(move lch) { move fd => std.sys.Net.close_quiet(move fd) }
+        match lch.try_send(move listener) {
+            .Ok(()) => (),
+            .Err(.Full { item }) => { std.sys.Net.close_quiet(move item); assert false },
+            .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); assert false },
+        }
+        let stray_sent: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stray_sent)
+        let send_stray: std.sync.WaitFlag = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move send_stray)
+        let srv_ok: bool = false
+        scope {
+            let srv = fork {
+                let lfd: std.os.Fd = try { lch.recv()? } catch { _ => fail Error.Closed }
+                defer std.sys.Net.close_quiet(move lfd)
+                let sfd: std.os.Fd = try { std.sys.Net.accept(lfd)? } catch { err => fail Error.Io(std.text.show(err)) }
+                let greet: std.bytes.Bytes = std.bytes.Bytes.new()
+                push_handshake("8.4.0-tls", 88u32, BASE_SERVER_CAPS | CLIENT_SSL, TEST_SCRAMBLE, AUTH_PLUGIN_CACHING_SHA2, mut greet)
+                let ssl_req_res: Result<RawPacket, std.sys.IoError> = try {
+                    std.sys.Net.send(sfd, greet.view_of())?
+                    .Ok(live_read_packet(sfd)?)
+                } catch { err => .Err(err) }
+                let ssl_req: RawPacket = match move ssl_req_res {
+                    .Ok(p) => p,
+                    .Err(err) => {
+                        std.sys.Net.close_quiet(move sfd)
+                        fail Error.Io(std.text.show(err))
+                    }
+                }
+                assert ssl_req.seq == 1u8 && ssl_req.body.len() == 32u64
+                let identity_res: Result<tls.TlsServer, Error> = try {
+                    .Ok(test_tls_server()?)
+                } catch { err => .Err(Error.Tls(std.text.show(err))) }
+                let identity: tls.TlsServer = match move identity_res {
+                    .Ok(id) => id,
+                    .Err(err) => {
+                        std.sys.Net.close_quiet(move sfd)
+                        fail err
+                    }
+                }
+                let prep: Result<std.sys.Poller, Error> = try {
+                    enter_nonblocking(sfd)?
+                    .Ok(open_poller_for(sfd.borrow(), std.sys.Interest.of(.Readable).with(.Writable))?)
+                } catch { err => .Err(err) }
+                let poll: std.sys.Poller = match move prep {
+                    .Ok(p) => p,
+                    .Err(err) => {
+                        identity.close()
+                        std.sys.Net.close_quiet(move sfd)
+                        fail err
+                    }
+                }
+                let shs: tls.io.Handshake = tls.io.Handshake.server_manual(identity, move sfd, [9u8; 32])
+                identity.close()
+                let events: Vec<std.sys.PollEvent> = []
+                let stream_res: Result<tls.io.Stream, Error> = try {
+                    .Ok(tls_srv_drive_open(move shs, mut poll, mut events)?)
+                } catch { err => .Err(err) }
+                let stream: tls.io.Stream = match move stream_res {
+                    .Ok(st) => st,
+                    .Err(err) => {
+                        close_poller_quiet(mut poll)
+                        fail err
+                    }
+                }
+                let st: TlsTransport = TlsTransport { stream, poll, events }
+                defer tls_close(move st, false)
+                let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+                let pos: u64 = 0u64
+                let hs_resp: RawPacket = tls_srv_read_packet(mut st, mut rx, mut pos)?
+                assert hs_resp.seq == 2u8
+                let w1: std.bytes.Bytes = std.bytes.Bytes.new()
+                let s1: u8 = 3u8
+                let full_auth: [u8; 2] = [PKT_AUTH_MORE_DATA, AUTH_MORE_FULL_AUTH]
+                push_frame(full_auth, mut s1, mut w1)
+                tls_srv_write(mut st, w1.view_of())?
+                let pw_pkt: RawPacket = tls_srv_read_packet(mut st, mut rx, mut pos)?
+                assert pw_pkt.seq == 4u8
+                assert (std.bytes.to_str(pw_pkt.body.view_of()) ?? "") == "secret\0"
+                let w2: std.bytes.Bytes = std.bytes.Bytes.new()
+                let s2: u8 = 5u8
+                push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s2, mut w2)
+                tls_srv_write(mut st, w2.view_of())?
+                let ping_pkt: RawPacket = tls_srv_read_packet(mut st, mut rx, mut pos)?
+                assert ping_pkt.seq == 0u8 && ping_pkt.body[0u64] == COM_PING
+                let w3: std.bytes.Bytes = std.bytes.Bytes.new()
+                let s3: u8 = 1u8
+                push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s3, mut w3)
+                tls_srv_write(mut st, w3.view_of())?
+                let _ = send_stray.wait_timeout(5_000_000_000u64)
+                let stray: [u8; 1] = [0x42u8]
+                tls_srv_write(mut st, stray)?
+                stray_sent.notify_all()
+                true
+            }
+            let roots_res: Result<tls.TrustStore, tls.CertRejected> = try { .Ok(test_roots()?) } catch { err => .Err(err) }
+            let roots: tls.TrustStore = match move roots_res {
+                .Ok(r) => r,
+                .Err(err) => { std.tasks.Task.cancel(move srv); fail err }
+            }
+            let cfd_res: Result<std.os.Fd, std.sys.IoError> = try { .Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?) } catch { err => .Err(err) }
+            let cfd: std.os.Fd = match move cfd_res {
+                .Ok(fd) => fd,
+                .Err(err) => { std.tasks.Task.cancel(move srv); fail err }
+            }
+            let config: Config = base_config(0u64)
+            config.host = "example.test"
+            config.sslmode = .VerifyFull
+            let client_res: Result<(), Error> = try {
+                let conn: Conn = connect_with_stream_roots(config, TcpTransport.new(move cfd), move roots)?
+                defer conn.close()
+                assert conn.is_tls()
+                assert conn.check_idle()
+                conn.ping()?
+                assert conn.check_idle()
+                send_stray.notify_all()
+                let _ = stray_sent.wait_timeout(5_000_000_000u64)
+                assert !conn.check_idle()
+                assert conn.is_closed()
+                .Ok(())
+            } catch { err => .Err(err) }
+            if client_res is .Err(err) {
+                std.tasks.Task.cancel(move srv)
+                fail err
+            }
+            srv_ok = std.tasks.Task.join(move srv)?
+        }
+        assert srv_ok
+    }
+}
+
+test "empty TrustStore fails closed, clear_stmt_cache flushes, and legacy prepare reads EOFs" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Dns.Memory, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        // Empty TrustStore fails Error.Tls.
+        {
+            let (cfd, sfd): (std.os.Fd, std.os.Fd) = sim_pair()?
+            defer std.sys.Net.close_quiet(move sfd)
+            let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+            push_handshake("8.4.0", 21u32, BASE_SERVER_CAPS | CLIENT_SSL, TEST_SCRAMBLE, AUTH_PLUGIN_NATIVE, mut wire)
+            srv_send(sfd, wire.view_of())
+            let config: Config = base_config(0u64)
+            config.host = "example.test"
+            config.sslmode = .Require
+            let res: Result<(), Error> = try {
+                let c: Conn = connect_with_stream(config, TcpTransport.new(move cfd))?
+                c.close()
+                .Ok(())
+            } catch { err => .Err(err) }
+            assert res is .Err(.Tls(_))
+        }
+
+        // clear_stmt_cache queues COM_STMT_CLOSE and flushes before ping.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s1: u8 = 1u8
+            push_prepare_ok(41u32, 0u16, 1u16, true, mut s1, mut w)
+            let s2: u8 = 1u8
+            push_ok(1u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s2, mut w)
+            srv_send(sfd, w.view_of())
+            let _ = conn.exec("UPDATE t SET x = ?", [Param.int(1i64)], 1u64)?
+            assert conn.cached_stmt_count() == 1u64
+            let _ = srv_read_avail(sfd)?
+
+            conn.clear_stmt_cache()
+            assert conn.cached_stmt_count() == 0u64
+            assert srv_read_avail(sfd)?.len() == 0u64
+
+            let wp: std.bytes.Bytes = std.bytes.Bytes.new()
+            let sp: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut sp, mut wp)
+            srv_send(sfd, wp.view_of())
+            conn.ping()?
+            let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            assert sent.len() == 2u64
+            assert sent[0u64].body[0u64] == COM_STMT_CLOSE
+            assert std.bytes.load_u32_le(sent[0u64].body.view_of(), 1u64) == 41u32
+            assert sent[1u64].body[0u64] == COM_PING
+        }
+
+        // prepare without CLIENT_DEPRECATE_EOF consumes intermediate EOFs after params and columns.
+        {
+            let legacy_caps: u32 = BASE_SERVER_CAPS & (CLIENT_DEPRECATE_EOF ^ 0xFFFF_FFFFu32)
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_caps(0u64, legacy_caps)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: u8 = 1u8
+            push_prepare_ok(66u32, 1u16, 1u16, false, mut s, mut w)
+            srv_send(sfd, w.view_of())
+            let stmt: PreparedStmt = conn.prepare("SELECT ?")?
+            assert stmt.params.len() == 1u64 && stmt.columns.len() == 1u64
+            assert conn.check_idle()
+        }
+
+        // dial_tcp supports IPv4 and IPv6 literals and maps timeout errors.
+        {
+            let refused: Error = map_connect_err(std.sys.io(std.sys.IoKind.Other { code: std.os.ECONNREFUSED }, "dial"))
+            assert refused is .Io(_)
+            let timed: Error = map_connect_err(std.sys.io(std.sys.IoKind.TimedOut, "dial"))
+            assert timed is .Timeout(_)
+
+            let l4: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 2 })?
+            defer std.sys.Net.close_quiet(move l4)
+            let p4: u16 = std.sys.Net.local_port(l4)?
+            let t4: TcpTransport = dial_tcp("127.0.0.1", p4, 1000u64)?
+            t4.close()
+            let a4: std.os.Fd = std.sys.Net.accept(l4)?
+            std.sys.Net.close_quiet(move a4)
+
+            let l6: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost_v6(0u16), std.sys.ListenOptions { backlog: 2 })?
+            defer std.sys.Net.close_quiet(move l6)
+            let p6: u16 = std.sys.Net.local_port(l6)?
+            let t6: TcpTransport = dial_tcp("::1", p6, 1000u64)?
+            t6.close()
+            let a6: std.os.Fd = std.sys.Net.accept(l6)?
+            std.sys.Net.close_quiet(move a6)
+        }
+
+        // Clean tx rollback on body error restores Idle without closing.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_IN_TRANS, 0u16, "", mut s, mut w)
+            s = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s, mut w)
+            srv_send(sfd, w.view_of())
+            let boomed: bool = false
+            try {
+                conn.tx { _ => fail UserBoom {} }?
+            } catch {
+                UserBoom {} => boomed = true,
+                err => { let _ = err; assert false }
+            }
+            assert boomed && !conn.is_closed() && conn.tx_status() == .Idle
+        }
+
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
+
+test "review regressions: schema-change cache clear, savepoint outside tx, deadlock catch, 1615 after metadata, num_params, 1461 eviction, prepare MORE_RESULTS" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.sys.TlsRoots.Empty } {
+        // 1. use_database and text USE invalidate cached statements.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s1: u8 = 1u8
+            push_prepare_ok(10u32, 0u16, 1u16, true, mut s1, mut w)
+            let s2: u8 = 1u8
+            push_ok(1u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s2, mut w)
+            let s3: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s3, mut w)
+            srv_send(sfd, w.view_of())
+            let _ = conn.exec("UPDATE t SET x = ?", [Param.int(1i64)], 1u64)?
+            assert conn.cached_stmt_count() == 1u64
+            conn.use_database("other")?
+            assert conn.cached_stmt_count() == 0u64
+
+            let w2: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s4: u8 = 1u8
+            push_prepare_ok(11u32, 0u16, 1u16, true, mut s4, mut w2)
+            let s5: u8 = 1u8
+            push_ok(1u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s5, mut w2)
+            let s6: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s6, mut w2)
+            srv_send(sfd, w2.view_of())
+            let _ = conn.exec("UPDATE t SET x = ?", [Param.int(2i64)], 1u64)?
+            assert conn.cached_stmt_count() == 1u64
+            let _ = conn.simple_query("  use `third`")?
+            assert conn.cached_stmt_count() == 0u64
+        }
+
+        // 2. savepoint outside an active transaction fails Error.Protocol without writing.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let res: Result<(), Error> = try {
+                conn.savepoint("sp") { _ => () }?
+                .Ok(())
+            } catch { err => .Err(err) }
+            assert res is .Err(.Protocol(_))
+            assert !conn.is_closed()
+            assert srv_read_avail(sfd)?.len() == 0u64
+        }
+
+        // 3. Caught deadlock (1213) or 1206 inside tx blocks escaping writes, blocks COMMIT,
+        // and still sends explicit ROLLBACK AND NO CHAIN NO RELEASE on unwind.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_IN_TRANS, 0u16, "", mut s, mut w)
+            s = 1u8
+            push_err(1213u16, "40001", "Deadlock found", mut s, mut w)
+            s = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s, mut w)
+            srv_send(sfd, w.view_of())
+            let escaped_blocked: bool = false
+            let res: Result<(), Error> = try {
+                conn.tx { c =>
+                    let _ = try c.simple_query("UPDATE t SET x = 1")
+                    let esc: Result<QueryResult, Error> = try c.simple_query("INSERT INTO audit VALUES(1)")
+                    escaped_blocked = esc is .Err(.Protocol(_))
+                }?
+                .Ok(())
+            } catch { err => .Err(err) }
+            assert escaped_blocked
+            assert res is .Err(.Protocol(_))
+            assert !conn.is_closed() && conn.tx_status() == .Idle
+            let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            assert sent.len() == 3u64
+            assert body_str(sent[0u64]) == "START TRANSACTION"
+            assert body_str(sent[1u64]) == "UPDATE t SET x = 1"
+            assert body_str(sent[2u64]) == "ROLLBACK AND NO CHAIN NO RELEASE"
+        }
+
+        // 3b. SQL cache-invalidation and CALL classifiers handle comments and MariaDB M! syntax.
+        assert sql_invalidates_stmt_cache("USE# comment\ntenant_b")
+        assert sql_invalidates_stmt_cache("/*M! USE tenant_b */")
+        assert sql_invalidates_stmt_cache("SET SESSION sql_mode = 'PIPES_AS_CONCAT'")
+        assert sql_invalidates_stmt_cache("EXECUTE change_mode")
+        assert sql_invalidates_stmt_cache("EXECUTE IMMEDIATE 'SET sql_mode = 0'")
+        assert sql_invalidates_stmt_cache("CALL switch_ctx()")
+        assert !sql_invalidates_stmt_cache("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        assert !sql_invalidates_stmt_cache("SELECT 1")
+        assert sql_is_call_stmt("  call my_proc(?)")
+        assert !sql_is_call_stmt("SELECT call_count FROM t")
+
+        // 3c. Conn.reset and post-implicit-commit writes are rejected inside an active tx scope.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_IN_TRANS, 0u16, "", mut s, mut w) // START TRANSACTION
+            s = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s, mut w) // TRUNCATE (implicit commit)
+            srv_send(sfd, w.view_of())
+            let reset_blocked: bool = false
+            let write_blocked: bool = false
+            let res: Result<(), Error> = try {
+                conn.tx { c =>
+                    reset_blocked = (try c.reset()) is .Err(.Protocol(_))
+                    let _ = c.simple_query("TRUNCATE TABLE staging")?
+                    write_blocked = (try c.simple_query("INSERT INTO audit VALUES(1)")) is .Err(.Protocol(_))
+                }?
+                .Ok(())
+            } catch { err => .Err(err) }
+            assert reset_blocked && write_blocked
+            assert res is .Err(.Protocol(_))
+            assert srv_read_avail(sfd)?.len() > 0u64
+        }
+
+        // 3d. Standalone savepoint latches 1206/1213, blocks escaping writes, and rolls back on unwind.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_IN_TRANS, 0u16, "", mut s, mut w) // manual START TRANSACTION
+            s = 1u8
+            push_ok(0u64, 0u64, STATUS_IN_TRANS, 0u16, "", mut s, mut w) // SAVEPOINT
+            s = 1u8
+            push_err(1206u16, "HY000", "lock table full", mut s, mut w) // 1206
+            s = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s, mut w) // ROLLBACK AND NO CHAIN NO RELEASE
+            srv_send(sfd, w.view_of())
+            let _ = conn.simple_query("START TRANSACTION")?
+            let escaped_blocked: bool = false
+            let res: Result<(), Error> = try {
+                conn.savepoint("sp") { c =>
+                    let _ = try c.simple_query("UPDATE t SET x = 1")
+                    escaped_blocked = (try c.simple_query("INSERT INTO audit VALUES(1)")) is .Err(.Protocol(_))
+                }?
+                .Ok(())
+            } catch { err => .Err(err) }
+            assert escaped_blocked && (res is .Err(.Protocol(_)))
+            assert !conn.is_closed() && conn.tx_status() == .Idle
+        }
+
+        // 4. ER_NEED_REPREPARE (1615) after column metadata is NOT retried.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s1: u8 = 1u8
+            push_prepare_ok(21u32, 1u16, 1u16, true, mut s1, mut w)
+            let s2: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s2, mut w)
+            srv_send(sfd, w.view_of())
+            let _ = conn.exec("SELECT fn(?)", [Param.int(1i64)], 5u64)?
+            let _ = srv_read_avail(sfd)?
+
+            let w2: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s3: u8 = 1u8
+            push_frame([1u8], mut s3, mut w2)
+            push_col_def("v", 63u16, TYPE_LONGLONG, 0u16, mut s3, mut w2)
+            push_err(1615u16, "HY000", "mid-stream 1615", mut s3, mut w2)
+            srv_send(sfd, w2.view_of())
+            let res: Result<QueryResult, Error> = try {
+                .Ok(conn.query("SELECT fn(?)", [Param.int(1i64)], 5u64)?)
+            } catch { err => .Err(err) }
+            assert res is .Err(.Server(ServerError { code: 1615u16, .. }))
+            let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            assert sent.len() == 1u64 && sent[0u64].body[0u64] == COM_STMT_EXECUTE
+        }
+
+        // 5. Mutating public PreparedStmt.params cannot bypass private num_params check.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(0u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: u8 = 1u8
+            push_prepare_ok(31u32, 0u16, 2u16, true, mut s, mut w)
+            srv_send(sfd, w.view_of())
+            let stmt: PreparedStmt = conn.prepare("INSERT INTO t VALUES(?, ?)")?
+            stmt.params.clear()
+            let _ = srv_read_avail(sfd)?
+            let res: Result<ExecResult, Error> = try {
+                .Ok(conn.exec_stmt(stmt, [])?)
+            } catch { err => .Err(err) }
+            assert res is .Err(.Codec(_))
+            assert srv_read_avail(sfd)?.len() == 0u64
+        }
+
+        // 6. ER_MAX_PREPARED_STMT_COUNT_REACHED (1461) evicts one LRU entry and retries PREPARE once.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s1: u8 = 1u8
+            push_prepare_ok(41u32, 0u16, 1u16, true, mut s1, mut w)
+            let s2: u8 = 1u8
+            push_ok(1u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s2, mut w)
+            srv_send(sfd, w.view_of())
+            let _ = conn.exec("SELECT ?", [Param.int(1i64)], 1u64)?
+            let _ = srv_read_avail(sfd)?
+
+            let w2: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s3: u8 = 1u8
+            push_err(1461u16, "42000", "Can't create more than max_prepared_stmt_count statements", mut s3, mut w2)
+            let s4: u8 = 1u8
+            push_prepare_ok(42u32, 0u16, 1u16, true, mut s4, mut w2)
+            let s5: u8 = 1u8
+            push_ok(1u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s5, mut w2)
+            srv_send(sfd, w2.view_of())
+            let _ = conn.exec("SELECT ? + 1", [Param.int(2i64)], 2u64)?
+            assert conn.cached_stmt_count() == 1u64
+            let sent: Vec<RawPacket> = parse_raw_packets(srv_read_avail(sfd)?.view_of())
+            assert sent.len() == 4u64
+            assert sent[0u64].body[0u64] == COM_STMT_PREPARE
+            assert sent[1u64].body[0u64] == COM_STMT_CLOSE
+            assert std.bytes.load_u32_le(sent[1u64].body.view_of(), 1u64) == 41u32
+            assert sent[2u64].body[0u64] == COM_STMT_PREPARE
+            assert sent[3u64].body[0u64] == COM_STMT_EXECUTE
+        }
+
+        // 6b. Explicit Conn.prepare also recovers from 1461 by evicting one LRU entry.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s1: u8 = 1u8
+            push_prepare_ok(61u32, 0u16, 1u16, true, mut s1, mut w)
+            let s2: u8 = 1u8
+            push_ok(1u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s2, mut w)
+            srv_send(sfd, w.view_of())
+            let _ = conn.exec("SELECT ?", [Param.int(1i64)], 1u64)?
+            let _ = srv_read_avail(sfd)?
+
+            let w2: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s3: u8 = 1u8
+            push_err(1461u16, "42000", "max_prepared_stmt_count", mut s3, mut w2)
+            let s4: u8 = 1u8
+            push_prepare_ok(62u32, 0u16, 0u16, true, mut s4, mut w2)
+            srv_send(sfd, w2.view_of())
+            let stmt: PreparedStmt = conn.prepare("SELECT 2")?
+            assert stmt.params.len() == 0u64 && conn.cached_stmt_count() == 0u64
+        }
+
+        // 6c. Failed CALL still clears stmt cache and latches tx_aborted inside tx; 1205 latches too.
+        {
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn(4u64)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s1: u8 = 1u8
+            push_prepare_ok(71u32, 0u16, 1u16, true, mut s1, mut w)
+            let s2: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s2, mut w)
+            let s3: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_IN_TRANS, 0u16, "", mut s3, mut w)
+            let s4: u8 = 1u8
+            push_err(1644u16, "45000", "proc boom", mut s4, mut w)
+            let s5: u8 = 1u8
+            push_ok(0u64, 0u64, STATUS_AUTOCOMMIT, 0u16, "", mut s5, mut w)
+            srv_send(sfd, w.view_of())
+            let _ = conn.exec("SELECT ?", [Param.int(1i64)], 1u64)?
+            assert conn.cached_stmt_count() == 1u64
+            let blocked: bool = false
+            let res: Result<(), Error> = try {
+                conn.tx { c =>
+                    let _ = try c.simple_query("CALL change_precision()")
+                    assert c.cached_stmt_count() == 0u64
+                    blocked = (try c.simple_query("INSERT INTO audit VALUES(1)")) is .Err(.Protocol(_))
+                }?
+                .Ok(())
+            } catch { err => .Err(err) }
+            assert blocked && (res is .Err(.Protocol(_)))
+            assert !conn.is_closed() && conn.tx_status() == .Idle
+        }
+
+        // 7. STATUS_MORE_RESULTS_EXISTS on legacy prepare metadata EOF closes connection.
+        {
+            let legacy_caps: u32 = BASE_SERVER_CAPS & (CLIENT_DEPRECATE_EOF ^ 0xFFFF_FFFFu32)
+            let (conn, sfd): (Conn, std.os.Fd) = open_ready_conn_caps(0u64, legacy_caps)?
+            defer std.sys.Net.close_quiet(move sfd)
+            defer conn.close()
+            let w: std.bytes.Bytes = std.bytes.Bytes.new()
+            let s: u8 = 1u8
+            let okb: std.bytes.Bytes = std.bytes.Bytes.new()
+            okb.push_byte(PKT_OK)
+            okb.push_u32_le(51u32)
+            okb.push_u16_le(1u16)
+            okb.push_u16_le(0u16)
+            okb.push_byte(0u8)
+            okb.push_u16_le(0u16)
+            push_frame(okb.view_of(), mut s, mut w)
+            push_col_def("v", 63u16, TYPE_LONGLONG, 0u16, mut s, mut w)
+            push_eof(0u16, STATUS_AUTOCOMMIT | STATUS_MORE_RESULTS_EXISTS, mut s, mut w)
+            srv_send(sfd, w.view_of())
+            let res: Result<PreparedStmt, Error> = try { .Ok(conn.prepare("SELECT 1")?) } catch { err => .Err(err) }
+            assert res is .Err(.Protocol(_))
+            assert conn.is_closed()
+        }
+
+        assert std.sim.NetCtrl.open_socket_count() == 0u64
+    }
+}
