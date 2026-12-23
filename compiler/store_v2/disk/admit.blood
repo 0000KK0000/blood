@@ -657,6 +657,21 @@ priv fn flush_admit_jobs(mut s: Session, mut st: AdmitBatchState) -> bool fails 
     true
 }
 
+priv fn admit_check_bounds(rows: [Locator], p: IndexPage, soft: bool) -> bool fails { DiskFault } {
+    if !soft {
+        check_bounds(rows, p)?
+        return true
+    }
+    let ok: Option<()> = try check_bounds(rows, p)
+    ok is .Some
+}
+
+priv fn flush_before_admit(mut s: Session, mut st: AdmitBatchState, add: u64) -> bool fails { DiskFault } {
+    if st.jobs.len() != 0u64 && (st.jobs.len() >= ADMIT_BATCH_JOBS || add >= ADMIT_BATCH_BYTES || st.bytes > ADMIT_BATCH_BYTES - add) {
+        flush_admit_jobs(mut s, mut st)?
+    } else { true }
+}
+
 priv fn maybe_flush_admit(mut s: Session, mut st: AdmitBatchState) -> bool fails { DiskFault } {
     if st.jobs.len() >= ADMIT_BATCH_JOBS || st.bytes >= ADMIT_BATCH_BYTES {
         flush_admit_jobs(mut s, mut st)?
@@ -701,6 +716,7 @@ priv fn admit_batch_block(mut s: Session, fd: std.os.Fd, block: Block, start: u6
     if !cached && wants.len() >= 2u64 && block.index.at >= start && block.index.len <= MAX_OBJECT && block.index.at - start <= MAX_OBJECT - block.index.len {
         let total = (block.index.at - start) + block.index.len
         if wants.len() >= 32u64 || total <= ADMIT_WHOLE_BLOCK_SPARSE_BYTES {
+            if !flush_before_admit(mut s, mut st, total)? { return false }
             let .Some(raw) = admit_read_range(fd, start, total, st.soft)? else { return false }
             s.reads.pages += 1u64
             s.reads.bytes += total
@@ -713,6 +729,9 @@ priv fn admit_batch_block(mut s: Session, fd: std.os.Fd, block: Block, start: u6
     let picks: Vec<(u64, Locator)> = []
     if s.blocks.get_view(block.index.address) is .Some(rows) {
         let rview = rows.view_of()
+        // `Session.load_index` caches rows before `load_leaf` checks full `(first, last)` endpoints,
+        // so re-validate bounds even on cached base hits.
+        if page is .Some(p) && !admit_check_bounds(rview, p, st.soft)? { return false }
         if wants.len() <= 4u64 {
             for (idx, want) in wants {
                 if indexed_row_in(rview, want) is .Some(row) { picks.push((idx, row)) }
@@ -740,6 +759,7 @@ priv fn admit_batch_block(mut s: Session, fd: std.os.Fd, block: Block, start: u6
         for (_, row) in picks.view_of() { matched += row.len }
         let span = span_end - span_start
         if span <= MAX_OBJECT && span <= matched * 2u64 {
+            if !flush_before_admit(mut s, mut st, span)? { return false }
             let .Some(raw) = admit_read_range(fd, span_start, span, st.soft)? else { return false }
             s.reads.pages += 1u64
             s.reads.bytes += span
@@ -749,6 +769,7 @@ priv fn admit_batch_block(mut s: Session, fd: std.os.Fd, block: Block, start: u6
         }
     }
     for (idx, row) in picks.view_of() {
+        if !flush_before_admit(mut s, mut st, row.len)? { return false }
         let .Some(raw) = admit_read_range(fd, row.at, row.len, st.soft)? else { return false }
         s.reads.pages += 1u64
         s.reads.bytes += row.len
@@ -1230,6 +1251,35 @@ test "admit_batch admits multi-block frames and bases, detects corrupt blobs, an
             let rb = recover_tip("/admit-batch")?
             assert rb.base is .Some(_) && rb.admit_image()
             assert rb.store.pages.definition_blobs(rb.current())?.len() == 180u64
+
+            // 4b. Cached base leaf hits still re-check full `IndexPage` endpoints (both soft and hard).
+            let r_bnd = recover_tip("/admit-batch")?
+            let .Some(tree) = r_bnd.base else { fail DiskFault.Corrupt }
+            let fd_bnd = read_part(r_bnd.dir, r_bnd.anchor.format, "objects")?
+            defer std.sys.close_quiet(move fd_bnd)
+            let b_blobs = rb.store.pages.definition_blobs(rb.current())?
+            let want_h = b_blobs[0]
+            let (loc_ok, .Some(good_page)) = admit_locate_leaf(mut r_bnd, fd_bnd, tree.objects, want_h, false)? else { fail DiskFault.Corrupt }
+            assert loc_ok
+            let bad_page = IndexPage { last: blood_core.ContentDigest { a: good_page.last.a, b: good_page.last.b ^ 1u64, c: good_page.last.c, d: good_page.last.d }, ..good_page }
+            let bad_load: Option<()> = try r_bnd.load_leaf(fd_bnd, bad_page)
+            assert bad_load is .None && r_bnd.blocks.contains(bad_page.index.address)
+            let bad_blk = Block { first: bad_page.first.a, last: bad_page.last.a, index: bad_page.index }
+            let st_soft = AdmitBatchState { done: [false], rem: 1u64, soft: true }
+            assert !admit_batch_block(mut r_bnd, fd_bnd, bad_blk, bad_page.start, .Some(bad_page), [(0u64, want_h)], mut st_soft)?
+            let st_hard = AdmitBatchState { done: [false], rem: 1u64, soft: false }
+            let hard_res: Option<bool> = try admit_batch_block(mut r_bnd, fd_bnd, bad_blk, bad_page.start, .Some(bad_page), [(0u64, want_h)], mut st_hard)
+            assert hard_res is .None && !r_bnd.store.pages.objects.contains(want_h)
+
+            // 4c. `flush_before_admit` flushes buffered jobs before crossing `ADMIT_BATCH_BYTES`.
+            let st_cap = AdmitBatchState {
+                jobs: [.Span { base_at: 0u64, raw: [0u8], picks: [] }],
+                bytes: ADMIT_BATCH_BYTES - 8u64,
+            }
+            assert flush_before_admit(mut r_bnd, mut st_cap, 8u64)?
+            assert st_cap.jobs.len() == 1u64 && st_cap.bytes == ADMIT_BATCH_BYTES - 8u64
+            assert flush_before_admit(mut r_bnd, mut st_cap, 9u64)?
+            assert st_cap.jobs.len() == 0u64 && st_cap.bytes == 0u64
 
             let obj_path = part_path("/admit-batch", rb.anchor.format, "objects")
             let raw_obj = std.sys.Fs.read(obj_path.clone())?
