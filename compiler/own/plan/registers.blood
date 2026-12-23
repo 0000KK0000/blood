@@ -1822,20 +1822,20 @@ priv fn plan_lv_leaf_count(m: compiler.BirModule, memo: compiler.AbiMemo, tb: Ve
     state[tu] = 2u8; count[tu] = 1u32; 1u32
 }
 
-/// Precomputes `verify_bir_own`'s `own_leaf_layout` split types once from unextended `base_tb`:
-/// borrowing flat Struct/Tuple types split into more than one leaf.
-priv fn plan_lv_build_ty_split(m: compiler.BirModule, memo: compiler.AbiMemo, base_tb: Vec<bool>) -> Vec<bool> {
+/// Precomputes `verify_bir_own`'s `own_leaf_layout` leaf counts once from unextended `base_tb`:
+/// borrowing flat `Struct`/`Tuple` types split into `2..=PLAN_LV_LEAF_CAP` leaves; all other
+/// types stay at `1`.
+priv fn plan_lv_build_ty_count(m: compiler.BirModule, memo: compiler.AbiMemo, base_tb: Vec<bool>) -> Vec<u32> {
     let n = m.types.len()
     let state = Vec.filled(n, 0u8)
     let count = Vec.filled(n, 1u32)
-    let ty_split = Vec.filled(n, false)
     for i in 0..n {
         let t = i.to_u32()
-        if blood.prove.own_ty_borrows(base_tb, t) && plan_lv_leaf_count(m, memo, base_tb, t, mut state, mut count) > 1u32 {
-            ty_split[i] = true
+        if blood.prove.own_ty_borrows(base_tb, t) {
+            let _ = plan_lv_leaf_count(m, memo, base_tb, t, mut state, mut count)
         }
     }
-    ty_split
+    count
 }
 
 /// Whether `term` is an exit or leaving terminator for the S2 liveness seed and conflict checks.
@@ -1877,10 +1877,13 @@ priv fn plan_lv_s2_liveness(sctx: S2LiveStepCtx, succ_off: Vec<u32>, succ_ids: V
     S2Liveness { reg_in, reg_out, slot_in, slot_out }
 }
 
-@derive(Copy)
 priv struct PlanLvS2Extra {
-    priv ty_split: view Vec<bool>
-    priv s2_slots: view Vec<u32>
+    priv ty_count: Vec<u32>
+    priv slot_off: Vec<u32>
+    priv slot_len: Vec<u32>
+    priv leaf_slot: Vec<u32>
+    priv s2_slots: Vec<u32>
+    priv n_leaves: u64
     priv ns2: u64
 }
 
@@ -1897,50 +1900,120 @@ priv fn plan_lv_tab_bit(tab: S2LoanTab, id: u32, cb: u64) -> bool {
     s2_bit_has(tab.bits, tab.words, r, cb)
 }
 
-/// Whether `pid` has at least one step and every `Step.Field` prefix traverses a leaf-split
-/// `Struct`/`Tuple` in `ty_split`.
-priv fn plan_lv_place_split_ok(raw_ctx: S2XferCtx, ty_split: Vec<bool>, pid: blood.cfg.PlaceId, s: u64) -> bool {
-    let dp = raw_ctx.g.place_view(pid)
-    if dp.steps.len() == 0 || s >= raw_ctx.env.header.slots.len() { return false }
+/// Intersects `dst[id]` in place with `mask[id]` to preserve `call ⊆ raw` after narrowing a
+/// split-slot read to its projected leaf range.
+priv fn plan_lv_tab_mask(mut dst: S2LoanTab, id: u32, mask: S2LoanTab) {
+    let r = id.to_u64()
+    if r >= dst.in_act.len() || !dst.in_act[r] { return }
+    if r >= mask.in_act.len() || !mask.in_act[r] { s2_tab_clear_row(mut dst, id); return }
+    let dbase = r * dst.words
+    let mbase = r * mask.words
+    let n = if dst.words < mask.words { dst.words } else { mask.words }
+    for w in 0..n { dst.bits[dbase + w] = dst.bits[dbase + w] & mask.bits[mbase + w] }
+}
+
+/// Copies `raw_s[slot]` into every leaf of `slot` in `raw_l` when `slot` is split.
+priv fn plan_lv_leaf_or_slot(extra: PlanLvS2Extra, slot: u32, raw_s: S2LoanTab, mut raw_l: S2LoanTab) {
+    let su = slot.to_u64()
+    if su >= extra.slot_len.len() || extra.slot_len[su] == 0u32 { return }
+    let lo = extra.slot_off[su].to_u64()
+    let hi = lo + extra.slot_len[su].to_u64()
+    for lf in lo..hi { s2_tab_copy_from(mut raw_l, lf.to_u32(), raw_s, slot) }
+}
+
+@inline
+priv fn plan_lv_ty_leaves(ty_count: Vec<u32>, ty: u32) -> u64 {
+    let tu = ty.to_u64()
+    if tu < ty_count.len() { ty_count[tu].to_u64() } else { 1u64 }
+}
+
+/// Mirrors `verify_bir_own`'s `own_place_leaves_ty` for a split root slot `s`, returning
+/// `(lo, hi, exact)` in `raw_l` or `(0, 0, false)` when `s` is not split. Stops cleanly at
+/// the deepest split `Step.Field` prefix (for example `s.0.items` on `(WrapBuf, view str)`),
+/// returning the enclosing leaf with `exact = false`.
+priv fn plan_lv_place_leaves(raw_ctx: S2XferCtx, extra: PlanLvS2Extra, pid: blood.cfg.PlaceId, s: u64) -> (u64, u64, bool) {
+    if s >= extra.slot_len.len() || extra.slot_len[s] == 0u32 || s >= raw_ctx.env.header.slots.len() {
+        return (0u64, 0u64, false)
+    }
+    let lo = extra.slot_off[s].to_u64()
+    let hi = lo + extra.slot_len[s].to_u64()
     let cur_ty = raw_ctx.env.header.slots[s].ty
-    for st in dp.steps {
-        let blood.cfg.Step.Field { index } = st else { return false }
+    let exact = true
+    for st in raw_ctx.g.place_view(pid).steps {
+        let blood.cfg.Step.Field { index } = st else { exact = false; break }
         let tu = cur_ty.to_u64()
-        if tu >= ty_split.len() || !ty_split[tu] { return false }
-        let next: Option<u32> = match raw_ctx.env.module.types[tu] {
+        if tu >= extra.ty_count.len() || tu >= raw_ctx.env.module.types.len() || extra.ty_count[tu] <= 1u32 {
+            exact = false
+            break
+        }
+        let iu = index.to_u64()
+        let step_ok = match raw_ctx.env.module.types[tu] {
             compiler.BirTypeNode.Struct { def } => match compiler.memo_struct_row(raw_ctx.memo, def) {
                 Option.Some { value: si } => {
                     let fields = raw_ctx.env.module.structs[si.to_u64()].fields
-                    if index.to_u64() < fields.len() { Option.Some(fields[index.to_u64()].ty) } else { Option.None }
+                    if iu < fields.len() {
+                        let off: u64 = 0u64
+                        for fi in 0..iu { off += plan_lv_ty_leaves(extra.ty_count, fields[fi].ty) }
+                        let fty = fields[iu].ty
+                        let fc = plan_lv_ty_leaves(extra.ty_count, fty)
+                        lo += off
+                        hi = lo + fc
+                        cur_ty = fty
+                        true
+                    } else { false }
                 }
-                Option.None => Option.None
+                Option.None => false
             }
-            compiler.BirTypeNode.Tuple { items } => if index.to_u64() < items.len() { Option.Some(items[index.to_u64()]) } else { Option.None }
-            _ => Option.None
+            compiler.BirTypeNode.Tuple { items } => {
+                if iu < items.len() {
+                    let off: u64 = 0u64
+                    for fi in 0..iu { off += plan_lv_ty_leaves(extra.ty_count, items[fi]) }
+                    let fty = items[iu]
+                    let fc = plan_lv_ty_leaves(extra.ty_count, fty)
+                    lo += off
+                    hi = lo + fc
+                    cur_ty = fty
+                    true
+                } else { false }
+            }
+            _ => false
         }
-        match next {
-            .Some(fty) => { cur_ty = fty }
-            .None => return false
-        }
+        if !step_ok { exact = false; break }
     }
-    true
+    (lo, hi, exact)
 }
 
-/// Promotes only the written register `src_t` when mutating a leaf-split `buf` projection (so
-/// cleared sibling-field loans in `raw_s[s]` are not spilled into `call_s[s]`), and otherwise
-/// promotes the whole root slot `raw_s[s]`.
-priv fn plan_lv_promote_buf_write(raw_ctx: S2XferCtx, ty_split: Vec<bool>, pid: blood.cfg.PlaceId, s: u64, src_t: u32, raw_r: S2LoanTab, raw_s: S2LoanTab, mut call_s: S2LoanTab) {
+/// Promotes only the written register `src_t` when mutating a strict leaf subrange of a split
+/// root slot (so cleared sibling-field loans in `raw_s[s]` do not spill into `call_s[s]`), and
+/// otherwise promotes the whole root slot `raw_s[s]`.
+priv fn plan_lv_promote_buf_write(extra: PlanLvS2Extra, s: u64, lo: u64, hi: u64, src_t: u32, src_clobbered: bool, raw_r: S2LoanTab, raw_s: S2LoanTab, mut call_s: S2LoanTab) {
     let s32 = s.to_u32()
-    if plan_lv_place_split_ok(raw_ctx, ty_split, pid, s) {
+    if !src_clobbered && hi > lo && hi - lo < extra.slot_len[s].to_u64() {
         s2_tab_copy_from(mut call_s, s32, raw_r, src_t)
     } else {
         s2_tab_copy_from(mut call_s, s32, raw_s, s32)
     }
 }
 
+/// Transfers and promotes a 5-argument `BufCopyBytes` whose destination place type can hold
+/// borrows (`s2_xfer_intrinsic` leaves `BufCopyBytes` as `Clear`).
+priv fn plan_lv_step_buf_copy(raw_ctx: S2XferCtx, extra: PlanLvS2Extra, site: blood.cfg.UseId, temp: blood.cfg.TempId, raw_r: S2LoanTab, mut raw_s: S2LoanTab, mut raw_l: S2LoanTab, mut call_s: S2LoanTab) {
+    let pid = raw_ctx.g.use_site(site).place
+    if blood.prove.own_ty_borrows(raw_ctx.tb, s2_place_bir_ty(raw_ctx.g, raw_ctx.env, pid))
+        && plan_place_slot(raw_ctx.g, raw_ctx.env, pid) is .Some(s) {
+        let s32 = s.to_u32()
+        let t32 = blood.Ordinal.index(temp).to_u32()
+        s2_tab_copy_from(mut raw_s, s32, raw_r, t32)
+        let (lo, hi, _) = plan_lv_place_leaves(raw_ctx, extra, pid, s)
+        for lf in lo..hi { s2_tab_copy_from(mut raw_l, lf.to_u32(), raw_r, t32) }
+        // `call_r` is a subset of `raw_r`, so promoting `raw_r[t32]` (or `raw_s[s32]`) covers `call_r[t32]`.
+        plan_lv_promote_buf_write(extra, s, lo, hi, t32, false, raw_r, raw_s, mut call_s)
+    }
+}
+
 /// Transfers one op in the raw and call-restricted S2 loan tables, then promotes raw's loans into
 /// the call table at every summary-less or non-leaf-split smearing operation.
-priv fn plan_lv_s2_step_op(raw_ctx: S2XferCtx, call_ctx: S2XferCtx, extra: PlanLvS2Extra, oi: blood.cfg.OpId, mut raw_r: S2LoanTab, mut raw_s: S2LoanTab, mut call_r: S2LoanTab, mut call_s: S2LoanTab) {
+priv fn plan_lv_s2_step_op(raw_ctx: S2XferCtx, call_ctx: S2XferCtx, extra: PlanLvS2Extra, oi: blood.cfg.OpId, mut raw_r: S2LoanTab, mut raw_s: S2LoanTab, mut raw_l: S2LoanTab, mut call_r: S2LoanTab, mut call_s: S2LoanTab) {
     let idx = blood.Ordinal.index(oi)
     if !raw_ctx.env.op_elide_read(oi) {
         if raw_ctx.g.ops.rows[idx] is blood.cfg.Op.Closure { dst, captures } {
@@ -2036,8 +2109,19 @@ priv fn plan_lv_s2_step_op(raw_ctx: S2XferCtx, call_ctx: S2XferCtx, extra: PlanL
             for ti in 0..t_slots.len() {
                 let ts = t_slots[ti]
                 s2_tab_copy_from(mut call_s, ts, raw_s, ts)
+                plan_lv_leaf_or_slot(extra, ts, raw_s, mut raw_l)
             }
             return
+        }
+    }
+    let bcb_pre = false
+    if !raw_ctx.env.op_elide_read(oi) {
+        if raw_ctx.g.ops.rows[idx] is blood.cfg.Op.Intrinsic { dst, row, args, .. }
+            && row is blood.intrinsics.IntrinsicId.BufCopyBytes && args.len() == 5
+            && args[0] is blood.cfg.Arg.Site { site } && args[2] is blood.cfg.Arg.Temp { temp }
+            && blood.Ordinal.index(dst) == blood.Ordinal.index(temp) {
+            plan_lv_step_buf_copy(raw_ctx, extra, site, temp, raw_r, mut raw_s, mut raw_l, mut call_s)
+            bcb_pre = true
         }
     }
     s2_xfer_op(raw_ctx, oi, mut raw_r, mut raw_s)
@@ -2048,14 +2132,93 @@ priv fn plan_lv_s2_step_op(raw_ctx: S2XferCtx, call_ctx: S2XferCtx, extra: PlanL
             let d32 = blood.Ordinal.index(dst).to_u32()
             let dty = s2_temp_bir_ty(raw_ctx.g, raw_ctx.env, raw_ctx.p, dst)
             let split_ok = (shape is blood.cfg.Shape.Tuple || shape is blood.cfg.Shape.Struct)
-                && dty.to_u64() < extra.ty_split.len() && extra.ty_split[dty.to_u64()]
+                && dty.to_u64() < extra.ty_count.len() && extra.ty_count[dty.to_u64()] > 1u32
             if !split_ok { s2_tab_copy_from(mut call_r, d32, raw_r, d32) }
         }
-        blood.cfg.Op.Fill { dst, .. } => {
-            if raw_ctx.g.place_view(dst).steps.len() > 0 {
-                if plan_place_slot(raw_ctx.g, raw_ctx.env, dst) is .Some(s)
-                    && !plan_lv_place_split_ok(raw_ctx, extra.ty_split, dst, s) {
-                    s2_tab_copy_from(mut call_s, s.to_u32(), raw_s, s.to_u32())
+        blood.cfg.Op.Read { dst, site } => {
+            if extra.n_leaves > 0u64 {
+                let pid = raw_ctx.g.use_site(site).place
+                let pl = raw_ctx.g.place_view(pid)
+                let is_def_temp = pl.root is blood.cfg.Root.Temp { temp } && blood.cfg.cfg_defines(raw_ctx.env, temp)
+                if !is_def_temp {
+                    if plan_root_slot_fast(raw_ctx.env, pl.root) is .Some(s) {
+                        let (lo, hi, _) = plan_lv_place_leaves(raw_ctx, extra, pid, s)
+                        if hi > lo {
+                            let d32 = blood.Ordinal.index(dst).to_u32()
+                            let carries = s2_temp_carries(raw_ctx.g, raw_ctx.env, raw_ctx.p, raw_ctx.tb, raw_ctx.vn, dst)
+                            let borrows_cell = (blood.at(raw_ctx.p.release, site) is blood.Release.Read) && s2_temp_borrowed(raw_ctx.p, dst)
+                            if borrows_cell || carries {
+                                s2_tab_clear_row(mut raw_r, d32)
+                                if borrows_cell && s < raw_ctx.slot_to_bit.len() && raw_ctx.slot_to_bit[s] != std.u32.MAX {
+                                    s2_tab_set_bit(mut raw_r, d32, raw_ctx.slot_to_bit[s])
+                                }
+                                for lf in lo..hi { s2_tab_copy_from(mut raw_r, d32, raw_l, lf.to_u32()) }
+                                plan_lv_tab_mask(mut call_r, d32, raw_r)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        blood.cfg.Op.Bind { local, site } => {
+            if extra.n_leaves > 0u64 {
+                let ds = blood.Ordinal.index(local)
+                let ds32 = ds.to_u32()
+                if raw_ctx.env.op_bind_reg(oi) is .Some(breg) {
+                    let pid = raw_ctx.g.use_site(site).place
+                    let pl = raw_ctx.g.place_view(pid)
+                    let is_def_temp = pl.root is blood.cfg.Root.Temp { temp } && blood.cfg.cfg_defines(raw_ctx.env, temp)
+                    if !is_def_temp && temp_reg_carries(raw_ctx.tb, raw_ctx.p, s2_temp_bir_ty(raw_ctx.g, raw_ctx.env, raw_ctx.p, breg), breg) {
+                        if plan_root_slot_fast(raw_ctx.env, pl.root) is .Some(ss) {
+                            let (lo, hi, _) = plan_lv_place_leaves(raw_ctx, extra, pid, ss)
+                            if hi > lo {
+                                let carries = s2_temp_carries(raw_ctx.g, raw_ctx.env, raw_ctx.p, raw_ctx.tb, raw_ctx.vn, breg)
+                                let borrows_cell = s2_temp_borrowed(raw_ctx.p, breg)
+                                if borrows_cell || carries {
+                                    s2_tab_clear_row(mut raw_s, ds32)
+                                    if borrows_cell && ss < raw_ctx.slot_to_bit.len() && raw_ctx.slot_to_bit[ss] != std.u32.MAX {
+                                        s2_tab_set_bit(mut raw_s, ds32, raw_ctx.slot_to_bit[ss])
+                                    }
+                                    for lf in lo..hi { s2_tab_copy_from(mut raw_s, ds32, raw_l, lf.to_u32()) }
+                                    plan_lv_tab_mask(mut call_s, ds32, raw_s)
+                                }
+                            }
+                        }
+                    }
+                }
+                if ds < extra.slot_len.len() && extra.slot_len[ds] > 0u32 {
+                    let dlo = extra.slot_off[ds].to_u64()
+                    let dhi = dlo + extra.slot_len[ds].to_u64()
+                    for lf in dlo..dhi {
+                        s2_tab_clear_row(mut raw_l, lf.to_u32())
+                        s2_tab_copy_from(mut raw_l, lf.to_u32(), raw_s, ds32)
+                    }
+                }
+            }
+        }
+        blood.cfg.Op.Fill { dst, src } => {
+            if plan_place_slot(raw_ctx.g, raw_ctx.env, dst) is .Some(s) {
+                let s32 = s.to_u32()
+                let src32 = blood.Ordinal.index(src).to_u32()
+                let carries = temp_reg_carries(raw_ctx.tb, raw_ctx.p, s2_temp_bir_ty(raw_ctx.g, raw_ctx.env, raw_ctx.p, src), src)
+                let has_steps = raw_ctx.g.place_view(dst).steps.len() > 0
+                let (lo, hi, exact) = plan_lv_place_leaves(raw_ctx, extra, dst, s)
+                if hi > lo {
+                    if exact {
+                        for lf in lo..hi { s2_tab_clear_row(mut raw_l, lf.to_u32()) }
+                    }
+                    if carries {
+                        for lf in lo..hi { s2_tab_copy_from(mut raw_l, lf.to_u32(), raw_r, src32) }
+                    }
+                    if has_steps && !exact {
+                        if hi - lo < extra.slot_len[s].to_u64() {
+                            for lf in lo..hi { s2_tab_copy_from(mut call_s, s32, raw_l, lf.to_u32()) }
+                        } else {
+                            s2_tab_copy_from(mut call_s, s32, raw_s, s32)
+                        }
+                    }
+                } else if has_steps {
+                    s2_tab_copy_from(mut call_s, s32, raw_s, s32)
                 }
             }
         }
@@ -2074,21 +2237,21 @@ priv fn plan_lv_s2_step_op(raw_ctx: S2XferCtx, call_ctx: S2XferCtx, extra: PlanL
                     && temp_reg_carries(raw_ctx.tb, raw_ctx.p, s2_temp_bir_ty(raw_ctx.g, raw_ctx.env, raw_ctx.p, temp), temp) {
                     let pid = raw_ctx.g.use_site(site).place
                     if plan_place_slot(raw_ctx.g, raw_ctx.env, pid) is .Some(s) {
-                        plan_lv_promote_buf_write(raw_ctx, extra.ty_split, pid, s, blood.Ordinal.index(temp).to_u32(), raw_r, raw_s, mut call_s)
+                        let s32 = s.to_u32()
+                        let t32 = blood.Ordinal.index(temp).to_u32()
+                        let src_clobbered = d32 == t32 && !(row is blood.intrinsics.IntrinsicId.BufPushWithinCap)
+                        let (lo, hi, _) = plan_lv_place_leaves(raw_ctx, extra, pid, s)
+                        for lf in lo..hi {
+                            if src_clobbered { s2_tab_copy_from(mut raw_l, lf.to_u32(), raw_s, s32) }
+                            else { s2_tab_copy_from(mut raw_l, lf.to_u32(), raw_r, t32) }
+                        }
+                        plan_lv_promote_buf_write(extra, s, lo, hi, t32, src_clobbered, raw_r, raw_s, mut call_s)
                     }
                 }
             }
-            if row is blood.intrinsics.IntrinsicId.BufCopyBytes && args.len() == 5 {
+            if !bcb_pre && row is blood.intrinsics.IntrinsicId.BufCopyBytes && args.len() == 5 {
                 if args[0] is blood.cfg.Arg.Site { site } && args[2] is blood.cfg.Arg.Temp { temp } {
-                    let pid = raw_ctx.g.use_site(site).place
-                    if blood.prove.own_ty_borrows(raw_ctx.tb, s2_place_bir_ty(raw_ctx.g, raw_ctx.env, pid))
-                        && plan_place_slot(raw_ctx.g, raw_ctx.env, pid) is .Some(s) {
-                        let s32 = s.to_u32()
-                        let t32 = blood.Ordinal.index(temp).to_u32()
-                        s2_tab_copy_from(mut raw_s, s32, raw_r, t32)
-                        // `call_r` is a subset of `raw_r`, so promoting `raw_r[t32]` (or `raw_s[s32]`) covers `call_r[t32]`.
-                        plan_lv_promote_buf_write(raw_ctx, extra.ty_split, pid, s, t32, raw_r, raw_s, mut call_s)
-                    }
+                    plan_lv_step_buf_copy(raw_ctx, extra, site, temp, raw_r, mut raw_s, mut raw_l, mut call_s)
                 }
             }
         }
@@ -2101,22 +2264,38 @@ priv struct PlanLvEntryLoans {
     priv reached: Vec<bool>
     priv entry_raw_r: Vec<Vec<(u32, u32, u64)>>
     priv entry_raw_s: Vec<Vec<(u32, u32, u64)>>
+    priv entry_raw_l: Vec<Vec<(u32, u32, u64)>>
     priv entry_call_r: Vec<Vec<(u32, u32, u64)>>
     priv entry_call_s: Vec<Vec<(u32, u32, u64)>>
 }
 
-/// Forward worklist fixpoint from `raw_ctx.g.entry`, merging all four sparse entry tables.
+/// Forward worklist fixpoint from `raw_ctx.g.entry`, merging all five sparse entry tables.
 priv fn plan_lv_solve_loans(raw_ctx: S2XferCtx, call_ctx: S2XferCtx, extra: PlanLvS2Extra, succ_off: Vec<u32>, succ_ids: Vec<u32>, dims: S2LiveDims, live: S2Liveness, ns2: u64) -> PlanLvEntryLoans {
     let nb = raw_ctx.g.blocks.rows.len()
     let twords = (2u64 * ns2 + 63u64) / 64u64
+    let nl = extra.n_leaves
+    let lwords = if nl == 0u64 { 0u64 } else { (nl + 63u64) / 64u64 }
     let raw_r = s2_tab_new(dims.nt, twords)
     let raw_s = s2_tab_new(dims.ns, twords)
+    let raw_l = s2_tab_new(nl, twords)
     let call_r = s2_tab_new(dims.nt, twords)
     let call_s = s2_tab_new(dims.ns, twords)
     let reached = Vec.filled(nb, false)
     let dirty = Vec.filled(nb, false)
+    let leaf_in = if nl > 0u64 { Vec.filled(nb * lwords, 0u64) } else { [] }
+    if nl > 0u64 {
+        for bi in 0..nb {
+            for lf in 0..nl {
+                let root = extra.leaf_slot[lf].to_u64()
+                if s2_bit_has(live.slot_in, dims.swords, bi, root) {
+                    leaf_in[bi * lwords + (lf >> 6)] = leaf_in[bi * lwords + (lf >> 6)] | (1u64 << (lf & 63))
+                }
+            }
+        }
+    }
     let entry_raw_r: Vec<Vec<(u32, u32, u64)>> = Vec.filled(nb, Vec.new<(u32, u32, u64)>())
     let entry_raw_s: Vec<Vec<(u32, u32, u64)>> = Vec.filled(nb, Vec.new<(u32, u32, u64)>())
+    let entry_raw_l: Vec<Vec<(u32, u32, u64)>> = if nl > 0u64 { Vec.filled(nb, Vec.new<(u32, u32, u64)>()) } else { [] }
     let entry_call_r: Vec<Vec<(u32, u32, u64)>> = Vec.filled(nb, Vec.new<(u32, u32, u64)>())
     let entry_call_s: Vec<Vec<(u32, u32, u64)>> = Vec.filled(nb, Vec.new<(u32, u32, u64)>())
     let e0 = blood.Ordinal.index(raw_ctx.g.entry)
@@ -2128,10 +2307,11 @@ priv fn plan_lv_solve_loans(raw_ctx: S2XferCtx, call_ctx: S2XferCtx, extra: Plan
             dirty[bi] = false
             s2_tab_load(mut raw_r, entry_raw_r[bi])
             s2_tab_load(mut raw_s, entry_raw_s[bi])
+            if nl > 0u64 { s2_tab_load(mut raw_l, entry_raw_l[bi]) }
             s2_tab_load(mut call_r, entry_call_r[bi])
             s2_tab_load(mut call_s, entry_call_s[bi])
             for oi in raw_ctx.g.blocks.rows[bi].ops {
-                plan_lv_s2_step_op(raw_ctx, call_ctx, extra, oi, mut raw_r, mut raw_s, mut call_r, mut call_s)
+                plan_lv_s2_step_op(raw_ctx, call_ctx, extra, oi, mut raw_r, mut raw_s, mut raw_l, mut call_r, mut call_s)
             }
             for si in succ_off[bi].to_u64()..succ_off[bi + 1].to_u64() {
                 let ti = succ_ids[si].to_u64()
@@ -2142,11 +2322,13 @@ priv fn plan_lv_solve_loans(raw_ctx: S2XferCtx, call_ctx: S2XferCtx, extra: Plan
                     ch = true
                     let _ = s2_sparse_merge(mut entry_raw_r[ti], raw_r, live.reg_in, dims.rwords, ti, dims.nt, true)
                     let _ = s2_sparse_merge(mut entry_raw_s[ti], raw_s, live.slot_in, dims.swords, ti, dims.ns, true)
+                    if nl > 0u64 { let _ = s2_sparse_merge(mut entry_raw_l[ti], raw_l, leaf_in, lwords, ti, nl, true) }
                     let _ = s2_sparse_merge(mut entry_call_r[ti], call_r, live.reg_in, dims.rwords, ti, dims.nt, true)
                     let _ = s2_sparse_merge(mut entry_call_s[ti], call_s, live.slot_in, dims.swords, ti, dims.ns, true)
                 } else {
                     let tch = s2_sparse_merge(mut entry_raw_r[ti], raw_r, live.reg_in, dims.rwords, ti, dims.nt, false)
                     if s2_sparse_merge(mut entry_raw_s[ti], raw_s, live.slot_in, dims.swords, ti, dims.ns, false) { tch = true }
+                    if nl > 0u64 && s2_sparse_merge(mut entry_raw_l[ti], raw_l, leaf_in, lwords, ti, nl, false) { tch = true }
                     if s2_sparse_merge(mut entry_call_r[ti], call_r, live.reg_in, dims.rwords, ti, dims.nt, false) { tch = true }
                     if s2_sparse_merge(mut entry_call_s[ti], call_s, live.slot_in, dims.swords, ti, dims.ns, false) { tch = true }
                     if tch { dirty[ti] = true; ch = true }
@@ -2155,7 +2337,7 @@ priv fn plan_lv_solve_loans(raw_ctx: S2XferCtx, call_ctx: S2XferCtx, extra: Plan
         }
         if !ch { break }
     }
-    PlanLvEntryLoans { reached, entry_raw_r, entry_raw_s, entry_call_r, entry_call_s }
+    PlanLvEntryLoans { reached, entry_raw_r, entry_raw_s, entry_raw_l, entry_call_r, entry_call_s }
 }
 
 /// Whether ending `slot` where registers live at row `row` of `pctx.reg_before` and slots live
@@ -2278,7 +2460,7 @@ priv fn plan_lv_check_s2_blocks(
     raw_ctx: S2XferCtx, call_ctx: S2XferCtx,
     sctx: S2LiveStepCtx, dims: S2LiveDims, buckets: S2DropBuckets,
     cand_drop: Vec<bool>, live: S2Liveness, entry: PlanLvEntryLoans,
-    slot_to_bit: Vec<u32>, inout_bor: Vec<u64>, s2_slots: Vec<u32>,
+    slot_to_bit: Vec<u32>, inout_bor: Vec<u64>,
     extra: PlanLvS2Extra, ns2: u64, mut conflict: Vec<bool>, keep_tmp: Vec<bool>,
 ) {
     let nb = ctx.g.blocks.rows.len()
@@ -2286,6 +2468,7 @@ priv fn plan_lv_check_s2_blocks(
     let twords = (2u64 * ns2 + 63u64) / 64u64
     let raw_r = s2_tab_new(dims.nt, twords)
     let raw_s = s2_tab_new(dims.ns, twords)
+    let raw_l = s2_tab_new(extra.n_leaves, twords)
     let call_r = s2_tab_new(dims.nt, twords)
     let call_s = s2_tab_new(dims.ns, twords)
     for bi in 0..nb {
@@ -2323,6 +2506,7 @@ priv fn plan_lv_check_s2_blocks(
         let scratch = Vec.filled(dims.swords, 0u64)
         s2_tab_load(mut raw_r, entry.entry_raw_r[bi])
         s2_tab_load(mut raw_s, entry.entry_raw_s[bi])
+        if extra.n_leaves > 0u64 { s2_tab_load(mut raw_l, entry.entry_raw_l[bi]) }
         s2_tab_load(mut call_r, entry.entry_call_r[bi])
         s2_tab_load(mut call_s, entry.entry_call_s[bi])
         plan_lv_check_bucket(pctx, buckets.entry_drops[bi], erow, mut scratch, call_r, call_s, ns2, mut conflict)
@@ -2334,7 +2518,7 @@ priv fn plan_lv_check_s2_blocks(
                 plan_lv_check_bucket(pctx, buckets.before_ids[blo..bhi], 2 * pos, mut scratch, call_r, call_s, ns2, mut conflict)
             }
             plan_lv_check_op_overwrite(pctx, ctx.g, env, oi, 2 * pos, mut scratch, call_r, call_s, slot_to_bit, ns2, mut conflict)
-            plan_lv_s2_step_op(raw_ctx, call_ctx, extra, oi, mut raw_r, mut raw_s, mut call_r, mut call_s)
+            plan_lv_s2_step_op(raw_ctx, call_ctx, extra, oi, mut raw_r, mut raw_s, mut raw_l, mut call_r, mut call_s)
             let (alo, ahi) = s2_drop_span(buckets.after_off, ou)
             if alo < ahi {
                 plan_lv_check_bucket(pctx, buckets.after_ids[alo..ahi], 2 * pos + 1, mut scratch, call_r, call_s, ns2, mut conflict)
@@ -2343,10 +2527,10 @@ priv fn plan_lv_check_s2_blocks(
         plan_lv_check_bucket(pctx, buckets.term_drops[bi], 2 * blen, mut scratch, call_r, call_s, ns2, mut conflict)
         if plan_lv_is_exit_term(term) {
             if blood.cfg.temp_term(term) is .Some(tr) {
-                plan_lv_mark_row_conflicts(call_r, blood.Ordinal.index(tr).to_u32(), s2_slots, ns2, mut conflict)
+                plan_lv_mark_row_conflicts(call_r, blood.Ordinal.index(tr).to_u32(), extra.s2_slots, ns2, mut conflict)
             }
             for ii in 0..inout_bor.len() {
-                plan_lv_mark_row_conflicts(call_s, inout_bor[ii].to_u32(), s2_slots, ns2, mut conflict)
+                plan_lv_mark_row_conflicts(call_s, inout_bor[ii].to_u32(), extra.s2_slots, ns2, mut conflict)
             }
         }
     }
@@ -2394,7 +2578,19 @@ priv fn plan_lv_mark_s2_conflicts(
     }
     succ_off.push(succ_ids.len().to_u32())
     let base_tb = blood.prove.own_borrow_types(env.module, memo)
-    let ty_split = plan_lv_build_ty_split(env.module, memo, base_tb)
+    let ty_count = plan_lv_build_ty_count(env.module, memo, base_tb)
+    let slot_off = Vec.filled(ns, 0u32)
+    let slot_len = Vec.filled(ns, 0u32)
+    let leaf_slot: Vec<u32> = []
+    for si in 0..ns {
+        let c = plan_lv_ty_leaves(ty_count, env.header.slots[si].ty)
+        if c > 1u64 && leaf_slot.len() + c < std.u32.MAX.to_u64() {
+            slot_off[si] = leaf_slot.len().to_u32()
+            slot_len[si] = c.to_u32()
+            for _k in 0..c { leaf_slot.push(si.to_u32()) }
+        }
+    }
+    let n_leaves = leaf_slot.len()
     let rt_roots = s2_rt_borrow_roots(ctx.g, env, p)
     let (tb, has_handle) = if rt_roots.len() == 0 {
         let empty_hh: Vec<bool> = []
@@ -2431,11 +2627,11 @@ priv fn plan_lv_mark_s2_conflicts(
     }
     let live = plan_lv_s2_liveness(sctx, succ_off, succ_ids, buckets, inout_bor, mut bufs)
     let vn = blood.prove.own_value_nominal_types(env.module, memo)
-    let extra = PlanLvS2Extra { ty_split, s2_slots, ns2 }
+    let extra = PlanLvS2Extra { ty_count, slot_off, slot_len, leaf_slot, s2_slots, n_leaves, ns2 }
     let raw_ctx = S2XferCtx { g: ctx.g, env, p, memo, tb, has_handle, vn, slot_to_bit, cap_off, cap_touches }
     let call_ctx = S2XferCtx { g: ctx.g, env, p, memo, tb, has_handle, vn, slot_to_bit: empty_stb, cap_off, cap_touches }
     let entry = plan_lv_solve_loans(raw_ctx, call_ctx, extra, succ_off, succ_ids, dims, live, ns2)
-    plan_lv_check_s2_blocks(ctx, env, raw_ctx, call_ctx, sctx, dims, buckets, cand_drop, live, entry, slot_to_bit, inout_bor, s2_slots, extra, ns2, mut conflict, keep_tmp)
+    plan_lv_check_s2_blocks(ctx, env, raw_ctx, call_ctx, sctx, dims, buckets, cand_drop, live, entry, slot_to_bit, inout_bor, extra, ns2, mut conflict, keep_tmp)
 }
 
 /// Resolves phase-1 local-view reads: flips all eligible sibling `Release.Read` writes of a local
