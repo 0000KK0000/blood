@@ -284,6 +284,7 @@ typedef struct WinShell {
     bool              focused;
     bool              has_origin;
     bool              theme_light;
+    bool              reduce_motion; // Last preference observed by this HWND.
 
     uint32_t          w_pt;
     uint32_t          h_pt;
@@ -318,7 +319,6 @@ typedef struct WinShell {
     int               live_frame_limit;
     uint32_t          live_frames_presented;
     bool              live_quit_sent;
-    char              png_buf[4096];
     const char       *png_path;
     uint32_t          last_quads;
     uint32_t          last_runs;
@@ -365,6 +365,38 @@ static UiHostTable g_shells = UI_HOST_TABLE_INIT;
 // g_shells, so blood_win_wndproc resolves it from this thread-local pair until alloc succeeds.
 static _Thread_local WinShell *tl_win_creating_shell = NULL;
 static _Thread_local HWND      tl_win_creating_hwnd = NULL;
+
+// Only threads with a window receive WM_SETTINGCHANGE. Cache on those threads so
+// polling never calls SystemParametersInfoW per frame, and resample on every open.
+static _Thread_local unsigned tl_win_windows;
+static _Thread_local bool tl_win_reduce_motion;
+
+#ifdef UI_WIN_TEST
+static _Thread_local int test_animation_effects = -1;
+void ui_win_test_animation_effects(int enabled) { test_animation_effects = enabled; }
+#endif
+
+static bool get_animation_effects(BOOL *animate) {
+#ifdef UI_WIN_TEST
+    if (test_animation_effects >= 0) {
+        *animate = test_animation_effects;
+        return true;
+    }
+#endif
+    return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, animate, 0) != 0;
+}
+
+static bool read_reduce_motion(void) {
+    // Retry a transient failure once; a second failure leaves the last good value intact.
+    BOOL animate;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (get_animation_effects(&animate)) {
+            tl_win_reduce_motion = !animate;
+            break;
+        }
+    }
+    return tl_win_reduce_motion;
+}
 
 static bool match_shell_hwnd(void *ptr, void *ctx) {
     WinShell *cand = (WinShell *)ptr;
@@ -1180,11 +1212,18 @@ static LRESULT CALLBACK blood_win_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
 
-        case WM_SETTINGCHANGE:
+        case WM_SETTINGCHANGE: {
             if (lp != 0 && wcscmp((const wchar_t *)lp, L"ImmersiveColorSet") == 0) {
                 apply_dwm_attributes(s);
             }
+            // The broadcast reaches each top-level window, including hidden ones.
+            bool reduce = read_reduce_motion();
+            if (s->reduce_motion != reduce) {
+                s->reduce_motion = reduce;
+                signal_wake(s);
+            }
             return 0;
+        }
 
         case WM_SETFOCUS:
             if (!s->focused) {
@@ -1455,9 +1494,20 @@ static bool env_flag_set(const wchar_t *name) {
     return n > 0u && n < 16u && buf[0] != L'0' && buf[0] != L'\0';
 }
 
-static void parse_win_cmdline(WinShell *s) {
+// Command-line headless modes apply to the whole process, including capability
+// queries before open and headless windows adopted on another thread.
+typedef struct WinLaunch {
+    bool headless_daemon;
+    char png_buf[4096];
+    int script_len;
+    int live_frame_limit;
+} WinLaunch;
+
+static BOOL CALLBACK parse_win_cmdline(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)ctx;
+    WinLaunch *launch = param;
     const wchar_t *cmd = GetCommandLineW();
-    if (!cmd) return;
+    if (!cmd) return TRUE;
     // Lightweight token scan without shell32.lib (CommandLineToArgvW) so zero extra DLL imports.
     const wchar_t *p = cmd;
     bool first = true;
@@ -1479,8 +1529,7 @@ static void parse_win_cmdline(WinShell *s) {
         tok[tn] = L'\0';
         if (first) { first = false; continue; }
         if (wcscmp(tok, L"--headless-daemon") == 0) {
-            s->headless_daemon = true;
-            s->custom_headless = true;
+            launch->headless_daemon = true;
         } else if (wcscmp(tok, L"--headless-render") == 0) {
             while (*p == L' ' || *p == L'\t') p++;
             if (*p) {
@@ -1493,10 +1542,9 @@ static void parse_win_cmdline(WinShell *s) {
                     p++;
                 }
                 arg[an] = L'\0';
-                int n8 = WideCharToMultiByte(CP_UTF8, 0u, arg, (int)an, s->png_buf, (int)sizeof(s->png_buf) - 1, NULL, NULL);
+                int n8 = WideCharToMultiByte(CP_UTF8, 0u, arg, (int)an, launch->png_buf, (int)sizeof(launch->png_buf) - 1, NULL, NULL);
                 if (n8 > 0) {
-                    s->png_buf[n8] = '\0';
-                    s->png_path = s->png_buf;
+                    launch->png_buf[n8] = '\0';
                 }
             }
         } else if (wcscmp(tok, L"--frames") == 0) {
@@ -1505,13 +1553,21 @@ static void parse_win_cmdline(WinShell *s) {
                 wchar_t *endp = NULL;
                 long v = wcstol(p, &endp, 10);
                 if (endp && endp != p) {
-                    s->script_len = v < 16 ? 16 : (v > 100000 ? 100000 : (int)v);
-                    s->live_frame_limit = v < 1 ? 1 : (v > 100000 ? 100000 : (int)v);
+                    launch->script_len = v < 16 ? 16 : (v > 100000 ? 100000 : (int)v);
+                    launch->live_frame_limit = v < 1 ? 1 : (v > 100000 ? 100000 : (int)v);
                     p = endp;
                 }
             }
         }
     }
+    return TRUE;
+}
+
+static const WinLaunch *win_launch(void) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    static WinLaunch launch = { .script_len = 240 };
+    InitOnceExecuteOnce(&once, parse_win_cmdline, &launch, NULL);
+    return &launch;
 }
 
 static void release_dcomp(WinShell *s) {
@@ -1819,6 +1875,7 @@ static void destroy_shell(WinShell *s, bool save_png) {
     }
 
     if (s->hwnd) {
+        if (s->self_handle) --tl_win_windows;
         DestroyWindow(s->hwnd);
         s->hwnd = NULL;
     }
@@ -2002,7 +2059,11 @@ void *ui_win_hwnd_for_host(uint64_t host) {
 
 // 1. blood_ui_capabilities
 uint64_t blood_ui_capabilities(void) {
-    return UI_CAP_WIN_ALL;
+    // Command-line overrides can make even a Standard surface render offscreen.
+    const WinLaunch *launch = win_launch();
+    if (launch->headless_daemon || launch->png_buf[0]) return UI_CAP_WIN_ALL;
+    bool reduce = tl_win_windows ? tl_win_reduce_motion : read_reduce_motion();
+    return UI_CAP_WIN_ALL | (reduce ? UI_CAP_REDUCE_MOTION : 0uLL);
 }
 
 static bool match_scripted_headless(void *ptr, void *ctx) {
@@ -2038,7 +2099,8 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     s->is_panel = (base_kind == UI_WINDOW_FLOATING_PANEL) || s->is_overlay;
     s->no_key = ((kind & UI_WINDOW_NO_KEY) != 0uLL) || s->is_overlay;
     s->ignores_mouse = (kind & UI_WINDOW_IGNORES_MOUSE) != 0uLL;
-    if ((kind & UI_WINDOW_HEADLESS_DAEMON) != 0uLL) {
+    const WinLaunch *launch = win_launch();
+    if (launch->headless_daemon || (kind & UI_WINDOW_HEADLESS_DAEMON) != 0uLL) {
         s->headless_daemon = true;
         s->custom_headless = true;
     }
@@ -2048,7 +2110,9 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
     s->h_pt = (h == 0uLL) ? 600u : (h > 16384uLL ? 16384u : (uint32_t)h);
     s->ui_scale = 1.0f;
     s->scale = 1.0f;
-    s->script_len = 240;
+    s->script_len = launch->script_len;
+    s->live_frame_limit = launch->live_frame_limit;
+    if (launch->png_buf[0]) s->png_path = launch->png_buf;
     s->hcursor = LoadCursorW(NULL, IDC_ARROW);
     s->prefer_warp = env_flag_set(L"BLOOD_UI_PREFER_WARP");
 
@@ -2064,7 +2128,6 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         snprintf(s->title, sizeof(s->title), "Blood UI");
     }
 
-    parse_win_cmdline(s);
     s->wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!s->wake_event) {
         destroy_shell(s, false);
@@ -2122,6 +2185,10 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         return 0uLL;
     }
     pub_s->self_handle = handle;
+    if (!pub_s->headless) {
+        pub_s->reduce_motion = read_reduce_motion();
+        ++tl_win_windows;
+    }
 
     if (!pub_s->headless && !pub_s->hidden && win_shell_alive(pub_s)) {
         HWND show_hwnd = pub_s->hwnd;

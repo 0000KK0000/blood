@@ -214,6 +214,8 @@
 #define UI_CAP_HIDE_TO_APP       (1uLL << 12)
 #define UI_CAP_A11Y              (1uLL << 13)
 #define UI_CAP_IME               (1uLL << 14)
+// Current user preference. A change wakes the host poll even without input.
+#define UI_CAP_REDUCE_MOTION     (1uLL << 16)
 #endif
 
 // Prototype contracts for ui_host_abi_gen.h (59 WindowHost functions + Blood-side callback

@@ -263,7 +263,9 @@ static VOID CALLBACK open_visible_timer_proc(HWND hw_unused, UINT msg_unused, UI
 // -----------------------------------------------------------------------------
 static bool test_offscreen_shell_and_43_symbols(void) {
     uint64_t caps = blood_ui_capabilities();
-    bool caps_ok = (caps == UI_CAP_WIN_ALL)
+    BOOL animate = TRUE;
+    bool caps_ok = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0)
+        && caps == (UI_CAP_WIN_ALL | (animate ? 0uLL : UI_CAP_REDUCE_MOTION))
         && ((caps & UI_CAP_TRIS) != 0uLL)
         && ((caps & UI_CAP_GLASS) == 0uLL)
         && ((caps & UI_CAP_HOTKEYS) != 0uLL)
@@ -586,6 +588,40 @@ static bool test_clamp_rect_to_work(void) {
            c1, c2, c3, c4, c5, c6, ok ? "ok" : "FAILED");
     return ok;
 }
+
+#ifdef UI_WIN_TEST
+void ui_win_test_animation_effects(int enabled);
+
+static bool check_animation_change(uint64_t h, HWND hwnd, bool enabled, bool expect_wake) {
+    HostEvent events[8];
+    (void)blood_ui_poll(h, 0, events, 8);
+    ui_win_test_animation_effects(enabled);
+    SendMessageW(hwnd, WM_SETTINGCHANGE, SPI_SETCLIENTAREAANIMATION, 0);
+    MSG msg;
+    bool posted = PeekMessageW(&msg, hwnd, WM_APP + 1, WM_APP + 1, PM_NOREMOVE) != 0;
+    bool reduced = (blood_ui_capabilities() & UI_CAP_REDUCE_MOTION) != 0;
+    return reduced == !enabled && posted == expect_wake;
+}
+
+// Exercise both directions without writing the system setting or timing a blocking poll.
+static bool test_animation_effects(void) {
+    ui_win_test_animation_effects(0);
+    uint64_t h = blood_ui_open(160, 100, NULL, 0, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+    uint64_t other = blood_ui_open(160, 100, NULL, 0, UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+    HWND hwnd = (HWND)ui_win_hwnd_for_host(h);
+    HWND sibling = (HWND)ui_win_hwnd_for_host(other);
+    bool ok = hwnd && sibling && (blood_ui_capabilities() & UI_CAP_REDUCE_MOTION)
+        && check_animation_change(other, sibling, true, true)
+        && check_animation_change(h, hwnd, true, true)
+        && check_animation_change(h, hwnd, false, true)
+        && check_animation_change(h, hwnd, false, false);
+    if (other) (void)blood_ui_close(other);
+    if (h) (void)blood_ui_close(h);
+    ui_win_test_animation_effects(-1);
+    printf("smoke_shell_win[animation_effects]: %s\n", ok ? "ok" : "FAILED");
+    return ok;
+}
+#endif
 
 static bool test_set_logical_size_clamp(void) {
     static const uint8_t title[] = "Blood SetLogicalSize Clamp";
@@ -1540,6 +1576,9 @@ static bool test_live_hidden_win32_dcomp_and_leaks(void) {
 int main(void) {
     bool ok = true;
     ok &= test_offscreen_shell_and_43_symbols();
+#ifdef UI_WIN_TEST
+    ok &= test_animation_effects();
+#endif
     ok &= test_keys_and_surrogates();
     ok &= test_clamp_rect_to_work();
     ok &= test_uia_provider_com();
