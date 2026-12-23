@@ -107,6 +107,12 @@ static inline size_t x11_format_wm_class(const char *inst, char buf[512]) {
 static void x11_apply_min_size(LinuxShell *s) {
     uint32_t hints[18];
     x11_pack_size_hints(s->min_w_pt, s->min_h_pt, effective_scale(s), hints);
+    if (s->x11_positioned) {
+        // Preserve explicit placement across minimum-size changes. Static gravity
+        // keeps the client origin fixed when a window manager adds a frame.
+        hints[0] |= (1u << 0) | (1u << 9); // USPosition | PWinGravity
+        hints[17] = XCB_GRAVITY_STATIC;
+    }
     xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin,
                         XCB_ATOM_WM_NORMAL_HINTS, XCB_ATOM_WM_SIZE_HINTS, 32u, 18u, hints);
     xcb_flush(s->xcb);
@@ -115,6 +121,35 @@ static void x11_apply_min_size(LinuxShell *s) {
 UI_LINUX_INTERNAL void sync_x11_min_size(LinuxShell *s) {
     if (!s || s->kind != UI_SURFACE_XCB || !s->xcb || !s->xwin) return;
     x11_apply_min_size(s);
+}
+
+UI_LINUX_INTERNAL bool x11_panel_origin(LinuxShell *s, float *xy) {
+    // A window manager can reparent the client; geometry alone is parent-relative.
+    xcb_translate_coordinates_reply_t *tr = xcb_translate_coordinates_reply(
+        s->xcb, xcb_translate_coordinates(s->xcb, s->xwin, s->xroot, 0, 0), NULL);
+    if (!tr || !tr->same_screen) { free(tr); return false; }
+    xy[0] = tr->dst_x / s->scale;
+    xy[1] = tr->dst_y / s->scale;
+    free(tr);
+    return true;
+}
+
+UI_LINUX_INTERNAL bool x11_set_panel_origin(LinuxShell *s, float x, float y) {
+    // Match display metrics: UI zoom changes content size, not screen coordinates.
+    float px = roundf(x * s->scale), py = roundf(y * s->scale);
+    if (!(px >= INT16_MIN && px <= INT16_MAX && py >= INT16_MIN && py <= INT16_MAX)) return false;
+    if (px >= s->xscr_w || py >= s->xscr_h ||
+        px + s->w_pt * effective_scale(s) <= 0 || py + s->h_pt * effective_scale(s) <= 0) return false;
+    if (!s->x11_positioned) {
+        s->x11_positioned = true;
+        x11_apply_min_size(s);
+    }
+    uint32_t values[] = { (uint32_t)(int32_t)px, (uint32_t)(int32_t)py };
+    xcb_void_cookie_t move = xcb_configure_window_checked(s->xcb, s->xwin,
+        XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, values);
+    xcb_generic_error_t *err = xcb_request_check(s->xcb, move);
+    if (err) { free(err); return false; }
+    return !xcb_connection_has_error(s->xcb);
 }
 
 #define X11_CLIP_MAX             (4u * 1024u * 1024u)

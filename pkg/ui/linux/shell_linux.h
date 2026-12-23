@@ -176,6 +176,7 @@ typedef struct LinuxShell {
     xcb_connection_t *xcb;
     xcb_window_t      xwin;
     xcb_window_t      xroot;
+    bool              x11_positioned;
     uint16_t          xscr_w, xscr_h;
     xcb_atom_t        wm_protocols, wm_delete, net_state, net_full, net_above, net_workarea;
     uint32_t          x11_last_rel_time;
@@ -294,6 +295,8 @@ UI_LINUX_INTERNAL uint64_t wayland_sync_ime_cursor(LinuxShell *s, UiImeCursor ne
 
 // X11/XCB backend (x11_linux.c).
 UI_LINUX_INTERNAL void     configure_x11_window_size(LinuxShell *s);
+UI_LINUX_INTERNAL bool     x11_panel_origin(LinuxShell *s, float *xy);
+UI_LINUX_INTERNAL bool     x11_set_panel_origin(LinuxShell *s, float x, float y);
 UI_LINUX_INTERNAL void     sync_x11_min_size(LinuxShell *s);
 UI_LINUX_INTERNAL bool     open_x11(LinuxShell *s);
 UI_LINUX_INTERNAL void     teardown_x11(LinuxShell *s);
