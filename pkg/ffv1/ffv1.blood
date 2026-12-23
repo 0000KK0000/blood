@@ -11,54 +11,229 @@ pub enum Error {
     InvalidBuffer,
 }
 
+/// Packed 8-bit sample layouts with no row padding.
+/// Grayscale and YUV formats are planar (`Ya8p` stores all `Y` bytes followed by
+/// all `A` bytes, distinct from interleaved `ya8`). `Rgb8` and `Rgba8` are packed
+/// interleaved (`R, G, B` and `R, G, B, A`, coded via JPEG 2000 RCT).
+@derive(Copy, Eq, Show)
+pub enum PixelFormat {
+    Gray8,
+    Ya8p,
+    Yuv420p,
+    Yuv422p,
+    Yuv444p,
+    Yuva420p,
+    Yuva422p,
+    Yuva444p,
+    Rgb8,
+    Rgba8,
+}
+
 @derive(Copy, Eq, Show)
 pub struct Size {
     pub width: u64
     pub height: u64
 }
 
-/// Packed planar 8-bit Y, Cb, Cr, with each chroma plane half as wide and half as high.
-/// The four equal slices each have whole chroma samples.
-pub fn Size.byte_len(s: Size) -> u64 fails { Error } {
-    if s.width < 16 || s.height < 16 || s.width > 4096 || s.height > 4096
-        || s.width % 4 != 0 || s.height % 4 != 0 {
+/// Validate dimensions (`16..=4,096`, aligned to any chroma subsampling of `format`)
+/// and return the total packed byte length (planar or interleaved RGB/RGBA).
+pub fn Size.frame_bytes(s: Size, format: PixelFormat) -> u64 fails { Error } {
+    if s.width < 16 || s.height < 16 || s.width > 4096 || s.height > 4096 {
         fail .InvalidSize
     }
-    s.width * s.height * 3 / 2
+    let luma = s.width * s.height
+    let chroma = if fmt_has_chroma(format) {
+        let (hs, vs) = fmt_shifts(format)
+        if (s.width & ((1u64 << hs) - 1)) != 0 || (s.height & ((1u64 << vs) - 1)) != 0 {
+            fail .InvalidSize
+        }
+        2 * (s.width >> hs) * (s.height >> vs)
+    } else {
+        0u64
+    }
+    let alpha = if fmt_has_alpha(format) { luma } else { 0u64 }
+    luma + chroma + alpha
+}
+
+/// Packed planar 8-bit Y, Cb, Cr (YUV 4:2:0), with each chroma plane half as
+/// wide and half as high. Width and height must be even values from 16 through 4,096.
+pub fn Size.byte_len(s: Size) -> u64 fails { Error } {
+    s.frame_bytes(.Yuv420p)?
 }
 
 /// The stream configuration is shared by every keyframe.
 pub struct Decoder {
     priv size: Size
+    priv format: PixelFormat
+    priv frame_bytes: u64
+    priv cols: u64
+    priv rows: u64
+    priv crc: bool
+    priv intra_only: bool
+    priv coder: Coder
+    priv max_bits_per_byte: u64
     priv tables: Vec<Quant>
 }
 
 pub fn Decoder.new(size: Size, record: [u8]) -> Decoder fails { Error } {
-    let _ = size.byte_len()?
-    let tables = parse_config(record)?
-    Decoder { size, tables }
+    if size.width < 16 || size.height < 16 || size.width > 4096 || size.height > 4096 {
+        fail .InvalidSize
+    }
+    let cfg = parse_config(record)?
+    let frame_bytes = size.frame_bytes(cfg.format)?
+    if cfg.cols > size.width || cfg.rows > size.height { fail .Malformed }
+    if size.width * size.height > RFC9043_MIN_MULTI_SLICE_PIXELS && cfg.cols * cfg.rows < 4 {
+        fail .Malformed
+    }
+    Decoder {
+        size,
+        format: cfg.format,
+        frame_bytes,
+        cols: cfg.cols,
+        rows: cfg.rows,
+        crc: cfg.crc,
+        intra_only: cfg.intra_only,
+        coder: cfg.coder,
+        max_bits_per_byte: cfg.max_bits_per_byte,
+        tables: cfg.tables,
+    }
+}
+
+/// Pixel layout declared by the stream's configuration record.
+pub fn Decoder.format(d: Decoder) -> PixelFormat {
+    d.format
+}
+
+/// Exact decoded byte length required for each frame of this stream.
+pub fn Decoder.frame_bytes(d: Decoder) -> u64 {
+    d.frame_bytes
 }
 
 /// Decode a single packet into an exact-sized buffer. A packet error clears the buffer.
-pub fn Decoder.decode_into(d: Decoder, packet: [u8], mut yuv420p: [u8]) fails { Error } {
-    let n = d.size.byte_len()?
-    if yuv420p.len() != n { fail .InvalidBuffer }
-    errdefer { for byte in mut yuv420p { byte = 0 } }
-    decode_slices(d, packet, mut yuv420p)?
+pub fn Decoder.decode_into(d: Decoder, packet: [u8], mut pixels: [u8]) fails { Error } {
+    if pixels.len() != d.frame_bytes { fail .InvalidBuffer }
+    errdefer { for byte in mut pixels { byte = 0 } }
+    decode_slices(d, packet, mut pixels)?
 }
 
 pub fn Decoder.decode(d: Decoder, packet: [u8]) -> Vec<u8> fails { Error } {
-    let n = d.size.byte_len()?
-    let offsets = slice_offsets(packet)?
-    let headers = prepare_slices(d, packet, offsets, n)?
-    let pixels = Vec.zeroed_u8(n)
+    let offsets = SliceOffsets {}
+    let headers = empty_slice_headers()
+    slice_offsets_into(packet, d.cols * d.rows, d.crc, mut offsets)?
+    prepare_slices_into(d, packet, offsets, mut headers)?
+    let pixels = Vec.zeroed_u8(d.frame_bytes)
     decode_slices_at(d, packet, offsets, headers, mut pixels)?
     pixels
 }
 
-/// Write one keyframe. Keep its configuration record separate from the packet.
+/// Configuration for `Encoder.new`. Defaults match `ffv1.encode` (2×2 YUV 4:2:0, CRC).
+/// `cols` and `rows` must satisfy `1 <= cols * rows <= 256`, `cols <= width`,
+/// `rows <= height`, and `cols * rows >= 4` when `width * height > 101,376`
+/// (RFC 9043 §5). Use a finer grid (such as 4×4) for incompressible 4K RGB or alpha frames
+/// so no single slice payload exceeds the 24-bit `slice_size` field (16 MiB − 1).
+@derive(Copy, Eq, Show)
+pub struct EncoderOptions {
+    pub format: PixelFormat = .Yuv420p
+    pub cols: u64 = 2
+    pub rows: u64 = 2
+    pub crc: bool = true
+}
+
+/// Reusable FFV1 version 3.4 intra-only encoder (default range coder, one
+/// three-gradient quantization table set). Reuses quantization tables, range-coder
+/// state buffers, and caller packet capacity in `encode_into`.
+pub struct Encoder {
+    priv size: Size
+    priv format: PixelFormat
+    priv frame_bytes: u64
+    priv cols: u64
+    priv rows: u64
+    priv crc: bool
+    priv quant: Quant
+    priv states: Vec<u8>
+    priv rct_ring: Vec<i16>
+}
+
+pub fn Encoder.new(size: Size, options: EncoderOptions) -> Encoder fails { Error } {
+    let frame_bytes = size.frame_bytes(options.format)?
+    if options.cols == 0 || options.rows == 0
+        || options.cols > MAX_SLICES || options.rows > MAX_SLICES
+        || options.cols * options.rows > MAX_SLICES
+        || options.cols > size.width || options.rows > size.height {
+        fail .InvalidSize
+    }
+    if size.width * size.height > RFC9043_MIN_MULTI_SLICE_PIXELS
+        && options.cols * options.rows < 4 {
+        fail .InvalidSize
+    }
+    let quant = encoder_quant()
+    let st_groups = if fmt_is_rgb(options.format) {
+        if fmt_has_alpha(options.format) { 3u64 } else { 2u64 }
+    } else {
+        1u64
+    }
+    let states = Vec.filled(STATE_SIZE * quant.contexts * st_groups, 128u8)
+    let max_lw = (size.width + options.cols - 1) / options.cols
+    let rct_ring: Vec<i16> = if fmt_is_rgb(options.format) {
+        Vec.filled(8 * (max_lw + 6), 0i16)
+    } else {
+        []
+    }
+    Encoder {
+        size,
+        format: options.format,
+        frame_bytes,
+        cols: options.cols,
+        rows: options.rows,
+        crc: options.crc,
+        quant,
+        states,
+        rct_ring,
+    }
+}
+
+/// Configuration record for all packets written by this encoder.
+pub fn Encoder.configuration(e: Encoder) -> Vec<u8> {
+    encode_config(e.format, e.cols, e.rows, e.crc)
+}
+
+/// Pixel layout expected by this encoder.
+pub fn Encoder.format(e: Encoder) -> PixelFormat {
+    e.format
+}
+
+/// Exact input byte length required for each frame.
+pub fn Encoder.frame_bytes(e: Encoder) -> u64 {
+    e.frame_bytes
+}
+
+/// Encode one keyframe into `packet`, reusing its capacity. `packet` is cleared
+/// on entry and on error.
+pub fn Encoder.encode_into(mut e: Encoder, pixels: [u8], mut packet: Vec<u8>) fails { Error } {
+    packet.clear()
+    if pixels.len() != e.frame_bytes { fail .InvalidBuffer }
+    if fmt_is_rgb(e.format) {
+        encode_slices_rct_into(e.size, e.format, e.cols, e.rows, e.crc, e.quant, pixels, mut e.states, mut e.rct_ring, mut packet)?
+    } else {
+        encode_slices_into(e.size, e.format, e.cols, e.rows, e.crc, e.quant, pixels, mut e.states, mut packet)?
+    }
+}
+
+/// Encode one keyframe into a new byte buffer.
+pub fn Encoder.encode(mut e: Encoder, pixels: [u8]) -> Vec<u8> fails { Error } {
+    if pixels.len() != e.frame_bytes { fail .InvalidBuffer }
+    let packet = Vec.with_capacity_u8(e.frame_bytes / 2)
+    e.encode_into(pixels, mut packet)?
+    packet
+}
+
+/// Write one 2×2 CRC-protected YUV 4:2:0 keyframe. Keep `configuration()` separate.
 pub fn encode(size: Size, yuv420p: [u8]) -> Vec<u8> fails { Error } {
     let n = size.byte_len()?
     if yuv420p.len() != n { fail .InvalidBuffer }
-    encode_slices(size, yuv420p)?
+    let q = encoder_quant()
+    let states: Vec<u8> = []
+    let packet = Vec.with_capacity_u8(n / 2)
+    encode_slices_into(size, .Yuv420p, 2, 2, true, q, yuv420p, mut states, mut packet)?
+    packet
 }

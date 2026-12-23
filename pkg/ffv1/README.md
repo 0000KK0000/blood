@@ -1,8 +1,9 @@
 # ffv1
 
-Encode or decode one lossless video frame in memory. Add `Dep { name: "ffv1" }` to
-a workspace package. The container supplies the frame size, configuration record
-(Matroska `CodecPrivate`) and complete packets. It owns timestamps and seeking.
+Encode or decode one lossless video frame in memory. Add `Dep { name: "ffv1" }`
+to a workspace package. The container supplies the frame size, configuration
+record (Matroska `CodecPrivate`), and complete packets. It owns timestamps and
+seeking.
 
 ```blood
 fn read_frame(width: u64, height: u64, config: [u8], packet: [u8]) -> Vec<u8> fails { ffv1.Error } {
@@ -12,32 +13,97 @@ fn read_frame(width: u64, height: u64, config: [u8], packet: [u8]) -> Vec<u8> fa
 }
 ```
 
-Keep the decoder for the whole stream. Each packet is a keyframe, so the first
-read can be anywhere in the track. For reuse, pass an exact-sized mutable slice
-to `decoder.decode_into(packet, mut pixels)`. A packet error clears the destination.
-An invalid buffer length fails before writing.
+Keep the decoder for the whole stream. In `intra = 1` streams (including encoder
+output), every packet is a keyframe; in `intra = 0` streams, independent reads
+must start on a keyframe. Inspect `decoder.format()` and `decoder.frame_bytes()`
+for the pixel layout and byte length declared by the configuration record. For
+reuse, pass an exact-sized mutable slice to
+`decoder.decode_into(packet, mut pixels)`. A packet error clears the
+destination; an invalid buffer length fails before writing.
 
-The packed layout is planar 8-bit YUV 4:2:0. The first `width * height` bytes are
-Y, then Cb and Cr each take a quarter as many bytes. Each plane is row-major with
-no padding. Both dimensions must be multiples of four from 16 through 4,096.
-`size.byte_len()` validates them and returns the total buffer length.
+## Pixel layouts
 
-Write `ffv1.configuration()` once as the track configuration. For each frame,
-`ffv1.encode(size, pixels)` returns one packet, including the four slice footers.
-It marks the picture progressive with unspecified sample aspect ratio.
+All supported `PixelFormat` layouts are packed 8-bit, row-major, with no row
+padding (widths and heights in `16..=4,096`). Grayscale and YUV formats are
+planar; `Rgb8` and `Rgba8` are interleaved:
+
+- `Gray8`: `Y` (`w * h`).
+- `Ya8p`: `Y`, then `A` (`2 * w * h`; planar, distinct from interleaved `ya8`).
+- `Yuv420p` / `Yuva420p`: `Y`, `Cb`, `Cr` (and `A`); chroma planes are half as
+  wide and half as high (even `width` and `height`).
+- `Yuv422p` / `Yuva422p`: `Y`, `Cb`, `Cr` (and `A`); chroma planes are half as
+  wide and full height (even `width`).
+- `Yuv444p` / `Yuva444p`: `Y`, `Cb`, `Cr` (and `A`) at full resolution.
+- `Rgb8` / `Rgba8`: interleaved `R, G, B` (`3 * w * h`) or `R, G, B, A`
+  (`4 * w * h`), coded with JPEG 2000 RCT (`colorspace_type = 1`, RFC 9043
+  §3.7.2). FFmpeg exposes 8-bit FFV1 RGB as little-endian `bgr0` and `bgra`
+  (`B, G, R, 0/A` in memory).
+
+`size.frame_bytes(format)` validates dimensions and returns the exact buffer
+length (`size.byte_len()` is the `Yuv420p` shorthand).
+
+## Encoding
+
+For default 2 × 2 CRC-protected `Yuv420p` streams, write `ffv1.configuration()`
+once as the track configuration and call `ffv1.encode(size, pixels)` per frame.
+For other formats (including `Rgb8` and `Rgba8`), custom slice grids, optional
+CRC, or buffer reuse across frames, construct `ffv1.Encoder.new(size, options)`
+with `EncoderOptions`, write `encoder.configuration()`, and call
+`encoder.encode(pixels)` or `encoder.encode_into(pixels, mut packet)` (reusing
+quantization tables, range-coder state buffers, RCT line buffers, and `packet`
+capacity). Use a finer grid (such as 4 × 4) for incompressible 4K RGB or alpha
+frames so each slice stays within the 24-bit `slice_size` limit (16 MiB − 1).
+Packets mark the picture progressive with unspecified sample aspect ratio.
 
 ## Supported profile
 
 The encoder writes [FFV1 version 3](https://www.rfc-editor.org/rfc/rfc9043.html),
-micro-version 4. The decoder accepts compatible later micro-versions. Both use the
-default range coder and initial states, intra frames and a 2 × 2 grid with one
-CRC-protected slice per cell. The decoder reads the stream's quantization tables,
-including the five-gradient model, and checks configuration parity, slice lengths,
-status, parity, full coverage and the range coder's end sentinel. Chroma planes
-share probability states within each slice. The encoder uses three gradients.
+micro-version 4, in either YCbCr (`colorspace_type = 0`) or JPEG 2000 RCT
+(`colorspace_type = 1`), using the default range coder and initial states, intra
+frames, three gradients, and one slice per grid cell (`1 <= cols * rows <= 256`,
+at least 4 slices above 101,376 pixels per RFC 9043 §5).
 
-For a compatible reference stream, use FFmpeg's `ffv1` encoder with
-`-pix_fmt yuv420p -level:v 3 -g:v 1 -coder:v range_def -slices:v 4 -slicecrc:v 1`.
-Other profiles, including custom state transitions, inter frames, other slice
-grids, RGB and alpha, need a different decoder. The package works directly with
-the planes and leaves color conversion and display metadata to the caller.
+The decoder accepts compatible later version 3 micro-versions using any of the
+three RFC 9043 §4.2.3 entropy coders—Golomb-Rice (`coder_type = 0`, including
+zero-context run mode), the default range coder (`coder_type = 1`), and custom
+state-transition range coding (`coder_type = 2`, declared transitions in
+`0..=255` with all states reachable from `128` in `1..=255`)—with default
+initial states, any slice raster up to 256 cells (including multi-cell slices),
+both CRC-protected (`ec = 1`, 8-byte footer) and unchecked (`ec = 0`, 3-byte
+footer) slice footers, and keyframes from either intra-only (`intra = 1`) or
+multi-frame (`intra = 0`, returning `Error.Unsupported` for non-keyframes)
+streams. It reads the stream's quantization tables, including the five-gradient
+model, and checks configuration parity, slice lengths, error status and CRC-32
+when enabled, exact grid coverage with no overlap (including RFC 9043 §5's
+quarter-raster slice cap above 101,376 pixels), and the end sentinel for
+range-coded slices (Golomb-Rice slices discard the range-coded header sentinel
+bit per RFC 9043 §3.8.1.1.1, reject noncanonical escapes per §3.8.2.1.2, and
+check zero-bit padding and exact slice length per §4.5).
+
+Chroma planes share probability states within each slice. Per RFC 9043 §§3.6 and
+4.6.5, version 3 slice headers always carry `2 + extra_plane` quantization table
+indices (even when `chroma_planes = 0`), and the extra/alpha plane (including
+`Ya8p`) selects index 2 (FFmpeg's `ya8` decoder reads index 1 instead; FFmpeg's
+encoder writes equal indices for all planes so its streams agree with both,
+while a third-party `Ya8p` stream with `qti[1] != qti[2]` follows RFC 9043).
+When `chroma_planes = 0`, declared subsampling shifts in `0..=4` are ignored;
+shifts above `4`, unsupported chroma subsampling ratios (4:4:0, 4:1:1, 4:1:0),
+and `colorspace_type = 1` with `chroma_planes != 1` or nonzero subsampling
+return `Error.Unsupported`. Slice boundaries follow RFC 9043 §§4.7–4.8 (with
+overlapping edge chroma samples on odd luma splits). For `Rgb8` and `Rgba8`,
+planes are line-interleaved and coded at 9 bits; range-coded residuals outside
+`[-256, 255]` and reconstructed components outside `0..=255` are rejected as
+`Error.Malformed` (stricter than FFmpeg, which masks out-of-range RCT outputs).
+
+For a compatible reference stream, run FFmpeg with `-c:v ffv1 -level:v 3`,
+`-pix_fmt` set to one of `gray`, `ya8` (interleaved), `yuv420p`, `yuv422p`,
+`yuv444p`, `yuva420p`, `yuva422p`, `yuva444p`, `bgr0`, or `bgra`, `-coder` set
+to `rice`, `range_def`, or `range_tab`, `-g:v 1` for intra-only streams, any
+FFmpeg `-slices:v` count up to 256, and `-slicecrc:v 0` or `1` (an empty
+configuration record returns `Truncated`, and versions other than 3 return
+`Unsupported`).
+
+Other profiles, including custom initial states, inter-frame prediction, and
+>8-bit samples, need a different decoder. The package applies only the
+reversible RGB color transform for `Rgb8` and `Rgba8`, leaving YCbCr matrix
+conversion and display metadata to the caller.

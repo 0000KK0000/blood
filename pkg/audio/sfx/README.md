@@ -1,7 +1,8 @@
 # audio.sfx
 
 Deterministic procedural sound effects, calibrated foley, modal strikes, granular scanning, and
-production cues in pure Blood (`caps: []`, zero FFI, zero filesystem access).
+production cues in pure Blood (zero FFI, zero filesystem access). It declares `caps: [.Fs]` only
+because `pkg/audio` does.
 
 ## Audio Stack Position
 

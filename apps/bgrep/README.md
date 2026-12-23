@@ -242,7 +242,7 @@ turns this check off.
 | `--passthru` | Print matching and non-matching lines |
 | `-o`, `--only-matching` | Print each match on its own line |
 | `-r`, `--replace TEXT` | Print matches replaced by TEXT; `$0`, `${0}`, `$1`, `$name`, `${name}` insert groups, `$$` is a literal `$` |
-| `-q`, `--quiet` | Print nothing; exit 0 on the first match |
+| `-q`, `--quiet` | Suppress match and path output; exit 0 on the first match (with `--stats` or `--json`, scans every file and prints the trailing summary unless skipped early by `-m 0` or zero total patterns from `-f` without `-v`; `--files --stats` still scans and prints no summary) |
 | `-p`, `--pretty` | Same as `--color always --heading --line-number` |
 | `--heading`, `--no-heading` | File name above its matches, or on every line |
 | `-H`, `--with-filename` | Print the file name on each line |

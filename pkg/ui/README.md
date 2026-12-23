@@ -246,7 +246,7 @@ test "clicking Add counts up" {
 - On the desktop, only the left mouse button reaches your app. Right and middle clicks are not delivered.
 - Single-line text fields turn tabs and line breaks into spaces and drop other control characters.
 - The `frost` style works only on macOS. It needs `overlay: true` and a fill that is not fully opaque, and at most 8 frosted nodes draw per frame.
-- On Linux there is no screen reader support, no input method under Wayland, and no horizontal scrolling. Wheel events carry no modifier keys, and triangle edges are not antialiased.
+- On Linux there is no screen reader support, no input method under Wayland, and no horizontal scrolling. Triangle edges are not antialiased.
 
 ## Further reading
 
