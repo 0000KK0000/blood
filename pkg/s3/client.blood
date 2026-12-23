@@ -1,0 +1,920 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change. Uses `std.crypto` (SHA-256 directly and via `s3.sigv4`, plus HMAC-SHA-256
+/// and `Wipe` via `s3.sigv4`), and inherits TLS 1.3 from the caller-provided `http.Client` (no
+/// TLS 1.2; see #177). `s3` and `s3.sigv4` are not covered by BINSEC/Rel or `ctgrind`; runtime
+/// traps skip `defer` wipes, and `--dev` builds skip constant-time guarantees.
+///
+/// Core S3-compatible client operations: `get`, `get_stream`, `put`, `head`, `delete`,
+/// `list_objects`, `presign`, and `presign_at`.
+namespace s3;
+
+priv const MAX_INITIAL_BODY_ALLOC: u64 = 65_536u64
+
+priv struct DispatchParams {
+    priv method: http.Method,
+    priv target: ResolvedTarget,
+    priv query: Vec<(str, str)>,
+    priv headers: Vec<(str, str)>,
+    priv body: Vec<u8>,
+    priv payload: s3.sigv4.PayloadHash,
+    priv timeout: http.ClientTimeout,
+    priv max_response_bytes: u64,
+    priv success_max_bytes: Option<u64>,
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { a } else { b }
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn clone_pairs(src: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(src.len())
+    for i in 0u64..src.len() {
+        out.push((src[i].0.clone(), src[i].1.clone()))
+    }
+    out
+}
+
+priv fn zeroize_signed(mut s: s3.sigv4.Signed) {
+    std.text.zeroize(mut s.authorization)
+    std.text.zeroize(mut s.signature)
+    std.text.zeroize(mut s.canonical_request)
+    std.text.zeroize(mut s.string_to_sign)
+}
+
+priv fn zeroize_presigned_meta(mut p: s3.sigv4.Presigned) {
+    std.text.zeroize(mut p.signature)
+    std.text.zeroize(mut p.canonical_request)
+    std.text.zeroize(mut p.string_to_sign)
+}
+
+priv fn open_signed(c: Client, move params: DispatchParams) -> http.OpenedResponse
+    needs { http.Client, std.sys.Clock }
+    fails { Error }
+{
+    let DispatchParams { method, target, query, headers, body, payload, timeout, max_response_bytes, success_max_bytes } = move params
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let url: str = build_request_url(c.scheme, target, query.view_of())
+
+    let sig_req: s3.sigv4.Request = s3.sigv4.Request {
+        method: http.method_name(method),
+        host: target.host.clone(),
+        path: target.path.clone(),
+        query: move query,
+        headers: clone_pairs(headers.view_of()),
+        payload: payload,
+    }
+    let signed: s3.sigv4.Signed = try {
+        s3.sigv4.sign(c.credentials, sig_req, s3.sigv4.SignOptions.s3(c.r#region, now))?
+    } catch {
+        err => fail map_sigv4_error(err),
+    }
+    defer zeroize_signed(mut signed)
+
+    let req: http.ClientRequest = http.ClientRequest.new(method, url)
+
+    // Never insert `Host`, `Content-Length`, `Transfer-Encoding`, or `User-Agent`: `pkg/http`
+    // rejects caller-supplied framing headers and injects `User-Agent` itself.
+    for i in 0u64..headers.len() {
+        let (k, v): (str, str) = headers[i]
+        req = try {
+            req.with_added_header(k, v)?
+        } catch {
+            err => fail map_invalid_header(err),
+        }
+    }
+    req = try {
+        req.with_header("Authorization", signed.authorization)?
+            .with_header("x-amz-date", signed.amz_date)?
+            .with_header("x-amz-content-sha256", signed.content_sha256)?
+    } catch {
+        err => fail map_invalid_header(err),
+    }
+    if c.credentials.session_token() is .Some(tok) {
+        let raw_tok: str = tok.expose().to_owned()
+        defer std.text.zeroize(mut raw_tok)
+        req = try {
+            req.with_header("x-amz-security-token", raw_tok)?
+        } catch {
+            err => fail map_invalid_header(err),
+        }
+    }
+    if !body.is_empty() {
+        req = req.with_bytes_body(move body)
+    }
+    req = req.with_timeout(timeout).with_max_response_bytes(max_response_bytes)
+    defer http.internal.zeroize_client_request(mut req)
+
+    try {
+        http.Client.open(req)?
+    } catch {
+        err => match move err {
+            http.ClientError.Response { status, headers, kind: http.ResponseError.BodyTooLarge { seen, max }, .. } => {
+                if status != 0u16 && (status == 304u16 || status < 200u16 || status >= 300u16) {
+                    fail classify_service_error(status, headers, ServiceError { status: status })
+                }
+                let reported_max: u64 = if status >= 200u16 && status < 300u16 {
+                    match success_max_bytes {
+                        .Some(cap) => if seen > cap { cap } else { max },
+                        .None => max,
+                    }
+                } else {
+                    max
+                }
+                fail .LimitExceeded { seen: seen, max: reported_max }
+            },
+            other => fail .Http { error: move other },
+        },
+    }
+}
+
+priv fn parse_content_length(headers: http.ClientHeaders) -> Option<u64> {
+    match headers.get("content-length") {
+        .Some(raw) => parse_strict_u64(raw),
+        .None => .None,
+    }
+}
+
+priv fn parse_single_content_length(headers: http.ClientHeaders, status: u16) -> Option<u64> fails { Error } {
+    let found: Option<u64> = .None
+    let entries: [http.ClientHeader] = headers.entries()
+    for i in 0u64..entries.len {
+        if std.text.eq_ignore_ascii_case(entries[i].name, "content-length") {
+            let raw: str = try {
+                std.text.from_utf8_slice(entries[i].value.view_of())?
+            } catch {
+                std.Malformed { .. } => fail .Service { service: ServiceError { status: status, message: "invalid Content-Length header" } },
+            }
+            let .Some(val) = parse_strict_u64(raw) else {
+                fail .Service { service: ServiceError { status: status, message: "invalid Content-Length header" } }
+            }
+            if found is .Some(prev) {
+                if prev != val {
+                    fail .Service { service: ServiceError { status: status, message: "conflicting Content-Length headers" } }
+                }
+            } else {
+                found = .Some(val)
+            }
+        }
+    }
+    found
+}
+
+priv fn validate_content_range(
+    headers: http.ClientHeaders,
+    status: u16,
+    requested: RequestedRange,
+) -> u64 fails { Error } {
+    let raw_opt: Option<str> = .None
+    let entries: [http.ClientHeader] = headers.entries()
+    for i in 0u64..entries.len {
+        if std.text.eq_ignore_ascii_case(entries[i].name, "content-range") {
+            if raw_opt.is_some() {
+                fail .Service { service: ServiceError { status: status, message: "duplicate Content-Range header" } }
+            }
+            let raw: str = try {
+                std.text.from_utf8_slice(entries[i].value.view_of())?
+            } catch {
+                std.Malformed { .. } => fail .Service { service: ServiceError { status: status, message: "invalid Content-Range header" } },
+            }
+            raw_opt = .Some(move raw)
+        }
+    }
+    let .Some(raw) = raw_opt else {
+        fail .Service { service: ServiceError { status: status, message: "206 response missing Content-Range header" } }
+    }
+    let trimmed: str = raw.trim().clone()
+    let tb: [u8] = trimmed
+    if tb.len < 6u64
+        || (tb[0u64] | 0x20u8) != 'b'
+        || (tb[1u64] | 0x20u8) != 'y'
+        || (tb[2u64] | 0x20u8) != 't'
+        || (tb[3u64] | 0x20u8) != 'e'
+        || (tb[4u64] | 0x20u8) != 's'
+        || tb[5u64] != ' '
+    {
+        fail .Service { service: ServiceError { status: status, message: "Content-Range must use bytes unit" } }
+    }
+    let rest: str = trimmed[6u64..trimmed.len()].clone()
+    let dash: u64 = try {
+        rest.find("-")?
+    } catch {
+        NotFound => fail .Service { service: ServiceError { status: status, message: "malformed Content-Range header" } },
+    }
+    let slash: u64 = try {
+        rest.find("/")?
+    } catch {
+        NotFound => fail .Service { service: ServiceError { status: status, message: "malformed Content-Range header" } },
+    }
+    if slash <= dash + 1u64 || slash + 1u64 >= rest.len() {
+        fail .Service { service: ServiceError { status: status, message: "malformed Content-Range header" } }
+    }
+    let first_str: str = rest[0u64..dash].clone()
+    let last_str: str = rest[dash + 1u64..slash].clone()
+    let total_str: str = rest[slash + 1u64..rest.len()].clone()
+    if first_str.trim().len() != first_str.len()
+        || last_str.trim().len() != last_str.len()
+        || total_str.trim().len() != total_str.len()
+    {
+        fail .Service { service: ServiceError { status: status, message: "malformed Content-Range whitespace" } }
+    }
+    let .Some(first) = parse_strict_u64(first_str) else {
+        fail .Service { service: ServiceError { status: status, message: "malformed Content-Range start" } }
+    }
+    let .Some(last) = parse_strict_u64(last_str) else {
+        fail .Service { service: ServiceError { status: status, message: "malformed Content-Range end" } }
+    }
+    let total: Option<u64> = if total_str == "*" {
+        .None
+    } else {
+        let .Some(t) = parse_strict_u64(total_str) else {
+            fail .Service { service: ServiceError { status: status, message: "malformed Content-Range total" } }
+        }
+        .Some(t)
+    }
+    if first > last || last - first == std.u64.MAX {
+        fail .Service { service: ServiceError { status: status, message: "invalid Content-Range span" } }
+    }
+    let expected_len: u64 = (last - first) + 1u64
+    if total is .Some(t) {
+        if t == 0u64 || last >= t {
+            fail .Service { service: ServiceError { status: status, message: "Content-Range exceeds total object length" } }
+        }
+    }
+    let matches: bool = match requested {
+        .Inclusive { start, end } => {
+            if first != start || last > end {
+                false
+            } else if last == end {
+                true
+            } else {
+                match total {
+                    .Some(t) => last == t - 1u64,
+                    .None => false,
+                }
+            }
+        },
+        .From { start } => {
+            if first != start {
+                false
+            } else {
+                match total {
+                    .Some(t) => last == t - 1u64,
+                    .None => false,
+                }
+            }
+        },
+        .Suffix { count } => match total {
+            .None => false,
+            .Some(t) => {
+                let want_len: u64 = if count < t { count } else { t }
+                last == t - 1u64 && expected_len == want_len
+            },
+        },
+    }
+    if !matches {
+        fail .Service { service: ServiceError { status: status, message: "Content-Range does not satisfy requested range" } }
+    }
+    expected_len
+}
+
+priv fn reject_content_range_header(headers: http.ClientHeaders, status: u16) fails { Error } {
+    let entries: [http.ClientHeader] = headers.entries()
+    for i in 0u64..entries.len {
+        if std.text.eq_ignore_ascii_case(entries[i].name, "content-range") {
+            fail .Service { service: ServiceError { status: status, message: "unexpected Content-Range header on full-object response" } }
+        }
+    }
+}
+
+priv fn validate_download_head(
+    status: u16,
+    headers: http.ClientHeaders,
+    range: Option<RequestedRange>,
+) -> Option<u64> fails { Error } {
+    let cl: Option<u64> = parse_single_content_length(headers, status)?
+    match range {
+        .Some(r) => {
+            let range_len: u64 = validate_content_range(headers, status, r)?
+            if cl is .Some(len) {
+                if len != range_len {
+                    fail .Service { service: ServiceError { status: status, message: "Content-Length does not match Content-Range" } }
+                }
+            }
+            .Some(range_len)
+        },
+        .None => {
+            reject_content_range_header(headers, status)?
+            cl
+        },
+    }
+}
+
+priv fn parse_object_meta(headers: http.ClientHeaders, content_length: u64) -> ObjectMeta {
+    let last_modified: Option<std.time.Timestamp> = match headers.get("last-modified") {
+        .Some(raw) => http.parse_date(raw.trim()),
+        .None => .None,
+    }
+    let metadata: Vec<(str, str)> = []
+    let entries: [http.ClientHeader] = headers.entries()
+    for i in 0u64..entries.len {
+        let name: str = entries[i].name
+        if name.len() > 11u64 && std.text.eq_ignore_ascii_case(name[0u64..11u64], "x-amz-meta-") {
+            let val_opt: Option<str> = try {
+                .Some(std.text.from_utf8_slice(entries[i].value.view_of())?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            if val_opt is .Some(val) {
+                metadata.push((std.text.lower(name[11u64..name.len()]), move val))
+            }
+        }
+    }
+    ObjectMeta {
+        content_length: content_length,
+        etag: headers.get("etag"),
+        content_type: headers.get("content-type"),
+        content_encoding: headers.get("content-encoding"),
+        cache_control: headers.get("cache-control"),
+        content_range: headers.get("content-range"),
+        last_modified: last_modified,
+        version_id: headers.get("x-amz-version-id"),
+        metadata: move metadata,
+    }
+}
+
+/// Reads the entire response body into memory, failing `Error.LimitExceeded` if it exceeds `max`.
+priv fn read_body_bounded(
+    mut body: http.BodyHandle,
+    max: u64,
+    hint: Option<u64>,
+) -> Vec<u8> needs { http.Client } fails { Error } {
+    if hint is .Some(cl) {
+        if cl > max {
+            fail .LimitExceeded { seen: cl, max: max }
+        }
+    }
+    let init_cap: u64 = match hint {
+        .Some(cl) => min_u64(cl, MAX_INITIAL_BODY_ALLOC),
+        .None => 0u64,
+    }
+    let out: Vec<u8> = if init_cap > 0u64 { Vec.with_capacity_u8(init_cap) } else { [] }
+    loop {
+        let rem: u64 = max - out.len()
+        let ask: u64 = if rem == 0u64 {
+            1u64
+        } else {
+            min_u64(http.CLIENT_READ_CHUNK_BYTES, rem)
+        }
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut body, ask)?
+        } catch {
+            err => fail .Http { error: err },
+        }
+        let http.ClientBodyChunk { data, done } = move chunk
+        let n: u64 = data.len()
+        if n > max - out.len() {
+            let seen: u64 = if n > std.u64.MAX - out.len() { std.u64.MAX } else { out.len() + n }
+            fail .LimitExceeded { seen: seen, max: max }
+        }
+        if n > 0u64 {
+            out.push_bytes(data.view_of())
+        }
+        if done {
+            break
+        }
+    }
+    out
+}
+
+/// Reads up to `max` bytes of a non-2xx error body without failing on truncation; returns `.None`
+/// when the body exceeds `max` or a read error occurs so callers still receive the classified HTTP
+/// error status instead of masking it.
+priv fn read_error_body_capped(
+    mut body: http.BodyHandle,
+    headers: http.ClientHeaders,
+    max: u64,
+) -> Option<Vec<u8>> needs { http.Client } {
+    if max == 0u64 {
+        return .None
+    }
+    if parse_content_length(headers) is .Some(cl) {
+        if cl > max {
+            return .None
+        }
+    }
+    let out: Vec<u8> = []
+    loop {
+        let rem: u64 = max - out.len()
+        let ask: u64 = if rem == 0u64 { 1u64 } else { min_u64(http.CLIENT_READ_CHUNK_BYTES, rem) }
+        let chunk: http.ClientBodyChunk = match (try http.Client.read_body(mut body, ask)) {
+            .Ok(c) => move c,
+            .Err(err) => {
+                let _ = err
+                return .None
+            },
+        }
+        let http.ClientBodyChunk { data, done } = move chunk
+        let n: u64 = data.len()
+        if n > max - out.len() {
+            return .None
+        }
+        if n > 0u64 {
+            out.push_bytes(data.view_of())
+        }
+        if done {
+            return .Some(move out)
+        }
+    }
+}
+
+/// Builds an [[Error]] for an unexpected HTTP status. Unexpected 2xx statuses return a plain
+/// `Error.Service` without reading or parsing the body so stored object payloads cannot steer
+/// error classification.
+priv fn build_unexpected_status_error(
+    status: u16,
+    headers: http.ClientHeaders,
+    mut body: http.BodyHandle,
+    max_error_bytes: u64,
+    is_head: bool,
+    unexpected_2xx_detail: str,
+) -> Error needs { http.Client } {
+    if status >= 200u16 && status < 300u16 {
+        return .Service {
+            service: ServiceError {
+                status: status,
+                message: unexpected_2xx_detail.clone(),
+            },
+        }
+    }
+    build_error_response(status, headers, mut body, max_error_bytes, is_head)
+}
+
+priv fn build_error_response(
+    status: u16,
+    headers: http.ClientHeaders,
+    mut body: http.BodyHandle,
+    max_error_bytes: u64,
+    is_head: bool,
+) -> Error needs { http.Client } {
+    if status == 304u16 {
+        return .NotModified { etag: headers.get("etag") }
+    }
+    let service: ServiceError = ServiceError { status: status }
+    if !is_head {
+        if read_error_body_capped(mut body, headers, max_error_bytes) is .Some(raw) {
+            if !raw.is_empty() {
+                if (try parse_error_xml(raw.view_of(), status)) is .Ok(parsed) {
+                    service = move parsed
+                }
+            }
+        }
+    }
+    classify_service_error(status, headers, move service)
+}
+
+priv fn append_optional_header(
+    mut headers: Vec<(str, str)>,
+    name: str,
+    value: Option<str>,
+) fails { Error } {
+    if value is .Some(v) {
+        validate_non_empty_header(name, v)?
+        headers.push((name.clone(), v.clone()))
+    }
+}
+
+priv fn presign_method_name(method: PresignMethod) -> str {
+    match method {
+        .Get => "GET",
+        .Put => "PUT",
+        .Head => "HEAD",
+        .Delete => "DELETE",
+    }
+}
+
+/// Downloads an object into memory, bounded by `options.max_bytes` (default 8 MiB).
+///
+/// Always sends and signs `Accept-Encoding: identity` so decompressing `http.Client` middleware
+/// cannot inflate gzip-stored objects. When `options.range` is `.Some`, requires `206 Partial
+/// Content` with a single `Content-Range` header satisfying the requested range and verifies the
+/// returned byte count against it.
+pub fn Client.get(
+    c: Client,
+    bucket: str,
+    key: str,
+    options: GetOptions = GetOptions {},
+) -> Object needs { http.Client, std.sys.Clock } fails { Error } {
+    let target: ResolvedTarget = resolve_object_target(c, bucket, key)?
+    let headers: Vec<(str, str)> = [("Accept-Encoding", "identity")]
+    if options.range is .Some(r) {
+        headers.push(("Range", format_requested_range(r)?))
+    }
+    append_optional_header(mut headers, "If-Match", options.if_match)?
+    append_optional_header(mut headers, "If-None-Match", options.if_none_match)?
+
+    let opened: http.OpenedResponse = open_signed(c, DispatchParams {
+        method: .Get,
+        target: move target,
+        query: [],
+        headers: move headers,
+        body: [],
+        payload: s3.sigv4.PayloadHash.empty(),
+        timeout: options.timeout ?? c.timeout,
+        max_response_bytes: max_u64(options.max_bytes, c.max_error_bytes),
+        success_max_bytes: .Some(options.max_bytes),
+    })?
+    let (status, resp_headers, body): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+
+    let ok_status: bool = if options.range.is_some() { status == 206u16 } else { status == 200u16 }
+    if !ok_status {
+        fail build_unexpected_status_error(status, resp_headers, mut body, c.max_error_bytes, false, "unexpected successful HTTP status for get")
+    }
+    let expected_bytes: Option<u64> = validate_download_head(status, resp_headers, options.range)?
+    let data: Vec<u8> = read_body_bounded(mut body, options.max_bytes, expected_bytes)?
+    if expected_bytes is .Some(exp) {
+        if data.len() != exp {
+            fail .Service { service: ServiceError { status: status, message: "response body length does not match expected length" } }
+        }
+    }
+    let meta: ObjectMeta = parse_object_meta(resp_headers, data.len())
+    Object { meta: move meta, body: move data }
+}
+
+/// Opens an object for incremental streaming, returning a linear [[ObjectStream]].
+///
+/// Always sends and signs `Accept-Encoding: identity` so decompressing `http.Client` middleware
+/// cannot inflate gzip-stored objects. When `options.range` is `.Some`, requires `206 Partial
+/// Content` with a matching single `Content-Range` header and verifies the total byte count at EOF.
+///
+/// `options.timeout` defaults to `http.ClientTimeout.streaming()`. Streaming backends
+/// (`http.Client.Live`, `http.Client.Reactor`) do not buffer on `open`, so `max_bytes: .None`
+/// streams without a total-object ceiling; the buffering `http.ClientFetch` backend enforces
+/// `req.max_response_bytes`, which defaults to [[DEFAULT_MAX_OBJECT_BYTES]] when `max_bytes` is
+/// `.None`.
+pub fn Client.get_stream(
+    c: Client,
+    bucket: str,
+    key: str,
+    options: StreamOptions = StreamOptions {},
+) -> ObjectStream needs { http.Client, std.sys.Clock } fails { Error } {
+    let target: ResolvedTarget = resolve_object_target(c, bucket, key)?
+    let headers: Vec<(str, str)> = [("Accept-Encoding", "identity")]
+    if options.range is .Some(r) {
+        headers.push(("Range", format_requested_range(r)?))
+    }
+    append_optional_header(mut headers, "If-Match", options.if_match)?
+    append_optional_header(mut headers, "If-None-Match", options.if_none_match)?
+
+    let open_cap: u64 = match options.max_bytes {
+        .Some(cap) => max_u64(cap, c.max_error_bytes),
+        .None => max_u64(DEFAULT_MAX_OBJECT_BYTES, c.max_error_bytes),
+    }
+    let opened: http.OpenedResponse = open_signed(c, DispatchParams {
+        method: .Get,
+        target: move target,
+        query: [],
+        headers: move headers,
+        body: [],
+        payload: s3.sigv4.PayloadHash.empty(),
+        timeout: options.timeout ?? http.ClientTimeout.streaming(),
+        max_response_bytes: open_cap,
+        success_max_bytes: options.max_bytes,
+    })?
+    let (status, resp_headers, body): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    errdefer http.Client.close_body_quiet(move body)
+
+    let ok_status: bool = if options.range.is_some() { status == 206u16 } else { status == 200u16 }
+    if !ok_status {
+        fail build_unexpected_status_error(status, resp_headers, mut body, c.max_error_bytes, false, "unexpected successful HTTP status for get_stream")
+    }
+    let expected_bytes: Option<u64> = validate_download_head(status, resp_headers, options.range)?
+    if options.max_bytes is .Some(cap) {
+        if expected_bytes is .Some(exp) {
+            if exp > cap {
+                fail .LimitExceeded { seen: exp, max: cap }
+            }
+        }
+    }
+    let meta: ObjectMeta = parse_object_meta(resp_headers, expected_bytes ?? 0u64)
+    open_object_stream(move meta, move body, status, options.max_bytes, expected_bytes)
+}
+
+/// Uploads `body` to `bucket`/`key`.
+///
+/// Sends `http.ClientBody.Empty` when `body` is empty and sets an explicit `Content-Type`
+/// (defaulting to `application/octet-stream`) when non-empty so signed and wire headers always
+/// match. Computes SHA-256 once when both `PayloadSigning.Signed` and `Checksum.Sha256` are set.
+pub fn Client.put(
+    c: Client,
+    bucket: str,
+    key: str,
+    move body: Vec<u8>,
+    options: PutOptions = PutOptions {},
+) -> PutResult needs { http.Client, std.sys.Clock } fails { Error } {
+    let target: ResolvedTarget = resolve_object_target(c, bucket, key)?
+    let headers: Vec<(str, str)> = []
+    if !body.is_empty() {
+        let ct: str = match options.content_type {
+            .Some(v) => v.clone(),
+            .None => "application/octet-stream",
+        }
+        validate_non_empty_header("Content-Type", ct)?
+        headers.push(("Content-Type", move ct))
+    } else if options.content_type is .Some(ct) {
+        validate_non_empty_header("Content-Type", ct)?
+        headers.push(("Content-Type", ct.clone()))
+    }
+    append_optional_header(mut headers, "Cache-Control", options.cache_control)?
+    append_optional_header(mut headers, "Content-Disposition", options.content_disposition)?
+    append_optional_header(mut headers, "Content-Encoding", options.content_encoding)?
+    append_optional_header(mut headers, "If-Match", options.if_match)?
+    append_optional_header(mut headers, "If-None-Match", options.if_none_match)?
+    for i in 0u64..options.metadata.len() {
+        let (mk, mv): (str, str) = options.metadata[i]
+        headers.push(format_metadata_header(mk, mv)?)
+    }
+
+    let need_signed: bool = options.payload_signing is .Signed
+    let digest_opt: Option<[u8; 32]> = match options.checksum {
+        .Sha256Digest { digest } => .Some(digest),
+        .Sha256 => {
+            let d: [u8; 32] = if body.is_empty() {
+                s3.sigv4.EMPTY_SHA256
+            } else {
+                std.crypto.sha256(body.view_of())
+            }
+            .Some(d)
+        },
+        .None => {
+            if need_signed {
+                let d: [u8; 32] = if body.is_empty() {
+                    s3.sigv4.EMPTY_SHA256
+                } else {
+                    std.crypto.sha256(body.view_of())
+                }
+                .Some(d)
+            } else {
+                .None
+            }
+        },
+    }
+    if !(options.checksum is .None) {
+        if digest_opt is .Some(d) {
+            headers.push(("x-amz-checksum-sha256", std.enc.base64_str(d, .Standard)))
+        }
+    }
+    let payload: s3.sigv4.PayloadHash = match options.payload_signing {
+        .Unsigned => .Unsigned,
+        .Signed => match digest_opt {
+            .Some(d) => .Sha256 { digest: d },
+            .None => s3.sigv4.PayloadHash.empty(),
+        },
+    }
+
+    let opened: http.OpenedResponse = open_signed(c, DispatchParams {
+        method: .Put,
+        target: move target,
+        query: [],
+        headers: move headers,
+        body: move body,
+        payload: payload,
+        timeout: options.timeout ?? c.timeout,
+        max_response_bytes: c.max_error_bytes,
+        success_max_bytes: .None,
+    })?
+    let (status, resp_headers, resp_body): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move resp_body)
+
+    if status != 200u16 {
+        fail build_unexpected_status_error(status, resp_headers, mut resp_body, c.max_error_bytes, false, "unexpected successful HTTP status for put")
+    }
+    PutResult {
+        etag: resp_headers.get("etag") ?? "",
+        version_id: resp_headers.get("x-amz-version-id"),
+        checksum_sha256: resp_headers.get("x-amz-checksum-sha256"),
+    }
+}
+
+/// Fetches object metadata without reading a response body.
+///
+/// On non-2xx responses, populates `ServiceError.request_id` and `host_id` from `x-amz-request-id`
+/// and `x-amz-id-2` response headers without reading the body.
+pub fn Client.head(
+    c: Client,
+    bucket: str,
+    key: str,
+    options: HeadOptions = HeadOptions {},
+) -> ObjectMeta needs { http.Client, std.sys.Clock } fails { Error } {
+    let target: ResolvedTarget = resolve_object_target(c, bucket, key)?
+    let headers: Vec<(str, str)> = []
+    append_optional_header(mut headers, "If-Match", options.if_match)?
+    append_optional_header(mut headers, "If-None-Match", options.if_none_match)?
+
+    let opened: http.OpenedResponse = open_signed(c, DispatchParams {
+        method: .Head,
+        target: move target,
+        query: [],
+        headers: move headers,
+        body: [],
+        payload: s3.sigv4.PayloadHash.empty(),
+        timeout: options.timeout ?? c.timeout,
+        max_response_bytes: c.max_error_bytes,
+        success_max_bytes: .None,
+    })?
+    let (status, resp_headers, body): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+
+    if status != 200u16 {
+        fail build_unexpected_status_error(status, resp_headers, mut body, 0u64, true, "unexpected successful HTTP status for head")
+    }
+    let cl: Option<u64> = parse_single_content_length(resp_headers, status)?
+    parse_object_meta(resp_headers, cl ?? 0u64)
+}
+
+/// Deletes `bucket`/`key`.
+///
+/// Repeated deletes leave the key absent in both unversioned and versioned buckets, though in
+/// versioned buckets each unqualified delete appends a new delete marker to version history.
+pub fn Client.delete(
+    c: Client,
+    bucket: str,
+    key: str,
+    options: DeleteOptions = DeleteOptions {},
+) needs { http.Client, std.sys.Clock } fails { Error } {
+    let target: ResolvedTarget = resolve_object_target(c, bucket, key)?
+    let headers: Vec<(str, str)> = []
+    append_optional_header(mut headers, "If-Match", options.if_match)?
+
+    let opened: http.OpenedResponse = open_signed(c, DispatchParams {
+        method: .Delete,
+        target: move target,
+        query: [],
+        headers: move headers,
+        body: [],
+        payload: s3.sigv4.PayloadHash.empty(),
+        timeout: options.timeout ?? c.timeout,
+        max_response_bytes: c.max_error_bytes,
+        success_max_bytes: .None,
+    })?
+    let (status, resp_headers, body): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+
+    if status != 204u16 && status != 200u16 {
+        fail build_unexpected_status_error(status, resp_headers, mut body, c.max_error_bytes, false, "unexpected successful HTTP status for delete")
+    }
+}
+
+/// Lists one page of objects in `bucket` using `ListObjectsV2` (`list-type=2`,
+/// `encoding-type=url`).
+pub fn Client.list_objects(
+    c: Client,
+    bucket: str,
+    options: ListOptions = ListOptions {},
+) -> ListPage needs { http.Client, std.sys.Clock } fails { Error } {
+    let target: ResolvedTarget = resolve_bucket_target(c, bucket)?
+    if options.max_keys is .Some(n) {
+        if n == 0u32 || n > MAX_LIST_KEYS {
+            fail .Config { detail: "list max_keys must be between 1 and $MAX_LIST_KEYS" }
+        }
+    }
+    let query: Vec<(str, str)> = [("list-type", "2"), ("encoding-type", "url")]
+    if options.prefix is .Some(v) {
+        query.push(("prefix", v.clone()))
+    }
+    if options.delimiter is .Some(v) {
+        query.push(("delimiter", v.clone()))
+    }
+    if options.max_keys is .Some(n) {
+        let s: str = ""
+        std.text.push_u64(mut s, n.to_u64())
+        query.push(("max-keys", move s))
+    }
+    if options.continuation_token is .Some(v) {
+        if v.is_empty() {
+            fail .Config { detail: "continuation_token must not be empty" }
+        }
+        query.push(("continuation-token", v.clone()))
+    }
+    if options.start_after is .Some(v) {
+        query.push(("start-after", v.clone()))
+    }
+
+    let opened: http.OpenedResponse = open_signed(c, DispatchParams {
+        method: .Get,
+        target: move target,
+        query: move query,
+        headers: [],
+        body: [],
+        payload: s3.sigv4.PayloadHash.empty(),
+        timeout: options.timeout ?? c.timeout,
+        max_response_bytes: max_u64(options.max_response_bytes, c.max_error_bytes),
+        success_max_bytes: .Some(options.max_response_bytes),
+    })?
+    let (status, resp_headers, body): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+
+    if status != 200u16 {
+        fail build_unexpected_status_error(status, resp_headers, mut body, c.max_error_bytes, false, "unexpected successful HTTP status for list_objects")
+    }
+    let max_bytes: u64 = options.max_response_bytes
+    let cl: Option<u64> = parse_single_content_length(resp_headers, status)?
+    if cl is .Some(len) {
+        if len > max_bytes {
+            fail .LimitExceeded { seen: len, max: max_bytes }
+        }
+    }
+    let max_entries: u64 = (options.max_keys ?? MAX_LIST_KEYS).to_u64()
+    let parser: ListXmlParser = list_xml_parser_new(max_entries)
+    let seen: u64 = 0u64
+    loop {
+        let rem: u64 = max_bytes - seen
+        let ask: u64 = if rem == 0u64 { 1u64 } else { min_u64(http.CLIENT_READ_CHUNK_BYTES, rem) }
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut body, ask)?
+        } catch {
+            err => fail .Http { error: err },
+        }
+        let http.ClientBodyChunk { data, done } = move chunk
+        let n: u64 = data.len()
+        if n > max_bytes - seen {
+            let total: u64 = if n > std.u64.MAX - seen { std.u64.MAX } else { seen + n }
+            fail .LimitExceeded { seen: total, max: max_bytes }
+        }
+        if n > 0u64 {
+            seen += n
+            list_xml_push(mut parser, data.view_of())?
+        }
+        if done {
+            break
+        }
+    }
+    if cl is .Some(len) {
+        if seen != len {
+            fail .Service { service: ServiceError { status: status, message: "response body length does not match Content-Length" } }
+        }
+    }
+    list_xml_finish(move parser)?
+}
+
+/// Generates a query-string presigned URL signed at `now` (pure; requires no capabilities).
+///
+/// Uses `s3.sigv4.PresignOptions.s3` and `s3.sigv4.PayloadHash.Auto` (resolving to
+/// `UNSIGNED-PAYLOAD` by default). Treat the returned URL as a bearer credential until expiry.
+/// Recipients must send the exact request path without dot-segment or slash normalization (for
+/// example when signing keys containing `..` or `//`).
+pub fn Client.presign_at(
+    c: Client,
+    method: PresignMethod,
+    bucket: str,
+    key: str,
+    now: std.time.Timestamp,
+    options: PresignOptions = PresignOptions {},
+) -> str fails { Error } {
+    if options.expires_secs == 0u64 || options.expires_secs > s3.sigv4.MAX_PRESIGN_EXPIRES_SECS {
+        fail .Config { detail: "presign expires_secs must be between 1 and ${s3.sigv4.MAX_PRESIGN_EXPIRES_SECS}" }
+    }
+    let target: ResolvedTarget = resolve_object_target(c, bucket, key)?
+    let sig_req: s3.sigv4.Request = s3.sigv4.Request {
+        method: presign_method_name(method),
+        host: move target.host,
+        path: move target.path,
+        query: clone_pairs(options.query.view_of()),
+        headers: clone_pairs(options.headers.view_of()),
+        payload: .Auto,
+    }
+    let presigned: s3.sigv4.Presigned = try {
+        s3.sigv4.presign(
+            c.credentials,
+            c.scheme,
+            sig_req,
+            s3.sigv4.PresignOptions.s3(c.r#region, now, options.expires_secs),
+        )?
+    } catch {
+        err => fail map_sigv4_error(err),
+    }
+    let url: str = std.mem.replace<str>(mut presigned.url, "")
+    zeroize_presigned_meta(mut presigned)
+    url
+}
+
+/// Generates a query-string presigned URL signed at the current `std.sys.Clock.wall()` instant.
+pub fn Client.presign(
+    c: Client,
+    method: PresignMethod,
+    bucket: str,
+    key: str,
+    options: PresignOptions = PresignOptions {},
+) -> str needs { std.sys.Clock } fails { Error } {
+    c.presign_at(method, bucket, key, std.sys.Clock.wall(), options)?
+}

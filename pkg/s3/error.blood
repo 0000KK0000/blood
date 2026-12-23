@@ -1,0 +1,284 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change. Uses `std.crypto` (SHA-256 directly and via `s3.sigv4`, plus HMAC-SHA-256
+/// and `Wipe` via `s3.sigv4`), and inherits TLS 1.3 from the caller-provided `http.Client` (no
+/// TLS 1.2; see #177). `s3` and `s3.sigv4` are not covered by BINSEC/Rel or `ctgrind`; runtime
+/// traps skip `defer` wipes, and `--dev` builds skip constant-time guarantees.
+///
+/// Error types, redacted `std.Show` formatting, retryability, and S3 HTTP/XML classification.
+namespace s3;
+
+/// Parsed S3 error response metadata (populated from `<Error>` XML and/or response headers).
+///
+/// The manual `std.Show` implementation prints only `status`, recognized S3 `code` values (or
+/// `<other>`), and bounded ASCII `request_id` values (or `<redacted>`). `message` and `host_id`
+/// are omitted from `Show` so server-reflected text and control bytes never leak into logs;
+/// inspect those fields directly when needed.
+@derive(Eq)
+pub struct ServiceError {
+    pub status: u16,
+    pub code: str = "",
+    pub message: str = "",
+    pub request_id: str = "",
+    pub host_id: str = "",
+}
+
+/// Failure returned by `pkg/s3` operations.
+///
+/// The manual `std.Show` implementation prints only status, code, request ID, and
+/// `http.ClientError.describe`; it never dumps raw headers, response bodies, or credentials.
+@derive(Eq)
+pub enum Error {
+    Config { detail: str },
+    NotFound { service: ServiceError },
+    NotModified { etag: Option<str> = .None },
+    PreconditionFailed { service: ServiceError },
+    AccessDenied { service: ServiceError },
+    Throttled { service: ServiceError, retry_after_secs: Option<u64> = .None },
+    Service { service: ServiceError },
+    Http { error: http.ClientError },
+    Xml { detail: str },
+    LimitExceeded { seen: u64, max: u64 },
+}
+
+priv const MAX_SHOW_REQUEST_ID_BYTES: u64 = 64u64
+priv const MAX_SHOW_DETAIL_BYTES: u64 = 512u64
+
+priv fn is_known_s3_code(code: str) -> bool {
+    code == "AccessDenied"
+        || code == "AuthorizationHeaderMalformed"
+        || code == "BadDigest"
+        || code == "BucketAlreadyExists"
+        || code == "BucketAlreadyOwnedByYou"
+        || code == "BucketNotEmpty"
+        || code == "ConditionalRequestConflict"
+        || code == "EntityTooLarge"
+        || code == "EntityTooSmall"
+        || code == "ExpiredToken"
+        || code == "IncompleteBody"
+        || code == "InternalError"
+        || code == "InvalidAccessKeyId"
+        || code == "InvalidArgument"
+        || code == "InvalidBucketName"
+        || code == "InvalidDigest"
+        || code == "InvalidPart"
+        || code == "InvalidPartOrder"
+        || code == "InvalidRange"
+        || code == "InvalidRequest"
+        || code == "InvalidToken"
+        || code == "KeyTooLongError"
+        || code == "MalformedXML"
+        || code == "MaxMessageLengthExceeded"
+        || code == "MethodNotAllowed"
+        || code == "MissingContentLength"
+        || code == "MissingSecurityHeader"
+        || code == "NoSuchBucket"
+        || code == "NoSuchKey"
+        || code == "NoSuchUpload"
+        || code == "NoSuchVersion"
+        || code == "NotImplemented"
+        || code == "OperationAborted"
+        || code == "PreconditionFailed"
+        || code == "RequestThrottled"
+        || code == "RequestThrottledException"
+        || code == "RequestTimeout"
+        || code == "RequestTimeTooSkewed"
+        || code == "ServiceUnavailable"
+        || code == "SignatureDoesNotMatch"
+        || code == "SlowDown"
+        || code == "Throttling"
+        || code == "ThrottlingException"
+}
+
+priv fn is_safe_request_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_SHOW_REQUEST_ID_BYTES {
+        return false
+    }
+    let bs: [u8] = id
+    for i in 0u64..bs.len {
+        let b: u8 = bs[i]
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_safe_single_line(text: str, max_bytes: u64, mut out: str) {
+    let bs: [u8] = text
+    let limit: u64 = if bs.len > max_bytes { max_bytes } else { bs.len }
+    for i in 0u64..limit {
+        let b: u8 = bs[i]
+        if b >= 32u8 && b <= 126u8 {
+            out.push(text[i..i + 1u64])
+        } else {
+            out.push("?")
+        }
+    }
+    if bs.len > max_bytes {
+        out.push("...")
+    }
+}
+
+priv fn push_service_fields(service: ServiceError, retry_after: Option<u64>, mut out: str) {
+    out.push("status=")
+    std.text.push_u64(mut out, service.status.to_u64())
+    if !service.code.is_empty() {
+        out.push(", code=")
+        if is_known_s3_code(service.code) {
+            out.push(service.code)
+        } else {
+            out.push("<other>")
+        }
+    }
+    if !service.request_id.is_empty() {
+        out.push(", request_id=")
+        if is_safe_request_id(service.request_id) {
+            out.push(service.request_id)
+        } else {
+            out.push("<redacted>")
+        }
+    }
+    if retry_after is .Some(secs) {
+        out.push(", retry_after_secs=")
+        std.text.push_u64(mut out, secs)
+    }
+}
+
+impl std.Show for ServiceError {
+    fn show(x: Self, mut out: str) {
+        out.push("ServiceError { ")
+        push_service_fields(x, .None, mut out)
+        out.push(" }")
+    }
+}
+
+priv fn show_service_summary(kind: str, service: ServiceError, retry_after: Option<u64>, mut out: str) {
+    out.push("s3: ")
+    out.push(kind)
+    out.push(" (")
+    push_service_fields(service, retry_after, mut out)
+    out.push(")")
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut out: str) {
+        match x {
+            .Config { detail } => {
+                out.push("s3: config: ")
+                push_safe_single_line(detail, MAX_SHOW_DETAIL_BYTES, mut out)
+            },
+            .NotFound { service } => show_service_summary("not found", service, .None, mut out),
+            .NotModified { .. } => {
+                out.push("s3: not modified")
+            },
+            .PreconditionFailed { service } => show_service_summary("precondition failed", service, .None, mut out),
+            .AccessDenied { service } => show_service_summary("access denied", service, .None, mut out),
+            .Throttled { service, retry_after_secs } => show_service_summary("throttled", service, retry_after_secs, mut out),
+            .Service { service } => show_service_summary("service error", service, .None, mut out),
+            .Http { error } => {
+                out.push("s3: http: ")
+                push_safe_single_line(error.describe(), MAX_SHOW_DETAIL_BYTES, mut out)
+            },
+            .Xml { detail } => {
+                out.push("s3: xml: ")
+                push_safe_single_line(detail, MAX_SHOW_DETAIL_BYTES, mut out)
+            },
+            .LimitExceeded { seen, max } => {
+                out.push("s3: limit exceeded (")
+                std.text.push_u64(mut out, seen)
+                out.push(" bytes over ")
+                std.text.push_u64(mut out, max)
+                out.push(")")
+            },
+        }
+    }
+}
+
+priv fn is_throttled_code(code: str) -> bool {
+    code == "SlowDown"
+        || code.starts_with("Throttling")
+        || code.starts_with("RequestThrottled")
+}
+
+priv fn is_retryable_service_code(code: str) -> bool {
+    is_throttled_code(code)
+        || code == "InternalError"
+        || code == "ServiceUnavailable"
+        || code == "RequestTimeout"
+        || code == "OperationAborted"
+}
+
+/// Whether `e` is a transient failure that may succeed on a freshly signed retry.
+pub fn Error.is_retryable(e: Error) -> bool {
+    match e {
+        .Throttled { .. } => true,
+        .Http { error } => error.is_retryable(),
+        .Service { service } => http.is_retryable_status(service.status) || is_retryable_service_code(service.code),
+        .Config { .. }
+            | .NotFound { .. }
+            | .NotModified { .. }
+            | .PreconditionFailed { .. }
+            | .AccessDenied { .. }
+            | .Xml { .. }
+            | .LimitExceeded { .. } => false,
+    }
+}
+
+/// Classifies an S3 non-2xx (or 304) response into the corresponding [[Error]] variant.
+priv fn classify_service_error(status: u16, headers: http.ClientHeaders, move service: ServiceError) -> Error {
+    if status == 304u16 {
+        return .NotModified { etag: headers.get("etag") }
+    }
+    if service.request_id.is_empty() {
+        if headers.get("x-amz-request-id") is .Some(rid) {
+            service.request_id = move rid
+        }
+    }
+    if service.host_id.is_empty() {
+        if headers.get("x-amz-id-2") is .Some(hid) {
+            service.host_id = move hid
+        }
+    }
+    if status == 404u16 || service.code == "NoSuchKey" || service.code == "NoSuchBucket" {
+        return .NotFound { service: move service }
+    }
+    if status == 403u16 || service.code == "AccessDenied" {
+        return .AccessDenied { service: move service }
+    }
+    if status == 412u16 || service.code == "PreconditionFailed" {
+        return .PreconditionFailed { service: move service }
+    }
+    if status == 429u16 || status == 503u16 || is_throttled_code(service.code) {
+        let retry_after: Option<u64> = match headers.get("retry-after") {
+            .Some(raw) => http.parse_retry_after_secs(raw),
+            .None => .None,
+        }
+        return .Throttled { service: move service, retry_after_secs: retry_after }
+    }
+    .Service { service: move service }
+}
+
+/// Maps `s3.sigv4.Error` into [[Error]] without echoing credentials, hosts, or header values.
+priv fn map_sigv4_error(err: s3.sigv4.Error) -> Error {
+    match err {
+        .InvalidCredentials { detail } => .Config { detail: detail.clone() },
+        .InvalidScope { detail } => .Config { detail: detail.clone() },
+        .InvalidMethod { .. } => .Config { detail: "invalid HTTP method" },
+        .InvalidHost { .. } => .Config { detail: "invalid endpoint host" },
+        .InvalidPath { detail } => .Config { detail: detail.clone() },
+        .InvalidHeader { detail, .. } => .Config { detail: "invalid header: $detail" },
+        .InvalidExpires { max, .. } => .Config { detail: "presign expires_secs must be between 1 and $max" },
+        .ReservedQueryParam { .. } => .Config { detail: "reserved presign query parameter is not allowed" },
+        .LimitExceeded { seen, max } => .LimitExceeded { seen: seen, max: max },
+    }
+}
+
+/// Maps `http.InvalidHeader` into [[Error.Config]] without echoing raw header names or values.
+priv fn map_invalid_header(err: http.InvalidHeader) -> Error {
+    match err {
+        .EmptyName => .Config { detail: "header name must not be empty" },
+        .BadNameByte { at, .. } => .Config { detail: "invalid byte in header name at offset $at" },
+        .BadValueByte { at, .. } => .Config { detail: "invalid byte in header value at offset $at" },
+        .EmptyBearerToken => .Config { detail: "empty bearer token" },
+    }
+}

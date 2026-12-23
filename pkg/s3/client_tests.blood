@@ -1,0 +1,716 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Offline `http.Client.Stub` + `std.sys.Clock` tests covering all PR 2 `s3.Client` operations,
+/// header parity, `Accept-Encoding: identity`, byte limits, error classification, streaming,
+/// presigning, and zero `BodyHandle` leaks.
+namespace s3.tests;
+
+priv const S3_KEY: str = "AKIAIOSFODNN7EXAMPLE"
+priv const S3_SECRET: str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+priv const S3_TOKEN: str = "AQoDYXdzEJr//////////wExtraSessionTokenValue"
+priv const TS_NS: i64 = 1_797_940_800_000_000_000i64
+
+priv layer FixedWallClock(ts: std.time.Timestamp): std.sys.Clock {
+    fn now() -> u64 { 0u64 }
+    fn wall() -> std.time.Timestamp { ts }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn aws_client() -> s3.Client fails { s3.Error, s3.sigv4.Error } {
+    s3.Client.new(s3.Config {
+        endpoint: "https://s3.us-east-1.amazonaws.com",
+        r#region: "us-east-1",
+        credentials: s3.sigv4.Credentials.new(S3_KEY, S3_SECRET)?,
+    })?
+}
+
+priv fn session_client() -> s3.Client fails { s3.Error, s3.sigv4.Error } {
+    s3.Client.new(s3.Config {
+        endpoint: "https://s3.us-east-1.amazonaws.com",
+        r#region: "us-east-1",
+        credentials: s3.sigv4.Credentials.session(S3_KEY, S3_SECRET, S3_TOKEN)?,
+    })?
+}
+
+priv fn assert_no_forbidden_headers(req: http.ClientRequest) {
+    assert !req.headers.contains("Host")
+    assert !req.headers.contains("Content-Length")
+    assert !req.headers.contains("Transfer-Encoding")
+    assert !req.headers.contains("User-Agent")
+}
+
+priv fn assert_signed_includes(req: http.ClientRequest, lower_name: str) {
+    let .Some(auth) = req.headers.get("Authorization") else { assert false; return }
+    let marker: str = "SignedHeaders="
+    let start: u64 = (try auth.find(marker)).ok() ?? { assert false; 0u64 }
+    let rest: view str = auth[start + marker.len()..auth.len()]
+    let comma: u64 = (try rest.find(",")).ok() ?? rest.len()
+    let signed_list: str = rest[0u64..comma].clone()
+    let parts: Vec<str> = signed_list.split(";")
+    let found: bool = false
+    for i in 0u64..parts.len() {
+        if parts[i] == lower_name {
+            found = true
+            break
+        }
+    }
+    assert found
+    assert !signed_list.contains("user-agent")
+    assert !signed_list.contains("content-length")
+    assert !signed_list.contains("transfer-encoding")
+}
+
+priv fn assert_wire_head_ok(req: http.ClientRequest, expected_host: str) fails { http.BadUrl, std.Malformed } {
+    assert_no_forbidden_headers(req)
+    let parsed: http.Url = http.parse_url(req.url)?
+    let wire_hdrs: str = ""
+    let entries: [http.ClientHeader] = req.headers.entries()
+    for i in 0u64..entries.len {
+        wire_hdrs.push(entries[i].name)
+        wire_hdrs.push(": ")
+        wire_hdrs.push(std.text.from_utf8_slice(entries[i].value.view_of())?)
+        wire_hdrs.push("\r\n")
+    }
+    let head: str = http.format_request_head(req.method, parsed, "*/*", wire_hdrs, req.body.len(), true)?
+    assert head.contains("\r\nHost: $expected_host\r\n")
+}
+
+priv fn repeat_byte(b: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(count)
+    for _ in 0u64..count {
+        out.push(b)
+    }
+    out
+}
+
+test "Client.get sends and signs Accept-Encoding: identity, parses meta, and matches direct SigV4" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: TS_NS }
+    let rh: http.ClientHeaders = http.ClientHeaders.new()
+    rh.set("Content-Length", "11")?
+    rh.set("Content-Type", "application/gzip")?
+    rh.set("Content-Encoding", "gzip")?
+    rh.set("ETag", "\"etag-1\"")?
+    rh.set("Cache-Control", "max-age=60")?
+    rh.set("Last-Modified", "Tue, 22 Dec 2026 12:00:00 GMT")?
+    rh.set("x-amz-version-id", "v1")?
+    rh.set("X-Amz-Meta-Author", "billing")?
+    rh.set("x-amz-meta-Env", "staging")?
+
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(
+        http.StubRoute.ok(.Get, .Exact { path: "/2026/a%20b.gz" }, 200u16, move rh, std.bytes.of_str("hello world")),
+    )
+    provide { FixedWallClock(ts), http.Client.Stub(move cfg) } {
+        let client: s3.Client = aws_client()?
+        let obj: s3.Object = client.get("acme-data", "2026/a b.gz")?
+        assert obj.body == std.bytes.of_str("hello world")
+        assert obj.meta.content_length == 11u64
+        assert obj.meta.etag == .Some("\"etag-1\"")
+        assert obj.meta.content_type == .Some("application/gzip")
+        assert obj.meta.content_encoding == .Some("gzip")
+        assert obj.meta.cache_control == .Some("max-age=60")
+        assert obj.meta.last_modified is .Some(_)
+        assert obj.meta.version_id == .Some("v1")
+        assert obj.meta.meta("author") == .Some("billing")
+        assert obj.meta.meta("AUTHOR") == .Some("billing")
+        assert obj.meta.meta("env") == .Some("staging")
+        assert obj.meta.meta("missing") is .None
+        assert obj.meta.metadata == [("author", "billing"), ("env", "staging")]
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let req: http.ClientRequest = reqs[0u64]
+        assert req.url == "https://acme-data.s3.us-east-1.amazonaws.com/2026/a%20b.gz"
+        assert req.headers.get("Accept-Encoding") == .Some("identity")
+        assert req.headers.get("x-amz-content-sha256") == .Some(s3.sigv4.EMPTY_SHA256_HEX)
+        assert_signed_includes(req, "accept-encoding")
+        assert_signed_includes(req, "host")
+        assert_signed_includes(req, "x-amz-date")
+        assert_signed_includes(req, "x-amz-content-sha256")
+        assert_wire_head_ok(req, "acme-data.s3.us-east-1.amazonaws.com")?
+
+        // Verify exact Authorization header parity with direct s3.sigv4.sign.
+        let creds: s3.sigv4.Credentials = s3.sigv4.Credentials.new(S3_KEY, S3_SECRET)?
+        let expected: s3.sigv4.Signed = s3.sigv4.sign(
+            creds,
+            s3.sigv4.Request {
+                method: "GET",
+                host: "acme-data.s3.us-east-1.amazonaws.com",
+                path: "/2026/a%20b.gz",
+                headers: [("Accept-Encoding", "identity")],
+                payload: s3.sigv4.PayloadHash.empty(),
+            },
+            s3.sigv4.SignOptions.s3("us-east-1", ts),
+        )?
+        assert req.headers.get("Authorization") == .Some(expected.authorization)
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.get handles ranges, conditionals, error statuses, and capped error bodies with zero handle leaks" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: TS_NS }
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { FixedWallClock(ts), http.Client.Stub(move cfg) } {
+        let client: s3.Client = s3.Client.new(s3.Config {
+            endpoint: "https://s3.us-east-1.amazonaws.com",
+            r#region: "us-east-1",
+            credentials: s3.sigv4.Credentials.new(S3_KEY, S3_SECRET)?,
+            max_error_bytes: 64u64,
+        })?
+
+        // 206 partial content
+        let h206: http.ClientHeaders = http.ClientHeaders.new()
+        h206.set("Content-Range", "bytes 2-5/10")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/part" }, 206u16, move h206, std.bytes.of_str("2345")))
+        let part: s3.Object = client.get("acme", "part", s3.GetOptions { range: .Some(.Inclusive { start: 2u64, end: 5u64 }) })?
+        assert part.body == std.bytes.of_str("2345")
+        assert part.meta.content_range == .Some("bytes 2-5/10")
+        let r0: http.ClientRequest = http.ClientStubCtrl.requests()[0u64]
+        assert r0.headers.get("Range") == .Some("bytes=2-5")
+        assert_signed_includes(r0, "range")
+
+        // Unexpected 206 when range was not requested
+        assert (try client.get("acme", "part")) is .Err(.Service { service: s3.ServiceError { status: 206u16, .. } })
+
+        // 304 Not Modified
+        let h304: http.ClientHeaders = http.ClientHeaders.new()
+        h304.set("ETag", "\"abc\"")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/cached" }, 304u16, move h304, []))
+        let e304 = try client.get("acme", "cached", s3.GetOptions { if_none_match: .Some("\"abc\"") })
+        assert e304 == .Err(.NotModified { etag: .Some("\"abc\"") })
+
+        // 412 Precondition Failed
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/pre" }, 412u16, "<Error><Code>PreconditionFailed</Code></Error>"))
+        assert (try client.get("acme", "pre", s3.GetOptions { if_match: .Some("\"old\"") })) is .Err(.PreconditionFailed { .. })
+
+        // 404 Not Found with XML
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/missing" }, 404u16, "<Error><Code>NoSuchKey</Code></Error>"))
+        assert (try client.get("acme", "missing")) is .Err(.NotFound { service: s3.ServiceError { status: 404u16, code: "NoSuchKey", .. } })
+
+        // 403 Access Denied
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/denied" }, 403u16, "<Error><Code>AccessDenied</Code></Error>"))
+        assert (try client.get("acme", "denied")) is .Err(.AccessDenied { .. })
+
+        // 429 Throttled with Retry-After
+        let h429: http.ClientHeaders = http.ClientHeaders.new()
+        h429.set("Retry-After", "17")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/slow" }, 429u16, move h429, std.bytes.of_str("<Error><Code>SlowDown</Code></Error>")))
+        match (try client.get("acme", "slow")) {
+            .Err(.Throttled { service, retry_after_secs }) => {
+                assert service.status == 429u16 && service.code == "SlowDown"
+                assert retry_after_secs == .Some(17u64)
+            },
+            _ => assert false,
+        }
+
+        // 416 Range Not Satisfiable -> Service
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/oob" }, 416u16, ""))
+        assert (try client.get("acme", "oob", s3.GetOptions { range: .Some(.From { start: 999u64 }) })) is .Err(.Service { service: s3.ServiceError { status: 416u16, .. } })
+
+        // Oversized error body (> max_error_bytes = 64) still classifies as Service 500
+        let h500: http.ClientHeaders = http.ClientHeaders.new()
+        h500.set("x-amz-request-id", "R-BIG")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/bigerr" }, 500u16, move h500, repeat_byte('x', 200u64)))
+        match (try client.get("acme", "bigerr")) {
+            .Err(.Service { service }) => assert service.status == 500u16 && service.request_id == "R-BIG" && service.code == "",
+            _ => assert false,
+        }
+
+        // Non-XML HTML proxy error
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/htmlerr" }, 502u16, "<html>502 Bad Gateway</html>"))
+        assert (try client.get("acme", "htmlerr")) is .Err(.Service { service: s3.ServiceError { status: 502u16, .. } })
+
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.get enforces max_bytes upfront via Content-Length and mid-stream without Content-Length" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: TS_NS }
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_chunk_size(3u64)
+    provide { FixedWallClock(ts), http.Client.Stub(move cfg) } {
+        let client: s3.Client = aws_client()?
+
+        let h_cl: http.ClientHeaders = http.ClientHeaders.new()
+        h_cl.set("Content-Length", "100")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/upfront" }, 200u16, move h_cl, repeat_byte('a', 100u64)))
+        assert (try client.get("acme", "upfront", s3.GetOptions { max_bytes: 10u64 })) == .Err(.LimitExceeded { seen: 100u64, max: 10u64 })
+
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/chunked" }, 200u16, "0123456789!"))
+        assert (try client.get("acme", "chunked", s3.GetOptions { max_bytes: 10u64 })) == .Err(.LimitExceeded { seen: 11u64, max: 10u64 })
+
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/exact" }, 200u16, "0123456789"))
+        let ok: s3.Object = client.get("acme", "exact", s3.GetOptions { max_bytes: 10u64 })?
+        assert ok.body.len() == 10u64 && ok.meta.content_length == 10u64
+
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/empty" }, 200u16, ""))
+        let empty: s3.Object = client.get("acme", "empty", s3.GetOptions { max_bytes: 0u64 })?
+        assert empty.body.is_empty()
+
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.get_stream streams chunks, enforces max_bytes, handles BodyErr, and never leaks handles" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: TS_NS }
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_chunk_size(4u64)
+    provide { FixedWallClock(ts), http.Client.Stub(move cfg) } {
+        let client: s3.Client = aws_client()?
+
+        // Multi-chunk exact read
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/stream" }, 200u16, "abcdefghij"))
+        let s: s3.ObjectStream = client.get_stream("acme", "stream", s3.StreamOptions { max_bytes: .Some(10u64) })?
+        let collected: Vec<u8> = []
+        let chunks: u64 = 0u64
+        let read_res: Result<(), s3.Error> = try {
+            loop {
+                let .Some(ch) = s.next_chunk(4u64)? else { break }
+                collected.push_bytes(ch.view_of())
+                chunks += 1u64
+            }
+            assert (s.next_chunk()?) is .None
+        }
+        let total_read: u64 = s.bytes_read()
+        match read_res {
+            .Ok(()) => s.close()?,
+            .Err(err) => { s.close_quiet(); fail err },
+        }
+        assert collected == std.bytes.of_str("abcdefghij")
+        assert chunks == 3u64
+        assert total_read == 10u64
+
+        let req: http.ClientRequest = http.ClientStubCtrl.requests()[0u64]
+        assert req.headers.get("Accept-Encoding") == .Some("identity")
+        assert_signed_includes(req, "accept-encoding")
+        assert_no_forbidden_headers(req)
+
+        // Mid-stream LimitExceeded (disable artificial 4-byte stub chunking to test exact cap slice)
+        http.ClientStubCtrl.set_chunk_size(0u64)
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/over" }, 200u16, "hello!"))
+        {
+            let s2: s3.ObjectStream = client.get_stream("acme", "over", s3.StreamOptions { max_bytes: .Some(5u64) })?
+            defer s3.ObjectStream.close_quiet(move s2)
+            let c1: Option<Vec<u8>> = s2.next_chunk(10u64)?
+            assert c1 == .Some(std.bytes.of_str("hello"))
+            assert s2.bytes_read() == 5u64
+            assert (try s2.next_chunk(10u64)) == .Err(.LimitExceeded { seen: 6u64, max: 5u64 })
+            assert (try s2.next_chunk(10u64)) is .Err(.Config { .. })
+        }
+
+        // Upfront Content-Length > max_bytes closes handle before returning
+        let h_big: http.ClientHeaders = http.ClientHeaders.new()
+        h_big.set("Content-Length", "50")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/upbig" }, 200u16, move h_big, repeat_byte('z', 50u64)))
+        let saw_limit: bool = try {
+            let bad: s3.ObjectStream = client.get_stream("acme", "upbig", s3.StreamOptions { max_bytes: .Some(5u64) })?
+            bad.close_quiet()
+            false
+        } catch {
+            s3.Error.LimitExceeded { seen: 50u64, max: 5u64 } => true,
+            err => { let _ = err; false },
+        }
+        assert saw_limit
+
+        // Mid-stream BodyErr
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            .Exact { path: "/broken" },
+            .BodyErr { status: 200u16, prefix: std.bytes.of_str("ok"), kind: .BodyRead { detail: "reset" } },
+        ))
+        {
+            let s3_stream: s3.ObjectStream = client.get_stream("acme", "broken")?
+            defer s3.ObjectStream.close_quiet(move s3_stream)
+            assert s3_stream.next_chunk()? == .Some(std.bytes.of_str("ok"))
+            assert (try s3_stream.next_chunk()) is .Err(.Http { .. })
+        }
+
+        // 404 closes handle cleanly
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/nope" }, 404u16, ""))
+        let saw_not_found: bool = try {
+            let bad: s3.ObjectStream = client.get_stream("acme", "nope")?
+            bad.close_quiet()
+            false
+        } catch {
+            s3.Error.NotFound { .. } => true,
+            err => { let _ = err; false },
+        }
+        assert saw_not_found
+
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.put handles empty vs non-empty Content-Type, checksums, unsigned payload, metadata, and session token" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: TS_NS }
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { FixedWallClock(ts), http.Client.Stub(move cfg) } {
+        let client: s3.Client = session_client()?
+
+        // 1. Empty body without Content-Type -> ClientBody.Empty, no Content-Type header
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Put, .Exact { path: "/empty" }, 200u16, ""))
+        let _r1: s3.PutResult = client.put("acme", "empty", [])?
+        let req1: http.ClientRequest = http.ClientStubCtrl.requests()[0u64]
+        assert req1.body is http.ClientBody.Empty
+        assert !req1.headers.contains("Content-Type")
+        assert req1.headers.get("x-amz-content-sha256") == .Some(s3.sigv4.EMPTY_SHA256_HEX)
+        assert req1.headers.get("x-amz-security-token") == .Some(S3_TOKEN)
+        assert_signed_includes(req1, "x-amz-security-token")
+        assert_wire_head_ok(req1, "acme.s3.us-east-1.amazonaws.com")?
+
+        // 2. Non-empty body without Content-Type -> explicit application/octet-stream
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Put, .Exact { path: "/raw" }, 200u16, ""))
+        let _r2: s3.PutResult = client.put("acme", "raw", std.bytes.of_str("payload"))?
+        let req2: http.ClientRequest = http.ClientStubCtrl.requests()[1u64]
+        assert req2.headers.get("Content-Type") == .Some("application/octet-stream")
+        assert_signed_includes(req2, "content-type")
+        assert_wire_head_ok(req2, "acme.s3.us-east-1.amazonaws.com")?
+
+        // 3. Signed + Checksum.Sha256 + metadata + conditional + response headers
+        let resp_h: http.ClientHeaders = http.ClientHeaders.new()
+        resp_h.set("ETag", "\"put-etag\"")?
+        resp_h.set("x-amz-version-id", "v9")?
+        let body_bytes: Vec<u8> = std.bytes.of_str("{\"ok\":true}")
+        let digest: [u8; 32] = std.crypto.sha256(body_bytes.view_of())
+        let digest_b64: str = std.enc.base64_str(digest, .Standard)
+        let digest_hex: str = std.enc.hex_32(digest)
+        resp_h.set("x-amz-checksum-sha256", digest_b64)?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Put, .Exact { path: "/doc.json" }, 200u16, move resp_h, []))
+
+        let r3: s3.PutResult = client.put("acme", "doc.json", move body_bytes, s3.PutOptions {
+            content_type: .Some("application/json"),
+            cache_control: .Some("no-store"),
+            content_disposition: .Some("inline"),
+            content_encoding: .Some("identity"),
+            metadata: [("Author", "kit")],
+            if_none_match: .Some("*"),
+            checksum: .Sha256,
+        })?
+        assert r3.etag == "\"put-etag\""
+        assert r3.version_id == .Some("v9")
+        assert r3.checksum_sha256 == .Some(digest_b64.clone())
+        let req3: http.ClientRequest = http.ClientStubCtrl.requests()[2u64]
+        assert req3.headers.get("Content-Type") == .Some("application/json")
+        assert req3.headers.get("x-amz-meta-author") == .Some("kit")
+        assert req3.headers.get("If-None-Match") == .Some("*")
+        assert req3.headers.get("x-amz-checksum-sha256") == .Some(digest_b64)
+        assert req3.headers.get("x-amz-content-sha256") == .Some(digest_hex)
+        assert_signed_includes(req3, "x-amz-checksum-sha256")
+        assert_signed_includes(req3, "x-amz-meta-author")
+
+        // 4. Precomputed Sha256Digest is reused directly for both headers (no re-hash)
+        let custom_digest: [u8; 32] = [0x42u8; 32]
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Put, .Exact { path: "/pre" }, 200u16, ""))
+        let _r4: s3.PutResult = client.put("acme", "pre", std.bytes.of_str("data"), s3.PutOptions {
+            checksum: .Sha256Digest { digest: custom_digest },
+        })?
+        let req4: http.ClientRequest = http.ClientStubCtrl.requests()[3u64]
+        assert req4.headers.get("x-amz-content-sha256") == .Some(std.enc.hex_32(custom_digest))
+        assert req4.headers.get("x-amz-checksum-sha256") == .Some(std.enc.base64_str(custom_digest, .Standard))
+
+        // 5. Unsigned payload (with and without checksum)
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Put, .Exact { path: "/u1" }, 200u16, ""))
+        let _r5: s3.PutResult = client.put("acme", "u1", std.bytes.of_str("abc"), s3.PutOptions {
+            payload_signing: .Unsigned,
+        })?
+        let req5: http.ClientRequest = http.ClientStubCtrl.requests()[4u64]
+        assert req5.headers.get("x-amz-content-sha256") == .Some("UNSIGNED-PAYLOAD")
+        assert !req5.headers.contains("x-amz-checksum-sha256")
+
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Put, .Exact { path: "/u2" }, 200u16, ""))
+        let _r6: s3.PutResult = client.put("acme", "u2", std.bytes.of_str("abc"), s3.PutOptions {
+            payload_signing: .Unsigned,
+            checksum: .Sha256,
+        })?
+        let req6: http.ClientRequest = http.ClientStubCtrl.requests()[5u64]
+        assert req6.headers.get("x-amz-content-sha256") == .Some("UNSIGNED-PAYLOAD")
+        assert req6.headers.get("x-amz-checksum-sha256") == .Some(std.enc.base64_str(std.crypto.sha256(std.bytes.of_str("abc").view_of()), .Standard))
+
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.head and Client.delete never read HEAD bodies and classify errors from headers" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: TS_NS }
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { FixedWallClock(ts), http.Client.Stub(move cfg) } {
+        let client: s3.Client = aws_client()?
+
+        // BodyErr proves head() never calls read_body on 200 or 404.
+        let h200: http.ClientHeaders = http.ClientHeaders.new()
+        h200.set("Content-Length", "4096")?
+        h200.set("ETag", "\"h\"")?
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            .Exact { path: "/ok" },
+            .BodyErr { status: 200u16, headers: move h200, kind: .BodyRead { detail: "must not read" } },
+        ))
+        let meta: s3.ObjectMeta = client.head("acme", "ok")?
+        assert meta.content_length == 4096u64 && meta.etag == .Some("\"h\"")
+
+        let h404: http.ClientHeaders = http.ClientHeaders.new()
+        h404.set("x-amz-request-id", "HEAD-REQ")?
+        h404.set("x-amz-id-2", "HEAD-HOST")?
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            .Exact { path: "/miss" },
+            .BodyErr { status: 404u16, headers: move h404, kind: .BodyRead { detail: "must not read" } },
+        ))
+        match (try client.head("acme", "miss")) {
+            .Err(.NotFound { service }) => {
+                assert service.status == 404u16 && service.request_id == "HEAD-REQ" && service.host_id == "HEAD-HOST"
+            },
+            _ => assert false,
+        }
+
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Delete, .Exact { path: "/gone" }, 204u16, ""))
+        client.delete("acme", "gone", s3.DeleteOptions { if_match: .Some("\"h\"") })?
+        let del_req: http.ClientRequest = http.ClientStubCtrl.requests()[2u64]
+        assert del_req.headers.get("If-Match") == .Some("\"h\"")
+        assert_signed_includes(del_req, "if-match")
+
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Delete, .Exact { path: "/fail" }, 412u16, "<Error><Code>PreconditionFailed</Code></Error>"))
+        assert (try client.delete("acme", "fail")) is .Err(.PreconditionFailed { .. })
+
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.list_objects sends ListObjectsV2 query, decodes XML chunks, and enforces bounds" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: TS_NS }
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_chunk_size(7u64)
+    provide { FixedWallClock(ts), http.Client.Stub(move cfg) } {
+        let client: s3.Client = s3.Client.new(s3.Config {
+            endpoint: "http://127.0.0.1:9000/s3",
+            r#region: "us-east-1",
+            credentials: s3.sigv4.Credentials.new(S3_KEY, S3_SECRET)?,
+        })?
+
+        assert (try client.list_objects("bucket", s3.ListOptions { max_keys: .Some(0u32) })) is .Err(.Config { .. })
+        assert (try client.list_objects("bucket", s3.ListOptions { max_keys: .Some(1_001u32) })) is .Err(.Config { .. })
+        assert (try client.list_objects("bucket", s3.ListOptions { continuation_token: .Some("") })) is .Err(.Config { .. })
+
+        let xml_body: str = "<ListBucketResult><EncodingType>url</EncodingType><IsTruncated>true</IsTruncated><KeyCount>1</KeyCount><NextContinuationToken>tok+raw%2B</NextContinuationToken><Contents><Key>a+b/c</Key><Size>9</Size></Contents><CommonPrefixes><Prefix>d+e/</Prefix></CommonPrefixes></ListBucketResult>"
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/s3/bucket" }, 200u16, xml_body))
+
+        let page: s3.ListPage = client.list_objects("bucket", s3.ListOptions {
+            prefix: .Some("a "),
+            delimiter: .Some("/"),
+            max_keys: .Some(50u32),
+            continuation_token: .Some("prev+tok"),
+            start_after: .Some("a 0"),
+        })?
+        assert page.is_truncated && page.key_count == 1u32
+        assert page.contents.len() == 1u64 && page.contents[0u64].key == "a b/c"
+        assert page.common_prefixes == ["d e/"]
+        assert page.next_continuation_token == .Some("tok+raw%2B")
+
+        let req: http.ClientRequest = http.ClientStubCtrl.requests()[0u64]
+        assert req.url == "http://127.0.0.1:9000/s3/bucket?continuation-token=prev%2Btok&delimiter=%2F&encoding-type=url&list-type=2&max-keys=50&prefix=a%20&start-after=a%200"
+        assert_wire_head_ok(req, "127.0.0.1:9000")?
+
+        // Response size cap & cardinality cap (xml_body has 1 Contents + 1 CommonPrefixes = 2 > max_keys 1)
+        assert (try client.list_objects("bucket", s3.ListOptions { max_response_bytes: 20u64 })) is .Err(.LimitExceeded { max: 20u64, .. })
+        assert (try client.list_objects("bucket", s3.ListOptions { max_keys: .Some(1u32) })) is .Err(.Xml { .. })
+
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+priv layer BodyTooLargeClient(status: u16, seen: u64, max: u64, retry_after: Option<str>): http.Client {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let hdrs: http.ClientHeaders = http.ClientHeaders.new()
+        if retry_after is .Some(ra) {
+            let _ = try hdrs.set("Retry-After", ra)
+        }
+        fail http.ClientError.Response {
+            method: req.method,
+            url: req.url.clone(),
+            status: status,
+            headers: move hdrs,
+            body: [],
+            kind: .BodyTooLarge { seen: seen, max: max },
+        }
+    }
+    fn read_body(mut _handle: http.BodyHandle, _max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.ClientBodyChunk { data: [], done: true }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let cap: http.BodyMintCap = http.next_client_issuer()
+        let _ = http.BodyHandle.unpack(cap, move handle)
+    }
+    fn execute_all(_reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        []
+    }
+}
+
+test "ranged downloads validate Content-Range and body lengths strictly" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: TS_NS }
+    let cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { FixedWallClock(ts), http.Client.Stub(move cfg) } {
+        let client: s3.Client = aws_client()?
+
+        // Wrong range slice on 206 is rejected.
+        let h_wrong: http.ClientHeaders = http.ClientHeaders.new()
+        h_wrong.set("Content-Range", "bytes 0-2/10")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/wrong" }, 206u16, move h_wrong, std.bytes.of_str("ABC")))
+        assert (try client.get("acme", "wrong", s3.GetOptions { range: .Some(.Inclusive { start: 5u64, end: 7u64 }) })) is .Err(.Service { .. })
+
+        // Missing Content-Range on 206 is rejected.
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/nocr" }, 206u16, "ABC"))
+        assert (try client.get("acme", "nocr", s3.GetOptions { range: .Some(.Inclusive { start: 0u64, end: 2u64 }) })) is .Err(.Service { .. })
+
+        // 200 OK with error-shaped XML when a range was requested must stay unclassified Service (no body read).
+        http.ClientStubCtrl.add_route(http.StubRoute.any(
+            .Exact { path: "/full200xml" },
+            .BodyErr { status: 200u16, prefix: std.bytes.of_str("<Error><Code>NoSuchKey</Code></Error>"), kind: .BodyRead { detail: "must not read" } },
+        ))
+        match (try client.get("acme", "full200xml", s3.GetOptions { range: .Some(.Inclusive { start: 0u64, end: 2u64 }) })) {
+            .Err(.Service { service }) => assert service.status == 200u16 && service.code == "",
+            _ => assert false,
+        }
+
+        // Full-object 200 carrying Content-Range (including non-UTF-8) is rejected.
+        let h_200cr: http.ClientHeaders = http.ClientHeaders.new()
+        h_200cr.set("Content-Range", "bytes 0-9/1000")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/bad200cr" }, 200u16, move h_200cr, std.bytes.of_str("0123456789")))
+        assert (try client.get("acme", "bad200cr")) is .Err(.Service { .. })
+        let h_200cr_raw: http.ClientHeaders = http.ClientHeaders.new()
+        h_200cr_raw.set_bytes("Content-Range", [0xffu8, 0xfeu8])?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/bad200crraw" }, 200u16, move h_200cr_raw, std.bytes.of_str("ok")))
+        assert (try client.get("acme", "bad200crraw")) is .Err(.Service { .. })
+
+        // Open-ended From range with wildcard total is rejected; exact Inclusive with wildcard succeeds.
+        let h_wild: http.ClientHeaders = http.ClientHeaders.new()
+        h_wild.set("Content-Range", "bytes 100-102/*")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/wild" }, 206u16, move h_wild, std.bytes.of_str("xyz")))
+        assert (try client.get("acme", "wild", s3.GetOptions { range: .Some(.From { start: 100u64 }) })) is .Err(.Service { .. })
+        assert client.get("acme", "wild", s3.GetOptions { range: .Some(.Inclusive { start: 100u64, end: 102u64 }) })?.body == std.bytes.of_str("xyz")
+
+        // Case-insensitive "Bytes " unit & legitimate end-of-object clipping on Inclusive succeeds.
+        let h_clip: http.ClientHeaders = http.ClientHeaders.new()
+        h_clip.set("Content-Range", "Bytes 5-9/10")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/clip" }, 206u16, move h_clip, std.bytes.of_str("FGHIJ")))
+        assert client.get("acme", "clip", s3.GetOptions { range: .Some(.Inclusive { start: 5u64, end: 20u64 }) })?.body == std.bytes.of_str("FGHIJ")
+
+        // From and Suffix ranges validated (including Suffix > total).
+        assert client.get("acme", "clip", s3.GetOptions { range: .Some(.From { start: 5u64 }) })?.body == std.bytes.of_str("FGHIJ")
+        assert client.get("acme", "clip", s3.GetOptions { range: .Some(.Suffix { count: 5u64 }) })?.body == std.bytes.of_str("FGHIJ")
+        assert (try client.get("acme", "clip", s3.GetOptions { range: .Some(.Suffix { count: 3u64 }) })) is .Err(.Service { .. })
+
+        // Truncated 206 body rejected on get and get_stream, and bytes_read excludes rejected final chunk.
+        http.ClientStubCtrl.set_chunk_size(2u64)
+        let h_short: http.ClientHeaders = http.ClientHeaders.new()
+        h_short.set("Content-Range", "bytes 0-4/10")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/short" }, 206u16, move h_short, std.bytes.of_str("ABCD")))
+        assert (try client.get("acme", "short", s3.GetOptions { range: .Some(.Inclusive { start: 0u64, end: 4u64 }) })) is .Err(.Service { .. })
+        {
+            let st: s3.ObjectStream = client.get_stream("acme", "short", s3.StreamOptions { range: .Some(.Inclusive { start: 0u64, end: 4u64 }) })?
+            defer s3.ObjectStream.close_quiet(move st)
+            assert st.next_chunk(2u64)? == .Some(std.bytes.of_str("AB"))
+            assert (try st.next_chunk(2u64)) is .Err(.Service { .. })
+            assert st.bytes_read() == 2u64
+        }
+        http.ClientStubCtrl.set_chunk_size(0u64)
+
+        // Conflicting Content-Length headers rejected.
+        let h_dup: http.ClientHeaders = http.ClientHeaders.new()
+        h_dup.append("Content-Length", "3")?
+        h_dup.append("Content-Length", "4")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/dupcl" }, 200u16, move h_dup, std.bytes.of_str("ABC")))
+        assert (try client.get("acme", "dupcl")) is .Err(.Service { .. })
+
+        // HEAD rejects malformed Content-Length.
+        let h_badcl: http.ClientHeaders = http.ClientHeaders.new()
+        h_badcl.set("Content-Length", "not-a-number")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Head, .Exact { path: "/badhead" }, 200u16, move h_badcl, []))
+        assert (try client.head("acme", "badhead")) is .Err(.Service { .. })
+
+        // PUT rejects 202/206; DELETE accepts 200 and rejects 202/206 without parsing XML body.
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Put, .Exact { path: "/p202" }, 202u16, "<Error><Code>NoSuchKey</Code></Error>"))
+        assert (try client.put("acme", "p202", [])) is .Err(.Service { service: s3.ServiceError { status: 202u16, code: "", .. } })
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Put, .Exact { path: "/p206" }, 206u16, ""))
+        assert (try client.put("acme", "p206", [])) is .Err(.Service { service: s3.ServiceError { status: 206u16, .. } })
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Delete, .Exact { path: "/d200" }, 200u16, ""))
+        client.delete("acme", "d200")?
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Delete, .Exact { path: "/d202" }, 202u16, "<Error><Code>AccessDenied</Code></Error>"))
+        assert (try client.delete("acme", "d202")) is .Err(.Service { service: s3.ServiceError { status: 202u16, code: "", .. } })
+
+        // Default get_stream sets finite DEFAULT_MAX_OBJECT_BYTES request ceiling (not u64.MAX).
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Get, .Exact { path: "/defcap" }, 200u16, "ok"))
+        {
+            let st: s3.ObjectStream = client.get_stream("acme", "defcap")?
+            defer s3.ObjectStream.close_quiet(move st)
+            assert st.next_chunk()? == .Some(std.bytes.of_str("ok"))
+        }
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs[reqs.len() - 1u64].max_response_bytes == s3.DEFAULT_MAX_OBJECT_BYTES
+
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "open_signed preserves non-2xx status and caller success_max on BodyTooLarge" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: TS_NS }
+    let client: s3.Client = aws_client()?
+
+    provide { FixedWallClock(ts), BodyTooLargeClient(503u16, 70_000u64, 65_536u64, .Some("9")) } {
+        match (try client.delete("acme", "k")) {
+            .Err(.Throttled { service, retry_after_secs }) => {
+                assert service.status == 503u16 && retry_after_secs == .Some(9u64)
+            },
+            _ => assert false,
+        }
+    }
+    provide { FixedWallClock(ts), BodyTooLargeClient(200u16, 100_000u64, 65_536u64, .None) } {
+        assert (try client.get("acme", "k", s3.GetOptions { max_bytes: 1u64 })) == .Err(.LimitExceeded { seen: 100_000u64, max: 1u64 })
+    }
+}
+
+test "Client.presign_at and Client.presign cover all methods, query params, R2 auto region, and expiry bounds" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: TS_NS }
+    let r2: s3.Client = s3.Client.new(s3.Config {
+        endpoint: "https://acct.r2.cloudflarestorage.com",
+        r#region: "auto",
+        credentials: s3.sigv4.Credentials.new(S3_KEY, S3_SECRET)?,
+    })?
+
+    assert (try r2.presign_at(.Get, "media", "clip.mp4", ts, s3.PresignOptions { expires_secs: 0u64 })) is .Err(.Config { .. })
+    assert (try r2.presign_at(.Get, "media", "clip.mp4", ts, s3.PresignOptions { expires_secs: 604_801u64 })) is .Err(.Config { .. })
+    assert (try r2.presign_at(.Get, "media", "clip.mp4", ts, s3.PresignOptions { query: [("x-amz-signature", "evil")] })) is .Err(.Config { .. })
+
+    let u_get: str = r2.presign_at(.Get, "media", "dir/clip 1.mp4", ts, s3.PresignOptions {
+        expires_secs: 3600u64,
+        query: [("response-content-disposition", "attachment")],
+    })?
+    let u_put: str = r2.presign_at(.Put, "media", "dir/clip 1.mp4", ts)?
+    let u_head: str = r2.presign_at(.Head, "media", "dir/clip 1.mp4", ts)?
+    let u_del: str = r2.presign_at(.Delete, "media", "dir/clip 1.mp4", ts)?
+
+    assert u_get.starts_with("https://media.acct.r2.cloudflarestorage.com/dir/clip%201.mp4?")
+    assert u_get.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256")
+    assert u_get.contains("X-Amz-Expires=3600")
+    assert u_get.contains("X-Amz-SignedHeaders=host")
+    assert u_get.contains("%2Fauto%2Fs3%2Faws4_request")
+    assert u_get.contains("response-content-disposition=attachment")
+    assert u_get != u_put && u_put != u_head && u_head != u_del
+
+    let creds: s3.sigv4.Credentials = s3.sigv4.Credentials.new(S3_KEY, S3_SECRET)?
+    let direct: s3.sigv4.Presigned = s3.sigv4.presign(
+        creds,
+        .Https,
+        s3.sigv4.Request {
+            method: "GET",
+            host: "media.acct.r2.cloudflarestorage.com",
+            path: "/dir/clip%201.mp4",
+            query: [("response-content-disposition", "attachment")],
+            payload: .Auto,
+        },
+        s3.sigv4.PresignOptions.s3("auto", ts, 3600u64),
+    )?
+    assert u_get == direct.url
+    assert direct.canonical_request.ends_with("UNSIGNED-PAYLOAD")
+
+    provide { std.sys.Clock.Test } {
+        let now0: std.time.Timestamp = std.sys.Clock.wall()
+        let via_clock: str = r2.presign(.Get, "media", "k")?
+        let via_at: str = r2.presign_at(.Get, "media", "k", now0)?
+        assert via_clock == via_at
+    }
+}

@@ -1,0 +1,809 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change. Uses `std.crypto` (SHA-256 directly and via `s3.sigv4`, plus HMAC-SHA-256
+/// and `Wipe` via `s3.sigv4`), and inherits TLS 1.3 from the caller-provided `http.Client` (no
+/// TLS 1.2; see #177). `s3` and `s3.sigv4` are not covered by BINSEC/Rel or `ctgrind`; runtime
+/// traps skip `defer` wipes, and `--dev` builds skip constant-time guarantees.
+///
+/// Bounded incremental `xml.Scanner` parsers for S3 `<Error>` and `<ListBucketResult>` responses.
+/// Rejects XML declarations (`<!DOCTYPE>`), verifies matching end tags, coalesces adjacent text
+/// and CDATA sections, and URL-decodes `ListObjectsV2` fields (never `NextContinuationToken`)
+/// only when `<EncodingType>url</EncodingType>` is present.
+namespace s3;
+
+priv const XML_MAX_DEPTH: u64 = 64u64
+priv const XML_MAX_TOKEN_BYTES: u64 = 262_144u64
+priv const XML_MAX_BUFFER_BYTES: u64 = 524_288u64
+priv const XML_MAX_ATTRIBUTES: u64 = 64u64
+priv const XML_MAX_FIELD_BYTES: u64 = 65_536u64
+priv const XML_FEED_SLICE_BYTES: u64 = 32_768u64
+
+priv fn xml_scanner_options() -> xml.Options {
+    xml.Options {
+        max_token_bytes: XML_MAX_TOKEN_BYTES,
+        max_attributes: XML_MAX_ATTRIBUTES,
+        max_buffer_bytes: XML_MAX_BUFFER_BYTES,
+        reject_duplicate_attrs: true,
+    }
+}
+
+priv fn map_xml_error(err: xml.Error) -> Error {
+    match err {
+        .Malformed { at, .. } => .Xml { detail: "malformed XML at byte $at" },
+        .Truncated { at } => .Xml { detail: "truncated XML at byte $at" },
+        .TooLarge { at, cap } => .Xml { detail: "XML token exceeds $cap bytes at byte $at" },
+        .TooManyAttributes { at, cap } => .Xml { detail: "XML tag exceeds $cap attributes at byte $at" },
+        .WrongState { at } => .Xml { detail: "XML scanner in invalid state at byte $at" },
+    }
+}
+
+priv fn is_all_xml_ws(bs: [u8]) -> bool {
+    for i in 0u64..bs.len {
+        let b: u8 = bs[i]
+        if !(b == ' ' || b == '\t' || b == '\r' || b == '\n') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_stack_tag(mut stack: Vec<str>, qualified: [u8]) fails { Error } {
+    if stack.len() >= XML_MAX_DEPTH {
+        fail .Xml { detail: "XML nesting depth exceeds limit" }
+    }
+    let name: str = try {
+        std.text.from_utf8_slice(qualified)?
+    } catch {
+        std.Malformed { .. } => fail .Xml { detail: "invalid UTF-8 in XML element name" },
+    }
+    stack.push(move name)
+}
+
+priv fn pop_stack_tag(mut stack: Vec<str>, qualified: [u8]) fails { Error } {
+    let expected: str = try {
+        stack.pop()?
+    } catch {
+        NotFound => fail .Xml { detail: "unexpected closing XML tag" },
+    }
+    if !std.bytes.eq(expected, qualified) {
+        fail .Xml { detail: "mismatched closing XML tag" }
+    }
+}
+
+priv fn append_text_bounded(mut out: std.bytes.Bytes, raw: [u8], decode_entities: bool) fails { Error } {
+    if raw.len > XML_MAX_FIELD_BYTES || out.len() > XML_MAX_FIELD_BYTES - raw.len {
+        fail .Xml { detail: "XML field exceeds maximum length" }
+    }
+    if decode_entities {
+        xml.decode_into(raw, mut out)
+    } else {
+        out.push_bytes(raw)
+    }
+}
+
+priv fn take_text_str(mut out: std.bytes.Bytes) -> str fails { Error } {
+    let s: str = try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .Xml { detail: "invalid UTF-8 in XML text" },
+    }
+    out.clear()
+    s
+}
+
+priv fn decode_url_field(raw: str) -> str fails { Error } {
+    let out: str = std.text.with_capacity(raw.len())
+    try {
+        std.url.decode_component(raw, mut out)?
+    } catch {
+        std.Malformed { .. } => fail .Xml { detail: "invalid URL-encoded value in XML response" },
+    }
+    out
+}
+
+
+// ---------------------------------------------------------------------------
+// <Error> parser
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum ErrorField {
+    None,
+    Code,
+    Message,
+    RequestId,
+    HostId,
+}
+
+priv struct ErrorXmlParser {
+    priv scanner: xml.Scanner,
+    priv stack: Vec<str>,
+    priv root_seen: bool,
+    priv root_closed: bool,
+    priv field: ErrorField,
+    priv text_buf: std.bytes.Bytes,
+    priv has_code: bool,
+    priv has_message: bool,
+    priv has_request_id: bool,
+    priv has_host_id: bool,
+    priv service: ServiceError,
+}
+
+priv fn error_xml_parser_new(status: u16) -> ErrorXmlParser {
+    ErrorXmlParser {
+        scanner: xml.Scanner.with_options(xml_scanner_options()),
+        stack: [],
+        root_seen: false,
+        root_closed: false,
+        field: .None,
+        text_buf: std.bytes.Bytes.new(),
+        has_code: false,
+        has_message: false,
+        has_request_id: false,
+        has_host_id: false,
+        service: ServiceError { status: status },
+    }
+}
+
+priv fn match_error_field(tok: xml.Token, buf: [u8]) -> ErrorField {
+    if tok.named(buf, "Code") {
+        .Code
+    } else if tok.named(buf, "Message") {
+        .Message
+    } else if tok.named(buf, "RequestId") {
+        .RequestId
+    } else if tok.named(buf, "HostId") {
+        .HostId
+    } else {
+        .None
+    }
+}
+
+priv fn commit_error_field(mut p: ErrorXmlParser, field: ErrorField, move val: str) fails { Error } {
+    match field {
+        .None => (),
+        .Code => {
+            if p.has_code { fail .Xml { detail: "duplicate <Code> in <Error>" } }
+            p.has_code = true
+            p.service.code = move val
+        },
+        .Message => {
+            if p.has_message { fail .Xml { detail: "duplicate <Message> in <Error>" } }
+            p.has_message = true
+            p.service.message = move val
+        },
+        .RequestId => {
+            if p.has_request_id { fail .Xml { detail: "duplicate <RequestId> in <Error>" } }
+            p.has_request_id = true
+            p.service.request_id = move val
+        },
+        .HostId => {
+            if p.has_host_id { fail .Xml { detail: "duplicate <HostId> in <Error>" } }
+            p.has_host_id = true
+            p.service.host_id = move val
+        },
+    }
+}
+
+priv fn ErrorXmlParser.handle_token(mut p: ErrorXmlParser, tok: xml.Token) fails { Error } {
+    let buf: [u8] = p.scanner.buffer()
+    match tok.kind {
+        .Declaration => fail .Xml { detail: "XML declarations are not allowed" },
+        .Pi | .Comment => (),
+        .Text => {
+            let content: [u8] = tok.content(buf)
+            if !p.root_seen || p.root_closed {
+                if !is_all_xml_ws(content) {
+                    fail .Xml { detail: "unexpected text outside XML root element" }
+                }
+            } else if !(p.field is .None) {
+                append_text_bounded(mut p.text_buf, content, true)?
+            }
+        },
+        .Cdata => {
+            let content: [u8] = tok.content(buf)
+            if !p.root_seen || p.root_closed {
+                fail .Xml { detail: "unexpected CDATA outside XML root element" }
+            }
+            if !(p.field is .None) {
+                append_text_bounded(mut p.text_buf, content, false)?
+            }
+        },
+        .StartTag => {
+            if p.root_closed {
+                fail .Xml { detail: "multiple XML root elements" }
+            }
+            let depth: u64 = p.stack.len()
+            if depth == 0u64 {
+                if !tok.named(buf, "Error") {
+                    fail .Xml { detail: "expected <Error> root element" }
+                }
+                p.root_seen = true
+            } else if depth == 1u64 {
+                p.field = match_error_field(tok, buf)
+                p.text_buf.clear()
+            } else if !(p.field is .None) {
+                fail .Xml { detail: "unexpected nested element inside <Error> field" }
+            }
+            push_stack_tag(mut p.stack, tok.qualified(buf))?
+        },
+        .EmptyTag => {
+            if p.root_closed {
+                fail .Xml { detail: "multiple XML root elements" }
+            }
+            let depth: u64 = p.stack.len()
+            if depth >= XML_MAX_DEPTH {
+                fail .Xml { detail: "XML nesting depth exceeds limit" }
+            }
+            if depth == 0u64 {
+                if !tok.named(buf, "Error") {
+                    fail .Xml { detail: "expected <Error> root element" }
+                }
+                p.root_seen = true
+                p.root_closed = true
+            } else if depth == 1u64 {
+                let f: ErrorField = match_error_field(tok, buf)
+                commit_error_field(mut p, f, "")?
+            } else if !(p.field is .None) {
+                fail .Xml { detail: "unexpected nested element inside <Error> field" }
+            }
+        },
+        .EndTag => {
+            let depth: u64 = p.stack.len()
+            pop_stack_tag(mut p.stack, tok.qualified(buf))?
+            if depth == 2u64 && !(p.field is .None) {
+                let val: str = take_text_str(mut p.text_buf)?
+                commit_error_field(mut p, p.field, move val)?
+                p.field = .None
+            } else if depth == 1u64 {
+                p.root_closed = true
+            }
+        },
+    }
+}
+
+priv fn ErrorXmlParser.drain(mut p: ErrorXmlParser) fails { Error } {
+    loop {
+        let step: xml.Step = try {
+            p.scanner.next()?
+        } catch {
+            err => fail map_xml_error(err),
+        }
+        match step {
+            .Token { token } => p.handle_token(token)?,
+            .NeedMore | .Eof => break,
+        }
+    }
+}
+
+priv fn error_xml_push(mut p: ErrorXmlParser, chunk: [u8]) fails { Error } {
+    let at: u64 = 0u64
+    while at < chunk.len {
+        let end: u64 = if chunk.len - at > XML_FEED_SLICE_BYTES { at + XML_FEED_SLICE_BYTES } else { chunk.len }
+        try {
+            p.scanner.try_push(chunk[at..end])?
+        } catch {
+            err => fail map_xml_error(err),
+        }
+        p.drain()?
+        at = end
+    }
+}
+
+priv fn error_xml_finish(move p: ErrorXmlParser) -> ServiceError fails { Error } {
+    p.scanner.finish()
+    p.drain()?
+    if !p.root_seen || !p.root_closed || !p.stack.is_empty() {
+        fail .Xml { detail: "unexpected end of <Error> XML" }
+    }
+    move p.service
+}
+
+priv fn parse_error_xml(data: [u8], status: u16) -> ServiceError fails { Error } {
+    let parser: ErrorXmlParser = error_xml_parser_new(status)
+    error_xml_push(mut parser, data)?
+    error_xml_finish(move parser)?
+}
+
+// ---------------------------------------------------------------------------
+// <ListBucketResult> parser
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum ListSection {
+    Root,
+    Contents,
+    CommonPrefixes,
+}
+
+@derive(Copy)
+priv enum ListField {
+    None,
+    EncodingType,
+    IsTruncated,
+    KeyCount,
+    NextContinuationToken,
+    Prefix,
+    Delimiter,
+    StartAfter,
+    ContentKey,
+    ContentSize,
+    ContentETag,
+    ContentLastModified,
+    ContentStorageClass,
+    CommonPrefix,
+}
+
+priv struct PendingObject {
+    priv key: str,
+    priv has_key: bool,
+    priv size: u64,
+    priv has_size: bool,
+    priv etag: Option<str>,
+    priv has_etag: bool,
+    priv last_modified: Option<std.time.Timestamp>,
+    priv has_last_modified: bool,
+    priv storage_class: Option<str>,
+    priv has_storage_class: bool,
+}
+
+priv fn PendingObject.empty() -> PendingObject {
+    PendingObject {
+        key: "",
+        has_key: false,
+        size: 0u64,
+        has_size: false,
+        etag: .None,
+        has_etag: false,
+        last_modified: .None,
+        has_last_modified: false,
+        storage_class: .None,
+        has_storage_class: false,
+    }
+}
+
+priv struct ListXmlParser {
+    priv scanner: xml.Scanner,
+    priv stack: Vec<str>,
+    priv max_entries: u64,
+    priv root_seen: bool,
+    priv root_closed: bool,
+    priv section: ListSection,
+    priv has_common_prefix_in_section: bool,
+    priv field: ListField,
+    priv text_buf: std.bytes.Bytes,
+    priv encoding_is_url: bool,
+    priv has_encoding_type: bool,
+    priv has_is_truncated: bool,
+    priv has_key_count: bool,
+    priv has_next_continuation_token: bool,
+    priv has_prefix: bool,
+    priv has_delimiter: bool,
+    priv has_start_after: bool,
+    priv pending_prefix: Option<str>,
+    priv pending_delimiter: Option<str>,
+    priv pending_start_after: Option<str>,
+    priv current: PendingObject,
+    priv page: ListPage,
+}
+
+priv fn list_xml_parser_new(max_entries: u64) -> ListXmlParser {
+    ListXmlParser {
+        scanner: xml.Scanner.with_options(xml_scanner_options()),
+        stack: [],
+        max_entries: max_entries,
+        root_seen: false,
+        root_closed: false,
+        section: .Root,
+        has_common_prefix_in_section: false,
+        field: .None,
+        text_buf: std.bytes.Bytes.new(),
+        encoding_is_url: false,
+        has_encoding_type: false,
+        has_is_truncated: false,
+        has_key_count: false,
+        has_next_continuation_token: false,
+        has_prefix: false,
+        has_delimiter: false,
+        has_start_after: false,
+        pending_prefix: .None,
+        pending_delimiter: .None,
+        pending_start_after: .None,
+        current: PendingObject.empty(),
+        page: ListPage {},
+    }
+}
+
+priv fn match_list_root_field(tok: xml.Token, buf: [u8]) -> ListField {
+    if tok.named(buf, "EncodingType") {
+        .EncodingType
+    } else if tok.named(buf, "IsTruncated") {
+        .IsTruncated
+    } else if tok.named(buf, "KeyCount") {
+        .KeyCount
+    } else if tok.named(buf, "NextContinuationToken") {
+        .NextContinuationToken
+    } else if tok.named(buf, "Prefix") {
+        .Prefix
+    } else if tok.named(buf, "Delimiter") {
+        .Delimiter
+    } else if tok.named(buf, "StartAfter") {
+        .StartAfter
+    } else {
+        .None
+    }
+}
+
+priv fn match_contents_field(tok: xml.Token, buf: [u8]) -> ListField {
+    if tok.named(buf, "Key") {
+        .ContentKey
+    } else if tok.named(buf, "Size") {
+        .ContentSize
+    } else if tok.named(buf, "ETag") {
+        .ContentETag
+    } else if tok.named(buf, "LastModified") {
+        .ContentLastModified
+    } else if tok.named(buf, "StorageClass") {
+        .ContentStorageClass
+    } else {
+        .None
+    }
+}
+
+priv fn check_list_cardinality(p: ListXmlParser) fails { Error } {
+    let count: u64 = p.page.contents.len() + p.page.common_prefixes.len()
+    if count >= p.max_entries {
+        fail .Xml { detail: "<ListBucketResult> entry count exceeds max_keys limit" }
+    }
+}
+
+priv fn commit_list_field(mut p: ListXmlParser, field: ListField, move val: str) fails { Error } {
+    match field {
+        .None => (),
+        .EncodingType => {
+            if p.has_encoding_type { fail .Xml { detail: "duplicate <EncodingType> in ListBucketResult" } }
+            p.has_encoding_type = true
+            let trimmed: view str = val.trim()
+            if trimmed == "url" {
+                p.encoding_is_url = true
+            } else if trimmed.is_empty() {
+                p.encoding_is_url = false
+            } else {
+                fail .Xml { detail: "unsupported <EncodingType> value in ListBucketResult" }
+            }
+        },
+        .IsTruncated => {
+            if p.has_is_truncated { fail .Xml { detail: "duplicate <IsTruncated> in ListBucketResult" } }
+            p.has_is_truncated = true
+            let trimmed: view str = val.trim()
+            if trimmed == "true" {
+                p.page.is_truncated = true
+            } else if trimmed == "false" {
+                p.page.is_truncated = false
+            } else {
+                fail .Xml { detail: "invalid <IsTruncated> boolean in ListBucketResult" }
+            }
+        },
+        .KeyCount => {
+            if p.has_key_count { fail .Xml { detail: "duplicate <KeyCount> in ListBucketResult" } }
+            p.has_key_count = true
+            let .Some(n) = parse_strict_u64(val) else {
+                fail .Xml { detail: "invalid <KeyCount> integer in ListBucketResult" }
+            }
+            if n > p.max_entries || n > std.u32.MAX.to_u64() {
+                fail .Xml { detail: "<KeyCount> exceeds max_keys limit" }
+            }
+            p.page.key_count = n.to_u32()
+        },
+        .NextContinuationToken => {
+            if p.has_next_continuation_token { fail .Xml { detail: "duplicate <NextContinuationToken> in ListBucketResult" } }
+            p.has_next_continuation_token = true
+            // S3 specifies NextContinuationToken is never URL-encoded even with encoding-type=url.
+            if val.is_empty() {
+                p.page.next_continuation_token = .None
+            } else {
+                p.page.next_continuation_token = .Some(move val)
+            }
+        },
+        .Prefix => {
+            if p.has_prefix { fail .Xml { detail: "duplicate <Prefix> in ListBucketResult" } }
+            p.has_prefix = true
+            p.pending_prefix = .Some(move val)
+        },
+        .Delimiter => {
+            if p.has_delimiter { fail .Xml { detail: "duplicate <Delimiter> in ListBucketResult" } }
+            p.has_delimiter = true
+            p.pending_delimiter = .Some(move val)
+        },
+        .StartAfter => {
+            if p.has_start_after { fail .Xml { detail: "duplicate <StartAfter> in ListBucketResult" } }
+            p.has_start_after = true
+            p.pending_start_after = .Some(move val)
+        },
+        .ContentKey => {
+            if p.current.has_key { fail .Xml { detail: "duplicate <Key> in <Contents>" } }
+            if val.is_empty() { fail .Xml { detail: "<Contents> <Key> must not be empty" } }
+            p.current.key = move val
+            p.current.has_key = true
+        },
+        .ContentSize => {
+            if p.current.has_size { fail .Xml { detail: "duplicate <Size> in <Contents>" } }
+            let .Some(n) = parse_strict_u64(val) else {
+                fail .Xml { detail: "invalid <Size> integer in ListBucketResult" }
+            }
+            p.current.size = n
+            p.current.has_size = true
+        },
+        .ContentETag => {
+            if p.current.has_etag { fail .Xml { detail: "duplicate <ETag> in <Contents>" } }
+            p.current.has_etag = true
+            p.current.etag = if val.is_empty() { .None } else { .Some(move val) }
+        },
+        .ContentLastModified => {
+            if p.current.has_last_modified { fail .Xml { detail: "duplicate <LastModified> in <Contents>" } }
+            p.current.has_last_modified = true
+            let trimmed: view str = val.trim()
+            if trimmed.is_empty() {
+                p.current.last_modified = .None
+            } else {
+                let ts: std.time.Timestamp = try {
+                    std.time.parse_rfc3339(trimmed)?
+                } catch {
+                    std.Malformed { .. } => fail .Xml { detail: "invalid <LastModified> timestamp in ListBucketResult" },
+                }
+                p.current.last_modified = .Some(ts)
+            }
+        },
+        .ContentStorageClass => {
+            if p.current.has_storage_class { fail .Xml { detail: "duplicate <StorageClass> in <Contents>" } }
+            p.current.has_storage_class = true
+            p.current.storage_class = if val.is_empty() { .None } else { .Some(move val) }
+        },
+        .CommonPrefix => {
+            if p.has_common_prefix_in_section { fail .Xml { detail: "duplicate <Prefix> in <CommonPrefixes>" } }
+            if val.is_empty() { fail .Xml { detail: "<CommonPrefixes> <Prefix> must not be empty" } }
+            check_list_cardinality(p)?
+            p.has_common_prefix_in_section = true
+            p.page.common_prefixes.push(move val)
+        },
+    }
+}
+
+priv fn ListXmlParser.handle_token(mut p: ListXmlParser, tok: xml.Token) fails { Error } {
+    let buf: [u8] = p.scanner.buffer()
+    match tok.kind {
+        .Declaration => fail .Xml { detail: "XML declarations are not allowed" },
+        .Pi | .Comment => (),
+        .Text => {
+            let content: [u8] = tok.content(buf)
+            if !p.root_seen || p.root_closed {
+                if !is_all_xml_ws(content) {
+                    fail .Xml { detail: "unexpected text outside XML root element" }
+                }
+            } else if !(p.field is .None) {
+                append_text_bounded(mut p.text_buf, content, true)?
+            }
+        },
+        .Cdata => {
+            let content: [u8] = tok.content(buf)
+            if !p.root_seen || p.root_closed {
+                fail .Xml { detail: "unexpected CDATA outside XML root element" }
+            }
+            if !(p.field is .None) {
+                append_text_bounded(mut p.text_buf, content, false)?
+            }
+        },
+        .StartTag => {
+            if p.root_closed {
+                fail .Xml { detail: "multiple XML root elements" }
+            }
+            let depth: u64 = p.stack.len()
+            if !(p.field is .None) {
+                fail .Xml { detail: "unexpected nested element inside ListBucketResult leaf field" }
+            }
+            if depth == 0u64 {
+                if !tok.named(buf, "ListBucketResult") {
+                    fail .Xml { detail: "expected <ListBucketResult> root element" }
+                }
+                p.root_seen = true
+            } else if depth == 1u64 {
+                if tok.named(buf, "Contents") {
+                    p.section = .Contents
+                    p.current = PendingObject.empty()
+                } else if tok.named(buf, "CommonPrefixes") {
+                    p.section = .CommonPrefixes
+                    p.has_common_prefix_in_section = false
+                } else {
+                    p.section = .Root
+                    p.field = match_list_root_field(tok, buf)
+                    p.text_buf.clear()
+                }
+            } else if depth == 2u64 {
+                match p.section {
+                    .Root => (),
+                    .Contents => {
+                        p.field = match_contents_field(tok, buf)
+                        p.text_buf.clear()
+                    },
+                    .CommonPrefixes => {
+                        if tok.named(buf, "Prefix") {
+                            p.field = .CommonPrefix
+                            p.text_buf.clear()
+                        }
+                    },
+                }
+            }
+            push_stack_tag(mut p.stack, tok.qualified(buf))?
+        },
+        .EmptyTag => {
+            if p.root_closed {
+                fail .Xml { detail: "multiple XML root elements" }
+            }
+            let depth: u64 = p.stack.len()
+            if depth >= XML_MAX_DEPTH {
+                fail .Xml { detail: "XML nesting depth exceeds limit" }
+            }
+            if !(p.field is .None) {
+                fail .Xml { detail: "unexpected nested element inside ListBucketResult leaf field" }
+            }
+            if depth == 0u64 {
+                if !tok.named(buf, "ListBucketResult") {
+                    fail .Xml { detail: "expected <ListBucketResult> root element" }
+                }
+                p.root_seen = true
+                p.root_closed = true
+            } else if depth == 1u64 {
+                if tok.named(buf, "Contents") {
+                    fail .Xml { detail: "empty <Contents/> element missing <Key>" }
+                } else if tok.named(buf, "CommonPrefixes") {
+                    fail .Xml { detail: "empty <CommonPrefixes/> element missing <Prefix>" }
+                } else {
+                    let f: ListField = match_list_root_field(tok, buf)
+                    commit_list_field(mut p, f, "")?
+                }
+            } else if depth == 2u64 {
+                match p.section {
+                    .Root => (),
+                    .Contents => {
+                        let f: ListField = match_contents_field(tok, buf)
+                        commit_list_field(mut p, f, "")?
+                    },
+                    .CommonPrefixes => {
+                        if tok.named(buf, "Prefix") {
+                            commit_list_field(mut p, .CommonPrefix, "")?
+                        }
+                    },
+                }
+            }
+        },
+        .EndTag => {
+            let depth: u64 = p.stack.len()
+            pop_stack_tag(mut p.stack, tok.qualified(buf))?
+            if depth == 3u64 && !(p.field is .None) {
+                let val: str = take_text_str(mut p.text_buf)?
+                commit_list_field(mut p, p.field, move val)?
+                p.field = .None
+            } else if depth == 2u64 {
+                if !(p.field is .None) {
+                    let val: str = take_text_str(mut p.text_buf)?
+                    commit_list_field(mut p, p.field, move val)?
+                    p.field = .None
+                } else if p.section is .Contents {
+                    let cur: PendingObject = std.mem.replace<PendingObject>(mut p.current, PendingObject.empty())
+                    if !cur.has_key {
+                        fail .Xml { detail: "<Contents> entry missing <Key>" }
+                    }
+                    if !cur.has_size {
+                        fail .Xml { detail: "<Contents> entry missing <Size>" }
+                    }
+                    check_list_cardinality(p)?
+                    p.page.contents.push(ObjectSummary {
+                        key: move cur.key,
+                        size: cur.size,
+                        etag: move cur.etag,
+                        last_modified: cur.last_modified,
+                        storage_class: move cur.storage_class,
+                    })
+                    p.section = .Root
+                } else if p.section is .CommonPrefixes {
+                    if !p.has_common_prefix_in_section {
+                        fail .Xml { detail: "<CommonPrefixes> entry missing <Prefix>" }
+                    }
+                    p.section = .Root
+                }
+            } else if depth == 1u64 {
+                p.root_closed = true
+            }
+        },
+    }
+}
+
+priv fn ListXmlParser.drain(mut p: ListXmlParser) fails { Error } {
+    loop {
+        let step: xml.Step = try {
+            p.scanner.next()?
+        } catch {
+            err => fail map_xml_error(err),
+        }
+        match step {
+            .Token { token } => p.handle_token(token)?,
+            .NeedMore | .Eof => break,
+        }
+    }
+}
+
+priv fn list_xml_push(mut p: ListXmlParser, chunk: [u8]) fails { Error } {
+    let at: u64 = 0u64
+    while at < chunk.len {
+        let end: u64 = if chunk.len - at > XML_FEED_SLICE_BYTES { at + XML_FEED_SLICE_BYTES } else { chunk.len }
+        try {
+            p.scanner.try_push(chunk[at..end])?
+        } catch {
+            err => fail map_xml_error(err),
+        }
+        p.drain()?
+        at = end
+    }
+}
+
+priv fn list_xml_finish(move p: ListXmlParser) -> ListPage fails { Error } {
+    p.scanner.finish()
+    p.drain()?
+    if !p.root_seen || !p.root_closed || !p.stack.is_empty() {
+        fail .Xml { detail: "unexpected end of <ListBucketResult> XML" }
+    }
+    if !p.has_is_truncated {
+        fail .Xml { detail: "<ListBucketResult> missing required <IsTruncated>" }
+    }
+    if p.page.is_truncated && p.page.next_continuation_token.is_none() {
+        fail .Xml { detail: "truncated <ListBucketResult> missing <NextContinuationToken>" }
+    }
+    let objects: u64 = p.page.contents.len()
+    let entries: u64 = objects + p.page.common_prefixes.len()
+    if p.has_key_count {
+        let kc: u64 = p.page.key_count.to_u64()
+        if kc < objects || kc > entries {
+            fail .Xml { detail: "<KeyCount> contradicts returned entry count" }
+        }
+    } else {
+        p.page.key_count = entries.to_u32()
+    }
+    let is_url: bool = p.encoding_is_url
+    if is_url {
+        // Validate top-level URL-encoded fields if returned by the server (deferred until finish so
+        // <EncodingType> ordering relative to sibling elements never matters).
+        if p.pending_prefix is .Some(v) { let _ = decode_url_field(v)? }
+        if p.pending_delimiter is .Some(v) { let _ = decode_url_field(v)? }
+        if p.pending_start_after is .Some(v) { let _ = decode_url_field(v)? }
+    }
+    let i: u64 = 0u64
+    while i < p.page.contents.len() {
+        let raw_key: str = std.mem.replace<str>(mut p.page.contents[i].key, "")
+        let final_key: str = if is_url { decode_url_field(raw_key)? } else { move raw_key }
+        if final_key.is_empty() || final_key.len() > MAX_KEY_BYTES || final_key.contains("\0") {
+            fail .Xml { detail: "<Contents> <Key> is empty, too long, or contains NUL" }
+        }
+        p.page.contents[i].key = move final_key
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < p.page.common_prefixes.len() {
+        let raw_prefix: str = std.mem.replace<str>(mut p.page.common_prefixes[j], "")
+        let final_prefix: str = if is_url { decode_url_field(raw_prefix)? } else { move raw_prefix }
+        if final_prefix.is_empty() || final_prefix.len() > MAX_KEY_BYTES || final_prefix.contains("\0") {
+            fail .Xml { detail: "<CommonPrefixes> <Prefix> is empty, too long, or contains NUL" }
+        }
+        p.page.common_prefixes[j] = move final_prefix
+        j += 1u64
+    }
+    move p.page
+}
+
+priv fn parse_list_xml_bounded(data: [u8], max_entries: u64) -> ListPage fails { Error } {
+    let parser: ListXmlParser = list_xml_parser_new(max_entries)
+    list_xml_push(mut parser, data)?
+    list_xml_finish(move parser)?
+}
+
+priv fn parse_list_xml(data: [u8]) -> ListPage fails { Error } {
+    parse_list_xml_bounded(data, MAX_LIST_KEYS.to_u64())?
+}

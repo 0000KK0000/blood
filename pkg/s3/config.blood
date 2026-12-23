@@ -1,0 +1,673 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change. Uses `std.crypto` (SHA-256 directly and via `s3.sigv4`, plus HMAC-SHA-256
+/// and `Wipe` via `s3.sigv4`), and inherits TLS 1.3 from the caller-provided `http.Client` (no
+/// TLS 1.2; see #177). `s3` and `s3.sigv4` are not covered by BINSEC/Rel or `ctgrind`; runtime
+/// traps skip `defer` wipes, and `--dev` builds skip constant-time guarantees.
+///
+/// Client configuration, endpoint parsing, bucket/key/header validation, addressing selection,
+/// and URL construction for `pkg/s3`.
+namespace s3;
+
+priv const MAX_KEY_BYTES: u64 = 1_024u64
+priv const MAX_PATH_BUCKET_BYTES: u64 = 255u64
+priv const MAX_DNS_HOST_BYTES: u64 = 253u64
+priv const MIN_VHOST_BUCKET_BYTES: u64 = 3u64
+priv const MAX_VHOST_BUCKET_BYTES: u64 = 63u64
+
+/// Configuration for constructing an immutable validated [[Client]].
+///
+/// Because `region` is a reserved keyword in Blood, spell the field `r#region`.
+pub struct Config {
+    pub endpoint: str,
+    pub r#region: str,
+    pub credentials: s3.sigv4.Credentials,
+    pub addressing: Addressing = .Auto,
+    pub timeout: http.ClientTimeout = http.ClientTimeout.default(),
+    pub max_error_bytes: u64 = DEFAULT_MAX_ERROR_BYTES,
+}
+
+/// Immutable, validated S3-compatible client.
+///
+/// All socket and connection-pool state lives in `service http.Client`, so every operation borrows
+/// `Client`. `std.Show` redacts credentials via `s3.sigv4.Credentials`'s `Show` implementation.
+pub struct Client {
+    priv scheme: s3.sigv4.Scheme,
+    priv host: str,
+    priv port: u16,
+    priv base_path: str,
+    priv r#region: str,
+    priv addressing: Addressing,
+    priv credentials: s3.sigv4.Credentials,
+    priv timeout: http.ClientTimeout,
+    priv max_error_bytes: u64,
+}
+
+priv struct ResolvedTarget {
+    priv host: str,
+    priv path: str,
+}
+
+priv fn to_sigv4_scheme(scheme: http.Scheme) -> s3.sigv4.Scheme {
+    match scheme {
+        .Http => .Http,
+        .Https => .Https,
+    }
+}
+
+priv fn to_http_scheme(scheme: s3.sigv4.Scheme) -> http.Scheme {
+    match scheme {
+        .Http => .Http,
+        .Https => .Https,
+    }
+}
+
+priv fn scheme_prefix(scheme: s3.sigv4.Scheme) -> str {
+    match scheme {
+        .Http => "http://",
+        .Https => "https://",
+    }
+}
+
+priv fn is_scope_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.'
+}
+
+priv fn validate_region(r#region: str) fails { Error } {
+    if r#region.is_empty() {
+        fail .Config { detail: "region must not be empty" }
+    }
+    if r#region.len() > s3.sigv4.MAX_SCOPE_PART_LEN {
+        fail .LimitExceeded { seen: r#region.len(), max: s3.sigv4.MAX_SCOPE_PART_LEN }
+    }
+    let bs: [u8] = r#region
+    for i in 0u64..bs.len {
+        if !is_scope_byte(bs[i]) {
+            fail .Config { detail: "region contains a disallowed byte" }
+        }
+    }
+}
+
+priv fn is_numeric_or_hex_label(bs: [u8], from: u64, to: u64) -> bool {
+    if from >= to {
+        return false
+    }
+    if to - from >= 3u64 && bs[from] == '0' && (bs[from + 1u64] == 'x' || bs[from + 1u64] == 'X') {
+        for i in from + 2u64..to {
+            if std.num.digit_value(bs[i]) >= 16 {
+                return false
+            }
+        }
+        return true
+    }
+    for i in from..to {
+        if !std.text.is_ascii_digit(bs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_noncanonical_ip_host(host: str) -> bool {
+    let bs: [u8] = host
+    let labels: u64 = 0u64
+    let at: u64 = 0u64
+    while at < bs.len {
+        let dot: u64 = at
+        while dot < bs.len && bs[dot] != '.' {
+            dot += 1u64
+        }
+        if !is_numeric_or_hex_label(bs, at, dot) {
+            return false
+        }
+        labels += 1u64
+        if labels > 4u64 {
+            return false
+        }
+        if dot == bs.len {
+            break
+        }
+        at = dot + 1u64
+        if at == bs.len {
+            return false
+        }
+    }
+    labels >= 1u64
+}
+
+priv fn is_ip_literal(host: str) -> bool {
+    if host.is_empty() {
+        return false
+    }
+    if host.byte(0u64) == '[' && host.byte(host.len() - 1u64) == ']' {
+        if host.len() <= 2u64 {
+            return false
+        }
+        let bs: [u8] = host
+        let parsed = try std.sys.Ipv6Addr.parse_bytes(bs[1u64..bs.len - 1u64])
+        return parsed.is_ok()
+    }
+    let check: str = if host.ends_with(".") && host.len() > 1u64 {
+        host[0u64..host.len() - 1u64].clone()
+    } else {
+        host.clone()
+    }
+    if http.parse_ip(check).is_some() {
+        return true
+    }
+    if (try std.sys.Ipv4Addr.parse(check)).is_ok() {
+        return true
+    }
+    is_noncanonical_ip_host(check)
+}
+
+priv fn is_local_host(host: str) -> bool {
+    let trimmed: view str = if host.ends_with(".") {
+        host[0u64..host.len() - 1u64]
+    } else {
+        host
+    }
+    std.text.eq_ignore_ascii_case(trimmed, "localhost")
+        || (trimmed.len() > 6u64 && std.text.eq_ignore_ascii_case(trimmed[trimmed.len() - 6u64..trimmed.len()], ".local"))
+        || (trimmed.len() > 9u64 && std.text.eq_ignore_ascii_case(trimmed[trimmed.len() - 9u64..trimmed.len()], ".internal"))
+}
+
+priv fn is_valid_dns_host(host: str) -> bool {
+    if host.is_empty() || host.len() > MAX_DNS_HOST_BYTES {
+        return false
+    }
+    if host.byte(0u64) == '.' || host.byte(host.len() - 1u64) == '.' {
+        return false
+    }
+    let bs: [u8] = host
+    let label_len: u64 = 0u64
+    let prev: u8 = 0u8
+    for i in 0u64..bs.len {
+        let b: u8 = bs[i]
+        if b == '.' {
+            if label_len == 0u64 || prev == '-' {
+                return false
+            }
+            label_len = 0u64
+        } else {
+            if !(std.text.is_ascii_alnum(b) || b == '-') {
+                return false
+            }
+            if label_len == 0u64 && b == '-' {
+                return false
+            }
+            label_len += 1u64
+            if label_len > 63u64 {
+                return false
+            }
+        }
+        prev = b
+    }
+    label_len > 0u64 && prev != '-'
+}
+
+priv fn normalize_base_path(raw: str) -> str fails { Error } {
+    if raw.is_empty() || raw == "/" {
+        return "/"
+    }
+    let bs: [u8] = raw
+    if bs[0u64] != '/' {
+        fail .Config { detail: "endpoint path must start with '/'" }
+    }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b: u8 = bs[i]
+        if b < 32u8 || b == 127u8 || b == '\\' || b == '?' || b == '#' || b == ' ' {
+            fail .Config { detail: "endpoint path contains a disallowed byte" }
+        }
+        if b == '%' {
+            if i + 2u64 >= bs.len
+                || !std.text.is_ascii_hexdigit(bs[i + 1u64])
+                || !std.text.is_ascii_hexdigit(bs[i + 2u64])
+            {
+                fail .Config { detail: "endpoint path contains a malformed percent escape" }
+            }
+            let decoded: u8 = std.num.digit_value(bs[i + 1u64]) * 16u8 + std.num.digit_value(bs[i + 2u64])
+            if decoded < 32u8 || decoded == 127u8 || decoded == '/' || decoded == '\\' || decoded == '?' || decoded == '#' {
+                fail .Config { detail: "endpoint path contains a disallowed percent-encoded byte" }
+            }
+            i += 3u64
+            continue
+        }
+        i += 1u64
+    }
+    let end: u64 = bs.len
+    while end > 1u64 && bs[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    if end == 1u64 {
+        return "/"
+    }
+    // Reject empty interior segments (`//`) and literal or percent-encoded dot segments (`.` / `..`).
+    let seg_decoded_len: u64 = 0u64
+    let seg_all_dots: bool = true
+    let pos: u64 = 1u64
+    while pos <= end {
+        if pos == end || bs[pos] == '/' {
+            if seg_decoded_len == 0u64 {
+                fail .Config { detail: "endpoint path must not contain empty segments" }
+            }
+            if seg_all_dots && (seg_decoded_len == 1u64 || seg_decoded_len == 2u64) {
+                fail .Config { detail: "endpoint path must not contain dot segments" }
+            }
+            seg_decoded_len = 0u64
+            seg_all_dots = true
+            pos += 1u64
+        } else if bs[pos] == '%' {
+            let decoded: u8 = std.num.digit_value(bs[pos + 1u64]) * 16u8 + std.num.digit_value(bs[pos + 2u64])
+            if decoded != '.' {
+                seg_all_dots = false
+            }
+            seg_decoded_len += 1u64
+            pos += 3u64
+        } else {
+            if bs[pos] != '.' {
+                seg_all_dots = false
+            }
+            seg_decoded_len += 1u64
+            pos += 1u64
+        }
+    }
+    raw[0u64..end].clone()
+}
+
+priv fn validate_endpoint_host(host: str) fails { Error } {
+    if host.is_empty() {
+        fail .Config { detail: "endpoint host must not be empty" }
+    }
+    if host.len() > s3.sigv4.MAX_HOST_LEN {
+        fail .LimitExceeded { seen: host.len(), max: s3.sigv4.MAX_HOST_LEN }
+    }
+    if host.byte(0u64) == '[' {
+        if !is_ip_literal(host) {
+            fail .Config { detail: "endpoint IPv6 host is invalid" }
+        }
+        return
+    }
+    if host.contains("%") || host.contains(":") || host.contains("[") || host.contains("]") {
+        fail .Config { detail: "endpoint host contains a disallowed character" }
+    }
+}
+
+/// Validates and constructs an immutable [[Client]].
+pub fn Client.new(move config: Config) -> Client fails { Error } {
+    let Config { endpoint, r#region, credentials, addressing, timeout, max_error_bytes } = move config
+    errdefer credentials.wipe()
+
+    validate_region(r#region)?
+    if credentials.access_key_id().is_empty() {
+        fail .Config { detail: "credentials have been wiped" }
+    }
+    if endpoint.is_empty() {
+        fail .Config { detail: "endpoint must not be empty" }
+    }
+    if endpoint.contains("?") || endpoint.contains("#") {
+        fail .Config { detail: "endpoint must not contain a query string or fragment" }
+    }
+    let parsed: http.Url = try {
+        http.parse_url(endpoint)?
+    } catch {
+        http.BadUrl { .. } => fail .Config { detail: "invalid endpoint URL" },
+    }
+    validate_endpoint_host(parsed.host)?
+    let base_path: str = normalize_base_path(parsed.target)?
+    if base_path.len() > s3.sigv4.MAX_PATH_LEN {
+        fail .LimitExceeded { seen: base_path.len(), max: s3.sigv4.MAX_PATH_LEN }
+    }
+    if addressing is .VirtualHosted {
+        if base_path != "/" {
+            fail .Config { detail: "virtual-hosted addressing requires a root endpoint path" }
+        }
+        if is_ip_literal(parsed.host) {
+            fail .Config { detail: "virtual-hosted addressing cannot be used with an IP-literal endpoint" }
+        }
+        if !is_valid_dns_host(parsed.host) {
+            fail .Config { detail: "virtual-hosted addressing requires a valid DNS endpoint host" }
+        }
+    }
+    let scheme: s3.sigv4.Scheme = to_sigv4_scheme(parsed.scheme)
+    let port: u16 = if parsed.port == 0u16 { http.default_port(parsed.scheme) } else { parsed.port }
+    Client {
+        scheme: scheme,
+        host: move parsed.host,
+        port: port,
+        base_path: move base_path,
+        r#region: move r#region,
+        addressing: addressing,
+        credentials: move credentials,
+        timeout: timeout,
+        max_error_bytes: max_error_bytes,
+    }
+}
+
+/// Replaces `c`'s credentials, wiping the previous credentials in place before returning.
+///
+/// Passing wiped credentials produces a client whose subsequent operations fail with
+/// `Error.Config`.
+pub fn Client.with_credentials(move c: Client, move credentials: s3.sigv4.Credentials) -> Client {
+    let Client { scheme, host, port, base_path, r#region, addressing, credentials: old_creds, timeout, max_error_bytes } = move c
+    old_creds.wipe()
+    Client {
+        scheme: scheme,
+        host: move host,
+        port: port,
+        base_path: move base_path,
+        r#region: move r#region,
+        addressing: addressing,
+        credentials: move credentials,
+        timeout: timeout,
+        max_error_bytes: max_error_bytes,
+    }
+}
+
+/// Best-effort zeroization of `c`'s credentials (delegates to `s3.sigv4.Credentials.wipe`).
+pub fn Client.wipe(mut c: Client) {
+    c.credentials.wipe()
+}
+
+priv fn client_blank() -> Client {
+    Client {
+        scheme: .Https,
+        host: "",
+        port: 443u16,
+        base_path: "/",
+        r#region: "",
+        addressing: .Auto,
+        credentials: std.crypto.Wipe.wipe_blank<s3.sigv4.Credentials>(),
+        timeout: http.ClientTimeout.default(),
+        max_error_bytes: DEFAULT_MAX_ERROR_BYTES,
+    }
+}
+
+impl std.crypto.Wipe for Client {
+    @inline fn wipe_in_place(mut x: Self) { x.wipe() }
+    @inline fn wipe_blank() -> Self { client_blank() }
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        dst.wipe()
+        dst.scheme = src.scheme
+        dst.host = std.mem.replace<str>(mut src.host, "")
+        dst.port = src.port
+        dst.base_path = std.mem.replace<str>(mut src.base_path, "/")
+        dst.r#region = std.mem.replace<str>(mut src.r#region, "")
+        dst.addressing = src.addressing
+        std.crypto.Wipe.wipe_transfer(mut src.credentials, mut dst.credentials)
+        dst.timeout = src.timeout
+        dst.max_error_bytes = src.max_error_bytes
+    }
+}
+
+impl std.Show for Client {
+    fn show(x: Self, mut out: str) {
+        out.push("Client { scheme: ")
+        std.Show.show(x.scheme, mut out)
+        out.push(", host: ")
+        out.push(x.host)
+        out.push(", port: ")
+        std.text.push_u64(mut out, x.port.to_u64())
+        out.push(", base_path: ")
+        out.push(x.base_path)
+        out.push(", region: ")
+        out.push(x.r#region)
+        out.push(", addressing: ")
+        std.Show.show(x.addressing, mut out)
+        out.push(", credentials: ")
+        std.Show.show(x.credentials, mut out)
+        out.push(" }")
+    }
+}
+
+priv fn is_valid_virtual_bucket(bucket: str) -> bool {
+    let n: u64 = bucket.len()
+    if n < MIN_VHOST_BUCKET_BYTES || n > MAX_VHOST_BUCKET_BYTES {
+        return false
+    }
+    let bs: [u8] = bucket
+    if bs[0u64] == '-' || bs[n - 1u64] == '-' {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = bs[i]
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+            return false
+        }
+    }
+    // Single-label RFC 1123 names contain no dots and therefore cannot be dotted-quad IPv4 literals.
+    true
+}
+
+priv fn validate_path_bucket(bucket: str) fails { Error } {
+    if bucket.is_empty() {
+        fail .Config { detail: "bucket name must not be empty" }
+    }
+    if bucket.len() > MAX_PATH_BUCKET_BYTES {
+        fail .LimitExceeded { seen: bucket.len(), max: MAX_PATH_BUCKET_BYTES }
+    }
+    if bucket == "." || bucket == ".." {
+        fail .Config { detail: "bucket name must not be '.' or '..'" }
+    }
+    let bs: [u8] = bucket
+    for i in 0u64..bs.len {
+        let b: u8 = bs[i]
+        if b <= 32u8 || b == 127u8 || b == '/' || b == '\\' || b == '?' || b == '#' {
+            fail .Config { detail: "bucket name contains a disallowed byte" }
+        }
+    }
+}
+
+priv fn validate_key(key: str) fails { Error } {
+    if key.is_empty() {
+        fail .Config { detail: "object key must not be empty" }
+    }
+    if key.len() > MAX_KEY_BYTES {
+        fail .LimitExceeded { seen: key.len(), max: MAX_KEY_BYTES }
+    }
+    let bs: [u8] = key
+    for i in 0u64..bs.len {
+        if bs[i] == 0u8 {
+            fail .Config { detail: "object key must not contain NUL bytes" }
+        }
+    }
+}
+
+priv fn format_authority(host: str, port: u16, scheme: s3.sigv4.Scheme) -> str {
+    let def_port: u16 = http.default_port(to_http_scheme(scheme))
+    if port == def_port {
+        return host.clone()
+    }
+    let out: str = std.text.with_capacity(host.len() + 6u64)
+    out.push(host)
+    out.push(":")
+    std.text.push_u64(mut out, port.to_u64())
+    out
+}
+
+priv fn should_use_virtual_hosted(c: Client, bucket: str) -> bool fails { Error } {
+    match c.addressing {
+        .Path => false,
+        .VirtualHosted => {
+            if c.base_path != "/" || is_ip_literal(c.host) || !is_valid_dns_host(c.host) {
+                fail .Config { detail: "endpoint does not support virtual-hosted addressing" }
+            }
+            if !is_valid_virtual_bucket(bucket) {
+                fail .Config { detail: "bucket name is not valid for virtual-hosted addressing" }
+            }
+            if bucket.len() + 1u64 + c.host.len() > MAX_DNS_HOST_BYTES {
+                fail .Config { detail: "virtual-hosted hostname exceeds 253 bytes" }
+            }
+            true
+        },
+        .Auto => {
+            c.base_path == "/"
+                && c.host.contains(".")
+                && !is_ip_literal(c.host)
+                && !is_local_host(c.host)
+                && is_valid_dns_host(c.host)
+                && is_valid_virtual_bucket(bucket)
+                && bucket.len() + 1u64 + c.host.len() <= MAX_DNS_HOST_BYTES
+        },
+    }
+}
+
+priv fn resolve_bucket_target(c: Client, bucket: str) -> ResolvedTarget fails { Error } {
+    if c.host.is_empty() || c.credentials.access_key_id().is_empty() {
+        fail .Config { detail: "client has been wiped" }
+    }
+    validate_path_bucket(bucket)?
+    let virtual: bool = should_use_virtual_hosted(c, bucket)?
+    if virtual {
+        let vhost: str = std.text.with_capacity(bucket.len() + 1u64 + c.host.len())
+        vhost.push(bucket)
+        vhost.push(".")
+        vhost.push(c.host)
+        return ResolvedTarget {
+            host: format_authority(vhost, c.port, c.scheme),
+            path: "/",
+        }
+    }
+    let path: str = std.text.with_capacity(c.base_path.len() + bucket.len() + 2u64)
+    if c.base_path != "/" {
+        path.push(c.base_path)
+    }
+    path.push("/")
+    s3.sigv4.uri_encode_into(bucket, true, mut path)
+    ResolvedTarget {
+        host: format_authority(c.host, c.port, c.scheme),
+        path: move path,
+    }
+}
+
+priv fn resolve_object_target(c: Client, bucket: str, key: str) -> ResolvedTarget fails { Error } {
+    validate_key(key)?
+    let base: ResolvedTarget = resolve_bucket_target(c, bucket)?
+    let path: str = std.text.with_capacity(base.path.len() + key.len() + 1u64)
+    if base.path != "/" {
+        path.push(base.path)
+    }
+    path.push("/")
+    s3.sigv4.uri_encode_into(key, false, mut path)
+    ResolvedTarget {
+        host: move base.host,
+        path: move path,
+    }
+}
+
+priv fn compare_encoded_pair(a: (str, str), b: (str, str)) -> Ordering {
+    match std.text.cmp(a.0, b.0) {
+        .Equal => std.text.cmp(a.1, b.1),
+        .Less => .Less,
+        .Greater => .Greater,
+    }
+}
+
+priv fn build_request_url(scheme: s3.sigv4.Scheme, target: ResolvedTarget, query: [(str, str)]) -> str {
+    let prefix: str = scheme_prefix(scheme)
+    let out: str = std.text.with_capacity(prefix.len() + target.host.len() + target.path.len() + query.len() * 16u64)
+    out.push(prefix)
+    out.push(target.host)
+    out.push(target.path)
+    if query.is_empty() {
+        return out
+    }
+    let encoded: Vec<(str, str)> = Vec.with_capacity<(str, str)>(query.len())
+    for i in 0u64..query.len() {
+        let (k, v): (str, str) = query[i]
+        encoded.push((s3.sigv4.uri_encode(k, true), s3.sigv4.uri_encode(v, true)))
+    }
+    encoded.sort_by { a, b => compare_encoded_pair(a, b) }
+    out.push("?")
+    for i in 0u64..encoded.len() {
+        if i > 0u64 {
+            out.push("&")
+        }
+        out.push(encoded[i].0)
+        out.push("=")
+        out.push(encoded[i].1)
+    }
+    out
+}
+
+priv fn format_requested_range(range: RequestedRange) -> str fails { Error } {
+    match range {
+        .Inclusive { start, end } => {
+            if start > end {
+                fail .Config { detail: "byte range start exceeds end" }
+            }
+            let out: str = "bytes="
+            std.text.push_u64(mut out, start)
+            out.push("-")
+            std.text.push_u64(mut out, end)
+            out
+        },
+        .From { start } => {
+            let out: str = "bytes="
+            std.text.push_u64(mut out, start)
+            out.push("-")
+            out
+        },
+        .Suffix { count } => {
+            if count == 0u64 {
+                fail .Config { detail: "byte range suffix count must be greater than 0" }
+            }
+            let out: str = "bytes=-"
+            std.text.push_u64(mut out, count)
+            out
+        },
+    }
+}
+
+priv fn validate_non_empty_header(name: str, value: str) fails { Error } {
+    if value.is_empty() {
+        fail .Config { detail: "header $name must not be empty" }
+    }
+    try {
+        http.validate_header_value(name, value)?
+    } catch {
+        err => fail map_invalid_header(err),
+    }
+}
+
+priv fn format_metadata_header(name: str, value: str) -> (str, str) fails { Error } {
+    if name.is_empty() {
+        fail .Config { detail: "metadata key must not be empty" }
+    }
+    try {
+        http.validate_header_name(name)?
+    } catch {
+        err => fail map_invalid_header(err),
+    }
+    let header_name: str = std.text.with_capacity(11u64 + name.len())
+    header_name.push("x-amz-meta-")
+    header_name.push(std.text.lower(name))
+    try {
+        http.validate_header_value(header_name, value)?
+    } catch {
+        err => fail map_invalid_header(err),
+    }
+    (move header_name, value.clone())
+}
+
+/// Strict trimmed ASCII unsigned integer parser (digits only, no leading sign, no overflow).
+priv fn parse_strict_u64(raw: str) -> Option<u64> {
+    let trimmed: view str = raw.trim()
+    let bs: [u8] = trimmed
+    if bs.len == 0u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..bs.len {
+        let b: u8 = bs[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
