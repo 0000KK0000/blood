@@ -353,6 +353,17 @@ UI_LINUX_INTERNAL void sync_wayland_min_size(LinuxShell *s) {
     if (s->wl_dpy) (void)wl_display_flush(s->wl_dpy);
 }
 
+// A keymap is `size` bytes and its trailing NUL is optional: niri sends none. NULs that pad the end
+// are dropped; one inside the text is refused.
+static struct xkb_keymap *parse_keymap(struct xkb_context *ctx, const char *text, size_t size) {
+    size_t len = strnlen(text, size);
+    for (size_t i = len; i < size; i++) {
+        if (text[i] != '\0') return NULL;
+    }
+    if (len == 0u) return NULL;
+    return xkb_keymap_new_from_buffer(ctx, text, len, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
+}
+
 static void kbd_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd, uint32_t size) {
     (void)k;
     LinuxShell *s = d;
@@ -367,12 +378,7 @@ static void kbd_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd,
         if (fstat(fd, &st) == 0 && st.st_size > 0 && (uint64_t)st.st_size >= (uint64_t)size) {
             char *str = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
             if (str != MAP_FAILED) {
-                // A compositor's keymap fd is `size` bytes, not a string: xkb_keymap_new_from_string reads
-                // to a NUL, so a layout with none inside the mapping is refused rather than read past it.
-                struct xkb_keymap *map = NULL;
-                if (memchr(str, '\0', (size_t)size) != NULL) {
-                    map = xkb_keymap_new_from_string(s->xkb_ctx, str, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
-                }
+                struct xkb_keymap *map = parse_keymap(s->xkb_ctx, str, (size_t)size);
                 munmap(str, size);
                 if (map) {
                     struct xkb_state *nst = xkb_state_new(map);
