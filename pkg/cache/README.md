@@ -17,7 +17,7 @@ Pure-Blood, zero-`unsafe`, zero-FFI bounded generic caches (`Lru`, `Cache`, `Sha
 ## Files
 
 - `types.blood` — `Config`, `Policy`, `Stats`, `Error`, `MAX_ENTRIES`, `MAX_SHARDS`, and direct-tagged hash table helpers
-- `lru.blood` — `Lru<K, V>` exact `O(1)` bounded LRU cache (plus zero-alloc `get_str` / `put_str` helpers)
+- `lru.blood` - `Lru<K, V>` exact `O(1)` bounded LRU cache (plus borrowed-key `get_str` / `put_str` helpers; `get_str` clones `V` on hits without allocating the key, and `put_str` allocates an owned key only on misses)
 - `sketch.blood` — cache-line-blocked 4-bit Count-Min Sketch with periodic halving
 - `cache.blood` — `Cache<K, V>` (LRU & W-TinyLFU, weighted eviction, TTL/TTI/per-entry expiration)
 - `sharded.blood` — `ShardedLru<K, V>` and `ShardedCache<K, V>` concurrent 128-byte-padded sharded caches
