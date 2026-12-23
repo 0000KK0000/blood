@@ -357,6 +357,7 @@ static void wayland_gpu_dims(LinuxShell *s, float es, uint32_t *gw_out, uint32_t
     if (s->wl_surf && s->wl_comp_ver >= 3u && s->wl_buffer_scale != want_bs) {
         wl_surface_set_buffer_scale(s->wl_surf, want_bs);
         s->wl_buffer_scale = want_bs;
+        s->wl_scale_pending = true;
     }
 }
 
@@ -1463,6 +1464,7 @@ static uint64_t present_scene(
     linux_oob_filter_free(&oob_owned);
     // No frame, no commit: the compositor will never answer this request.
     if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
+    if (us > 0) s->wl_scale_pending = false;
     if (s->kind == UI_SURFACE_WAYLAND && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
         shell_die(s);
     }

@@ -28,6 +28,7 @@ static void ui_measure_forget_text(const UiText *t);
 #if UI_LINUX_HAS_WGPU
 UI_LINUX_DEP_LIB("wgpu_native");
 #include <math.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -469,6 +470,33 @@ static bool make_resources(UiGpu *g) {
     return g->frame_bg && g->quads && g->glyphs && g->clips && g->imgs;
 }
 
+// Every window shares one instance, released with the last of them: NVIDIA's Vulkan driver (620.73.04)
+// calls a null pointer when a window presents after another window's instance is gone.
+static pthread_mutex_t g_instance_mu = PTHREAD_MUTEX_INITIALIZER;
+static WGPUInstance    g_instance;
+static uint32_t        g_instance_refs;
+
+static WGPUInstance acquire_instance(void) {
+    pthread_mutex_lock(&g_instance_mu);
+    if (!g_instance) {
+        WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+        g_instance = wgpuCreateInstance(&idesc);
+    }
+    WGPUInstance instance = g_instance;
+    if (instance) g_instance_refs++;
+    pthread_mutex_unlock(&g_instance_mu);
+    return instance;
+}
+
+static void release_instance(void) {
+    pthread_mutex_lock(&g_instance_mu);
+    if (--g_instance_refs == 0u) {
+        wgpuInstanceRelease(g_instance);
+        g_instance = NULL;
+    }
+    pthread_mutex_unlock(&g_instance_mu);
+}
+
 UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
     UiGpu *g = calloc(1, sizeof(UiGpu));
     if (!g) return NULL;
@@ -479,8 +507,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
     g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
 
-    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
-    g->instance = wgpuCreateInstance(&idesc);
+    g->instance = acquire_instance();
     if (!g->instance) { free(g); return NULL; }
     if (!g->headless) {
         WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
@@ -1546,7 +1573,7 @@ void ui_gpu_destroy(UiGpu *g) {
     if (g->device) wgpuDeviceRelease(g->device);
     if (g->adapter) wgpuAdapterRelease(g->adapter);
     if (g->surface) wgpuSurfaceRelease(g->surface);
-    if (g->instance) wgpuInstanceRelease(g->instance);
+    if (g->instance) release_instance();
     free(g);
 }
 
