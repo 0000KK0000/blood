@@ -16,7 +16,7 @@
 ## Runtime traps
 A native `blood test` prints `blood trap: <code>` and exits 1. A built program exits 101 on a trap and 1 on an uncaught failure.
 - `integer_overflow`: `+ - *` and unary `-` are checked. So are shift counts (`shift_out_of_bounds`) and division (`division_by_zero`). `@overflow(wrap)` wraps arithmetic and masks shift counts; dividing by zero and signed `MIN / -1` still trap.
-- Integer conversions keep the low bits and never trap: with `n = -4`, `n.to_u64()` is 18446744073709551612. If `n` may not fit, limit it first: `std.num.max(n, 0).to_u64()`. A float stops at the type's limits instead, and NaN gives 0.
+- Integer conversions never trap; a value that doesn't fit wraps: with `let n: i64 = -4`, `n.to_u64()` is 18446744073709551612. Limit it first: `std.num.max(n, 0).to_u64()`, or `std.num.clamp(n, 0, 255).to_u8()`. A float stops at the type's limits instead, and NaN gives 0.
 - `bounds_check` (use `v.get(i)?`); `requires_violation`/`ensures_violation` contracts; `assertion_failed` (in a native test: `blood failure: assert failed`); ownership: `empty_read`, `use_after_free`, `double_free`, `change_under_view`.
 - `step_budget_exceeded`/`heap_budget_exceeded`/`buffer_copy_budget_exceeded` hit `max_steps`/`max_heap_allocs`/`max_buffer_copies`; put `@budget(max_heap_allocs: 0)` on a test wrapper, not a hot leaf.
 - No guaranteed tail calls; use `loop` + `continue(...)`. `Map`, `Set` and `std.OrderedMap` hash without a seed, so hostile keys can make them crawl: use `std.SecureMap<K, V>`.
