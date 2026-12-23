@@ -590,22 +590,130 @@ static int blood_android_pending_keyboard_action(const BloodAndroidHost *host) {
         host->stopped);
 }
 
+static bool blood_android_jni_clear_exception(JNIEnv *env) {
+    if (!(*env)->ExceptionCheck(env)) return false;
+    (*env)->ExceptionClear(env);
+    return true;
+}
+
+static void blood_android_jni_delete_local(JNIEnv *env, jobject object) {
+    if (object != NULL) (*env)->DeleteLocalRef(env, object);
+}
+
+static jmethodID blood_android_jni_method(
+    JNIEnv *env, jobject object, const char *name, const char *signature) {
+    jclass clazz = (*env)->GetObjectClass(env, object);
+    if (blood_android_jni_clear_exception(env) || clazz == NULL) {
+        blood_android_jni_delete_local(env, clazz);
+        return NULL;
+    }
+    jmethodID method = (*env)->GetMethodID(env, clazz, name, signature);
+    bool failed = blood_android_jni_clear_exception(env) || method == NULL;
+    blood_android_jni_delete_local(env, clazz);
+    return failed ? NULL : method;
+}
+
+static JNIEnv *blood_android_jni_env(ANativeActivity *activity, bool *attached) {
+    *attached = false;
+    if (activity->env != NULL) return activity->env;
+    JavaVM *vm = activity->vm;
+    if (vm == NULL) return NULL;
+    void *raw = NULL;
+    jint rc = (*vm)->GetEnv(vm, &raw, JNI_VERSION_1_6);
+    if (rc == JNI_OK) return (JNIEnv *)raw;
+    if (rc != JNI_EDETACHED) return NULL;
+    JNIEnv *env = NULL;
+    if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return NULL;
+    if (env == NULL) {
+        (void)(*vm)->DetachCurrentThread(vm);
+        return NULL;
+    }
+    *attached = true;
+    return env;
+}
+
+// NativeActivity's content view is not the input method's served view. Request the IME
+// on the window DecorView instead, and use its window token when hiding.
+static bool blood_android_jni_keyboard(ANativeActivity *activity, JNIEnv *env, bool show) {
+    bool ok = false;
+    jobject imm = NULL;
+    jobject window = NULL;
+    jobject decor = NULL;
+    jobject token = NULL;
+    jstring service = NULL;
+    jmethodID method = blood_android_jni_method(
+        env, activity->clazz, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+    if (method == NULL) goto done;
+    service = (*env)->NewStringUTF(env, "input_method");
+    if (blood_android_jni_clear_exception(env) || service == NULL) goto done;
+    imm = (*env)->CallObjectMethod(env, activity->clazz, method, service);
+    if (blood_android_jni_clear_exception(env) || imm == NULL) goto done;
+
+    method = blood_android_jni_method(
+        env, activity->clazz, "getWindow", "()Landroid/view/Window;");
+    if (method == NULL) goto done;
+    window = (*env)->CallObjectMethod(env, activity->clazz, method);
+    if (blood_android_jni_clear_exception(env) || window == NULL) goto done;
+    method = blood_android_jni_method(env, window, "getDecorView", "()Landroid/view/View;");
+    if (method == NULL) goto done;
+    decor = (*env)->CallObjectMethod(env, window, method);
+    if (blood_android_jni_clear_exception(env) || decor == NULL) goto done;
+
+    if (show) {
+        method = blood_android_jni_method(
+            env, imm, "showSoftInput", "(Landroid/view/View;I)Z");
+        if (method == NULL) goto done;
+        jboolean shown = (*env)->CallBooleanMethod(env, imm, method, decor, (jint)0);
+        if (blood_android_jni_clear_exception(env)) goto done;
+        ok = shown == JNI_TRUE;
+    } else {
+        method = blood_android_jni_method(
+            env, decor, "getWindowToken", "()Landroid/os/IBinder;");
+        if (method == NULL) goto done;
+        token = (*env)->CallObjectMethod(env, decor, method);
+        if (blood_android_jni_clear_exception(env) || token == NULL) goto done;
+        method = blood_android_jni_method(
+            env, imm, "hideSoftInputFromWindow", "(Landroid/os/IBinder;I)Z");
+        if (method == NULL) goto done;
+        jboolean hidden = (*env)->CallBooleanMethod(env, imm, method, token, (jint)0);
+        if (blood_android_jni_clear_exception(env)) goto done;
+        ok = hidden == JNI_TRUE;
+    }
+
+done:
+    blood_android_jni_delete_local(env, token);
+    blood_android_jni_delete_local(env, decor);
+    blood_android_jni_delete_local(env, window);
+    blood_android_jni_delete_local(env, imm);
+    blood_android_jni_delete_local(env, service);
+    return ok;
+}
+
 // Caller must hold a pin on `host`. Returns true if showSoftInput or hideSoftInput ran.
 static bool blood_android_sync_keyboard(BloodAndroidHost *host) {
     int act = blood_android_pending_keyboard_action(host);
     if (act == 0) return false;
-    host->keyboard_open = (act > 0);
     host->keyboard_retry_show = false;
     if (act > 0) {
         host->keyboard_shown_in_tap = true;
     }
     ANativeActivity *activity = host->activity;
     host->keyboard_sync_in_flight = true;
-    if (act > 0) {
+    bool attached = false;
+    JNIEnv *env = activity->clazz != NULL ? blood_android_jni_env(activity, &attached) : NULL;
+    bool shown = true;
+    if (env != NULL) {
+        shown = blood_android_jni_keyboard(activity, env, act > 0);
+        if (attached) (void)(*activity->vm)->DetachCurrentThread(activity->vm);
+    } else if (act > 0) {
         ANativeActivity_showSoftInput(activity, ANATIVEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT);
     } else {
         ANativeActivity_hideSoftInput(activity, ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY);
     }
+    host->keyboard_open = act > 0 ? shown : false;
+    // A rejected request stays retryable through wants_keyboard on the next focus
+    // callback instead of leaving keyboard_open latched to a keyboard never shown.
+    host->keyboard_retry_show = act > 0 && !shown;
     host->keyboard_sync_in_flight = false;
     return true;
 }
