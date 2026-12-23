@@ -40,6 +40,8 @@ Workspace { members: ["app", "pkg/*"] }
 
 Put tests in a sibling `foo_tests.blood` (`*_spec.blood`, `tests.blood` and inline `test` also work). Without `batches`, test files go in their own batch that builds skip. With it, say so yourself: `Batch { name: "tests", marks: [.Test, .Leaf], include: [...], exclude: [...] }`. The first batch that matches a file claims it.
 
+The batch name `workspace-only` reserves files for local builds, including ordinary program builds. Put it before any overlapping glob. Fetched `.Blood` and `.Git` dependencies omit those files, even with `allow_ffi: true`. A local package still needs `ffi` to use `std.Unsafe`.
+
 ## `blood pkg`
 
 ```sh
