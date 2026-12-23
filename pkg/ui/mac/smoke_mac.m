@@ -614,9 +614,11 @@ static bool verify_metal_trace(void) {
         run(4, 24, 152, 18, 10, 11, 10, 0),
     };
     runs[1].align = 0x80u;
-    uint8_t mid[120], big[220];
+    uint8_t mid[120], at_cap[1024], over[1025], long_fam[257];
     memset(mid, 'a', sizeof(mid));
-    memset(big, 'b', sizeof(big));
+    memset(at_cap, 'b', sizeof(at_cap));
+    memset(over, 'c', sizeof(over));
+    memset(long_fam, 'F', sizeof(long_fam));
     uint8_t px_off[160 * 48 * 4] = { 0 }, px_on[160 * 48 * 4] = { 0 };
     char log_off[4096] = { 0 }, log_on[4096] = { 0 };
     bool ok = true;
@@ -652,15 +654,36 @@ static bool verify_metal_trace(void) {
             ok = m && ui_metal_trace_enabled(m);
             if (ok) {
                 float w = 0.0f;
-                const uint8_t s[] = "abc", fam[] = "Menlo";
+                const uint8_t s[] = "abc", fam[] = "Menlo", fam2[] = "Helvetica";
                 ok = !ui_metal_measure_text_cached(m, s, 3, 12.0f, 0, &w);
+                float ws = ui_metal_measure_text(m, s, 3, 12.0f, 0, NULL, 0);
+                ok = ok && ui_metal_measure_text_cached(m, s, 3, 12.0f, 0, &w) && w == ws;
                 (void)ui_metal_measure_text(m, s, 3, 12.0f, 0, NULL, 0);
-                ok = ok && ui_metal_measure_text_cached(m, s, 3, 12.0f, 0, &w);
-                (void)ui_metal_measure_text(m, s, 3, 12.0f, 0, NULL, 0);
-                (void)ui_metal_measure_text_cached(m, mid, sizeof(mid), 12.0f, 0, &w);
-                (void)ui_metal_measure_text(m, mid, sizeof(mid), 12.0f, 0, NULL, 0);
-                (void)ui_metal_measure_text(m, big, sizeof(big), 12.0f, 0, NULL, 0);
-                (void)ui_metal_measure_text(m, s, 3, 12.0f, 0, fam, sizeof(fam) - 1);
+                ok = ok && !ui_metal_measure_text_cached(m, mid, sizeof(mid), 12.0f, 0, &w);
+                float wm = ui_metal_measure_text(m, mid, sizeof(mid), 12.0f, 0, NULL, 0);
+                ok = ok && wm > 0.0f && ui_metal_measure_text_cached(m, mid, sizeof(mid), 12.0f, 0, &w) && w == wm;
+                float wc = ui_metal_measure_text(m, at_cap, sizeof(at_cap), 12.0f, 0, NULL, 0);
+                ok = ok && wc > wm && ui_metal_measure_text_cached(m, at_cap, sizeof(at_cap), 12.0f, 0, &w) && w == wc;
+                // Distinct tail byte at the 1024B boundary must not collide with `at_cap`.
+                uint8_t at_cap2[1024];
+                memcpy(at_cap2, at_cap, sizeof(at_cap2));
+                at_cap2[1023] = 'i';
+                ok = ok && !ui_metal_measure_text_cached(m, at_cap2, sizeof(at_cap2), 12.0f, 0, &w);
+                // 1025B bypasses width cache.
+                float wo = ui_metal_measure_text(m, over, sizeof(over), 12.0f, 0, NULL, 0);
+                ok = ok && wo > 0.0f && !ui_metal_measure_text_cached(m, over, sizeof(over), 12.0f, 0, &w);
+                // Custom families (<= 256B) cache both short and long (>96B) strings without aliasing families or slot faces.
+                float wf = ui_metal_measure_text(m, s, 3, 12.0f, 0, fam, sizeof(fam) - 1);
+                float wf_hit = ui_metal_measure_text(m, s, 3, 12.0f, 0, fam, sizeof(fam) - 1);
+                float wf2 = ui_metal_measure_text(m, s, 3, 12.0f, 0, fam2, sizeof(fam2) - 1);
+                float wfm = ui_metal_measure_text(m, mid, sizeof(mid), 12.0f, 0, fam, sizeof(fam) - 1);
+                float wfm_hit = ui_metal_measure_text(m, mid, sizeof(mid), 12.0f, 0, fam, sizeof(fam) - 1);
+                ok = ok && wf > 0.0f && wf == wf_hit && wf2 > 0.0f && wfm > 0.0f && wfm == wfm_hit;
+                // Family name > 256B bypasses width cache.
+                (void)ui_metal_measure_text(m, s, 3, 12.0f, 0, long_fam, sizeof(long_fam));
+                // Face rebind invalidates heap-backed entries cleanly.
+                (void)ui_metal_register_face(m, 16, fam, sizeof(fam) - 1, 0);
+                ok = ok && !ui_metal_measure_text_cached(m, mid, sizeof(mid), 12.0f, 0, &w);
                 ui_metal_render(m, NULL, 0, runs, 2, (const uint8_t *)text, sizeof(text) - 1, NULL, 0, NULL, 0, false, 0);
                 ui_metal_trace_sync_tx(m, 1u | 16u, true, 12000uLL);
                 ui_metal_render(m, NULL, 0, runs, 2, (const uint8_t *)text, sizeof(text) - 1, NULL, 0, NULL, 0, false, 0);
@@ -698,7 +721,7 @@ static bool verify_metal_trace(void) {
          strstr(log_on, "emitted_glyphs=0 ") == NULL &&
          strstr(log_on, "line_builds=2 frame_builds=0 ") != NULL &&
          strstr(log_on, "sync_tx=1 sync_flush=1 sync_reasons=1/0/0/0/1 sync_tx_us=12/12/12/12 ") != NULL &&
-         strstr(log_on, "width_hit=2 width_miss=1 width_bypass_len_97_192=1 width_bypass_len_193_plus=1 width_bypass_family=1") != NULL &&
+         strstr(log_on, "width_hit=6 width_miss=6 width_bypass_len_1025_plus=1 width_bypass_family=1") != NULL &&
          strstr(log_on, "SECRET_PII") == NULL &&
          strstr(log_on, "OVERLAY_PII") == NULL &&
          strstr(log_on, "Menlo") == NULL;

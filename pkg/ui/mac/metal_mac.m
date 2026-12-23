@@ -85,8 +85,10 @@ _Static_assert(MAX_CLIPS == UI_CLIP_CAP, "MAX_CLIPS must match ui_clips.h UI_CLI
 #define IDLE_RELEASE_FRAMES    60u
 #define FONT_ID_CAP            512u
 #define FONT_CACHE_SIZE        256
-#define WIDTH_CACHE_SIZE  4096
-#define WIDTH_MAX_BYTES   96
+#define WIDTH_CACHE_SIZE       4096
+#define WIDTH_INLINE_BYTES     96u
+#define WIDTH_MAX_BYTES        1024u
+#define WIDTH_FAMILY_MAX_BYTES 256u
 #define CTFRAME_CACHE_SIZE 128
 // Image ids are 1..MAX_IMAGES; 0 names none.
 #define MAX_IMAGES       256
@@ -113,10 +115,15 @@ typedef struct {
     uint64_t hash;
     float    width_pt;
     uint16_t size_milli;
+    uint16_t len;
+    uint16_t family_len;
     uint8_t  face;
-    uint8_t  len;
+    bool     custom_family;
     bool     used;
-    uint8_t  bytes[WIDTH_MAX_BYTES];
+    // Key payload is `family[0..family_len]` followed by `text[0..len]`. Fits inline with zero
+    // heap allocation when <= WIDTH_INLINE_BYTES; larger entries own a single `heap_bytes` buffer.
+    uint8_t  inline_bytes[WIDTH_INLINE_BYTES];
+    uint8_t *heap_bytes;
 } WidthCacheEntry;
 
 // Multiline CoreText frames, keyed by text bytes and layout box. Retained frames keep their
@@ -352,8 +359,7 @@ enum {
 enum {
     TRACE_W_HIT = 0,
     TRACE_W_MISS,
-    TRACE_W_BYPASS_97_192,
-    TRACE_W_BYPASS_193_PLUS,
+    TRACE_W_BYPASS_LEN,
     TRACE_W_BYPASS_FAMILY,
     TRACE_W_COUNT,
 };
@@ -685,11 +691,10 @@ static void trace_flush_bucket(UiMetal *m, uint32_t bi, bool drain_width) {
     char width_buf[256];
     if (emit_width) {
         snprintf(width_buf, sizeof(width_buf),
-            " width_hit=%llu width_miss=%llu width_bypass_len_97_192=%llu "
-            "width_bypass_len_193_plus=%llu width_bypass_family=%llu",
+            " width_hit=%llu width_miss=%llu width_bypass_len_1025_plus=%llu "
+            "width_bypass_family=%llu",
             (unsigned long long)w[TRACE_W_HIT], (unsigned long long)w[TRACE_W_MISS],
-            (unsigned long long)w[TRACE_W_BYPASS_97_192], (unsigned long long)w[TRACE_W_BYPASS_193_PLUS],
-            (unsigned long long)w[TRACE_W_BYPASS_FAMILY]);
+            (unsigned long long)w[TRACE_W_BYPASS_LEN], (unsigned long long)w[TRACE_W_BYPASS_FAMILY]);
     } else {
         width_buf[0] = '\0';
     }
@@ -1027,11 +1032,19 @@ static void evict_cached_fonts_locked(UiMetal *m, uint8_t face) {
 
 // Clears shaped frame/width caches and schedules a glyph-atlas/label/cp_glyph reset next frame.
 // Caller must not hold font_mu.
+static void width_cache_clear_locked(UiMetal *m) {
+    for (uint32_t i = 0u; i < WIDTH_CACHE_SIZE; i++) {
+        free(m->width_cache[i].heap_bytes);
+        m->width_cache[i].heap_bytes = NULL;
+        m->width_cache[i].used = false;
+    }
+    m->width_gen++;
+}
+
 static void invalidate_face_caches(UiMetal *m) {
     txb_frame_cache_clear(m);
     os_unfair_lock_lock(&m->width_mu);
-    memset(m->width_cache, 0, sizeof(m->width_cache));
-    m->width_gen++;
+    width_cache_clear_locked(m);
     os_unfair_lock_unlock(&m->width_mu);
     atomic_fetch_or_explicit(&m->atlas_reset_bits, ATLAS_RESET_OTHER, memory_order_release);
 }
@@ -1588,15 +1601,27 @@ typedef struct {
 } WidthLookup;
 
 static WidthLookup width_lookup(UiMetal *m, const uint8_t *text, uint32_t len,
-                                uint16_t size_milli, uint8_t face) {
+                                uint16_t size_milli, uint8_t face, bool custom_family,
+                                const uint8_t *family, uint32_t family_len) {
     uint64_t h = text_hash(text, len, size_milli, face);
+    if (custom_family) {
+        h = (h ^ 0x9e3779b97f4a7c15uLL) * 1099511628211uLL;
+        h = (h ^ fnv1a_bytes(family, family_len)) * 1099511628211uLL;
+        h = (h ^ family_len) * 1099511628211uLL;
+    }
+    uint32_t need = (custom_family ? family_len : 0u) + len;
     uint32_t start = (uint32_t)(h ^ (h >> 32));
     for (uint32_t i = 0; i < 4; ++i) {
         WidthCacheEntry *we = &m->width_cache[(start + i) & (WIDTH_CACHE_SIZE - 1u)];
         if (!we->used) return (WidthLookup){ we, h, false };
         if (we->hash == h && we->size_milli == size_milli && we->face == face &&
-            we->len == len && memcmp(we->bytes, text, len) == 0) {
-            return (WidthLookup){ we, h, true };
+            we->custom_family == custom_family && we->family_len == family_len && we->len == len) {
+            const uint8_t *stored = need <= WIDTH_INLINE_BYTES ? we->inline_bytes : we->heap_bytes;
+            if (stored &&
+                (!custom_family || memcmp(stored, family, family_len) == 0) &&
+                memcmp(stored + (custom_family ? family_len : 0u), text, len) == 0) {
+                return (WidthLookup){ we, h, true };
+            }
         }
     }
     return (WidthLookup){ &m->width_cache[start & (WIDTH_CACHE_SIZE - 1u)], h, false };
@@ -1610,7 +1635,7 @@ bool ui_metal_measure_text_cached(UiMetal *m, const uint8_t *text, uint64_t text
     uint8_t face = weight < FACE_SLOTS ? (uint8_t)weight : 0;
     uint16_t size_milli = txb_size_milli(size_pt);
     os_unfair_lock_lock(&m->width_mu);
-    WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face);
+    WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face, false, NULL, 0u);
     if (found.hit) *width = found.entry->width_pt;
     os_unfair_lock_unlock(&m->width_mu);
     // Count only hits here: misses and length bypasses fall through to ui_metal_measure_text.
@@ -1629,12 +1654,17 @@ float ui_metal_measure_text(
     uint16_t size_milli = txb_size_milli(size_pt);
     bool custom_family = family != NULL && family_len > 0 && family_len <= 4096u;
     uint8_t face = (uint8_t)(weight < FACE_SLOTS ? weight : 0u);
+    // Custom families clamp weight to 0..3 when matched and fall back to slot 0..FACE_MONO (else 0)
+    // when unmatched; preserve 5 as a distinct bucket so weight > FACE_MONO never aliases weight 0.
+    uint8_t key_face = custom_family ? (uint8_t)(weight <= FACE_MONO ? weight : 5u) : face;
+    uint32_t key_fam_len = custom_family ? (uint32_t)family_len : 0u;
 
-    bool cacheable = !custom_family && text_len <= WIDTH_MAX_BYTES;
+    bool cacheable = text_len <= WIDTH_MAX_BYTES && (!custom_family || family_len <= WIDTH_FAMILY_MAX_BYTES);
     uint64_t gen = 0;
     if (cacheable) {
         os_unfair_lock_lock(&m->width_mu);
-        WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face);
+        WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, key_face,
+                                         custom_family, family, key_fam_len);
         float hit_pt = found.hit ? found.entry->width_pt : 0.0f;
         gen = m->width_gen;
         os_unfair_lock_unlock(&m->width_mu);
@@ -1644,8 +1674,7 @@ float ui_metal_measure_text(
         }
         if (__builtin_expect(m->trace.enabled, 0)) trace_width_inc(m, TRACE_W_MISS);
     } else if (__builtin_expect(m->trace.enabled, 0)) {
-        trace_width_inc(m, custom_family ? TRACE_W_BYPASS_FAMILY
-            : (text_len <= 192u ? TRACE_W_BYPASS_97_192 : TRACE_W_BYPASS_193_PLUS));
+        trace_width_inc(m, text_len > WIDTH_MAX_BYTES ? TRACE_W_BYPASS_LEN : TRACE_W_BYPASS_FAMILY);
     }
 
     CTFontRef font = NULL;
@@ -1694,21 +1723,39 @@ float ui_metal_measure_text(
     float out_pt = tw > 0.0 ? (float)tw : 0.0f;
 
     if (cacheable) {
+        uint32_t key_need = key_fam_len + (uint32_t)text_len;
+        uint8_t *staged_buf = key_need > WIDTH_INLINE_BYTES ? (uint8_t *)malloc(key_need) : NULL;
+        if (staged_buf) {
+            if (key_fam_len > 0u) memcpy(staged_buf, family, key_fam_len);
+            memcpy(staged_buf + key_fam_len, text, (size_t)text_len);
+        }
+        uint8_t *discard_buf = staged_buf;
         // Look the slot up again under the lock; a face rebound meanwhile (new width_gen)
         // means this width came from the old binding and must not be cached.
         os_unfair_lock_lock(&m->width_mu);
-        if (m->width_gen == gen) {
-            WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face);
+        if (m->width_gen == gen && (key_need <= WIDTH_INLINE_BYTES || staged_buf != NULL)) {
+            WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, key_face,
+                                             custom_family, family, key_fam_len);
             WidthCacheEntry *we = found.entry;
             we->hash = found.hash;
             we->width_pt = out_pt;
             we->size_milli = size_milli;
-            we->face = face;
-            we->len = (uint8_t)text_len;
-            memcpy(we->bytes, text, (size_t)text_len);
+            we->len = (uint16_t)text_len;
+            we->family_len = (uint16_t)key_fam_len;
+            we->face = key_face;
+            we->custom_family = custom_family;
+            discard_buf = we->heap_bytes;
+            if (key_need <= WIDTH_INLINE_BYTES) {
+                we->heap_bytes = NULL;
+                if (key_fam_len > 0u) memcpy(we->inline_bytes, family, key_fam_len);
+                memcpy(we->inline_bytes + key_fam_len, text, (size_t)text_len);
+            } else {
+                we->heap_bytes = staged_buf;
+            }
             we->used = true;
         }
         os_unfair_lock_unlock(&m->width_mu);
+        free(discard_buf);
     }
     return out_pt;
 }
@@ -6776,6 +6823,7 @@ void ui_metal_destroy(UiMetal *m) {
     free(m->glyph_blits);
     m->glyph_blits = NULL;
     txb_frame_cache_clear(m);
+    width_cache_clear_locked(m);
     if (m->txb_raster_ctx) {
         CGContextRelease(m->txb_raster_ctx);
         m->txb_raster_ctx = NULL;
