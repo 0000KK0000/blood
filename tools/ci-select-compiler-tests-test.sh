@@ -992,6 +992,12 @@ check_select r28 "folded source: codec/expr/read_stack.blood selects ancestor pr
 compiler/codec/codec_expr_tests.blood
 compiler/codec/tests/codec_expr_read_stack_tests.blood
 EOF
+put_file r28 compiler/codec/expr/read_work.blood 'fn read_work() -> u32 { 2 }'
+commit_all r28 edit-codec-expr-read-work
+check_select r28 "explicit arm: codec/expr/read_work.blood selects codec_expr and read_stack suites" HEAD~1 HEAD 0 <<'EOF'
+compiler/codec/codec_expr_tests.blood
+compiler/codec/tests/codec_expr_read_stack_tests.blood
+EOF
 put_file r28 compiler/codec/canon.blood 'fn canon() -> u32 { 2 }'
 commit_all r28 edit-codec-canon
 check_select r28 "folded source: codec/canon.blood selects tests/ prefix suite" HEAD~1 HEAD 0 <<'EOF'

@@ -48,7 +48,7 @@ Three switches help find memory bugs. The `BLOOD_RT_` prefix is part of the name
 | Set | Effect |
 |---|---|
 | `BLOOD_RT_SCRUB=1` | Fills freed memory with `0xDD` and checks it before reuse |
-| `BLOOD_RT_NOCACHE=1` | Sends every allocation to the system allocator, for ASan, `leaks` and Instruments |
+| `BLOOD_RT_NOCACHE=1` | Sends every allocation to the system allocator, for `leaks` and Instruments; `--asan` implies it on Linux and macOS |
 | `BLOOD_RT_GUARD=1` | Puts allocations next to guard pages |
 
 ## CPU
@@ -100,10 +100,9 @@ not on the function.
 
 ## What a package may do
 
-Your package may use any host access, unless `caps` in `package.blood` limits what its code can
-`provide`, `main` can need and dependencies can get. `test_caps` adds access for tests. Other workspace
-packages work the same way, but callers can pass in more: a function with `needs { std.sys.Env }`
-works even with `caps: []`.
+Your package may use any host access unless `caps` in `package.blood` limits what it can `provide`,
+`main` can need and dependencies can get. `test_caps` adds more for tests. Workspace packages work the
+same way, but callers can pass in more: `needs { std.sys.Env }` works even with `caps: []`.
 
 Blood refuses a fetched package that needs more than you grant:
 
