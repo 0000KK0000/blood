@@ -591,12 +591,14 @@ priv fn match_deferred_filter(mut p: Pager, cat: Catalog, t: Table, base_q: Quer
     }
 }
 
-/// Freeze WHERE eligibility before any mutation: scan the primary table
-/// (or a trusted secondary-index equality prefix when safe), resolve only
-/// filter subqueries against the pre-mutation state, and spool the qualifying
+/// Freeze WHERE eligibility before any mutation: seek an authoritative
+/// `WITHOUT ROWID` primary-key prefix or a trusted/certified secondary-index
+/// equality prefix when available, else scan the primary table, resolving only
+/// filter subqueries against the pre-mutation state and spooling qualifying
 /// locators for the mutation pass.
 priv fn collect_deferred_targets(mut p: Pager, cat: Catalog, table: TableId, base_q: Query,
-                            facts: Evidence, mut cache: Vec<SubCacheEntry>, in_filter: [bool],
+                            mut facts: Evidence, mut tmp: TreeWork,
+                            mut cache: Vec<SubCacheEntry>, in_filter: [bool],
                             mut e: ExecScratch, mut work: StatementWork) needs { std.sys.Fs } fails { Error } {
     let hash_key: std.crypto.SipKey = e.hash_key
     let t = cat.schema.tables[table.raw]
@@ -604,39 +606,83 @@ priv fn collect_deferred_targets(mut p: Pager, cat: Catalog, table: TableId, bas
     let has_corr_filter: bool = base_q.filter is .Some &&
         subset_has_correlated(base_q.subqueries.len(), cache.view_of(), true, in_filter)
     let resolved_filter: Option<Query> = .None
-    if facts.trusted && base_q.filter is .Some(fexpr) {
-        if mu_find_trusted_index(cat, table, base_q, fexpr) is .Some(found) {
-            let (tree, val) = move found
-            let ix = cat.trees[tree.raw]
-            if !mu_trusted_has_mixed_affinity(mut p, ix, val, mut e.decode)? {
-                let vals: Vec<OwnedVal> = [move val]
-                let prefix = std.bytes.Bytes.new()
-                put_record(vals.view_of(), 0, [], mut prefix)?
-                let c = open_cursor(p, ix, .Current, .Asc)
-                let at = seek(mut p, ix, mut c, .Record(prefix.view_of(), 1), .Lower, mut e.decode)?
-                let count = 0u64
-                let ordered = mu_index_rowid_ordered(primary, ix)
-                let ebuf = std.bytes.Bytes.new()
-                while at is .Some(pos) {
-                    let data = payload_at(mut p, ix, c, pos)?
-                    load_payload(mut p, .Current, data, mut ebuf)?
-                    let ord = compare_record(ix, ebuf.view_of(), prefix.view_of(), 1, mut e.decode)?
-                    if ord is .Greater { break }
-                    if ord is .Less { fail Error.Corrupt }
-                    let row = mu_resolve(mut p, primary, t, ix, ebuf.view_of(), mut e.decode)?
-                    if match_deferred_filter(mut p, cat, t, base_q, row, has_corr_filter, mut resolved_filter, mut cache, in_filter, hash_key, mut e.result)? {
-                        mu_locator(primary, row, mut work.key_buf.bytes)?
-                        if ordered {
-                            spool_row(mut p.work, mut work.targets, work.key_buf.bytes.view_of())?
-                        } else {
-                            sort_add(mut p.work, mut work.changes, cat, primary.id, .Add, count, work.key_buf.bytes.view_of())?
+    if base_q.filter is .Some {
+        let probe_q = base_q.clone()
+        if probe_q.sources.len() == 0 { bind_write_resolved(mut probe_q, t)? }
+        if probe_q.filter is .Some(fexpr) {
+            if t.without_rowid {
+                if mu_pk_prefix(primary, probe_q, fexpr)? is .Some(pk_found) {
+                    let (pk_vals, _) = move pk_found
+                    if !mu_tree_prefix_has_mixed_affinity(mut p, primary, pk_vals.view_of(), mut e.decode)? {
+                        let nterms = pk_vals.len().to_u32()
+                        let prefix = std.bytes.Bytes.new()
+                        put_record(pk_vals.view_of(), 0, [], mut prefix)?
+                        let defaults = ss_defaults_at(t, p.sql.now_ns)?
+                        let pc = open_cursor(p, primary, .Current, .Asc)
+                        let pat = seek(mut p, primary, mut pc, .Record(prefix.view_of(), nterms), .Lower, mut e.decode)?
+                        while pat is .Some(pos) {
+                            let data = payload_at(mut p, primary, pc, pos)?
+                            load_payload(mut p, .Current, data, mut e.decode.bytes)?
+                            let ord = compare_split(primary, e.decode.bytes.view_of(), prefix.view_of(), nterms, mut e.decode.left, mut e.decode.right)?
+                            if ord is .Greater { break }
+                            if ord is .Less { fail Error.Corrupt }
+                            let row = mu_decode(primary, t, defaults.view_of(), 0, mut e.decode)?
+                            if match_deferred_filter(mut p, cat, t, base_q, row, has_corr_filter, mut resolved_filter, mut cache, in_filter, hash_key, mut e.result)? {
+                                mu_locator(primary, row, mut e.row)?
+                                spool_row(mut p.work, mut work.targets, e.row.view_of())?
+                            }
+                            pat = advance(mut p, primary, mut pc, mut e.decode)?
                         }
-                        count += 1
+                        return
                     }
-                    at = advance(mut p, ix, mut c, mut e.decode)?
                 }
-                if !ordered && count > 0 { mu_drain_sorted(mut p, cat, mut e, mut work, count)? }
-                return
+            } else if mu_find_index_prefix(cat, table, probe_q, fexpr) is .Some(found) {
+                let (tree, vals) = move found
+                let ix = cat.trees[tree.raw]
+                if !facts.trusted && !mu_coverage_exact(cat, p, facts, ix) {
+                    mu_certify_index(mut p, cat, table, ix, mut facts, mut tmp)?
+                }
+                if !mu_tree_prefix_has_mixed_affinity(mut p, ix, vals.view_of(), mut e.decode)? {
+                    let nterms = vals.len().to_u32()
+                    let prefix = std.bytes.Bytes.new()
+                    put_record(vals.view_of(), 0, [], mut prefix)?
+                    let c = open_cursor(p, ix, .Current, .Asc)
+                    let at = seek(mut p, ix, mut c, .Record(prefix.view_of(), nterms), .Lower, mut e.decode)?
+                    let count = 0u64
+                    let ordered = vals.len() == 1 && mu_index_rowid_ordered(primary, ix)
+                    let check_order = !facts.trusted
+                    let prior = std.bytes.Bytes.new()
+                    let has_prior = false
+                    let ebuf = std.bytes.Bytes.new()
+                    while at is .Some(pos) {
+                        let data = payload_at(mut p, ix, c, pos)?
+                        load_payload(mut p, .Current, data, mut ebuf)?
+                        let ord = compare_record(ix, ebuf.view_of(), prefix.view_of(), nterms, mut e.decode)?
+                        if ord is .Greater { break }
+                        if ord is .Less { fail Error.Corrupt }
+                        if check_order && has_prior && !(compare_record(ix, prior.view_of(), ebuf.view_of(), ix.order.len().to_u32(), mut e.decode)? is .Less) {
+                            fail Error.Corrupt
+                        }
+                        let row = mu_resolve(mut p, primary, t, ix, ebuf.view_of(), mut e.decode)?
+                        if check_order {
+                            prior.clear()
+                            prior.push_bytes(ebuf.view_of())
+                            has_prior = true
+                        }
+                        if match_deferred_filter(mut p, cat, t, base_q, row, has_corr_filter, mut resolved_filter, mut cache, in_filter, hash_key, mut e.result)? {
+                            mu_locator(primary, row, mut work.key_buf.bytes)?
+                            if ordered {
+                                spool_row(mut p.work, mut work.targets, work.key_buf.bytes.view_of())?
+                            } else {
+                                sort_add(mut p.work, mut work.changes, cat, primary.id, .Add, count, work.key_buf.bytes.view_of())?
+                            }
+                            count += 1
+                        }
+                        at = advance(mut p, ix, mut c, mut e.decode)?
+                    }
+                    if !ordered && count > 0 { mu_drain_sorted(mut p, cat, mut e, mut work, count)? }
+                    return
+                }
             }
         }
     }

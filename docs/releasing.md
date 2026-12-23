@@ -118,10 +118,10 @@ gh workflow run compiler-release.yml --ref dev -f publish=true -f tag=v<version>
 - `tools/build-linux-compiler-release.sh` documents the Linux build. It links against glibc 2.28,
   so `blood` needs no symbol newer than 2.27.
 
-On Linux with glibc 2.28 (or earlier), `posix_spawn_file_actions_addchdir_np` is absent, so
-starting a child process in another directory falls back to `fork`, `chdir`, and `execve`. The
-archive doesn't run on musl systems such as Alpine. Programs you build link against your own
-machine's C library.
+On Linux, glibc 2.28 or earlier lacks `posix_spawn_file_actions_addchdir_np`: `std.sys.Command`
+starts a child in another directory via `fork`, `chdir`, and `execve`; direct `std.sys.actions_dir`
+callers (`bbench`, `bconform`, `scheduler-eval`) get `ENOSYS`. The archive doesn't run on musl
+systems such as Alpine. Programs you build link against your own machine's C library.
 
 ## Security
 

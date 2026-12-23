@@ -2,10 +2,26 @@
 /// borrow its native surface only during frame(); nothing native escapes into draw.
 namespace ui.ios
 
+/// Request bit asking the host to keep `CADisplayLink` unpaused for the next frame.
+pub const REQ_WANTS_FRAME: u32 = 1u32
+/// Request bit asking the host to keep the software keyboard input session open.
+pub const REQ_WANTS_KEYBOARD: u32 = 2u32
+/// Request bit asking the host to write a state snapshot.
+pub const REQ_SNAPSHOT: u32 = 4u32
+/// Request bit reporting an active `View.on_drag` gesture on `Surface.window`
+/// (bit 3 / `8u32` is reserved for host key-handled replies).
+pub const REQ_DRAGGING: u32 = 16u32
+
+/// Host wire event reporting that UIKit moved the active `UITextField`'s UTF-16
+/// selection (`a` = start UTF-16 offset, `b` = end UTF-16 offset).
+pub const EV_SELECT: u32 = 256u32
+
 pub struct Surface<Msg> {
     window: ui.Scene<Msg>
     shell: ui.Window
     priv last_a11y_focus: ui.Id = ui.Id.none()
+    priv revealed_focus: ui.Id = ui.Id.none()
+    priv revealed_h: f32 = 0.0
 }
 
 pub fn Surface.new<Msg>(capacity: u64, theme: ui.tokens.Theme) -> Surface<Msg> {
@@ -25,10 +41,44 @@ pub fn cancel<Msg>(mut w: ui.Scene<Msg>) {
     if cleared_press || cleared_grip { w.pending = w.pending.join(.Paint) }
 }
 
+/// Holds keyboard focus during an undecided touch-down on non-interactive
+/// background/scroll content so starting a pan-to-scroll gesture never drops
+/// `WantsKeyboard`; a completed tap (`EV_UP` without `EV_BLUR`/`EV_SCROLL`)
+/// blurs focus on release instead.
+priv fn hold_touch_focus<Msg>(mut w: ui.Scene<Msg>, ev: ui.engine.HostEvent) -> bool {
+    if ev.kind != ui.engine.EV_DOWN { return false }
+    if w.eph.focus.is_none() && w.eph.input_focused is .None { return false }
+    if w.has_pointer_capture() || w.eph.input_hover is .Some(_) { return false }
+    let x = ev.a.to_f32() / 16.0
+    let y = ev.b.to_f32() / 16.0
+    if w.pick(.Control, x, y) is .Some(_) { return false }
+    if w.pick_input_below(x, y, w.pointer_routes_len()) is .Some(_) { return false }
+    w.eph.input_clicks.reset()
+    w.eph.pointer = .Touches { serial: 0u64 }
+    if std.f32.is_finite(x) && std.f32.is_finite(y) {
+        w.eph.pointer_x = x
+        w.eph.pointer_y = y
+    }
+    w.eph.grip = .None
+    w.eph.grip_serial = 0u64
+    if w.eph.press_to(ui.Id.none()) { w.pending = w.pending.join(.Paint) }
+    true
+}
+
+priv fn should_blur_on_tap_up<Msg>(w: ui.Scene<Msg>, ev: ui.engine.HostEvent) -> bool {
+    ev.kind == ui.engine.EV_UP
+        && (w.eph.pointer is .Touches { .. })
+        && w.eph.grip is .None
+        && !w.has_pointer_capture()
+        && (!w.eph.focus.is_none() || w.eph.input_focused is .Some(_))
+}
+
 pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, ev: ui.engine.HostEvent) {
     if !ui.engine.route_event_tick(ev, mut w, mut app) { return }
+    if ev.kind == EV_SELECT { select_utf16(mut w, ev.a, ev.b); return }
     // EV_BLUR decodes to Input.Cancel below; clearing grip early would suppress DragKind.Cancel.
     if ev.kind == ui.engine.EV_RESIZE || ev.kind == ui.engine.EV_SCROLL {
+        if w.eph.pointer is .Touches { .. } { w.eph.pointer = .Away }
         if w.has_pointer_capture() {
             w.input(mut app, .Cancel)
             if w.quit { return }
@@ -37,7 +87,12 @@ pub fn route<A: ui.App<Msg>, Msg: std.Clone>(mut w: ui.Scene<Msg>, mut app: A, e
         }
     }
     if ev.kind == ui.engine.EV_TICK && ev.t_ns < w.now_ns { return }
+    if hold_touch_focus(mut w, ev) { return }
+    let blur_tap = should_blur_on_tap_up(w, ev)
     let _ = ui.engine.dispatch_host_event(ev, mut w, mut app)
+    if blur_tap && !w.quit {
+        w.input(mut app, .Focus { id: ui.Id.none() })
+    }
 }
 
 @inline
@@ -49,8 +104,10 @@ pub fn route_with<A, Msg: std.Clone + std.Storable>(
     on: |mut A, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { w, on },
 ) {
     if !ui.engine.route_event_tick_with(ev, mut w, mut app, draw, on) { return }
+    if ev.kind == EV_SELECT { select_utf16(mut w, ev.a, ev.b); return }
     // EV_BLUR decodes to Input.Cancel below; clearing grip early would suppress DragKind.Cancel.
     if ev.kind == ui.engine.EV_RESIZE || ev.kind == ui.engine.EV_SCROLL {
+        if w.eph.pointer is .Touches { .. } { w.eph.pointer = .Away }
         if w.has_pointer_capture() {
             w.input_with(mut app, .Cancel, draw, on)
             if w.quit { return }
@@ -59,7 +116,73 @@ pub fn route_with<A, Msg: std.Clone + std.Storable>(
         }
     }
     if ev.kind == ui.engine.EV_TICK && ev.t_ns < w.now_ns { return }
+    if hold_touch_focus(mut w, ev) { return }
+    let blur_tap = should_blur_on_tap_up(w, ev)
     let _ = ui.engine.dispatch_host_event_with(ev, mut w, mut app, draw, on)
+    if blur_tap && !w.quit {
+        w.input_with(mut app, .Focus { id: ui.Id.none() }, draw, on)
+    }
+}
+
+/// Converts a UTF-16 code-unit offset inside `bytes[at..at + len]` to a byte offset.
+priv fn byte_at(bytes: [u8], at: u64, len: u64, units: i32) -> u64 {
+    if units <= 0i32 || at >= bytes.len { return 0u64 }
+    let avail = bytes.len - at
+    let span_len = if len < avail { len } else { avail }
+    let end = at + span_len
+    let left = units
+    let p = at
+    while p < end && left > 0i32 {
+        let (cp, step) = ui.utf8_scalar(bytes, p, end)
+        if step == 0u64 { break }
+        let u16_step: i32 = if cp >= 0x10000u32 { 2i32 } else { 1i32 }
+        if left < u16_step { break }
+        left = left - u16_step
+        p = p + step
+    }
+    p - at
+}
+
+/// Focused editable single-line field and its UTF-8 span in the active declaration bytes.
+priv fn editor<Msg>(w: ui.Scene<Msg>) -> Option<(ui.engine.FieldBinding, u32, u32)> {
+    let .Some(f) = ui.engine.current_field(w, w.eph.focus) else { return .None }
+    if !(f.kind is .SingleLine) || f.read_only { return .None }
+    let .Some(span) = ui.engine.current_span(w, f.id) else { return .None }
+    .Some((f, span.0, span.1))
+}
+
+priv fn select_utf16<Msg>(mut w: ui.Scene<Msg>, anchor_u16: i32, caret_u16: i32) {
+    let .Some((f, at, len)) = editor(w) else { return }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let raw = ui.FieldSelection {
+        anchor: byte_at(bytes, at.to_u64(), len.to_u64(), anchor_u16)
+        caret: byte_at(bytes, at.to_u64(), len.to_u64(), caret_u16)
+    }
+    let clamped = ui.engine.clamp_field_selection(w, f.id, raw)
+    if ui.engine.sync_field_eph(mut w, f.id, clamped) {
+        w.pending = w.pending.join(.Paint)
+    }
+}
+
+/// Sends the focused single-line field's current UTF-8 text and UTF-16 selection
+/// to UIKit as a lone zero-area `TextField` node after `visible()`, even when the
+/// field has an empty label or is scrolled out of view.
+priv fn push_editor<Msg>(w: ui.Scene<Msg>, handle: u64) needs { ui.WindowHost } {
+    let .Some((f, at, len)) = editor(w) else { return }
+    let bytes: [u8] = if w.staged { w.draft.decl.bytes.view_of() } else { w.slab.v.decl.bytes.view_of() }
+    let sel = ui.engine.input_selection(w, f.id, f)
+    let lo_byte = std.num.min<u64>(sel.anchor, sel.caret)
+    let hi_byte = std.num.max<u64>(sel.anchor, sel.caret)
+    let u16_lo = ui.edit_utf16(bytes, at.to_u64(), len.to_u64(), lo_byte)
+    let u16_hi = if lo_byte == hi_byte { u16_lo } else { ui.edit_utf16(bytes, at.to_u64(), len.to_u64(), hi_byte) }
+    let node: [ui.engine.A11yNode; 1] = [ui.engine.A11yNode {
+        id: f.id.bits, parent: 0, x: 0.0, y: 0.0, w: 0.0, h: 0.0
+        label_at: 0, label_len: 0, value_at: at, value_len: len
+        pos_in_set: u16_lo, set_size: u16_hi
+        role: ui.engine.Role.TextField.raw(), flags: 0, reserved: 0, pad: 0
+    }]
+    let removed: [u64; 0] = []
+    let _ = ui.WindowHost.a11y_update(handle, node, removed, bytes, f.id.bits, 0)
 }
 
 /// The semantic tree uses parent-relative presentation coordinates. UIKit needs
@@ -80,9 +203,94 @@ pub fn visible<Msg>(w: ui.Scene<Msg>, mut nodes: Vec<ui.engine.A11yNode>) {
     }
 }
 
+priv fn reveal_target<Msg>(s: Surface<Msg>, pending: Option<ui.authority.Target>) -> (ui.Id, Option<ui.authority.Target>) {
+    if !s.window.eph.focus.is_none() {
+        return (s.window.eph.focus, .None)
+    }
+    if pending is .Some(pf) && ui.target_live_admitted(s.window.authority, pf) {
+        let id = ui.Id { bits: pf.owner.key }
+        if ui.engine.current_field(s.window, id) is .Some(_) {
+            return (id, .Some(pf))
+        }
+    }
+    (ui.Id.none(), .None)
+}
+
+/// Scrolls ancestor `View.scroll` containers so the focused (or `cmds.focus`-targeted)
+/// field sits inside their visible viewports when focus moves to a field or the surface
+/// height changes (such as when `keyboardLayoutGuide` resizes for the software keyboard).
+/// Runs once per `(focus, height)` pair so the user can scroll freely afterward.
+priv fn reveal_focus<Msg>(mut s: Surface<Msg>, pending: Option<ui.authority.Target>) -> bool {
+    let (id, rearm) = reveal_target(s, pending)
+    let n_laid = s.window.slab.laid.target.len()
+    let height = if n_laid > 0u64 { s.window.slab.laid.target[0u64].h } else { 0.0 }
+    if height <= 0.0 { return false }
+    if s.revealed_focus == id && s.revealed_h == height { return false }
+    if id.is_none() || ui.engine.current_field(s.window, id) is .None {
+        s.revealed_focus = id
+        s.revealed_h = height
+        return false
+    }
+    let .Some(node) = s.window.slab.v.decl.find(id) else { return false }
+    let ni = node.to_u64()
+    if ni >= n_laid { return false }
+    let check = s.window.slab.v.decl.parent[ni]
+    while check != ui.NO_NODE {
+        let ci = check.to_u64()
+        if s.window.slab.v.decl.kind[ci] is .Scroll {
+            if !(ui.engine.scroll_viewport_h(s.window.slab.v.decl, ci, s.window.slab.laid.target[ci]) > 0.0) {
+                return false
+            }
+        }
+        check = s.window.slab.v.decl.parent[ci]
+    }
+    s.revealed_focus = id
+    s.revealed_h = height
+    let field = s.window.slab.laid.target[ni]
+    let y = field.y
+    let moved = false
+    let cur = s.window.slab.v.decl.parent[ni]
+    while cur != ui.NO_NODE {
+        let i = cur.to_u64()
+        if s.window.slab.v.decl.kind[i] is .Scroll {
+            let view = s.window.slab.laid.target[i]
+            let view_h = ui.engine.scroll_viewport_h(s.window.slab.v.decl, i, view)
+            let inner_y = view.y + 0.5 * ui.nonneg_f32(view.h - view_h)
+            let limit = ui.nonneg_f32(ui.engine.content_h_laid(s.window.slab.v.decl, i, s.window.slab.laid.target) - view_h)
+            let scroll_id = s.window.slab.v.decl.id[i]
+            let at = s.window.eph.scroll_at(scroll_id, s.window.now_ns).x
+            let margin = std.num.min<f32>(8.0, 0.5 * ui.nonneg_f32(view_h - field.h))
+            let rel_y = y - inner_y
+            let top = rel_y - margin
+            let bottom = rel_y + field.h + margin
+            let to = if field.h >= view_h || top < at {
+                top
+            } else if bottom > at + view_h {
+                bottom - view_h
+            } else {
+                at
+            }
+            if to != at && s.window.eph.scroll_by(scroll_id, to - at, limit, s.window.now_ns) {
+                moved = true
+            }
+            y = y - s.window.eph.scroll_at(scroll_id, s.window.now_ns).x
+        }
+        cur = s.window.slab.v.decl.parent[i]
+    }
+    if moved && rearm is .Some(pf) {
+        s.window.pending_focus = .Some(pf)
+    }
+    moved
+}
+
 pub fn Surface.frame<A: ui.App<Msg>, Msg>(mut s: Surface<Msg>, app: A, handle: u64) needs { ui.WindowHost } {
     let text = ui.engine.HostText { handle }
+    let pending = s.window.pending_focus
     if s.window.step_host_text(app, mut s.shell, text) is .Idle { return }
+    if reveal_focus(mut s, pending) {
+        s.window.pending = .Paint
+        let _ = s.window.step_host_text(app, mut s.shell, text)
+    }
     finish_frame(mut s, handle)
 }
 
@@ -94,7 +302,12 @@ pub fn Surface.frame_with<A, Msg: std.Storable>(
     draw: |A, mut ui.View<Msg>| -> () from { draw },
 ) needs { ui.WindowHost } {
     let text = ui.engine.HostText { handle }
+    let pending = s.window.pending_focus
     if s.window.step_host_text_with(app, mut s.shell, text, draw) is .Idle { return }
+    if reveal_focus(mut s, pending) {
+        s.window.pending = .Paint
+        let _ = s.window.step_host_text_with(app, mut s.shell, text, draw)
+    }
     finish_frame(mut s, handle)
 }
 
@@ -107,6 +320,7 @@ priv fn finish_frame<Msg>(mut s: Surface<Msg>, handle: u64) needs { ui.WindowHos
         s.window.a11y.curr.bytes.view_of(), cur_focus.bits, ui.engine.shell_flag(focus_changed)) == 1u64 {
         s.last_a11y_focus = cur_focus
     }
+    push_editor(s.window, handle)
     s.shell.core.sync_moving_run_loose(s.window.wants_frame_now())
     let fb = s.shell.core.fb
     let frame_text: [u8] = if fb.text.len() > 0u64 { fb.text.view_of() } else { s.window.slab.v.decl.bytes.view_of() }
@@ -116,11 +330,12 @@ priv fn finish_frame<Msg>(mut s: Surface<Msg>, handle: u64) needs { ui.WindowHos
     s.shell.core.restore_auto_loose()
 }
 
-/// Low bits drive the display link, keyboard and snapshot. The upper 24 bits
-/// are the active editor's UTF-8 budget; zero closes the input session.
+/// Low bits drive the display link, keyboard, snapshot, and active drag state.
+/// The upper 24 bits are the active editor's UTF-8 budget; zero closes the input session.
 pub fn Surface.requests<Msg>(s: Surface<Msg>, editor_bytes: u32, dirty: bool) -> u32 requires editor_bytes <= 0xFFFFFF {
-    let flags: u32 = if s.window.wants_frame() { 1 } else { 0 }
-    if editor_bytes > 0 { flags = flags | 2 | (editor_bytes << 8) }
-    if dirty { flags = flags | 4 }
+    let flags: u32 = if s.window.wants_frame() { REQ_WANTS_FRAME } else { 0u32 }
+    if editor_bytes > 0u32 { flags = flags | REQ_WANTS_KEYBOARD | (editor_bytes << 8) }
+    if dirty { flags = flags | REQ_SNAPSHOT }
+    if s.window.is_dragging() { flags = flags | REQ_DRAGGING }
     flags
 }
