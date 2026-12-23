@@ -1237,20 +1237,28 @@ priv fn chan_sender_count<T: ?Discard + std.Portable>(ch: Channel<T>) -> u64 {
 
 /// Hands `item` to the oldest linked [[ChanWait]] whose claim it wins, else queues it. A hand-off
 /// skips `not_empty`: a node is only linked while the queue is empty, so no plain receiver is owed.
+/// On a bounded channel, a direct hand-off leaves a newly freed buffer slot untouched, so a waking
+/// sender relays room to one sibling still parked on `not_full` (avoiding stranding a second
+/// parked sender when a `wait_any` waiter links between a pop and the woken sender's retry).
 priv fn chan_try_send_locked<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, move val: T) -> std.Result<(), SendError<T>> {
     ring_prepare_demote(a, rp);
-    let (res, ok, hand) = chan_with_lock<T, (std.Result<(), SendError<T>>, bool, u64)>(a, |move q: ChanQueue<T>| -> (ChanQueue<T>, (std.Result<(), SendError<T>>, bool, u64)) {
+    let (res, ok, hand, hand_room) = chan_with_lock<T, (std.Result<(), SendError<T>>, bool, u64, bool)>(a, |move q: ChanQueue<T>| -> (ChanQueue<T>, (std.Result<(), SendError<T>>, bool, u64, bool)) {
         ring_demote_locked<T>(rp, mut q);
         let w: u64 = if !q.closed && q.waiter_head != 0u64 { chan_wait_claim_locked<T>(mut q, CHAN_WAIT_ITEM) } else { 0u64 };
-        if q.closed { (q, (std.Result<(), SendError<T>>.Err { error: SendError<T>.Closed { item: val } }, false, 0u64)) }
+        if q.closed { (q, (std.Result<(), SendError<T>>.Err { error: SendError<T>.Closed { item: val } }, false, 0u64, false)) }
         else if w != 0u64 {
             std.rt.cell_store_at<T>(chan_wait_load(w).slot_a, move val);
-            (q, (std.Result<(), SendError<T>>.Ok { value: () }, false, w))
+            (q, (std.Result<(), SendError<T>>.Ok { value: () }, false, w, q.max_cap > 0u64))
         }
-        else if q.max_cap > 0u64 && queue_len<T>(q) >= q.max_cap { (q, (std.Result<(), SendError<T>>.Err { error: SendError<T>.Full { item: val } }, false, 0u64)) }
-        else { chan_buf_push<T>(mut q.in_buf, move val); (q, (std.Result<(), SendError<T>>.Ok { value: () }, true, 0u64)) }
+        else if q.max_cap > 0u64 && queue_len<T>(q) >= q.max_cap { (q, (std.Result<(), SendError<T>>.Err { error: SendError<T>.Full { item: val } }, false, 0u64, false)) }
+        else { chan_buf_push<T>(mut q.in_buf, move val); (q, (std.Result<(), SendError<T>>.Ok { value: () }, true, 0u64, false)) }
     });
-    if hand != 0u64 { chan_wait_fire(hand) } else if ok { chan_signal_not_empty(a); }
+    if hand != 0u64 {
+        chan_wait_fire(hand);
+        if hand_room { chan_signal_room(a) }
+    } else if ok {
+        chan_signal_not_empty(a);
+    }
     res
 }
 
@@ -1282,7 +1290,7 @@ priv fn chan_send_slow<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, move i
 
 /// One attempt to send `item` inside a registered parked-sender slot on `a.fwp`, returning
 /// `(result, relay)` where `relay` is `true` when `park_cancel` returned cancelled so the caller
-/// relays a single wakeup to any remaining parked sibling *after* our `fwp` slot decrements.
+/// relays one wakeup to any remaining parked sibling *after* our `fwp` slot decrements.
 /// Keeps `item: T` (`T: ?Discard`) as a direct `move` parameter instead of capturing it in a
 /// closure or `std.Option<T>`, and mirrors [[chan_with_park_slot]]'s `ChanParkNode` unwind guard
 /// when `mutex_unwind_depth() != 0`.
@@ -2022,10 +2030,13 @@ priv fn ring_drain_once<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, mut o
     (moved, false)
 }
 
-priv fn chan_drain_once<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, mut out: std.Vec<T>) -> (u64, bool, bool) {
+/// One drain pass. Returns `(total_moved, unsignalled_moved, bounded, used_ring)` so when a ring
+/// demotion hits mid-pass and signals `rm` freed ring slots immediately, the caller only wakes
+/// senders for the remaining `moved` locked-queue slots (never double-counting `rm`).
+priv fn chan_drain_once<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, mut out: std.Vec<T>) -> (u64, u64, bool, bool) {
     let pre: u64 = if rp != 0 {
         let (rm, slow) = ring_drain_once<T>(a, rp, mut out);
-        if !slow { return (rm, true, true) }
+        if !slow { return (rm, rm, true, true) }
         if rm > 0u64 {
             std.sync.fence(Ordering.SeqCst);
             chan_signal_room_many(a, rm)
@@ -2039,24 +2050,24 @@ priv fn chan_drain_once<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, mut o
         let m = queue_drain<T>(mut q, mut out);
         (q, (m, b))
     });
-    (pre + moved, bounded, rp != 0)
+    (pre + moved, moved, bounded, rp != 0)
 }
 
 priv fn chan_drain<T: ?Discard + std.Portable>(ptr: u64, mut out: std.Vec<T>) -> u64 {
     let a = chan_addrs<T>(ptr);
     let rp = chan_ring_ptr<T>(ptr);
-    let (n1, b1, r1) = chan_drain_once<T>(a, rp, mut out);
+    let (n1, s1, b1, r1) = chan_drain_once<T>(a, rp, mut out);
     // Wake senders for slots freed in pass 1 before pass 2 runs so a trap while pre-reserving
     // pass 2 cannot strand a sender behind an already-released ring slot.
-    if n1 > 0u64 && b1 {
+    if s1 > 0u64 && b1 {
         if r1 { std.sync.fence(Ordering.SeqCst) }
-        chan_signal_room_many(a, n1)
+        chan_signal_room_many(a, s1)
     }
     if r1 { std.sync.fence(Ordering.SeqCst) }
-    let (n2, b2, r2) = chan_drain_once<T>(a, rp, mut out);
-    if n2 > 0u64 && b2 {
+    let (n2, s2, b2, r2) = chan_drain_once<T>(a, rp, mut out);
+    if s2 > 0u64 && b2 {
         if r2 { std.sync.fence(Ordering.SeqCst) }
-        chan_signal_room_many(a, n2)
+        chan_signal_room_many(a, s2)
     }
     n1 + n2
 }
