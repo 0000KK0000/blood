@@ -1867,20 +1867,24 @@ pkg/verify/verify_tests.blood
 EOF
 
 # 42b. Editing each scalpel subject selects scalpel_tests.blood without suppressing sibling tests;
-# unrelated compiler/drive files do not select scalpel_tests.blood.
+# the guide arm keeps its targets; unrelated compiler/drive files do not select scalpel_tests.blood.
 init_repo r44
 put_file r44 compiler/drive/scalpel_tests.blood 'test "s" {}'
 put_file r44 compiler/drive/lint/cache_tests.blood 'test "c" {}'
+put_file r44 compiler/drive/lint/lint_tests.blood 'test "l" {}'
+put_file r44 compiler/drive/cli_tests.blood 'test "cli" {}'
 put_file r44 compiler/drive/other_tests.blood 'test "o" {}'
 put_file r44 compiler/drive/scalpel_cli.blood 'fn scalpel_cli() -> u32 { 1 }'
 put_file r44 compiler/drive/terminal.blood 'fn terminal() -> u32 { 1 }'
 put_file r44 compiler/drive/test_run/receipt.blood 'fn receipt() -> u32 { 1 }'
 put_file r44 compiler/drive/test_run/exec/core.blood 'fn core() -> u32 { 1 }'
 put_file r44 compiler/drive/packages/cli/authority.blood 'fn authority() -> u32 { 1 }'
+put_file r44 compiler/drive/qv2/evidence.blood 'fn evidence() -> u32 { 1 }'
+put_file r44 compiler/drive/cli_guide.blood 'fn cli_guide() -> u32 { 1 }'
 put_file r44 compiler/drive/lint/cache.blood 'fn cache() -> u32 { 1 }'
 put_file r44 compiler/drive/other.blood 'fn other() -> u32 { 1 }'
 commit_all r44 base
-for r44_subject in compiler/drive/scalpel_cli.blood compiler/drive/terminal.blood compiler/drive/test_run/receipt.blood compiler/drive/test_run/exec/core.blood compiler/drive/packages/cli/authority.blood; do
+for r44_subject in compiler/drive/scalpel_cli.blood compiler/drive/terminal.blood compiler/drive/test_run/receipt.blood compiler/drive/test_run/exec/core.blood compiler/drive/packages/cli/authority.blood compiler/drive/qv2/evidence.blood; do
   put_file r44 "$r44_subject" 'fn changed() -> u32 { 2 }'
   commit_all r44 "edit $r44_subject"
   check_select r44 "$r44_subject selects scalpel_tests.blood" HEAD~1 HEAD 0 <<'EOF'
@@ -1889,14 +1893,21 @@ EOF
 done
 put_file r44 compiler/drive/lint/cache.blood 'fn cache() -> u32 { 2 }'
 commit_all r44 edit-cache
-check_select r44 "lint/cache.blood selects cache_tests and scalpel_tests with expanded=0" HEAD~1 HEAD 0 <<'EOF'
+check_select r44 "lint/cache.blood selects cache_tests, lint_tests and scalpel_tests with expanded=0" HEAD~1 HEAD 0 <<'EOF'
 compiler/drive/lint/cache_tests.blood
+compiler/drive/lint/lint_tests.blood
 compiler/drive/scalpel_tests.blood
 EOF
 put_file r44 compiler/drive/other.blood 'fn other() -> u32 { 2 }'
 commit_all r44 edit-other
 check_select r44 "unrelated compiler/drive file does not select scalpel_tests.blood" HEAD~1 HEAD 0 <<'EOF'
 compiler/drive/other_tests.blood
+EOF
+put_file r44 compiler/drive/cli_guide.blood 'fn cli_guide() -> u32 { 2 }'
+commit_all r44 edit-cli-guide
+check_select r44 "cli_guide.blood selects cli_tests and scalpel_tests" HEAD~1 HEAD 0 <<'EOF'
+compiler/drive/cli_tests.blood
+compiler/drive/scalpel_tests.blood
 EOF
 
 # 43. Live selector path guard: every non-exclusion `case` source pattern and `pick` target
