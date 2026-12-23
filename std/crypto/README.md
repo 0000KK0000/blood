@@ -21,6 +21,11 @@ unaudited too.
   required.
 - **`std.rand.Rng`** is a seeded, predictable generator. Take keys and other secrets from
   `std.sys.Random`, and follow each algorithm's own rules for nonces.
+- **`std.crypto.core.aes`** is raw, unauthenticated AES-128/256 block encryption (FIPS 197,
+  encryption only) for cipher modes `std` does not carry. Equal plaintext blocks produce equal
+  ciphertext blocks and tampering is undetected; prefer AES-GCM (`aes_gcm_seal` / `AesGcmKey`).
+  When hardware AES is absent or declines, the bit-sliced software fallback rebuilds bit-plane
+  round keys on every call and runs full 16-block batches regardless of input block count.
 
 ## What CI checks
 
@@ -36,6 +41,9 @@ unaudited too.
 - **PBKDF2 and scrypt** (`pbkdf2`, `scrypt`) are in none of BINSEC/Rel, `ctgrind`, or Wycheproof
   CI checks yet. They have unit tests with RFC/standard vectors (RFC 6070, RFC 7914), and `scrypt`
   uses password-dependent `ROMix` memory indexing.
+- **`std.crypto.core.aes.Key`** is not a dedicated target in BINSEC/Rel, `ctgrind`, or Wycheproof
+  (it reuses the internal helpers in `aes.blood` and `aes_gcm.blood`, and has unit tests in
+  `std/crypto/core/aes_tests.blood`).
 - **Erasing secrets** has limits. Runtime traps skip `defer`, so a wipe in a `defer` does not run
   after a trap. Copies can also remain in registers, spill slots or a caller's stack.
 - **`--dev` builds:** never use real secrets. The direct `--dev` backends compile `black_box` to a
