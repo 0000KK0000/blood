@@ -1,6 +1,10 @@
 #pragma once
 #include <stdint.h>
 
+#if defined(TEST_ANDROID_TEXT)
+struct JNIInvokeInterface_;
+typedef const struct JNIInvokeInterface_ *JavaVM;
+#else
 typedef int32_t jint;
 typedef uint8_t jboolean;
 typedef void *jobject;
@@ -53,4 +57,5 @@ struct _JNIEnv {
 struct _JavaVM {
     const struct JNIInvokeInterface_ *functions;
 };
+#endif
 #endif
