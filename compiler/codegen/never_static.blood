@@ -24,39 +24,132 @@ priv struct BufTypes {
     no_buf: [bool]
 }
 
+/// Maximum nesting depth of type nodes walked by [[buf_type_all_defs_at]].
+priv const BUF_NO_BUF_MAX_DEPTH: u32 = 16u32
+
 /// Whether `ty` is proved buffer-free against `types` and nominal summary `no_buf` (from
 /// [[buf_module_no_buf]] or a per-unit projection of nominal layouts). Fails closed on any
 /// out-of-range index, excessive nesting depth, missing nominal summary, or type that can contain
 /// or alias a buffer (`Buf`, `Str`, `Slice`, `View`, `Mut`, `Fn`, `Closure`, `RuntimeCell`).
 pub fn buf_type_no_buf(types: [BirTypeNode], no_buf: [bool], ty: u32) -> bool {
-    buf_type_no_buf_at(types, no_buf, ty, 0u32)
+    buf_type_all_defs_at(types, ty, 0u32, |def: u32| -> bool { def.to_u64() < no_buf.len && no_buf[def.to_u64()] })
 }
 
-priv fn buf_type_no_buf_at(types: [BirTypeNode], no_buf: [bool], ty: u32, depth: u32) -> bool {
-    if depth > 16u32 || ty.to_u64() >= types.len { return false }
+/// Shared type walker behind [[buf_type_no_buf]], [[buf_type_no_buf_deps_into]], and the nominal
+/// module summary: scalars are safe, arrays and tuples recurse with depth, nominal references
+/// defer to `def_ok`, and every buffer-bearing or out-of-range node fails closed.
+priv fn buf_type_all_defs_at(types: [BirTypeNode], ty: u32, depth: u32, def_ok: |u32| -> bool) -> bool {
+    if depth > BUF_NO_BUF_MAX_DEPTH || ty.to_u64() >= types.len { return false }
     match types[ty.to_u64()] {
         BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. } => true
-        BirTypeNode.Array { elem, len } => len == 0u32 || buf_type_no_buf_at(types, no_buf, elem, depth + 1u32)
+        BirTypeNode.Array { elem, len } => len == 0u32 || buf_type_all_defs_at(types, elem, depth + 1u32, def_ok)
         BirTypeNode.Tuple { items } => {
             for it in items {
-                if !buf_type_no_buf_at(types, no_buf, it, depth + 1u32) { return false }
+                if !buf_type_all_defs_at(types, it, depth + 1u32, def_ok) { return false }
             }
             true
         }
-        BirTypeNode.Struct { def } | BirTypeNode.Enum { def } => def.to_u64() < no_buf.len && no_buf[def.to_u64()]
+        BirTypeNode.Struct { def } | BirTypeNode.Enum { def } => def_ok(def)
         BirTypeNode.Buf { .. } | BirTypeNode.Str | BirTypeNode.Slice { .. } | BirTypeNode.View { .. }
         | BirTypeNode.Mut { .. } | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. }
         | BirTypeNode.RuntimeCell { .. } => false
     }
 }
 
-/// Whether `s` carries `std.Box<T>`'s private-slot wrapping range marker.
-priv fn buf_struct_is_box_range(s: BirStructDef) -> bool {
-    s.fields.len() == 1u64
-        && s.field_ranges.len() == 1u64
-        && s.field_ranges[0] is Option.Some(r)
+/// Collects every nominal `def` id that `ty` references directly or through arrays and tuples,
+/// appending each as it is reached. Fails closed on any forbidden, out-of-range, or deep type.
+priv fn buf_type_no_buf_deps_into(types: [BirTypeNode], ty: u32, mut out: Vec<u32>) -> bool {
+    buf_type_all_defs_at(types, ty, 0u32, |def: u32| -> bool { out.push(def); true })
+}
+
+/// Whether `(fields, field_ranges)` carries `std.Box<T>`'s private-slot wrapping range marker.
+/// Kept narrower than `is_std_box_struct` so synthetic non-`Buf` or nonzero-align rows carrying
+/// `STD_BOX_FIELD_RANGE` also fail closed without converting slices to `Vec`.
+priv fn buf_has_box_range(fields: [BirField], field_ranges: [Option<WrappingRange>]) -> bool {
+    fields.len == 1u64
+        && field_ranges.len == 1u64
+        && field_ranges[0] is .Some(r)
         && r.start == STD_BOX_FIELD_RANGE.start
         && r.end == STD_BOX_FIELD_RANGE.end
+}
+
+/// Checks a struct definition's header and direct field types for buffer-free safety, appending
+/// every referenced nominal `def` id to `out`. Leaves `out` unchanged and returns `false` if the
+/// struct is a union, `interior_mut`, carries `STD_BOX_FIELD_RANGE`, or reaches a
+/// forbidden/out-of-range/deep type.
+pub fn buf_struct_no_buf_deps_into(
+    types: [BirTypeNode],
+    repr: BirRepr,
+    interior_mut: bool,
+    fields: [BirField],
+    field_ranges: [Option<WrappingRange>],
+    mut out: Vec<u32>,
+) -> bool {
+    if repr is BirRepr.Union || interior_mut || buf_has_box_range(fields, field_ranges) { return false }
+    let start = out.len()
+    for fld in fields {
+        if !buf_type_no_buf_deps_into(types, fld.ty, mut out) { out.truncate(start); return false }
+    }
+    true
+}
+
+/// Checks an enum definition's header and variant field types for buffer-free safety, appending
+/// every referenced nominal `def` id to `out`. Leaves `out` unchanged and returns `false` if the
+/// enum is a union, belongs to a recursive enum group (`has_group`), or reaches a
+/// forbidden/out-of-range/deep type.
+pub fn buf_enum_no_buf_deps_into(
+    types: [BirTypeNode],
+    repr: BirRepr,
+    has_group: bool,
+    variants: [BirVariantDef],
+    mut out: Vec<u32>,
+) -> bool {
+    if repr is BirRepr.Union || has_group { return false }
+    let start = out.len()
+    for v in variants {
+        for fld in v.fields {
+            if !buf_type_no_buf_deps_into(types, fld.ty, mut out) { out.truncate(start); return false }
+        }
+    }
+    true
+}
+
+/// Cycle-safe, fail-closed 3-color reachability over a CSR nominal dependency graph: entry `d`
+/// is `true` iff `valid[d]` holds and every dependency in `deps[dep_off[d]..dep_off[d + 1]]`
+/// is in range, cycle-free, and itself `true`. Fails closed if `dep_off` is malformed.
+pub fn buf_solve_no_buf(valid: [bool], dep_off: [u64], deps: [u64]) -> Vec<bool> {
+    let n = valid.len
+    if n == 0u64 { return Vec.new() }
+    if dep_off.len != n + 1u64 { return Vec.filled(n, false) }
+    // `state`: 0 = unvisited, 1 = visiting (cycle -> false), 2 = false, 3 = true.
+    let state: Vec<u8> = Vec.filled(n, 0u8)
+    for d in 0u64..n {
+        if state[d] == 0u8 {
+            let _ = buf_solve_no_buf_visit(valid, dep_off, deps, mut state, d)
+        }
+    }
+    let out: Vec<bool> = Vec.with_capacity(n)
+    for d in 0u64..n { out.push(state[d] == 3u8) }
+    out
+}
+
+/// One node of [[buf_solve_no_buf]]'s DFS: marks `d` visiting, recursively proves its CSR
+/// dependency range, and records `true` (3) or `false` (2).
+priv fn buf_solve_no_buf_visit(valid: [bool], dep_off: [u64], deps: [u64], mut state: Vec<u8>, d: u64) -> bool {
+    if d >= state.len() { return false }
+    let st = state[d]
+    if st == 3u8 { return true }
+    if st != 0u8 { return false }
+    if !valid[d] { state[d] = 2u8; return false }
+    let lo = dep_off[d]
+    let hi = dep_off[d + 1u64]
+    if lo > hi || hi > deps.len { state[d] = 2u8; return false }
+    state[d] = 1u8
+    let ok = for k in lo..hi {
+        if !buf_solve_no_buf_visit(valid, dep_off, deps, mut state, deps[k]) { break false }
+    } else { true }
+    state[d] = if ok { 3u8 } else { 2u8 }
+    ok
 }
 
 /// Cycle-safe, fail-closed nominal buffer-free summary indexed by nominal `def` id. Entry `d` is
@@ -86,92 +179,29 @@ pub fn buf_module_no_buf(types: [BirTypeNode], structs: [BirStructDef], enums: [
         let d = enums[i].def.to_u64()
         if kind[d] == 0u8 { kind[d] = 2u8; idx[d] = i } else { kind[d] = 3u8 }
     }
-    // `state`: 0 = unvisited, 1 = visiting (cycle -> false), 2 = false, 3 = true.
-    let state: Vec<u8> = Vec.filled(n, 0u8)
+    let valid: Vec<bool> = Vec.with_capacity(n)
+    let dep_off: Vec<u64> = Vec.with_capacity(n + 1u64)
+    let deps: Vec<u64> = Vec.new()
+    let raw_deps: Vec<u32> = Vec.new()
     for d in 0u64..n {
-        if state[d] == 0u8 {
-            let _ = buf_mod_visit_def(types, structs, enums, kind.view_of(), idx.view_of(), mut state, d)
-        }
-    }
-    let out: Vec<bool> = Vec.with_capacity(n)
-    for d in 0u64..n { out.push(state[d] == 3u8) }
-    out
-}
-
-priv fn buf_mod_visit_def(
-    types: [BirTypeNode],
-    structs: [BirStructDef],
-    enums: [BirEnumDef],
-    kind: [u8],
-    idx: [u64],
-    mut state: Vec<u8>,
-    d: u64,
-) -> bool {
-    if d >= state.len() { return false }
-    let st = state[d]
-    if st == 3u8 { return true }
-    if st != 0u8 { return false }
-    state[d] = 1u8
-    let ok = match kind[d] {
-        1u8 => {
-            let s = structs[idx[d]]
-            if s.repr is BirRepr.Union || s.interior_mut || buf_struct_is_box_range(s) {
-                false
-            } else {
-                for fld in s.fields {
-                    if !buf_mod_visit_ty(types, structs, enums, kind, idx, mut state, fld.ty, 0u32) { break false }
-                } else { true }
+        dep_off.push(deps.len())
+        raw_deps.clear()
+        let ok = match kind[d] {
+            1u8 => {
+                let s = structs[idx[d]]
+                buf_struct_no_buf_deps_into(types, s.repr, s.interior_mut, s.fields.view_of(), s.field_ranges.view_of(), mut raw_deps)
             }
-        }
-        2u8 => {
-            let e = enums[idx[d]]
-            if e.repr is BirRepr.Union || e.group.len() > 0u64 {
-                false
-            } else {
-                let all_ok = true
-                for v in e.variants {
-                    for fld in v.fields {
-                        if !buf_mod_visit_ty(types, structs, enums, kind, idx, mut state, fld.ty, 0u32) {
-                            all_ok = false
-                            break
-                        }
-                    }
-                    if !all_ok { break }
-                }
-                all_ok
+            2u8 => {
+                let e = enums[idx[d]]
+                buf_enum_no_buf_deps_into(types, e.repr, e.group.len() > 0u64, e.variants.view_of(), mut raw_deps)
             }
+            _ => false
         }
-        _ => false
+        if ok { for r in raw_deps { deps.push(r.to_u64()) } }
+        valid.push(ok)
     }
-    state[d] = if ok { 3u8 } else { 2u8 }
-    ok
-}
-
-priv fn buf_mod_visit_ty(
-    types: [BirTypeNode],
-    structs: [BirStructDef],
-    enums: [BirEnumDef],
-    kind: [u8],
-    idx: [u64],
-    mut state: Vec<u8>,
-    ty: u32,
-    depth: u32,
-) -> bool {
-    if depth > 16u32 || ty.to_u64() >= types.len { return false }
-    match types[ty.to_u64()] {
-        BirTypeNode.Unit | BirTypeNode.Bool | BirTypeNode.Scalar { .. } | BirTypeNode.Simd { .. } => true
-        BirTypeNode.Array { elem, len } => len == 0u32 || buf_mod_visit_ty(types, structs, enums, kind, idx, mut state, elem, depth + 1u32)
-        BirTypeNode.Tuple { items } => {
-            for it in items {
-                if !buf_mod_visit_ty(types, structs, enums, kind, idx, mut state, it, depth + 1u32) { return false }
-            }
-            true
-        }
-        BirTypeNode.Struct { def } | BirTypeNode.Enum { def } => buf_mod_visit_def(types, structs, enums, kind, idx, mut state, def.to_u64())
-        BirTypeNode.Buf { .. } | BirTypeNode.Str | BirTypeNode.Slice { .. } | BirTypeNode.View { .. }
-        | BirTypeNode.Mut { .. } | BirTypeNode.Fn { .. } | BirTypeNode.Closure { .. }
-        | BirTypeNode.RuntimeCell { .. } => false
-    }
+    dep_off.push(deps.len())
+    buf_solve_no_buf(valid.view_of(), dep_off.view_of(), deps.view_of())
 }
 
 /// Whether `place` is a buffer that never holds a static `.rodata` block: its root slot is in
