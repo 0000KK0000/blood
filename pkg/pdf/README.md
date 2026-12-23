@@ -39,7 +39,7 @@ Callers own all file I/O; pass PDF bytes as `[u8]` and reuse `Writer` across mul
 | Stream decoding | Partial | `FlateDecode` (`/Fl`) via `std.compress.deflate` with PNG/TIFF predictors, `ASCIIHexDecode` (`/AHx`), chains up to 8 filters |
 | Page tree traversal | Supported | `quick_page_count`, `collect_pages`, `collect_pages_strict`, inherited `/MediaBox`/`/CropBox`/`/Resources`/`/Rotate`, cycle guard, 1-based `parse_page_spec` |
 | Structural check | Supported | `check_doc` returns version, page, object, stream, and compressed-object counts with typed `Error` variants |
-| Raw text extraction | Supported | `BT`/`ET`, `Tj`/`TJ`/`'`/`"`, `Td`/`TD`/`T*`/`Tm` with cumulative decode/output budgets (ASCII single-byte text; `pdftotext -raw` style) |
+| Raw text extraction | Partial | `BT`/`ET`, `Tj`/`TJ`/`'`/`"`, `Td`/`TD`/`T*`/`Tm` with cumulative decode/output budgets (ASCII single-byte text; `pdftotext -raw` style) |
 | Page split & merge serialization | Supported | Single-pass PDF 1.7 writer (`Writer`) with dense reference renumbering, `/ObjStm` unpacking, inherited attribute materialization, and cross-page link pruning |
 | Page rendering / rasterization | Missing | No graphics state interpreter, vector rasterizer, or image output |
 | Encryption, passwords & signatures | Missing | Documents with `/Encrypt` fail with `Error.Unsupported`; no digital signature verification or signing |
@@ -50,9 +50,13 @@ Callers own all file I/O; pass PDF bytes as `[u8]` and reuse `Writer` across mul
 | Streaming I/O | Missing | Operates strictly on full in-memory byte slices (`caps: []`) |
 | Other stream filters | Missing | `LZWDecode`, `ASCII85Decode`, `RunLengthDecode`, `DCTDecode`, `CCITTFaxDecode`, `JBIG2Decode`, `JPXDecode`, and `Crypt` fail with `Error.Unsupported` |
 
+Both text extraction functions return `Error.Unsupported` when `Tf` or a graphics state (`gs`) selects a Type0, Type3, embedded or `/ToUnicode` font, even if no text follows. Unused font resources are ignored. Other fonts retain raw byte output (including bytes above 0x7F); missing font resources do not trigger decoding. On error, the output may contain earlier text.
+
+Inline images are skipped by scanning for a whitespace-delimited `EI`. If that byte sequence occurs inside the image data, extraction can miss later operators, including font changes.
+
 ## Built-in safety limits
 
-Default bounds live in `obj.blood`:
+Font lookups charge the full dictionary size per search, up to 16,777,216 entries per extraction. Other default bounds live in `obj.blood`:
 
 - `MAX_FILE_SIZE` (512 MiB), `MAX_PREALLOC` (16 MiB), `MAX_PAGES` (1,000,000)
 - `MAX_XREF_SIZE` (2,000,000), `MAX_XREF_CHAIN` (128)
