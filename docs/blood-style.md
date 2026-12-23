@@ -32,7 +32,7 @@ The `.clone()` stays. Each name belongs to the new list, and the copy is worth s
 
 A dot call drops the mark on its receiver: `names.sort()` edits `names`, and only the verb says so. The [Blood Lexicon](lexicon.md) shows how to choose a verb that does.
 
-These examples need v0.0.17 or later. [language.md](../skills/blood/references/language.md) has the language rules, [traps.md](../skills/blood/references/traps.md) lists refusals, and [blood-defaults.md](blood-defaults.md) covers tradeoffs. File a GitHub `pain` issue before working around a gap. **Pre-alpha, zero back-compat:** no shims, legacy wrappers, or `@deprecated`; delete the old path and retarget callers, tests, and docs in the same change.
+[language.md](../skills/blood/references/language.md) has the language rules, [traps.md](../skills/blood/references/traps.md) lists refusals, and [blood-defaults.md](blood-defaults.md) covers tradeoffs. File a GitHub `pain` issue before working around a gap. **Pre-alpha, zero back-compat:** no shims, legacy wrappers, or `@deprecated`; delete the old path and retarget callers, tests, and docs in the same change.
 
 **Conventions map:** [everyday idioms](#5-everyday-idioms-prefer--avoid) · [folder layout](#packages-folders-and-files) · [visibility](#visibility) · [linting](#8-linting) · [build DSLs](#build-dsls-from-ordinary-functions) · [fluent configuration](#reusable-fluent-configuration) · [UI and TUI](guide/ui.md).
 
@@ -185,7 +185,7 @@ When adding or changing a file dedicated to hand-tuned code, mark it if the tech
 
 **Live today (before bare flips to private):** [the parser still treats bare items as public](../compiler/syntax/parse_item_forms_tests.blood). Write `pub` on exported items and `pub struct` fields, and `priv` on hidden items and fields until bare flips; removing existing `priv` can change lookup.
 
-**Locked target rule (Option 1B, `pub` only, no `priv` once migrated):** bare top-level items are package-private, bare struct fields `(pkg, ns)`-private, and `@sealed` marks sealed traits and services. Mark every exported item and exported `pub struct` field `pub`.
+**Planned rule (`pub` only, no `priv` once migrated):** bare top-level items are package-private, bare struct fields `(pkg, ns)`-private, and `@sealed` marks sealed traits and services. Mark every exported item and exported `pub struct` field `pub`.
 
 - **One owner:** each qualified name once per package; a second `p.helper` is a [duplicate](../compiler/ingest/declaration_tests.blood) even in another file or visibility. Locals/params may shadow; `Left.get`/`Right.get` differ; public names are unique across packages.
 - **Short names:** in `namespace p`, `helper()` can use a sibling file's `priv fn helper` in the same package; another package cannot reach it by declaring `namespace p`.
@@ -200,7 +200,7 @@ Never invent 2–4 letter Hungarian/file-scope prefixes (`osw_`, `osh_`, `ohx_`)
 
 - **Methods/short names:** put public operations on their type as methods (`EventHub.publish(hub, ev)`, not `osh_publish(hub, ev)`); companion methods on distinct types don't collide. Keep free functions short (`core.version()`, not `core.ocr_version()`).
 - **Plain subfolders, not submodule namespaces:** see [Packages, folders, and files](#packages-folders-and-files). A file declaring `namespace app.worker` cannot call a free `priv fn` from `app` and has no [home access](#visibility) to `priv` fields of structs from `app`.
-- **Match real visibility:** per [Visibility](#visibility), bare items parse as public (unique across packages) until Option 1B. A free `priv fn` hides from other packages but shares one-owner/short-name lookup among siblings (only a private companion such as `priv fn Box.secret` is file-local). Write `priv fn` on hidden helpers; check callers before removing `priv`.
+- **Match real visibility:** per [Visibility](#visibility), bare items parse as public (unique across packages) until the planned rule lands. A free `priv fn` hides from other packages but shares one-owner/short-name lookup among siblings (only a private companion such as `priv fn Box.secret` is file-local). Write `priv fn` on hidden helpers; check callers before removing `priv`.
 
 ## 8. Linting
 
@@ -215,7 +215,7 @@ Never invent 2–4 letter Hungarian/file-scope prefixes (`osw_`, `osh_`, `ohx_`)
 | `loop_transient_buffer` (advice) | Loop-local growing `Vec`/`Bytes` reallocates each pass; allocate outside and clear/refill. |
 | `discarded_allocating_call` (advice) | Discarding an allocating result; use it or avoid it. |
 | `unused_needs` (advice) | Written `needs { S }` never reached; drop or let local `provide` cover; extern/marker/bundle pass. |
-| `unused_fails` (advice, `v0.0.18+`) | Written `fails { E }` never escapes body (including `?`); drop it; target/incomplete skipped, no autofix. |
+| `unused_fails` (advice) | Written `fails { E }` never escapes body (including `?`); drop it; target/incomplete skipped, no autofix. |
 | `large_copy_struct` (advice) | Concrete `@derive(Copy)` over 64 bytes exact layout; generics skipped. |
 | `unused_pure_result` (advice) | Discarded pure non-unit return; bind `let _ = ...` intentionally. |
 | `unchecked_hash_mul` (warning) | Trapping multiply by large odd mixing constant with `^`/`>>`; use `@overflow(wrap)`/`.wrapping_mul`/trap. |
