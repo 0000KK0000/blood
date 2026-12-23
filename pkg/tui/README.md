@@ -2,6 +2,89 @@
 
 Whole-cell integer retained-frame TUI toolkit (`tui`, `tui.kit`, and low-level `tui.engine`; `caps: [.Env]`, zero C sources, no dependency on `pkg/ui`). Built on `pkg/terminal`, `pkg/ui/tokens`, `pkg/ui/doc`, and `pkg/fuzzy`, reusing slab collections across frames with integer-only layout coordinates and direct `Copy` value types.
 
+## First program
+
+In a project (`blood new app` makes one), run `blood pkg add tui`. It changes nothing yet, and prints what you need to approve: paste the `Dep { ... }` into a `deps` list and the `Grant { ... }` into a `grants` list in `package.blood` (in a workspace, `grants` go in `workspace.blood`). Add `ffi: Ffi {}` too, because `main` talks to the terminal through C calls. Then run `blood pkg lock`. The manifest now looks like this:
+
+```blood
+Package {
+    name: "app"
+    version: "0.1.0"
+    entry: "app.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }]
+    grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
+}
+```
+
+This `main.blood` is a counter with one button. Start it with `blood run`, in a terminal on macOS or Linux:
+
+```blood
+namespace app
+
+@derive(Copy)
+enum Msg { Add }
+
+@derive(Copy)
+struct State { count: u64 }
+
+fn draw(s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { padding: .all(1) }) { mut v =>
+        v.text("Count: ${s.count}", .{ bold: true })
+        v.button("add", "Add one", .Add)
+        v.text("Enter adds one, q quits", .{ dim: true })
+    }
+}
+
+fn update(mut s: State, msg: Msg) -> tui.Action {
+    match msg {
+        .Add => {
+            s.count += 1
+            .Redraw
+        }
+    }
+}
+
+fn on_key(ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0), ev) { .Quit } else { .None }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let config = tui.RunConfig { title: "counter" }
+        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(16)
+        defer std.sync.Channel.release(inbox)
+
+        let state = State { count: 0 }
+        let status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw(s, mut v) },
+            { mut s, move msg => update(mut s, msg) },
+            { _, ev, _ => on_key(ev) },
+        )
+        if status == 0 { 0 } else { 1 }
+    }
+}
+
+test "the button adds one" {
+    let state = State { count: 0 }
+    let app = tui.TestApp.new<Msg>(40, 8)
+    app.draw { mut v => draw(state, mut v) }
+    if app.press(terminal.KEY_ENTER, 0) is .Some(i) { update(mut state, app.rt.view.msgs[i]) }
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("Count: 1")
+}
+```
+
+- **Drawing:** `draw` describes the whole screen from the state, and `tui` works out what to send to the terminal.
+- **Input:** the first control that can take the focus starts with it, and Tab moves it to the next. Enter, Space or a left click presses a button, and its message goes to `update`. Every event that sent no message goes to `on_key`. Some terminals also report when a key is released, which `tui.matches_chord` ignores. Ctrl-C quits if `on_key` returns `.None` for it.
+- **Size:** `80, 24` is only a starting size. `tui.run` reads the terminal's real size and follows it when the window changes.
+- **Updates from a task:** take `let waker = wake.waker()` before `tui.run`. The task sends a message to `inbox`, then calls `waker.wake()`. Put the `fork` and `tui.run` inside a `scope`. After `tui.run`, call `std.sync.Channel.close(inbox)`, then join the task: `send` now returns an error, which tells a task that loops to stop. `main` also provides `std.tasks.PoolTasks` and `terminal.TermWakeSys`.
+- **Tests:** `tui.TestApp` draws into memory, so `blood test` needs no terminal.
+
 ## Key files
 
 - `color.blood`, `id.blood` — 4-byte packed `Color` and SplitMix64 hierarchical `Id` (`NO_ID`, `ROOT_ID`)
