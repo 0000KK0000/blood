@@ -832,6 +832,53 @@ priv fn pool_tid() -> u64 = @intrinsic("current_tid");
 /// The pool's page, mapped on first use: the thread whose compare-and-set installs its mapping
 /// wins and a loser hands its own back. Zero when the host refuses one.
 @overflow(trap)
+/// Allocates a zeroed, page-aligned, process-lifetime pool ring directly from the OS (matching
+/// [[pool_page]] and [[pool_chunk_map_commit]]) so LeakSanitizer does not flag rings rooted only
+/// inside the mmap'd pool page as direct leaks. Falls back to [[block_fresh]] on WASM.
+/// Allocates a page-aligned, process-lifetime pool ring directly from the OS (matching
+/// [[pool_page]] and [[pool_chunk_map_commit]]) so LeakSanitizer does not flag rings rooted only
+/// inside the mmap'd pool page as direct leaks. Keep literal `std.os.target_os()` comparisons so
+/// `prune_target_blocks` eliminates `mmap`/`VirtualAlloc` on `wasm32-wasip1`. Native mappings
+/// arrive OS-zeroed; WASM and BIR VM (`std.perf.steps() != 0`) fall back to [[block_fresh]], so
+/// callers record the pointer in their rollback cell before calling [[pool_ring_zero_if_fallback]].
+priv fn pool_ring_alloc(bytes: u64) -> u64 {
+    if std.os.target_os() == 3u8 {
+        block_fresh(bytes, 64u64)
+    } else if std.perf.steps() != 0u64 {
+        block_fresh(bytes, 64u64)
+    } else if std.os.target_os() == 2u8 {
+        win_opt_ptr_raw(provide { std.rt.WinRtSys } {
+            std.rt.WinRtSys.virtual_alloc(std.Option.None, bytes, WIN_MEM_RESERVE | WIN_MEM_COMMIT, WIN_PAGE_READWRITE)
+        })
+    } else {
+        let raw: u64 = provide { std.rt.RtSys } {
+            std.rt.RtSys.mmap(0u64, bytes, std.rt.PROT_READ | std.rt.PROT_WRITE, std.rt.MAP_PRIVATE | std.rt.MAP_ANON, -1, 0u64)
+        };
+        if raw == std.rt.MAP_FAILED { 0u64 } else { raw }
+    }
+}
+
+/// Zeroes `addr` only on the heap-fallback path (after the caller recorded it for rollback).
+priv fn pool_ring_zero_if_fallback(addr: u64, bytes: u64) {
+    if addr != 0u64 && (std.os.target_os() == 3u8 || std.perf.steps() != 0u64) {
+        for wi: u64 in 0u64..(bytes >> 3u64) { pool_st(addr + (wi << 3u64), 0u64) }
+    }
+}
+
+/// Releases a ring returned by [[pool_ring_alloc]] (rollback and duplicate-race paths only).
+priv fn pool_ring_free(addr: u64, bytes: u64) {
+    if addr == 0u64 { return }
+    if std.os.target_os() == 3u8 {
+        rt_host_free(addr)
+    } else if std.perf.steps() != 0u64 {
+        rt_host_free(addr)
+    } else if std.os.target_os() == 2u8 {
+        let _ = provide { std.rt.WinRtSys } { std.rt.WinRtSys.virtual_free(win_opt_ptr(addr), 0u64, WIN_MEM_RELEASE) };
+    } else {
+        let _ = provide { std.rt.RtSys } { std.rt.RtSys.munmap(addr, bytes) };
+    }
+}
+
 priv fn pool_page() -> u64 {
     let have: u64 = rt_atomic_load_u64(root_at(ROOT_POOL_PAGE), 0u64);
     if have != 0u64 { return have }
@@ -3766,9 +3813,9 @@ priv fn pool_init_slot_with(page: u64, slot: u64, keep_jobs: bool) -> bool {
     let fresh = ring == 0
     if fresh {
         // One block: the 64-byte job slots, then one claim-stamp word per slot ([[DQ_STAMPS]]).
-        ring = block_fresh(RING_BLOCK_BYTES, 64);
+        ring = pool_ring_alloc(RING_BLOCK_BYTES);
         if ring == 0 { return false }
-        for wi: u64 in 0..(RING_BLOCK_BYTES >> 3) { pool_st(ring + (wi << 3), 0) }
+        pool_ring_zero_if_fallback(ring, RING_BLOCK_BYTES);
         rt_store_u64(d, DQ_RING, ring);
         rt_store_u64(d, DQ_STAMPS, ring + (RING_SLOTS << 6))
     }
@@ -4559,13 +4606,13 @@ priv fn pool_start_init_body(page: u64, cpus: u64, quota_cpus: u64, budget: u64,
     std.rt.atomic_store_at<u32>(page + POOL_SPAWN_LOCK_OFF, 0, std.sync.Ordering.Relaxed);
     pool_st(page + POOL_SPAWN_OWNER_OFF, 0);
     let slot0_ok: bool = if cap > 1 {
-        let r0: u64 = block_fresh(RING_BLOCK_BYTES, 64);
+        let r0: u64 = pool_ring_alloc(RING_BLOCK_BYTES);
         if r0 == 0u64 {
             false
         } else {
-            // Record `r0` before zeroing so a trap mid-zero still frees it on rollback.
+            // Record `r0` before any fallback zeroing so a trap mid-zero still frees it on rollback.
             rt_store_u64(out_a, 24u64, r0);
-            for wi: u64 in 0..(RING_BLOCK_BYTES >> 3) { pool_st(r0 + (wi << 3), 0) }
+            pool_ring_zero_if_fallback(r0, RING_BLOCK_BYTES);
             let d0: u64 = page_deque_at(page, 0);
             pool_st(d0 + DQ_TOP, 0);
             rt_store_u64(d0, DQ_RING, r0);
@@ -4650,7 +4697,10 @@ pub fn pool_start_commit_with(
         );
         std.rt.wake_all_u32_raw(page + POOL_STATE_OFF);
         if r0 != 0u64 {
-            let _ = rt_try_run(rt_job_parts_fn(|| -> () { rt_host_free(r0) }));
+            let from_hook: bool = init_hook.0 != 0u64;
+            let _ = rt_try_run(rt_job_parts_fn(|| -> () {
+                if from_hook { rt_host_free(r0) } else { pool_ring_free(r0, RING_BLOCK_BYTES) }
+            }));
             rt_store_u64(res_a, 24u64, 0u64)
         }
         rt_trap(trap, 0u64);
@@ -9884,11 +9934,10 @@ priv fn pool_inject_with(
         } else {
             rt_try_run(rt_job_parts_fn(|| -> () {
                 // One block: the 64-byte job slots, then one fork-stamp word per slot.
-                let b: u64 = block_fresh((INJ_SLOTS << 6) + (INJ_SLOTS << 3), 64);
+                let inj_bytes: u64 = (INJ_SLOTS << 6) + (INJ_SLOTS << 3);
+                let b: u64 = pool_ring_alloc(inj_bytes);
                 rt_store_u64(rc_a, 0, b);
-                if b != 0 {
-                    for wi: u64 in 0..((INJ_SLOTS << 3) + INJ_SLOTS) { pool_st(b + (wi << 3), 0) }
-                }
+                pool_ring_zero_if_fallback(b, inj_bytes);
             }))
         };
         let cand: u64 = rt_load_u64(rc_a, 0);
@@ -9900,7 +9949,10 @@ priv fn pool_inject_with(
         }
         if rt != 0 || cand == 0 {
             if cand != 0 {
-                let _ = rt_try_run(rt_job_parts_fn(|| -> () { rt_host_free(cand) }))
+                let from_hook: bool = ring_hook.0 != 0;
+                let _ = rt_try_run(rt_job_parts_fn(|| -> () {
+                    if from_hook { rt_host_free(cand) } else { pool_ring_free(cand, (INJ_SLOTS << 6) + (INJ_SLOTS << 3)) }
+                }))
             }
             if spill != 0 { let _ = rt_try_free(spill) }
             if rt != 0 { pool_fork_abort_trap(page, live, rt) }
@@ -9923,7 +9975,10 @@ priv fn pool_inject_with(
         if t - h >= INJ_SLOTS {
             std.rt.mutex_unlock_at(lock_a, owner_a);
             if dup_ring != 0 {
-                let _ = rt_try_run(rt_job_parts_fn(|| -> () { rt_host_free(dup_ring) }))
+                let from_hook: bool = ring_hook.0 != 0;
+                let _ = rt_try_run(rt_job_parts_fn(|| -> () {
+                    if from_hook { rt_host_free(dup_ring) } else { pool_ring_free(dup_ring, (INJ_SLOTS << 6) + (INJ_SLOTS << 3)) }
+                }))
             }
             if spill != 0 { let _ = rt_try_free(spill) }
             return false
@@ -9947,7 +10002,10 @@ priv fn pool_inject_with(
     std.rt.atomic_store_at<u64>(page + INJ_TAIL_OFF, next_t, std.sync.Ordering.Release);
     std.rt.mutex_unlock_at(lock_a, owner_a);
     if dup_ring != 0 {
-        let _ = rt_try_run(rt_job_parts_fn(|| -> () { rt_host_free(dup_ring) }))
+        let from_hook: bool = ring_hook.0 != 0;
+        let _ = rt_try_run(rt_job_parts_fn(|| -> () {
+            if from_hook { rt_host_free(dup_ring) } else { pool_ring_free(dup_ring, (INJ_SLOTS << 6) + (INJ_SLOTS << 3)) }
+        }))
     }
     std.sync.fence(std.sync.Ordering.SeqCst);
     if page == std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_PAGE), std.sync.Ordering.Acquire) {
