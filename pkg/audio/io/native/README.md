@@ -30,8 +30,19 @@ Opt-in native audio host package (`namespace audio.io.native`) implementing `aud
     raw-pointer UAF on concurrent `close`). If `AudioOutputUnitStop`, `AudioUnitUninitialize`,
     or `AudioComponentInstanceDispose` fails, callback-visible state is quarantined (with bounded
     admission and non-RT retry on later opens/closes) instead of freed.
-  - **Windows / WebAssembly:** Windows still compiles `audio_stub.c`; WebAssembly short-circuits
-    to `Error.Unsupported`.
+  - **Windows:** `win/audio_win.c` (shared-mode event-driven WASAPI via `COBJMACROS`, linking
+    `ole32` and `uuid` with inline `static const` GUIDs). All COM and WASAPI calls run on each
+    stream's dedicated `COINIT_MULTITHREADED` worker thread (never on the caller's thread, which
+    may be STA), with `open_timeout_ms` waiting and the same 8-permit in-flight/orphan cap
+    (timed-out opens detach via `CloseHandle`, never `TerminateThread`). Supports 32-bit IEEE
+    float, 16-bit PCM, and `WAVE_FORMAT_EXTENSIBLE` float32/PCM16 mix formats (reporting the
+    device's actual negotiated rate and channel count), drains all queued capture packets per
+    wake to tolerate stale WASAPI events, writes zero float32 frames without reading `data` when
+    `AUDCLNT_BUFFERFLAGS_SILENT` is set, and maps device loss to `Error.DeviceDisconnected`.
+    Note: the C11 state machine is verified on Linux via `-DBLOOD_AUDIO_TEST_HOOKS` (including
+    ASan/UBSan/LSan and TSan); Windows SDK `<audioclient.h>` compilation requires a Windows host
+    or Windows runner (`.github/workflows/windows.yml` does not run `pkg/audio/**` on PRs).
+  - **WebAssembly:** Short-circuits to `Error.Unsupported`.
 - **macOS verification note:** Tests emit no audio and never open the default output device or
   prompt TCC. In `mac/audio_macos_test.m` (`-DBLOOD_AUDIO_TEST_HOOKS`), missing or `NULL` hook
   providers fail closed and the real-UID translation check traps any unexpected `AudioUnit`
@@ -63,7 +74,8 @@ Opt-in native audio host package (`namespace audio.io.native`) implementing `aud
   backend, hook-based C11 tests, and Blood harness.
 - `mac/audio_macos.m`, `mac/audio_macos_test.m`, `mac_tests.blood` — macOS CoreAudio AUHAL +
   AVFoundation backend, hook-based Objective-C/C11 tests, and Blood harness.
-- `audio_stub.c` — `Unsupported` stub exporting all 7 `blood_audio_*` symbols.
+- `win/audio_win.c`, `win/audio_win_test.c`, `win_tests.blood` — Windows shared-mode WASAPI
+  backend, host-compilable hook-based C11 tests, and Blood harness.
 - `audio_ring_test.c`, `audio_table_test.c` — standalone C11 concurrency, wraparound, and ABA tests.
 - `abi_tests.blood`, `live_tests.blood` — ABI parity, C11 compilation, validation, and harness tests.
 
