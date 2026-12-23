@@ -830,7 +830,7 @@ printf 'pub fn foo<T: std.Clone>(v: Vec<T>) -> T\n' > "$repo/std/foo.blood"
 git -C "$repo" add std/foo.blood
 if (cd "$repo" && sh "$tool" --strict >"$out" 2>&1); then
     no "Check #11 rejects unlisted silent-clone pub fn (expected failure, got exit 0)"
-elif grep -qF "std/foo.blood:1: foo" "$out" && grep -qF "docs/std-naming.md" "$out"; then
+elif grep -qF "std/foo.blood:1: foo" "$out" && grep -qF "docs/lexicon.md" "$out"; then
     ok "Check #11 rejects unlisted silent-clone pub fn"
 else
     no "Check #11 rejects unlisted silent-clone pub fn (output mismatch)"
