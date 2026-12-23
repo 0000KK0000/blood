@@ -1,0 +1,624 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change. Uses `std.crypto` (SHA-256, HMAC-SHA-256, `Wipe`), which is pre-alpha and
+/// unaudited. `s3.sigv4` is not covered by BINSEC/Rel or `ctgrind`; runtime traps skip `defer`
+/// wipes, and `--dev` builds skip constant-time guarantees.
+///
+/// Validation, RFC 3986 URI encoding, path normalization, canonical header/query formatting, and
+/// ISO 8601 basic UTC date formatting for AWS Signature Version 4.
+namespace s3.sigv4;
+
+priv struct HeaderEntry {
+    priv name: str,
+    priv value: str,
+    priv index: u64,
+}
+
+priv struct QueryEntry {
+    priv key: str,
+    priv value: str,
+}
+
+priv struct CanonicalHeaders {
+    priv canonical: str,
+    priv signed: str,
+    priv has_content_sha256: bool,
+}
+
+priv struct CanonicalPath {
+    priv canonical: str,
+    priv wire: str,
+}
+
+priv struct HeaderContext {
+    priv host: str,
+    priv amz_date: str,
+    priv content_sha256: str,
+    priv inject_amz_date: bool,
+    priv inject_content_sha256: bool,
+    priv inject_session_token: bool,
+}
+
+/// Appends `input` URI-encoded per AWS SigV4: RFC 3986 §2.3 unreserved bytes
+/// (`A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, `~`) are preserved and every other byte is emitted as
+/// uppercase `%XX`. When `encode_slash` is `false`, `/` is also preserved.
+pub fn uri_encode_into(input: str, encode_slash: bool, mut out: str) {
+    if encode_slash {
+        std.url.encode_component(mut out, input)
+        return
+    }
+    let bs: [u8] = input
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == 47u8 {
+            if i > start {
+                std.url.encode_component_bytes(mut out, bs[start..i])
+            }
+            out.push("/")
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < bs.len {
+        std.url.encode_component_bytes(mut out, bs[start..bs.len])
+    }
+}
+
+/// Returns `input` URI-encoded per AWS SigV4 (see [[uri_encode_into]]).
+pub fn uri_encode(input: str, encode_slash: bool) -> str {
+    let out: str = std.text.with_capacity(input.len())
+    uri_encode_into(input, encode_slash, mut out)
+    out
+}
+
+/// Formats `now` in UTC as the SigV4 ISO 8601 basic timestamp `YYYYMMDDTHHMMSSZ`.
+pub fn format_amz_date(now: std.time.Timestamp) -> str {
+    std.time.format_civil(std.time.utc(now), "%Y%m%dT%H%M%SZ")
+}
+
+/// Formats `now` in UTC as the SigV4 credential-scope date stamp `YYYYMMDD`.
+pub fn format_date_stamp(now: std.time.Timestamp) -> str {
+    std.time.format_civil(std.time.utc(now), "%Y%m%d")
+}
+
+priv fn checked_add_limit(total: u64, add: u64, max: u64) -> u64 fails { Error } {
+    if add > std.u64.MAX - total {
+        fail .LimitExceeded { seen: std.u64.MAX, max: max }
+    }
+    let next: u64 = total + add
+    if next > max {
+        fail .LimitExceeded { seen: next, max: max }
+    }
+    next
+}
+
+priv fn is_tchar(b: u8) -> bool {
+    if std.text.is_ascii_alnum(b) {
+        return true
+    }
+    b == 33u8 || b == 35u8 || b == 36u8 || b == 37u8 || b == 38u8 || b == 39u8 || b == 42u8
+        || b == 43u8 || b == 45u8 || b == 46u8 || b == 94u8 || b == 95u8 || b == 96u8
+        || b == 124u8 || b == 126u8
+}
+
+priv fn is_scope_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8
+}
+
+/// RFC 3986 `pchar` (excluding `pct-encoded`, handled separately) plus `/`.
+priv fn is_wire_path_byte(b: u8) -> bool {
+    if std.text.is_ascii_alnum(b) {
+        return true
+    }
+    b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 || b == 47u8 || b == 58u8 || b == 64u8
+        || b == 33u8 || b == 36u8 || b == 38u8 || b == 39u8 || b == 40u8 || b == 41u8 || b == 42u8
+        || b == 43u8 || b == 44u8 || b == 59u8 || b == 61u8
+}
+
+priv fn is_regname_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 45u8 || b == 46u8 || b == 95u8
+}
+
+priv fn is_ows(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn is_reserved_presign_param(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "X-Amz-Algorithm")
+        || std.text.eq_ignore_ascii_case(name, "X-Amz-Credential")
+        || std.text.eq_ignore_ascii_case(name, "X-Amz-Date")
+        || std.text.eq_ignore_ascii_case(name, "X-Amz-Expires")
+        || std.text.eq_ignore_ascii_case(name, "X-Amz-SignedHeaders")
+        || std.text.eq_ignore_ascii_case(name, "X-Amz-Security-Token")
+        || std.text.eq_ignore_ascii_case(name, "X-Amz-Signature")
+}
+
+priv fn validate_scope_part(value: str, empty_detail: str, bad_detail: str) fails { Error } {
+    if value.is_empty() {
+        fail .InvalidScope { detail: empty_detail.clone() }
+    }
+    if value.len() > MAX_SCOPE_PART_LEN {
+        fail .LimitExceeded { seen: value.len(), max: MAX_SCOPE_PART_LEN }
+    }
+    let bs: [u8] = value
+    for i in 0u64..bs.len {
+        if !is_scope_byte(bs[i]) {
+            fail .InvalidScope { detail: bad_detail.clone() }
+        }
+    }
+}
+
+priv fn validate_method(method: str) fails { Error } {
+    if method.is_empty() {
+        fail .InvalidMethod { method: "" }
+    }
+    if method.len() > MAX_METHOD_LEN {
+        fail .LimitExceeded { seen: method.len(), max: MAX_METHOD_LEN }
+    }
+    let bs: [u8] = method
+    for i in 0u64..bs.len {
+        if !is_tchar(bs[i]) {
+            fail .InvalidMethod { method: method.clone() }
+        }
+    }
+}
+
+priv fn is_valid_port(bs: [u8], from: u64) -> bool {
+    if from >= bs.len {
+        return false
+    }
+    let count: u64 = bs.len - from
+    if count > 5u64 || (count > 1u64 && bs[from] == 48u8) {
+        return false
+    }
+    let port: u64 = 0u64
+    for i in from..bs.len {
+        let b: u8 = bs[i]
+        if !std.text.is_ascii_digit(b) {
+            return false
+        }
+        port = port * 10u64 + (b - 48u8).to_u64()
+    }
+    port >= 1u64 && port <= 65_535u64
+}
+
+priv fn validate_host(host: str) fails { Error } {
+    if host.is_empty() {
+        fail .InvalidHost { host: "" }
+    }
+    if host.len() > MAX_HOST_LEN {
+        fail .LimitExceeded { seen: host.len(), max: MAX_HOST_LEN }
+    }
+    let bs: [u8] = host
+    if bs[0] == 91u8 {
+        let close: Option<u64> = .None
+        for i in 1u64..bs.len {
+            if bs[i] == 93u8 {
+                close = .Some(i)
+                break
+            }
+        }
+        let .Some(end) = close else {
+            fail .InvalidHost { host: host.clone() }
+        }
+        if end == 1u64 {
+            fail .InvalidHost { host: host.clone() }
+        }
+        let parsed = try std.sys.Ipv6Addr.parse_bytes(bs[1u64..end])
+        if parsed.is_err() {
+            fail .InvalidHost { host: host.clone() }
+        }
+        if end + 1u64 < bs.len {
+            if bs[end + 1u64] != 58u8 || !is_valid_port(bs, end + 2u64) {
+                fail .InvalidHost { host: host.clone() }
+            }
+        }
+        return
+    }
+    let colon: Option<u64> = .None
+    for i in 0u64..bs.len {
+        let b: u8 = bs[i]
+        if b == 58u8 {
+            colon = .Some(i)
+            break
+        }
+        if !is_regname_byte(b) {
+            fail .InvalidHost { host: host.clone() }
+        }
+    }
+    if colon is .Some(at) {
+        if at == 0u64 || !is_valid_port(bs, at + 1u64) {
+            fail .InvalidHost { host: host.clone() }
+        }
+    }
+}
+
+priv fn validate_path(path: str, require_wire_ascii: bool) fails { Error } {
+    if path.len() > MAX_PATH_LEN {
+        fail .LimitExceeded { seen: path.len(), max: MAX_PATH_LEN }
+    }
+    let bs: [u8] = path
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b: u8 = bs[i]
+        if b < 32u8 || b == 127u8 || b == 63u8 || b == 35u8 || b == 92u8 {
+            fail .InvalidPath { detail: "path contains a disallowed control, query, fragment, or backslash byte" }
+        }
+        if require_wire_ascii {
+            if b == 37u8 {
+                if i + 2u64 >= bs.len || !std.text.is_ascii_hexdigit(bs[i + 1u64]) || !std.text.is_ascii_hexdigit(bs[i + 2u64]) {
+                    fail .InvalidPath { detail: "path contains a malformed percent escape" }
+                }
+                i += 3u64
+                continue
+            }
+            if !is_wire_path_byte(b) {
+                fail .InvalidPath { detail: "path contains a byte outside the RFC 3986 path grammar" }
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn ensure_leading_slash(path: str) -> str {
+    if path.is_empty() {
+        return "/"
+    }
+    if path.byte(0u64) == 47u8 {
+        return path.clone()
+    }
+    let out: str = std.text.with_capacity(path.len() + 1u64)
+    out.push("/")
+    out.push(path)
+    out
+}
+
+priv fn span_is_dot(bs: [u8], start: u64, end: u64) -> bool {
+    end == start + 1u64 && bs[start] == 46u8
+}
+
+priv fn span_is_dot_dot(bs: [u8], start: u64, end: u64) -> bool {
+    end == start + 2u64 && bs[start] == 46u8 && bs[start + 1u64] == 46u8
+}
+
+priv fn canonicalize_path(path: str, mode: PathMode, require_wire_ascii: bool) -> CanonicalPath fails { Error } {
+    let strict_ascii: bool = require_wire_ascii || (mode is .Literal)
+    validate_path(path, strict_ascii)?
+    let wire: str = ensure_leading_slash(path)
+    match mode {
+        .Literal => CanonicalPath { canonical: wire.clone(), wire: wire },
+        .NormalizeEncode => {
+            let bs: [u8] = path
+            let trailing_slash: bool = !path.is_empty() && bs[bs.len - 1u64] == 47u8
+            let segments: Vec<(u64, u64)> = []
+            let i: u64 = 0u64
+            while i < bs.len {
+                while i < bs.len && bs[i] == 47u8 {
+                    i += 1u64
+                }
+                if i >= bs.len {
+                    break
+                }
+                let start: u64 = i
+                while i < bs.len && bs[i] != 47u8 {
+                    i += 1u64
+                }
+                if span_is_dot(bs, start, i) {
+                    if i == bs.len {
+                        trailing_slash = true
+                    }
+                } else if span_is_dot_dot(bs, start, i) {
+                    if !segments.is_empty() {
+                        let _ = segments.pop() catch { NotFound => (0u64, 0u64) }
+                    }
+                    if i == bs.len {
+                        trailing_slash = true
+                    }
+                } else {
+                    segments.push((start, i))
+                }
+            }
+            if segments.is_empty() {
+                return CanonicalPath { canonical: "/", wire: wire }
+            }
+            let out: str = std.text.with_capacity(path.len() + 1u64)
+            for s in 0u64..segments.len() {
+                let (seg_start, seg_end): (u64, u64) = segments[s]
+                out.push("/")
+                std.url.encode_component_bytes(mut out, bs[seg_start..seg_end])
+            }
+            if trailing_slash {
+                out.push("/")
+            }
+            CanonicalPath { canonical: out, wire: wire }
+        },
+    }
+}
+
+priv fn validate_header_name(name: str) fails { Error } {
+    if name.is_empty() {
+        fail .InvalidHeader { name: "", detail: "header name must not be empty" }
+    }
+    if name.len() > MAX_HEADER_NAME_LEN {
+        fail .LimitExceeded { seen: name.len(), max: MAX_HEADER_NAME_LEN }
+    }
+    let bs: [u8] = name
+    for i in 0u64..bs.len {
+        if !is_tchar(bs[i]) {
+            fail .InvalidHeader { name: name.clone(), detail: "header name contains a non-token byte" }
+        }
+    }
+}
+
+priv fn validate_header_value(lower_name: str, value: str) fails { Error } {
+    if value.len() > MAX_HEADER_VALUE_LEN {
+        fail .LimitExceeded { seen: value.len(), max: MAX_HEADER_VALUE_LEN }
+    }
+    let bs: [u8] = value
+    for i in 0u64..bs.len {
+        let b: u8 = bs[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 || (b < 32u8 && b != 9u8) || b == 127u8 {
+            fail .InvalidHeader { name: lower_name.clone(), detail: "header value contains CR, LF, NUL, or control byte" }
+        }
+    }
+}
+
+/// Trims leading and trailing SP/HTAB and collapses interior runs of SP/HTAB to a single SP.
+priv fn normalize_header_value(value: str) -> str {
+    let bs: [u8] = value
+    let start: u64 = 0u64
+    let end: u64 = bs.len
+    while start < end && is_ows(bs[start]) {
+        start += 1u64
+    }
+    while end > start && is_ows(bs[end - 1u64]) {
+        end -= 1u64
+    }
+    if start == end {
+        return ""
+    }
+    let out: str = std.text.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        if is_ows(bs[i]) {
+            out.push(" ")
+            while i < end && is_ows(bs[i]) {
+                i += 1u64
+            }
+        } else {
+            let run_start: u64 = i
+            while i < end && !is_ows(bs[i]) {
+                i += 1u64
+            }
+            out.push(value[run_start..i])
+        }
+    }
+    out
+}
+
+priv fn compare_header_entries(a: HeaderEntry, b: HeaderEntry) -> Ordering {
+    let ord: Ordering = std.text.cmp(a.name, b.name)
+    match ord {
+        .Equal => {
+            if a.index < b.index { .Less }
+            else if a.index > b.index { .Greater }
+            else { .Equal }
+        },
+        .Less => .Less,
+        .Greater => .Greater,
+    }
+}
+
+priv fn wipe_header_token(mut entries: Vec<HeaderEntry>) {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].name == "x-amz-security-token" {
+            let v: str = std.mem.replace(mut entries[i].value, "")
+            std.text.zeroize(mut v)
+        }
+        i += 1u64
+    }
+}
+
+priv fn wipe_query_token(mut entries: Vec<QueryEntry>) {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].key == "X-Amz-Security-Token" {
+            let v: str = std.mem.replace(mut entries[i].value, "")
+            std.text.zeroize(mut v)
+        }
+        i += 1u64
+    }
+}
+
+priv fn build_canonical_headers(
+    headers: [(str, str)],
+    creds: Credentials,
+    context: HeaderContext,
+) -> CanonicalHeaders fails { Error } {
+    if headers.len() > MAX_HEADERS {
+        fail .LimitExceeded { seen: headers.len(), max: MAX_HEADERS }
+    }
+    let total_bytes: u64 = 0u64
+    let entries: Vec<HeaderEntry> = Vec.with_capacity<HeaderEntry>(headers.len() + 4u64)
+    let next_index: u64 = 0u64
+    let has_caller_host: bool = false
+    let has_content_sha256: bool = false
+    let has_amz_date: bool = false
+    let has_session_token: bool = creds.has_session_token()
+    defer {
+        if context.inject_session_token && has_session_token {
+            wipe_header_token(mut entries)
+        }
+    }
+
+    for i in 0u64..headers.len() {
+        let (raw_name, raw_value): (str, str) = headers[i]
+        validate_header_name(raw_name)?
+        let lower_name: str = std.text.lower(raw_name)
+        validate_header_value(lower_name, raw_value)?
+        let pair_len: u64 = checked_add_limit(raw_name.len(), raw_value.len(), MAX_TOTAL_HEADER_BYTES)?
+        total_bytes = checked_add_limit(total_bytes, pair_len, MAX_TOTAL_HEADER_BYTES)?
+        let norm_value: str = normalize_header_value(raw_value)
+
+        if lower_name == "authorization" {
+            fail .InvalidHeader { name: lower_name, detail: "authorization header must not be supplied" }
+        }
+        if lower_name == "host" {
+            if norm_value != context.host {
+                fail .InvalidHeader { name: lower_name, detail: "host header conflicts with request host" }
+            }
+            if has_caller_host {
+                fail .InvalidHeader { name: lower_name, detail: "duplicate managed host header" }
+            }
+            has_caller_host = true
+        } else if lower_name == "x-amz-date" {
+            if norm_value != context.amz_date {
+                fail .InvalidHeader { name: lower_name, detail: "x-amz-date header conflicts with signing timestamp" }
+            }
+            if has_amz_date {
+                fail .InvalidHeader { name: lower_name, detail: "duplicate managed x-amz-date header" }
+            }
+            has_amz_date = true
+            entries.push(HeaderEntry { name: lower_name, value: norm_value, index: next_index })
+            next_index += 1u64
+        } else if lower_name == "x-amz-content-sha256" {
+            if norm_value != context.content_sha256 {
+                fail .InvalidHeader { name: lower_name, detail: "x-amz-content-sha256 header conflicts with payload hash" }
+            }
+            if has_content_sha256 {
+                fail .InvalidHeader { name: lower_name, detail: "duplicate managed x-amz-content-sha256 header" }
+            }
+            has_content_sha256 = true
+            entries.push(HeaderEntry { name: lower_name, value: norm_value, index: next_index })
+            next_index += 1u64
+        } else if lower_name == "x-amz-security-token" && has_session_token {
+            fail .InvalidHeader { name: lower_name, detail: "x-amz-security-token is managed by session credentials" }
+        } else {
+            entries.push(HeaderEntry { name: lower_name, value: norm_value, index: next_index })
+            next_index += 1u64
+        }
+    }
+
+    entries.push(HeaderEntry { name: "host", value: context.host.clone(), index: next_index })
+    next_index += 1u64
+    if context.inject_amz_date && !has_amz_date {
+        entries.push(HeaderEntry { name: "x-amz-date", value: context.amz_date.clone(), index: next_index })
+        next_index += 1u64
+    }
+    if context.inject_content_sha256 && !has_content_sha256 {
+        entries.push(HeaderEntry { name: "x-amz-content-sha256", value: context.content_sha256.clone(), index: next_index })
+        next_index += 1u64
+    }
+    if context.inject_session_token {
+        if creds.session_token() is .Some(tok) {
+            entries.push(HeaderEntry { name: "x-amz-security-token", value: tok.expose().to_owned(), index: next_index })
+        }
+    }
+
+    entries.sort_by { a, b => compare_header_entries(a, b) }
+
+    let canonical: str = std.text.with_capacity(total_bytes + 128u64)
+    let signed: str = std.text.with_capacity(entries.len() * 16u64)
+    let idx: u64 = 0u64
+    let first_header: bool = true
+    while idx < entries.len() {
+        let name: str = entries[idx].name.clone()
+        if !first_header {
+            signed.push(";")
+        }
+        first_header = false
+        signed.push(name)
+        canonical.push(name)
+        canonical.push(":")
+        canonical.push(entries[idx].value)
+        idx += 1u64
+        while idx < entries.len() && entries[idx].name == name {
+            canonical.push(",")
+            canonical.push(entries[idx].value)
+            idx += 1u64
+        }
+        canonical.push("\n")
+    }
+    CanonicalHeaders {
+        canonical: canonical,
+        signed: signed,
+        has_content_sha256: has_content_sha256 || context.inject_content_sha256,
+    }
+}
+
+priv fn validate_caller_query(query: [(str, str)], reject_reserved: bool) -> u64 fails { Error } {
+    if query.len() > MAX_QUERY_PARAMS {
+        fail .LimitExceeded { seen: query.len(), max: MAX_QUERY_PARAMS }
+    }
+    let total_bytes: u64 = 0u64
+    for i in 0u64..query.len() {
+        let (k, v): (str, str) = query[i]
+        if reject_reserved && is_reserved_presign_param(k) {
+            fail .ReservedQueryParam { name: k.clone() }
+        }
+        let pair_len: u64 = checked_add_limit(k.len(), v.len(), MAX_QUERY_BYTES)?
+        total_bytes = checked_add_limit(total_bytes, pair_len, MAX_QUERY_BYTES)?
+    }
+    total_bytes
+}
+
+priv fn compare_query_entries(a: QueryEntry, b: QueryEntry) -> Ordering {
+    let ord: Ordering = std.text.cmp(a.key, b.key)
+    match ord {
+        .Equal => std.text.cmp(a.value, b.value),
+        .Less => .Less,
+        .Greater => .Greater,
+    }
+}
+
+priv fn encode_query_pair(key: str, value: str) -> QueryEntry {
+    QueryEntry {
+        key: uri_encode(key, true),
+        value: uri_encode(value, true),
+    }
+}
+
+priv fn build_canonical_query(
+    query: [(str, str)],
+    extra: [(str, str)],
+    total_caller_bytes: u64,
+) -> str {
+    let count: u64 = query.len() + extra.len()
+    if count == 0u64 {
+        return ""
+    }
+    let entries: Vec<QueryEntry> = Vec.with_capacity<QueryEntry>(count)
+    defer {
+        if !extra.is_empty() {
+            wipe_query_token(mut entries)
+        }
+    }
+    for i in 0u64..query.len() {
+        let (k, v): (str, str) = query[i]
+        entries.push(encode_query_pair(k, v))
+    }
+    for i in 0u64..extra.len() {
+        let (k, v): (str, str) = extra[i]
+        entries.push(encode_query_pair(k, v))
+    }
+    entries.sort_by { a, b => compare_query_entries(a, b) }
+    let out: str = std.text.with_capacity(total_caller_bytes + extra.len() * 32u64 + count * 2u64)
+    for i in 0u64..entries.len() {
+        if i > 0u64 {
+            out.push("&")
+        }
+        out.push(entries[i].key)
+        out.push("=")
+        out.push(entries[i].value)
+    }
+    out
+}
+
+priv fn payload_hash_hex(payload: PayloadHash, default_unsigned: bool) -> str {
+    match payload {
+        .Sha256 { digest } => std.enc.hex_32(digest),
+        .Unsigned => UNSIGNED_PAYLOAD,
+        .Auto => if default_unsigned { UNSIGNED_PAYLOAD } else { EMPTY_SHA256_HEX },
+    }
+}
