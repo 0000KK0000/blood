@@ -1460,6 +1460,90 @@ static int blood_android_handle_motion(
     }
 }
 
+static uint32_t blood_android_map_mods(int32_t meta);
+
+// Android character key codes name the unshifted key. Keep this mapping ahead of the named-key
+// switch so ordinary text, shortcut chords, and releases all share one lowercase base key.
+static int32_t blood_android_base_character(int32_t key_code) {
+    if (key_code >= AKEYCODE_A && key_code <= AKEYCODE_Z) {
+        return 'a' + (key_code - AKEYCODE_A);
+    }
+    if (key_code >= AKEYCODE_0 && key_code <= AKEYCODE_9) {
+        return '0' + (key_code - AKEYCODE_0);
+    }
+    switch (key_code) {
+        case AKEYCODE_SPACE:         return UI_KEY_SPACE;
+        case AKEYCODE_GRAVE:         return '`';
+        case AKEYCODE_MINUS:         return '-';
+        case AKEYCODE_EQUALS:        return '=';
+        case AKEYCODE_LEFT_BRACKET:  return '[';
+        case AKEYCODE_RIGHT_BRACKET: return ']';
+        case AKEYCODE_BACKSLASH:     return '\\';
+        case AKEYCODE_SEMICOLON:     return ';';
+        case AKEYCODE_APOSTROPHE:    return '\'';
+        case AKEYCODE_SLASH:         return '/';
+        case AKEYCODE_COMMA:         return ',';
+        case AKEYCODE_PERIOD:        return '.';
+        case AKEYCODE_AT:            return '@';
+        case AKEYCODE_PLUS:          return '+';
+        case AKEYCODE_STAR:          return '*';
+        case AKEYCODE_POUND:         return '#';
+        default:                     return 0;
+    }
+}
+
+static int32_t blood_android_text_character(int32_t key_code, int32_t meta, int32_t base) {
+    bool shifted = (meta & AMETA_SHIFT_ON) != 0;
+    if (key_code >= AKEYCODE_A && key_code <= AKEYCODE_Z) {
+        bool caps = (meta & AMETA_CAPS_LOCK_ON) != 0;
+        return shifted != caps ? base - ('a' - 'A') : base;
+    }
+    if (!shifted) return base;
+    if (key_code >= AKEYCODE_0 && key_code <= AKEYCODE_9) {
+        static const char shifted_digits[] = ")!@#$%^&*(";
+        return shifted_digits[key_code - AKEYCODE_0];
+    }
+    switch (base) {
+        case '`':  return '~';
+        case '-':   return '_';
+        case '=':   return '+';
+        case '[':   return '{';
+        case ']':   return '}';
+        case '\\': return '|';
+        case ';':   return ':';
+        case '\'': return '"';
+        case '/':   return '?';
+        case ',':   return '<';
+        case '.':   return '>';
+        default:    return base;
+    }
+}
+
+static int blood_android_handle_character_key(
+    BloodAndroidHost *host, const AInputEvent *ev, uint32_t kind, int32_t base) {
+    int32_t key_code = AKeyEvent_getKeyCode(ev);
+    int32_t meta = AKeyEvent_getMetaState(ev);
+    uint32_t mods = blood_android_map_mods(meta);
+    if (kind == BLOOD_ANDROID_EV_KEY && AKeyEvent_getRepeatCount(ev) > 0) {
+        mods |= UI_MOD_REPEAT;
+    }
+    int32_t scan_code = AKeyEvent_getScanCode(ev);
+    uint64_t now_ns = blood_android_event_ns(AKeyEvent_getEventTime(ev));
+
+    // Space is a named key on every host. Other Ctrl/Meta/Alt chords are shortcuts, never text;
+    // their key is the lowercase unshifted character even when Shift is held.
+    bool shortcut = (mods & (UI_MOD_CMD | UI_MOD_CTRL | UI_MOD_OPT)) != 0u;
+    if (kind == BLOOD_ANDROID_EV_KEY_UP || base == UI_KEY_SPACE || shortcut) {
+        (void)blood_android_dispatch_pinned(
+            host, kind, mods, base, scan_code, now_ns, NULL, 0, false);
+    } else {
+        int32_t ch = blood_android_text_character(key_code, meta, base);
+        (void)blood_android_dispatch_pinned(
+            host, BLOOD_ANDROID_EV_TEXT, mods, 0, ch, now_ns, NULL, 0, false);
+    }
+    return 1;
+}
+
 static uint32_t blood_android_map_mods(int32_t meta) {
     uint32_t mods = 0u;
     // Match pkg/ui/window/core.blood (Ctrl -> UI_MOD_CMD, Meta -> UI_MOD_CTRL on non-Apple hosts).
@@ -1481,8 +1565,14 @@ static int blood_android_handle_key(BloodAndroidHost *host, const AInputEvent *e
         return 0;
     }
 
+    int32_t key_code = AKeyEvent_getKeyCode(ev);
+    int32_t base = blood_android_base_character(key_code);
+    if (base != 0) {
+        return blood_android_handle_character_key(host, ev, kind, base);
+    }
+
     int32_t wire_key = 0;
-    switch (AKeyEvent_getKeyCode(ev)) {
+    switch (key_code) {
         case AKEYCODE_ENTER:
         case AKEYCODE_NUMPAD_ENTER: wire_key = UI_KEY_ENTER; break;
         case AKEYCODE_TAB:          wire_key = UI_KEY_TAB; break;
