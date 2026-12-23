@@ -2389,6 +2389,141 @@ assert_ok "duplicate output error names duplicate output target" grep -q 'refusi
 assert_ok "duplicate output preserves existing share sentinel" test -f "$sens_share/skill/old-dir/sentinel"
 assert_ok "duplicate output preserves existing share file" test -f "$sens_share/skill/keep.txt"
 
+
+# --- 16. release metadata parity (.github/release/lib.sh) ------------------------------------
+rel_lib=$root/.github/release/lib.sh
+rel_plan=$root/.github/release/compiler-plan.sh
+if [ -f "$rel_lib" ] && [ -f "$rel_plan" ] && command -v jq >/dev/null 2>&1; then
+    run_ok "release metadata parity passes on live repo (--allow-older-seed)" \
+        bash -c '. "$1" && check_release_metadata_parity --allow-older-seed --root "$2" --skill "$2/skills/blood/SKILL.md"' \
+        _ "$rel_lib" "$root"
+
+    p_root=$work/parity-root
+    mkdir -p "$p_root/compiler/ir" "$p_root/.github/release" "$p_root/skills/blood" "$p_root/releases" "$p_root/staged" || exit 2
+    cp "$rel_lib" "$rel_plan" "$p_root/.github/release/" || exit 2
+    p_sha=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+    write_p_ver() {
+        printf 'pub const BLOOD_VERSION_MAJOR: u16 = %su16\npub const BLOOD_VERSION_MINOR: u16 = %su16\npub const BLOOD_VERSION_PATCH: u16 = %su16\n' \
+            "$1" "$2" "$3" > "$p_root/compiler/ir/version.blood" || exit 2
+    }
+    write_p_seed() {
+        printf '{"tag":"v%s","sha256":{"linux-x86_64":"%s","macos-arm64":"%s"}}\n' \
+            "$1" "$p_sha" "$p_sha" > "$p_root/.github/release/seed.json" || exit 2
+    }
+    write_p_skill() {
+        printf 'The `v%s` snapshot matches the syntax below.\n  ver=%s\n' "$2" "$2" > "$1" || exit 2
+    }
+    write_p_ver 0 0 20
+    write_p_seed 0.0.20
+    write_p_skill "$p_root/skills/blood/SKILL.md" 0.0.20
+    write_p_skill "$p_root/staged/SKILL.md" 0.0.20
+    printf '# Release v0.0.20\n\nNotes.\n' > "$p_root/releases/v0.0.20.md" || exit 2
+    printf '# Release v0.0.19\n\nNotes.\n' > "$p_root/releases/v0.0.19.md" || exit 2
+    git init -q "$p_root" || exit 2
+    git -C "$p_root" add .github compiler skills releases || exit 2
+    git -C "$p_root" -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q -m 'parity fixture' || exit 2
+
+    run_ok "semver_cmp orders equal and multi-digit versions" \
+        bash -c '. "$1" && [ "$(semver_cmp 0.0.9 0.0.10)" = -1 ] && [ "$(semver_cmp 0.10.0 0.2.0)" = 1 ] && [ "$(semver_cmp 1.2.3 1.2.3)" = 0 ]' \
+        _ "$rel_lib"
+
+    p_crlf=$work/parity-crlf
+    mkdir -p "$p_crlf/compiler/ir" || exit 2
+    printf 'pub const BLOOD_VERSION_MAJOR: u16 = 0u16\r\npub const BLOOD_VERSION_MINOR: u16 = 0u16\r\npub const BLOOD_VERSION_PATCH: u16 = 20u16\r\n' \
+        > "$p_crlf/compiler/ir/version.blood" || exit 2
+    run_ok "compiler_version reads CRLF version.blood" \
+        bash -c '. "$1" && [ "$(compiler_version "$2")" = "0.0.20" ]' _ "$rel_lib" "$p_crlf"
+
+    run_ok "strict parity passes when version, seed, skill, staged skill, and notes agree" \
+        bash -c '. "$1" && check_release_metadata_parity --root "$2" --skill "$2/skills/blood/SKILL.md" --staged-skill "$2/staged/SKILL.md" --notes "$2/releases/v0.0.20.md"' \
+        _ "$rel_lib" "$p_root"
+
+    write_p_seed 0.0.19
+    write_p_skill "$p_root/skills/blood/SKILL.md" 0.0.19
+    run_bad "strict parity rejects older seed (0.0.19 < 0.0.20)" \
+        bash -c '. "$1" && check_release_metadata_parity --root "$2" --skill "$2/skills/blood/SKILL.md"' \
+        _ "$rel_lib" "$p_root"
+    assert_ok "strict older-seed error names seed tag" grep -q 'v0.0.19' "$last_err"
+
+    run_ok "allow-older-seed passes pre-release bump when repo skill=seed and staged skill=compiler" \
+        bash -c '. "$1" && check_release_metadata_parity --allow-older-seed --root "$2" --skill "$2/skills/blood/SKILL.md" --staged-skill "$2/staged/SKILL.md" --notes "$2/releases/v0.0.19.md"' \
+        _ "$rel_lib" "$p_root"
+
+    write_p_skill "$p_root/staged/SKILL.md" 0.0.19
+    run_bad "allow-older-seed rejects stale staged SKILL.md (0.0.19 != 0.0.20)" \
+        bash -c '. "$1" && check_release_metadata_parity --allow-older-seed --root "$2" --staged-skill "$2/staged/SKILL.md"' \
+        _ "$rel_lib" "$p_root"
+    assert_ok "stale staged skill error names ver=0.0.20" grep -q 'ver=0.0.20' "$last_err"
+    write_p_skill "$p_root/staged/SKILL.md" 0.0.20
+
+    write_p_seed 0.0.21
+    run_bad "allow-older-seed rejects seed newer than compiler (0.0.21 > 0.0.20)" \
+        bash -c '. "$1" && check_release_metadata_parity --allow-older-seed --root "$2"' \
+        _ "$rel_lib" "$p_root"
+    assert_ok "newer-seed error names newer than compiler" grep -q 'newer than compiler' "$last_err"
+
+    write_p_seed 0.0.20
+    run_bad "parity rejects stale repo SKILL.md ver=0.0.19 against seed v0.0.20" \
+        bash -c '. "$1" && check_release_metadata_parity --root "$2" --skill "$2/skills/blood/SKILL.md"' \
+        _ "$rel_lib" "$p_root"
+
+    printf 'The `v0.0.20` snapshot matches.\n  ver=0.0.20\n  ver=0.0.19\n' > "$p_root/skills/blood/SKILL.md" || exit 2
+    run_bad "parity rejects mixed ver= lines in SKILL.md" \
+        bash -c '. "$1" && check_release_metadata_parity --root "$2" --skill "$2/skills/blood/SKILL.md"' \
+        _ "$rel_lib" "$p_root"
+
+    printf 'The `v0.0.19` snapshot matches.\n  ver=0.0.20\n' > "$p_root/skills/blood/SKILL.md" || exit 2
+    run_bad "parity rejects SKILL.md missing backticked vX.Y.Z reference" \
+        bash -c '. "$1" && check_release_metadata_parity --root "$2" --skill "$2/skills/blood/SKILL.md"' \
+        _ "$rel_lib" "$p_root"
+
+    printf 'The `v0.0.20` snapshot matches.\n  ver=0.0.20' > "$p_root/skills/blood/SKILL.md" || exit 2
+    run_ok "parity accepts SKILL.md with ver= on final line without trailing newline" \
+        bash -c '. "$1" && check_release_metadata_parity --root "$2" --skill "$2/skills/blood/SKILL.md"' \
+        _ "$rel_lib" "$p_root"
+
+    write_p_skill "$p_root/skills/blood/SKILL.md" 0.0.20
+    ln -s "$p_root/.github/release/seed.json" "$work/seed-link.json" || exit 2
+    run_bad "parity rejects symlinked seed.json" \
+        bash -c '. "$1" && check_release_metadata_parity --root "$2" --seed "$3"' \
+        _ "$rel_lib" "$p_root" "$work/seed-link.json"
+
+    run_bad "parity rejects missing archived release notes" \
+        bash -c '. "$1" && check_release_metadata_parity --root "$2" --notes "$2/releases/v9.9.9.md"' \
+        _ "$rel_lib" "$p_root"
+    printf '   \n\t\n' > "$work/empty-notes.md" || exit 2
+    run_bad "parity rejects whitespace-only archived release notes" \
+        bash -c '. "$1" && check_release_metadata_parity --root "$2" --notes "$3"' \
+        _ "$rel_lib" "$p_root" "$work/empty-notes.md"
+    printf 'notes\000here\n' > "$work/nul-notes.md" || exit 2
+    run_bad "parity rejects NUL bytes in archived release notes" \
+        bash -c '. "$1" && check_release_metadata_parity --root "$2" --notes "$3"' \
+        _ "$rel_lib" "$p_root" "$work/nul-notes.md"
+    ln -s "$p_root/releases/v0.0.20.md" "$work/notes-link.md" || exit 2
+    run_bad "parity rejects symlinked archived release notes" \
+        bash -c '. "$1" && check_release_metadata_parity --root "$2" --notes "$3"' \
+        _ "$rel_lib" "$p_root" "$work/notes-link.md"
+
+    run_ok "compiler-plan.sh passes offline on matching public anomalyco/blood fixture" \
+        env -u GITHUB_SHA -u GH_TOKEN -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false \
+        bash "$p_root/.github/release/compiler-plan.sh"
+    rm -f "$p_root/releases/v0.0.20.md"
+    run_bad "compiler-plan.sh rejects missing archived release notes on anomalyco/blood" \
+        env -u GITHUB_SHA -u GH_TOKEN -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false \
+        bash "$p_root/.github/release/compiler-plan.sh"
+    run_ok "compiler-plan.sh skips public archived-notes check when INITIAL_RELEASE=true" \
+        env -u GITHUB_SHA -u GH_TOKEN -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=anomalyco/blood EVENT_REPO_PRIVATE=false INITIAL_RELEASE=true \
+        bash "$p_root/.github/release/compiler-plan.sh"
+    write_p_skill "$p_root/skills/blood/SKILL.md" 0.0.19
+    run_bad "compiler-plan.sh rejects stale SKILL.md offline" \
+        env -u GITHUB_SHA -u GH_TOKEN -u GITHUB_OUTPUT -u GITHUB_STEP_SUMMARY \
+        GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REPOSITORY=example/blood \
+        bash "$p_root/.github/release/compiler-plan.sh"
+fi
+
 printf '\n'
 if [ "$fail" -gt 0 ]; then
     printf 'stage-compiler-share-test: FAILED: %s of %s check(s) failed\n' "$fail" "$total"

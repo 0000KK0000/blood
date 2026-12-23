@@ -130,19 +130,7 @@ stamp_doc_file() {
   stamp_doc_tmp=$tmp_out
   if [ "$kind" = skill ]; then
     rewrite_pins "$ver" "$in" "$tmp_out" "${skill_pins[@]}"
-    awk -v want="ver=$ver" '
-      {
-        line = $0
-        sub(/^[ \t\r]+/, "", line)
-        sub(/[ \t\r]+$/, "", line)
-        if (line ~ /^ver=/) {
-          count++
-          if (line != want) bad = 1
-        }
-      }
-      END { if (count < 1 || bad) exit 1 }
-    ' "$tmp_out" ||
-      die "Stamped $out does not pin ver=$ver on every ver= line."
+    check_skill_ver_lines "$tmp_out" "$ver"
   else
     cat < "$in" > "$tmp_out" || die "Could not copy $in to $out."
   fi
@@ -216,27 +204,6 @@ trap 'rm -rf "$tmp"; if [ -n "${stamp_doc_tmp:-}" ]; then rm -f -- "$stamp_doc_t
 # The files a seed bump touches, by index: the manifest first, then the doc that pins its version.
 seed_path=.github/release/seed.json
 paths=("$seed_path" skills/blood/SKILL.md)
-
-# semver_cmp <a> <b>: compare two X.Y.Z strings, printing -1, 0 or 1.
-semver_cmp() {
-  local -a a b
-  local i x y
-  IFS=. read -r -a a <<< "$1"
-  IFS=. read -r -a b <<< "$2"
-  for i in 0 1 2; do
-    x=$((10#${a[i]:-0}))
-    y=$((10#${b[i]:-0}))
-    if [ "$x" -lt "$y" ]; then
-      printf '%s\n' -1
-      return 0
-    fi
-    if [ "$x" -gt "$y" ]; then
-      printf '%s\n' 1
-      return 0
-    fi
-  done
-  printf '%s\n' 0
-}
 
 # fetch_file <path> <ref> <out>: write <path>'s exact bytes at <ref> to <out>; print its blob SHA.
 fetch_file() {
@@ -355,6 +322,12 @@ normalize_crlf "$tmp/raw.notes" "$tmp/want.notes"
 got_body_sha=$(sha256_of "$tmp/want.notes")
 [ "$got_body_sha" = "$release_body_sha" ] ||
   die "Published release $tag body digest mismatch: got $got_body_sha, expected $release_body_sha."
+
+check_release_metadata_parity \
+  --version "$version" \
+  --seed "$tmp/want.0" \
+  --skill "$tmp/want.1" \
+  --notes "$tmp/want.notes"
 
 set +e
 main_notes_blob=$(fetch_file_opt "$notes_path" "$main_sha" "$tmp/main.notes")

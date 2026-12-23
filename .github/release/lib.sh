@@ -105,6 +105,30 @@ is_semver() {
   [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
 }
 
+# semver_cmp <a> <b>: compare two canonical X.Y.Z strings, printing -1, 0 or 1.
+semver_cmp() {
+  local -a a b
+  local i x y
+  [ $# -eq 2 ] || die "usage: semver_cmp <a> <b>"
+  is_semver "$1" || die "Invalid semver '$1'."
+  is_semver "$2" || die "Invalid semver '$2'."
+  IFS=. read -r -a a <<< "$1"
+  IFS=. read -r -a b <<< "$2"
+  for i in 0 1 2; do
+    x=$((10#${a[i]:-0}))
+    y=$((10#${b[i]:-0}))
+    if [ "$x" -lt "$y" ]; then
+      printf '%s\n' -1
+      return 0
+    fi
+    if [ "$x" -gt "$y" ]; then
+      printf '%s\n' 1
+      return 0
+    fi
+  done
+  printf '%s\n' 0
+}
+
 # is_git_sha <value>: true for 40 lowercase hex characters.
 is_git_sha() {
   [[ "$1" =~ ^[0-9a-f]{40}$ ]]
@@ -269,7 +293,7 @@ compiler_version() {
   _blood_ver_part() {
     awk -v part="$1" '
       $1 == "pub" && $2 == "const" && $3 == "BLOOD_VERSION_" part ":" {
-        v = $6; sub(/u16$/, "", v); print v; found++
+        v = $6; sub(/\r$/, "", v); sub(/u16$/, "", v); print v; found++
       }
       END { exit found == 1 ? 0 : 1 }
     ' "$file"
@@ -280,6 +304,100 @@ compiler_version() {
   ver="$major.$minor.$patch"
   is_semver "$ver" || die "Invalid BLOOD_VERSION '$ver' in $file."
   printf '%s\n' "$ver"
+}
+
+# check_skill_ver_lines <file> <X.Y.Z> [--require-tag-ref]: require <file> to be a regular
+# non-symlink file with no NUL bytes, at least one `ver=` line, and every `ver=` line equal to
+# `ver=<X.Y.Z>` (ignoring surrounding spaces, tabs, and CR). With --require-tag-ref, also require
+# at least one literal `` `v<X.Y.Z>` `` reference.
+check_skill_ver_lines() {
+  local file ver require_tag=false
+  [ $# -eq 2 ] || [ $# -eq 3 ] ||
+    die "usage: check_skill_ver_lines <file> <X.Y.Z> [--require-tag-ref]"
+  file=$1
+  ver=$2
+  is_semver "$ver" || die "Invalid version '$ver' for skill check."
+  if [ $# -eq 3 ]; then
+    [ "$3" = "--require-tag-ref" ] || die "Unknown option '$3' for check_skill_ver_lines."
+    require_tag=true
+  fi
+  [ -f "$file" ] && [ ! -L "$file" ] ||
+    die "Skill file is missing or not a regular non-symlink file: $file."
+  LC_ALL=C tr -d '\000' < "$file" | cmp -s - "$file" ||
+    die "Skill file contains NUL bytes: $file."
+  awk -v want="ver=$ver" '
+    {
+      line = $0
+      sub(/^[ \t\r]+/, "", line)
+      sub(/[ \t\r]+$/, "", line)
+      if (line ~ /^ver=/) {
+        count++
+        if (line != want) bad = 1
+      }
+    }
+    END { if (count < 1 || bad) exit 1 }
+  ' "$file" ||
+    die "$file does not pin ver=$ver on every ver= line."
+  if [ "$require_tag" = true ]; then
+    LC_ALL=C grep -qF -- "\`v$ver\`" "$file" ||
+      die "$file does not reference \`v$ver\`."
+  fi
+}
+
+# check_release_metadata_parity [options]: verify release version parity across
+# compiler/ir/version.blood (or --version), seed.json (or --seed), optional repo SKILL.md
+# (--skill, matched against the seed version), optional staged SKILL.md (--staged-skill, matched
+# against the compiler version), and optional archived release notes (--notes).
+# By default requires seed.json's tag to equal v<compiler_version>; pass --allow-older-seed
+# while cutting a new release (seed.json <= compiler_version, still rejecting seed > compiler).
+check_release_metadata_parity() {
+  local root="." version="" seed="" skill="" staged_skill="" notes="" allow_older_seed=false
+  local seed_tag seed_ver cmp_v
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --root) [ $# -ge 2 ] || die "--root requires a value."; root=$2; shift 2 ;;
+      --version) [ $# -ge 2 ] || die "--version requires a value."; version=$2; shift 2 ;;
+      --seed) [ $# -ge 2 ] || die "--seed requires a value."; seed=$2; shift 2 ;;
+      --skill) [ $# -ge 2 ] || die "--skill requires a value."; skill=$2; shift 2 ;;
+      --staged-skill) [ $# -ge 2 ] || die "--staged-skill requires a value."; staged_skill=$2; shift 2 ;;
+      --notes) [ $# -ge 2 ] || die "--notes requires a value."; notes=$2; shift 2 ;;
+      --allow-older-seed) allow_older_seed=true; shift ;;
+      *) die "Unknown option for check_release_metadata_parity: '$1'." ;;
+    esac
+  done
+  if [ -n "$version" ]; then
+    is_semver "$version" || die "Invalid compiler version '$version'."
+  else
+    version=$(compiler_version "$root")
+  fi
+  if [ -z "$seed" ]; then
+    seed="$root/.github/release/seed.json"
+  fi
+  [ ! -L "$seed" ] || die "Seed manifest must not be a symlink: $seed."
+  validate_seed_manifest "$seed"
+  seed_tag=$(jq -er '.tag' "$seed" | tr -d '\r') || die "Could not read .tag from $seed."
+  seed_ver=${seed_tag#v}
+  cmp_v=$(semver_cmp "$seed_ver" "$version")
+  if [ "$cmp_v" -gt 0 ]; then
+    die "Seed manifest $seed ($seed_tag) is newer than compiler version v$version."
+  fi
+  if [ "$allow_older_seed" != true ] && [ "$cmp_v" -ne 0 ]; then
+    die "Seed manifest $seed ($seed_tag) does not match compiler version v$version."
+  fi
+  if [ -n "$skill" ]; then
+    check_skill_ver_lines "$skill" "$seed_ver" --require-tag-ref
+  fi
+  if [ -n "$staged_skill" ]; then
+    check_skill_ver_lines "$staged_skill" "$version" --require-tag-ref
+  fi
+  if [ -n "$notes" ]; then
+    [ -f "$notes" ] && [ ! -L "$notes" ] ||
+      die "Archived release notes missing or not a regular non-symlink file: $notes."
+    [ -s "$notes" ] && LC_ALL=C grep -q '[^[:space:]]' "$notes" ||
+      die "Archived release notes are empty: $notes."
+    LC_ALL=C tr -d '\000' < "$notes" | cmp -s - "$notes" ||
+      die "Archived release notes contain NUL bytes: $notes."
+  fi
 }
 
 # check_tag_and_release_absent <repo> <tag>: fails closed if <tag> already exists as a git tag

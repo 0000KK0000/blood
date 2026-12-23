@@ -78,12 +78,37 @@ if [ "$target_sha" != "$base_sha" ]; then
     "repos/$repo/contents/.github/release/seed.json?ref=$target_sha" > "$plan_tmp/seed.json" ||
     die "Could not read .github/release/seed.json at $target_sha in $repo."
   validate_seed_manifest "$plan_tmp/seed.json"
-  prev_tag=$(jq -er '.tag' "$plan_tmp/seed.json") ||
+  seed_file="$plan_tmp/seed.json"
+  prev_tag=$(jq -er '.tag' "$seed_file") ||
     die "Could not read .tag from .github/release/seed.json at $target_sha in $repo."
+  skill_file="$plan_tmp/SKILL.md"
+  gh api -H "Accept: application/vnd.github.raw+json" \
+    "repos/$repo/contents/skills/blood/SKILL.md?ref=$target_sha" > "$skill_file" ||
+    die "Could not read skills/blood/SKILL.md at $target_sha in $repo."
 else
-  prev_tag=$(jq -er '.tag' "$dir/seed.json") ||
+  seed_file="$dir/seed.json"
+  prev_tag=$(jq -er '.tag' "$seed_file") ||
     die "Could not read .tag from $dir/seed.json."
+  skill_file="$root/skills/blood/SKILL.md"
 fi
+
+parity_args=(--allow-older-seed --version "$version" --seed "$seed_file" --skill "$skill_file")
+if [ "${GITHUB_REPOSITORY:-}" = "anomalyco/blood" ] && [ "${EVENT_REPO_PRIVATE:-false}" != true ] && [ "${INITIAL_RELEASE:-false}" != true ]; then
+  archived_path="releases/$prev_tag.md"
+  if [ "$target_sha" != "$base_sha" ]; then
+    gh api "repos/$repo/contents/$archived_path?ref=$target_sha" > "$plan_tmp/archived.meta" ||
+      die "Missing archived release notes $archived_path at $target_sha in $repo."
+    jq -e '.type == "file" and .encoding == "base64"' "$plan_tmp/archived.meta" > /dev/null ||
+      die "$archived_path at $target_sha in $repo must be a regular file."
+    jq -r '.content' "$plan_tmp/archived.meta" | tr -d '\n\r' | base64 -d > "$plan_tmp/archived.md" ||
+      die "Could not decode $archived_path at $target_sha in $repo."
+    parity_args+=(--notes "$plan_tmp/archived.md")
+  else
+    [ ! -L "$root/releases" ] || die "$root/releases must be a real directory (symlink found)."
+    parity_args+=(--notes "$root/$archived_path")
+  fi
+fi
+check_release_metadata_parity "${parity_args[@]}"
 
 if [ "$publish" = true ]; then
   [ "$event" = workflow_dispatch ] ||
