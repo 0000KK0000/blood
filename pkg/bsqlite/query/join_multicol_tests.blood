@@ -282,3 +282,103 @@ test "multicol join: SQLite parity for NULLs, LEFT JOIN, USING, affinities, coll
         assert mc_rows(mut db, "SELECT ea.k1 FROM ea JOIN eb ON ea.k1 = eb.k1 AND ea.k2 = eb.k2 AND abs(-9223372036854775807 - (eb.k2 - 19)) > 0;")? == ""
     }
 }
+test "multicol join: composite key budget enforces MAX_RETAINED on build and probe sides" {
+    // 1. Direct build-side boundary check: one 4 KiB BLOB repeated across 4 join keys
+    //    encodes 4 * (9 + 4096) = 16,420 bytes (+ 112 map/run overhead = 16,532 bytes).
+    let big4k: Vec<u8> = Vec.filled(4096u64, 0xABu8)
+    let rel: Relation = Relation { cols: [], set_coll: [], in_coll: [], rows: [] }
+    rel.rows.push(OutRow { vals: [OwnedVal.Blob(big4k.clone())], keys: [], ord: 0, bytes: 0 })
+    let ks: Vec<JoinKey> = []
+    for i in 0u32..4u32 {
+        ks.push(JoinKey { left: i, right: 0u32, coll: .Binary, numeric: false, matched: expr_id(0), can_strip: true })
+    }
+    let ret_tight: u64 = MAX_RETAINED - 10_000
+    assert (try build_lookup_rows_with_keys(ks.view_of(), rel, [], false, default_hash_key(), mut ret_tight)) is .Err(.ResourceLimit)
+    assert ret_tight == MAX_RETAINED - 10_000
+
+    let ret_short: u64 = MAX_RETAINED - 16_531
+    assert (try build_lookup_rows_with_keys(ks.view_of(), rel, [], false, default_hash_key(), mut ret_short)) is .Err(.ResourceLimit)
+    assert ret_short == MAX_RETAINED - 16_531
+
+    let ret_exact: u64 = MAX_RETAINED - 16_532
+    let lk_exact: Lookup = build_lookup_rows_with_keys(ks.view_of(), rel, [], false, default_hash_key(), mut ret_exact)?
+    assert lk_exact.runs.len() == 1 && ret_exact == MAX_RETAINED
+
+    // Duplicate row of an already-indexed 4-key BLOB needs only 16 extra bytes.
+    rel.rows.push(OutRow { vals: [OwnedVal.Blob(big4k)], keys: [], ord: 1, bytes: 0 })
+    let ret_dup: u64 = MAX_RETAINED - 16_548
+    let lk_dup: Lookup = build_lookup_rows_with_keys(ks.view_of(), rel, [], false, default_hash_key(), mut ret_dup)?
+    assert lk_dup.runs.len() == 1 && lk_dup.runs[0].len() == 2 && ret_dup == MAX_RETAINED
+
+    // 2. End-to-end SQL build-side, probe-side (hash Lookup), and composite ProbeIndex
+    //    enforcement when one 8 KiB BLOB is repeated across 4 join columns.
+    provide { std.sys.MemFs } {
+        {
+            let db = Database.open_writer("/mc_budget.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE ba(id INTEGER PRIMARY KEY, big BLOB, c1 BLOB, c2 BLOB, c3 BLOB, c4 BLOB);")?
+            let _ = db.exec("CREATE TABLE bb(id INTEGER PRIMARY KEY, big BLOB, c1 BLOB, c2 BLOB, c3 BLOB, c4 BLOB);")?
+            let _ = db.exec("CREATE TABLE bidx(id INTEGER PRIMARY KEY, c1 BLOB, c2 BLOB, c3 BLOB, c4 BLOB);")?
+            let _ = db.exec("INSERT INTO ba VALUES (1, zeroblob(8192), X'01', X'01', X'01', X'01');")?
+            let _ = db.exec("INSERT INTO bb VALUES (1, zeroblob(8192), X'01', X'01', X'01', X'01');")?
+            let _ = db.exec("BEGIN;")?
+            for x in 0i64..80i64 {
+                let _ = db.exec("INSERT INTO bidx VALUES ($x, X'01', X'01', X'01', X'01');")?
+            }
+            let _ = db.exec("COMMIT;")?
+            let _ = db.exec("CREATE INDEX idx_bidx4 ON bidx(c1, c2, c3, c4);")?
+
+            // Normal multi-column BLOB joins succeed within budget.
+            assert mc_rows(mut db, "SELECT ba.id, bb.id FROM ba JOIN bb ON ba.big = bb.big AND ba.c1 = bb.c1;")? == "1\t1\n"
+            assert mc_rows(mut db, "SELECT ba.id, bb.id FROM ba LEFT JOIN bb ON ba.big = bb.c1 AND ba.big = bb.c2 AND ba.big = bb.c3 AND ba.big = bb.c4;")? == "1\tNULL\n"
+        }
+
+        let p: Pager = Pager.open("/mc_budget.db")?
+        defer Pager.close(move p)
+        let s: Schema = load_schema(mut p)?
+
+        // Build-side rejection: b.big (8 KiB) repeated 4x = 32,804 key bytes > 20,000 headroom.
+        let sql_build: str = "SELECT ba.id FROM ba JOIN bb NOT INDEXED ON ba.c1 = bb.big AND ba.c2 = bb.big AND ba.c3 = bb.big AND ba.c4 = bb.big"
+        let env_b: Scope = Scope { tables: [], retained: MAX_RETAINED - 20_000, statements: 0, params: [], hash_key: default_hash_key() }
+        let qb: Query = parse_select(sql_build)?
+        let rb: Relation = relation()
+        let ob: Output = Output.memory()
+        assert (try run_query(mut p, mut qb, s, mut env_b, Run { destination: .Tsv }, mut rb, mut ob)) is .Err(.ResourceLimit)
+        assert env_b.retained == MAX_RETAINED - 20_000 && env_b.tables.len() == 0
+
+        // Probe-side hash Lookup rejection: bb is tiny (build succeeds), then probing
+        // ba.big (8 KiB) repeated 4x = 32,804 bytes exceeds remaining ~19 KiB headroom.
+        let sql_probe: str = "SELECT ba.id FROM ba JOIN bb NOT INDEXED ON ba.big = bb.c1 AND ba.big = bb.c2 AND ba.big = bb.c3 AND ba.big = bb.c4"
+        let env_p: Scope = Scope { tables: [], retained: MAX_RETAINED - 20_000, statements: 0, params: [], hash_key: default_hash_key() }
+        let qp: Query = parse_select(sql_probe)?
+        let rp: Relation = relation()
+        let op: Output = Output.memory()
+        assert (try run_query(mut p, mut qp, s, mut env_p, Run { destination: .Tsv }, mut rp, mut op)) is .Err(.ResourceLimit)
+        assert env_p.retained == MAX_RETAINED - 20_000 && env_p.tables.len() == 0
+
+        // Same probe-side query succeeds once headroom covers the 32,804-byte composite key.
+        let env_ok: Scope = Scope { tables: [], retained: MAX_RETAINED - 60_000, statements: 0, params: [], hash_key: default_hash_key() }
+        let qok: Query = parse_select(sql_probe)?
+        let rok: Relation = relation()
+        let ook: Output = Output.memory()
+        let _ = run_query(mut p, mut qok, s, mut env_ok, Run { destination: .Tsv }, mut rok, mut ook)?
+        assert env_ok.retained == MAX_RETAINED - 60_000 && (ook.buf.to_str() ?? "") == ""
+
+        // Probe-side composite ProbeIndex rejection: ba.big (8 KiB) repeated across
+        // 4 indexed columns = 32,768 bytes > 20,000 headroom.
+        let sql_idx: str = "SELECT ba.id FROM ba JOIN bidx ON ba.big = bidx.c1 AND ba.big = bidx.c2 AND ba.big = bidx.c3 AND ba.big = bidx.c4"
+        let env_i: Scope = Scope { tables: [], retained: MAX_RETAINED - 20_000, statements: 0, params: [], hash_key: default_hash_key() }
+        let qi: Query = parse_select(sql_idx)?
+        let ri: Relation = relation()
+        let oi: Output = Output.memory()
+        assert (try run_query(mut p, mut qi, s, mut env_i, Run { destination: .Tsv }, mut ri, mut oi)) is .Err(.ResourceLimit)
+        assert env_i.retained == MAX_RETAINED - 20_000 && env_i.tables.len() == 0
+
+        let env_iok: Scope = Scope { tables: [], retained: MAX_RETAINED - 60_000, statements: 0, params: [], hash_key: default_hash_key() }
+        let qiok: Query = parse_select(sql_idx)?
+        let riok: Relation = relation()
+        let oiok: Output = Output.memory()
+        let _ = run_query(mut p, mut qiok, s, mut env_iok, Run { destination: .Tsv }, mut riok, mut oiok)?
+        assert env_iok.retained == MAX_RETAINED - 60_000 && (oiok.buf.to_str() ?? "") == ""
+    }
+}
