@@ -89,6 +89,9 @@ void blood_ui_desktop_result_free(uint64_t token);
 
 /* Sets (`has_label != 0`) or clears (`has_label == 0` or `label_len == 0`) the dock badge.
  * Off-main-thread calls validate/copy synchronously and return immediately upon queueing on the main queue.
+ * Windows draws the label on a taskbar overlay icon of every `pkg/ui` window that is visible at the time of
+ * the call and returns `BLOOD_DESKTOP_ERR_NO_APP` when there is none. Labels too wide for the icon show as a
+ * plain dot; the full label is the icon's accessible description.
  */
 int32_t blood_ui_desktop_set_dock_badge(uint32_t has_label, const uint8_t *label, uint64_t label_len);
 

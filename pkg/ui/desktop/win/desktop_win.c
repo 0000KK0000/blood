@@ -3,8 +3,9 @@
 // - Scheme-validated external URL opening via ShellExecuteW
 // - Clipboard CF_HDROP (DROPFILES) and PNG read/write
 // - Generation-checked, SRWLOCK-guarded 64-slot result token table
-// - Taskbar badges and toast notifications validate inputs and return
-//   BLOOD_DESKTOP_ERR_UNSUPPORTED (require a host HWND / AppUserModelID / TrayHost).
+// - Taskbar badges via ITaskbarList3::SetOverlayIcon on the process's pkg/ui windows
+// - Notifications validate inputs and return BLOOD_DESKTOP_ERR_UNSUPPORTED
+//   (require a host HWND / AppUserModelID / TrayHost).
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -23,6 +24,7 @@
 
 #include <windows.h>
 #include <limits.h>
+#include <math.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -1336,16 +1338,217 @@ int32_t blood_ui_desktop_clipboard_write_png(const uint8_t *png, uint64_t png_le
     return desktop_clipboard_write_hmem(fmt, hmem);
 }
 
-// ---- Unsupported desktop integrations ----
+// ---- pkg/ui window lookup ----
+
+// Window class registered by pkg/ui/win/shell_win.c. This package does not link against pkg/ui, so it
+// finds the app's windows by class within the current process.
+#define DESKTOP_UI_WINDOW_CLASS L"BloodUiWindowClass"
+// Even at the 256 px icon cap, more than 64 UTF-16 code units cannot fit legibly; skip GDI text
+// measurement above this threshold so very long labels render straight as a dot without stall.
+#define DESKTOP_BADGE_MAX_DRAW_WCHARS 64u
+
+static bool desktop_is_taskbar_ui_window(HWND hwnd) {
+    DWORD pid = 0u;
+    (void)GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return false;
+    wchar_t name[32];
+    if (GetClassNameW(hwnd, name, (int)ARRAYSIZE(name)) <= 0 ||
+        wcscmp(name, DESKTOP_UI_WINDOW_CLASS) != 0) {
+        return false;
+    }
+    if (!IsWindowVisible(hwnd)) return false;
+    SetLastError(0u);
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (ex == 0 && GetLastError() != 0u) return false;
+    // Per Win32 taskbar rules, tool windows never get a taskbar button; otherwise WS_EX_APPWINDOW
+    // forces one, and normal windows require being unowned and without WS_EX_NOACTIVATE.
+    if ((ex & WS_EX_TOOLWINDOW) != 0) return false;
+    if ((ex & WS_EX_APPWINDOW) != 0) return true;
+    if ((ex & WS_EX_NOACTIVATE) != 0) return false;
+    SetLastError(0u);
+    HWND owner = GetWindow(hwnd, GW_OWNER);
+    if (owner == NULL && GetLastError() != 0u) return false;
+    return owner == NULL;
+}
+
+static BOOL CALLBACK desktop_find_ui_window(HWND hwnd, LPARAM lp) {
+    bool *found = (bool *)lp;
+    if (desktop_is_taskbar_ui_window(hwnd)) {
+        *found = true;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static bool desktop_has_taskbar_ui_window(void) {
+    bool found = false;
+    (void)EnumWindows(desktop_find_ui_window, (LPARAM)&found);
+    return found;
+}
+
+// ---- Taskbar badge ----
+
+// Draws `label` in white on a red disc of `n` by `n` pixels as a premultiplied 32bpp BGRA icon.
+// A label too wide to be readable at that size leaves the disc empty. The caller destroys the icon.
+static HICON desktop_badge_icon(const wchar_t *label, size_t wlen, int n) {
+    if (n < 8 || n > 256) return NULL;
+    BITMAPINFO bi = { 0 };
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = n;
+    bi.bmiHeader.biHeight = -n;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    HICON icon = NULL;
+    void *bits = NULL;
+    // Monochrome rows are WORD aligned. All zero means that the color bitmap's alpha decides.
+    void *mask_bits = calloc((size_t)n, (size_t)((n + 15) / 16) * 2u);
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP color = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &bits, NULL, 0u);
+    HBITMAP mask = mask_bits != NULL ? CreateBitmap(n, n, 1u, 1u, mask_bits) : NULL;
+    if (dc != NULL && color != NULL && bits != NULL && mask != NULL) {
+        uint32_t *px = (uint32_t *)bits;
+        for (int i = 0; i < n * n; i++) px[i] = 0x00C42B1Cu;
+
+        HGDIOBJ old_bmp = SelectObject(dc, color);
+        if (old_bmp != NULL && old_bmp != HGDI_ERROR) {
+            if (wlen > 0u && wlen <= DESKTOP_BADGE_MAX_DRAW_WCHARS) {
+                (void)SetBkMode(dc, TRANSPARENT);
+                (void)SetTextColor(dc, RGB(255, 255, 255));
+                int len = (int)wlen;
+                bool drawn = false;
+                for (int size = n * 3 / 4; !drawn && size >= n * 7 / 16; size--) {
+                    HFONT font = CreateFontW(
+                        -size, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                        CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI"
+                    );
+                    if (font == NULL) break;
+                    HGDIOBJ old_font = SelectObject(dc, font);
+                    SIZE ext = { 0 };
+                    if (GetTextExtentPoint32W(dc, label, len, &ext) && ext.cx <= n - n / 8) {
+                        RECT rc = { 0, 0, n, n };
+                        (void)DrawTextW(dc, label, len, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_NOCLIP);
+                        drawn = true;
+                    }
+                    (void)SelectObject(dc, old_font);
+                    (void)DeleteObject(font);
+                }
+            }
+            (void)GdiFlush();
+            (void)SelectObject(dc, old_bmp);
+
+            // GDI leaves alpha at zero, so apply the disc's edge coverage and premultiply BGRA for
+            // CreateIconIndirect's 32bpp alpha channel.
+            float mid = (float)(n - 1) * 0.5f;
+            for (int y = 0; y < n; y++) {
+                for (int x = 0; x < n; x++) {
+                    float dx = (float)x - mid;
+                    float dy = (float)y - mid;
+                    float cover = (float)n * 0.5f + 0.5f - sqrtf(dx * dx + dy * dy);
+                    cover = cover < 0.0f ? 0.0f : (cover > 1.0f ? 1.0f : cover);
+                    uint32_t a = (uint32_t)(cover * 255.0f + 0.5f);
+                    uint32_t *p = &px[y * n + x];
+                    if (a == 0u) {
+                        *p = 0u;
+                    } else if (a == 255u) {
+                        *p = (*p & 0x00FFFFFFu) | 0xFF000000u;
+                    } else {
+                        uint32_t r = (((*p >> 16) & 0xFFu) * a + 127u) / 255u;
+                        uint32_t g = (((*p >> 8) & 0xFFu) * a + 127u) / 255u;
+                        uint32_t b = ((*p & 0xFFu) * a + 127u) / 255u;
+                        *p = (a << 24) | (r << 16) | (g << 8) | b;
+                    }
+                }
+            }
+            ICONINFO ii = { .fIcon = TRUE, .hbmMask = mask, .hbmColor = color };
+            icon = CreateIconIndirect(&ii);
+        }
+    }
+    if (mask != NULL) (void)DeleteObject(mask);
+    if (color != NULL) (void)DeleteObject(color);
+    if (dc != NULL) (void)DeleteDC(dc);
+    free(mask_bits);
+    return icon;
+}
+
+typedef struct {
+    ITaskbarList3 *taskbar;
+    const wchar_t *label; // NULL clears the badge
+    size_t wlen;
+    uint32_t windows;
+    bool failed;
+} desktop_badge_ctx_t;
+
+static BOOL CALLBACK desktop_badge_window(HWND hwnd, LPARAM lp) {
+    desktop_badge_ctx_t *ctx = (desktop_badge_ctx_t *)lp;
+    if (!desktop_is_taskbar_ui_window(hwnd)) return TRUE;
+    HICON icon = NULL;
+    if (ctx->label != NULL) {
+        UINT dpi = GetDpiForWindow(hwnd);
+        if (dpi == 0u && !IsWindow(hwnd)) return TRUE;
+        if (dpi < 48u) dpi = 96u;
+        int n = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+        if (n < 8) n = 16;
+        if (n > 256) n = 256;
+        icon = desktop_badge_icon(ctx->label, ctx->wlen, n);
+        if (icon == NULL) {
+            ctx->failed = true;
+            return TRUE;
+        }
+    }
+    // The taskbar keeps its own copy of the icon. Ignore failures if the window closed concurrently.
+    HRESULT hr = ITaskbarList3_SetOverlayIcon(ctx->taskbar, hwnd, icon, ctx->label);
+    if (SUCCEEDED(hr)) {
+        ctx->windows++;
+    } else if (IsWindow(hwnd)) {
+        ctx->failed = true;
+    }
+    if (icon != NULL) (void)DestroyIcon(icon);
+    return TRUE;
+}
 
 int32_t blood_ui_desktop_set_dock_badge(uint32_t has_label, const uint8_t *label, uint64_t label_len) {
     if (has_label == 0u && label_len != 0u) return BLOOD_DESKTOP_ERR_INVALID_ARG;
     if (has_label != 0u && !desktop_validate_utf8_no_nul(label, label_len, BLOOD_DESKTOP_MAX_INPUT_BYTES)) {
         return BLOOD_DESKTOP_ERR_INVALID_ARG;
     }
-    // Taskbar overlay badges (ITaskbarList3::SetOverlayIcon) require a host HWND / TrayHost.
-    return BLOOD_DESKTOP_ERR_UNSUPPORTED;
+    // Fail fast before allocating or touching COM when no visible pkg/ui window exists.
+    if (!desktop_has_taskbar_ui_window()) return BLOOD_DESKTOP_ERR_NO_APP;
+
+    wchar_t *wlabel = NULL;
+    size_t wlen = 0u;
+    if (has_label != 0u && label_len > 0u) {
+        int32_t rc = desktop_utf8_to_wide_opt(label, label_len, BLOOD_DESKTOP_MAX_INPUT_BYTES, &wlabel, &wlen);
+        if (rc != BLOOD_DESKTOP_OK) return rc;
+    }
+
+    int32_t status = BLOOD_DESKTOP_ERR_FAILED;
+    desktop_com_scope_t com = desktop_com_enter();
+    if (com.ok) {
+        ITaskbarList3 *taskbar = NULL;
+        if (SUCCEEDED(CoCreateInstance(&CLSID_TaskbarList, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskbarList3, (void **)&taskbar)) &&
+            taskbar != NULL) {
+            if (SUCCEEDED(ITaskbarList3_HrInit(taskbar))) {
+                desktop_badge_ctx_t ctx = { .taskbar = taskbar, .label = wlabel, .wlen = wlen };
+                (void)EnumWindows(desktop_badge_window, (LPARAM)&ctx);
+                if (ctx.failed) {
+                    status = BLOOD_DESKTOP_ERR_FAILED;
+                } else if (ctx.windows == 0u) {
+                    status = BLOOD_DESKTOP_ERR_NO_APP;
+                } else {
+                    status = BLOOD_DESKTOP_OK;
+                }
+            }
+            (void)ITaskbarList3_Release(taskbar);
+        }
+    }
+    desktop_com_leave(com);
+    free(wlabel);
+    return status;
 }
+
+// ---- Unsupported desktop integrations ----
 
 int32_t blood_ui_desktop_notify(
     const uint8_t *title, uint64_t title_len,
