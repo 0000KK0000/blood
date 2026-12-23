@@ -1,0 +1,111 @@
+namespace bsqlite
+
+// Charge the fixed posting plus its two byte buffers. An oversized document
+// still goes through the per-document limit and is written immediately.
+priv const FTS_BATCH_BYTES: u64 = 1_048_576
+
+priv struct FtsBatch {
+    priv slot: u64 = 0,
+    priv terms: Vec<FtsPosting> = [],
+    priv bytes: u64 = 0,
+}
+
+/// Only accepted statements can enter prior. If a statement writes prior
+/// to the pager, retain it until the statement mark is released: ABORT
+/// rewinds those pages and must leave the earlier postings available.
+priv struct FtsPending {
+    priv prior: FtsBatch = FtsBatch {},
+    priv staged: FtsBatch = FtsBatch {},
+    priv written: bool = false,
+    priv batch: bool = false,
+}
+
+priv fn fts_cmp_posting(a: FtsPosting, b: FtsPosting) -> std.Ordering {
+    match std.slice.cmp<u8>(a.term.view_of(), b.term.view_of()) {
+        .Equal => a.rowid.cmp(b.rowid),
+        ord => ord,
+    }
+}
+
+priv fn fts_write_batch(mut p: Pager, cat: Catalog, mut b: FtsBatch, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if b.terms.len() == 0 { return }
+    let sh = fts_open_shadows_cat(cat, cat.schema.fts[b.slot])?
+    let cfg = fts_read_config(mut p, sh, mut tmp.decode)?
+    let before = p.mutation
+    b.terms.sort_unstable_by(fts_cmp_posting)
+    fts_append_terms(mut p, sh, cfg, b.terms.view_of(), mut tmp)?
+    fts_advance_facts(cat, sh, before, p.mutation, mut facts)
+}
+
+priv fn fts_write_prior(mut p: Pager, cat: Catalog, mut f: FtsPending, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    if f.written || f.prior.bytes == 0 { return }
+    fts_write_batch(mut p, cat, mut f.prior, mut facts, mut tmp)?
+    f.written = true
+}
+
+// VALUES cannot read the index. A direct insert has no trigger steps and
+// docsize rejects duplicate rowids, so (term, rowid) is unique. Commands,
+// deletes, trigger writes and V2 origin accounting keep their eager order.
+priv fn fts_batch_slot(cat: Catalog, prog: Program) -> Option<u64> fails { Error } {
+    let .Insert(ins) = prog.body else { return .None }
+    let .Virtual(id) = ins.target else { return .None }
+    if !(ins.input is .Values) || ins.policy is .Some || ins.returning is .Some || ins.upsert is .Some { return .None }
+    let slot = fts_slot(cat, id)?
+    let ft = cat.schema.fts[slot]
+    if ft.content is .ContentlessDelete { return .None }
+    for dest in ins.targets {
+        if dest is .Column(ci) && ci.raw.to_u64() >= ft.cols.len() { return .None }
+    }
+    .Some(slot)
+}
+
+priv fn fts_begin_dml(mut p: Pager, cat: Catalog, prog: Program, mut f: FtsPending, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    let slot = if f.batch { fts_batch_slot(cat, prog)? } else { Option<u64>.None }
+    f.batch = slot is .Some
+    if slot is .Some(i) && i == f.prior.slot { return }
+    fts_write_prior(mut p, cat, mut f, mut facts, mut tmp)?
+}
+
+priv fn fts_stage(mut p: Pager, cat: Catalog, slot: u64, mut f: FtsPending, move terms: Vec<FtsPosting>, mut facts: Evidence, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
+    f.staged.slot = slot
+    for term in move terms {
+        f.staged.bytes += 64 + term.term.len() + term.poslist.len()
+        f.staged.terms.push(move term)
+    }
+    if f.staged.bytes >= FTS_BATCH_BYTES {
+        fts_write_prior(mut p, cat, mut f, mut facts, mut tmp)?
+        fts_write_batch(mut p, cat, mut f.staged, mut facts, mut tmp)?
+        f.staged = FtsBatch {}
+    } else if f.prior.bytes + f.staged.bytes >= FTS_BATCH_BYTES {
+        fts_write_prior(mut p, cat, mut f, mut facts, mut tmp)?
+    }
+}
+
+priv fn fts_finish_statement(mut f: FtsPending, accept: bool) {
+    if !f.batch && !f.written { return }
+    if accept {
+        if f.written { f.prior = FtsBatch {} }
+        if f.staged.bytes != 0 {
+            f.prior.slot = f.staged.slot
+            f.prior.bytes += f.staged.bytes
+            let terms = std.mem.replace(mut f.staged.terms, [])
+            for t in move terms { f.prior.terms.push(move t) }
+        }
+    }
+    f.staged = FtsBatch {}
+    f.written = false
+    f.batch = false
+}
+
+/// Materialize before a read, schema change or control boundary. A failed
+/// flush rolls back only its own pages and leaves the batch retryable.
+priv fn fts_flush(mut s: Session) needs { std.sys.Fs } fails { Error } {
+    if s.work.fts.prior.bytes == 0 || s.work.fts.written { return }
+    let boundary = WriteBoundary.Nested(mark_session(mut s, .Statement)?)
+    let result = try {
+        let .Some(cat) = s.catalog else { fail Error.Corrupt }
+        fts_write_prior(mut s.pager, cat, mut s.work.fts, mut s.facts, mut s.tree)?
+    }
+    if result is .Err(e) { cancel_statement(mut s, boundary)?; fail e }
+    accept_statement(mut s, boundary)?
+}
