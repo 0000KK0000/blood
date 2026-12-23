@@ -299,7 +299,97 @@ priv struct PlanBorrowIndex {
     priv drop_off: Vec<u32> = []
     priv drop_ids: Vec<u32> = []
     priv copied_ops: Vec<bool> = []
-    priv use_consumers: Vec<blood.cfg.OpId> = []
+    priv site_users_built: bool = false
+    priv site_users_off: Vec<u32> = []
+    priv site_users: Vec<blood.cfg.OpId> = []
+}
+
+/// Counts or records every `UseId` referenced by `op` across all `Op` variants (exhaustive over
+/// `blood.cfg.Op`, matching `Cfg.each_role`).
+priv fn plan_op_site_users_count(op: blood.cfg.Op, nu: u64, mut off: Vec<u32>) {
+    match op {
+        blood.cfg.Op.Read { site, .. } | blood.cfg.Op.Bind { site, .. } | blood.cfg.Op.SpliceMut { site } => {
+            let si = blood.Ordinal.index(site)
+            if si < nu { off[si + 1u64] += 1u32 }
+        }
+        blood.cfg.Op.Call { args, .. } | blood.cfg.Op.Intrinsic { args, .. } | blood.cfg.Op.Pure { args, .. } => {
+            for a in args {
+                if a is blood.cfg.Arg.Site { site } {
+                    let si = blood.Ordinal.index(site)
+                    if si < nu { off[si + 1u64] += 1u32 }
+                }
+            }
+        }
+        blood.cfg.Op.Closure { captures, .. } => {
+            for site in captures {
+                let si = blood.Ordinal.index(site)
+                if si < nu { off[si + 1u64] += 1u32 }
+            }
+        }
+        blood.cfg.Op.Fill | blood.cfg.Op.Make | blood.cfg.Op.Assert
+        | blood.cfg.Op.Enter | blood.cfg.Op.Leave | blood.cfg.Op.ScopeEnd => ()
+    }
+}
+
+priv fn plan_op_site_users_fill(op: blood.cfg.Op, oid: blood.cfg.OpId, nu: u64, mut off: Vec<u32>, mut ids: Vec<blood.cfg.OpId>) {
+    match op {
+        blood.cfg.Op.Read { site, .. } | blood.cfg.Op.Bind { site, .. } | blood.cfg.Op.SpliceMut { site } => {
+            let si = blood.Ordinal.index(site)
+            if si < nu {
+                let pos = off[si].to_u64()
+                ids[pos] = oid
+                off[si] += 1u32
+            }
+        }
+        blood.cfg.Op.Call { args, .. } | blood.cfg.Op.Intrinsic { args, .. } | blood.cfg.Op.Pure { args, .. } => {
+            for a in args {
+                if a is blood.cfg.Arg.Site { site } {
+                    let si = blood.Ordinal.index(site)
+                    if si < nu {
+                        let pos = off[si].to_u64()
+                        ids[pos] = oid
+                        off[si] += 1u32
+                    }
+                }
+            }
+        }
+        blood.cfg.Op.Closure { captures, .. } => {
+            for site in captures {
+                let si = blood.Ordinal.index(site)
+                if si < nu {
+                    let pos = off[si].to_u64()
+                    ids[pos] = oid
+                    off[si] += 1u32
+                }
+            }
+        }
+        blood.cfg.Op.Fill | blood.cfg.Op.Make | blood.cfg.Op.Assert
+        | blood.cfg.Op.Enter | blood.cfg.Op.Leave | blood.cfg.Op.ScopeEnd => ()
+    }
+}
+
+/// Builds a CSR mapping every `UseId` to all placed ops that reference it (including every
+/// `Op.Read`, reservation-exit `Op.Read`, `Op.Bind`, `Op.Call`, `Op.Intrinsic`, `Op.Pure`,
+/// `Op.Closure`, and `Op.SpliceMut`).
+priv fn plan_build_site_users(g: blood.cfg.Cfg) -> (Vec<u32>, Vec<blood.cfg.OpId>) {
+    let nu = g.uses.rows.len()
+    if nu == 0 { return ([], []) }
+    let off = Vec.filled(nu + 1u64, 0u32)
+    for bi in 0..g.blocks.rows.len() {
+        for oid in g.blocks.rows[bi].ops {
+            plan_op_site_users_count(g.op_view(oid), nu, mut off)
+        }
+    }
+    s2_csr_prefix(mut off)
+    let total = off[nu].to_u64()
+    let ids = Vec.filled(total, blood.Ordinal.of<blood.cfg.OpId>(0u64))
+    for bi in 0..g.blocks.rows.len() {
+        for oid in g.blocks.rows[bi].ops {
+            plan_op_site_users_fill(g.op_view(oid), oid, nu, mut off, mut ids)
+        }
+    }
+    s2_csr_restore(mut off)
+    (move off, move ids)
 }
 
 @derive(Copy)
@@ -691,29 +781,46 @@ priv fn plan_rewrite_site(ctx: PlanBorrowCtx, mut g: blood.cfg.Cfg, mut drops: V
         let source_ty = source.ty
         if plan_borrowed_place_indexed(ctx, g, drops, mut memo, mut idx, oi, temp, source.steps) is Option.Some(BorrowedPlace { root, steps, copied_at }) {
             if copied_at is .Some(from) {
-                // Rewriting `site` in place updates both `oi` (e.g. `Op.Read`) and any later op
-                // consuming `site` (`use_consumers[site]`, e.g. `Op.Call`/`Op.Intrinsic`), so
-                // verify root immutability and drop deferral through that consumer as well.
-                if idx.use_consumers.len() == 0 { idx.use_consumers = g.use_consumers() }
+                // Rewriting `site` in place updates every placed op referencing `site` (not only
+                // `oi` and a single outer consumer, but also any reservation-exit `Op.Read` on a
+                // diverging branch). Verify `Lend` standing, root immutability, and drop-movability
+                // for EVERY user of `site` before mutating `drops` or `g.uses`; if any user in
+                // another block cannot be covered safely, skip rewriting `site`.
+                if !idx.site_users_built {
+                    let (su_off, su_ids) = plan_build_site_users(g)
+                    idx.site_users_off = move su_off
+                    idx.site_users = move su_ids
+                    idx.site_users_built = true
+                }
                 let si = blood.Ordinal.index(site)
-                let end_oi = if si < idx.use_consumers.len() {
-                    let cons = idx.use_consumers[si]
-                    if cons != oi && plan_same_block_span(ctx.ix, blood.Ordinal.index(cons), blood.Ordinal.index(oi)) is .Some(_) { oi } else { cons }
-                } else { oi }
-                if end_oi != oi {
-                    let end_outlives = g.op_view(end_oi) is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.Lend, .. }
-                    if (end_outlives && !plan_root_stands_or(true, mut idx, ctx.env, g, drops, root))
-                        || !plan_root_unchanged_or(true, mut idx, ctx.env, g, drops, ctx.ix, root, from, end_oi)
-                        || !plan_root_drop_movable_or(true, mut idx, ctx.env, g, drops, ctx.ix, root, from, end_oi) {
-                        return false
+                let lo = if si + 1u64 < idx.site_users_off.len() { idx.site_users_off[si].to_u64() } else { 0u64 }
+                let hi = if si + 1u64 < idx.site_users_off.len() { idx.site_users_off[si + 1u64].to_u64() } else { 0u64 }
+                let defer_to = oi
+                let defer_pos = match plan_same_block_span(ctx.ix, blood.Ordinal.index(from), blood.Ordinal.index(oi)) {
+                    .Some((_, _, tp)) => tp
+                    .None => 0u64
+                }
+                for ui in lo..hi {
+                    let u_oi = idx.site_users[ui]
+                    if u_oi != oi {
+                        let u_outlives = g.op_view(u_oi) is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.Lend, .. }
+                        if (u_outlives && !plan_root_stands_or(true, mut idx, ctx.env, g, drops, root))
+                            || !plan_root_unchanged_or(true, mut idx, ctx.env, g, drops, ctx.ix, root, from, u_oi)
+                            || !plan_root_drop_movable_or(true, mut idx, ctx.env, g, drops, ctx.ix, root, from, u_oi) {
+                            return false
+                        }
+                    }
+                    if plan_same_block_span(ctx.ix, blood.Ordinal.index(from), blood.Ordinal.index(u_oi)) is .Some((_, _, tp)) && tp > defer_pos {
+                        defer_pos = tp
+                        defer_to = u_oi
                     }
                 }
-                moved = plan_defer_root_drop_indexed(ctx.env, ctx.ix, g, mut drops, mut idx, root, from, end_oi)
-                let idx_oi = blood.Ordinal.index(oi)
-                let idx_end = blood.Ordinal.index(end_oi)
+                moved = plan_defer_root_drop_indexed(ctx.env, ctx.ix, g, mut drops, mut idx, root, from, defer_to)
                 compiler.ensure_vec(mut idx.copied_ops, g.ops.rows.len(), false)
-                idx.copied_ops[idx_oi] = true
-                idx.copied_ops[idx_end] = true
+                idx.copied_ops[blood.Ordinal.index(oi)] = true
+                for ui in lo..hi {
+                    idx.copied_ops[blood.Ordinal.index(idx.site_users[ui])] = true
+                }
             }
             let path_steps = [plan_path_step(s) for s in steps]
             let path = blood.push_id(mut g.paths, blood.cfg.Path { root, steps: path_steps, up: Option.None })
