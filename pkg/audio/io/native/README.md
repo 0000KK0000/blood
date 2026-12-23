@@ -7,9 +7,11 @@ Opt-in native audio host package (`namespace audio.io.native`) implementing `aud
   process privileges. Uses zero `unsafe` in Blood, and declares `caps: [.Fs]` solely to satisfy
   `audio.io`'s manifest cap (`audio.write_wav`). Consumers grant `allow_ffi: true` and provide
   `{ audio.io.native.Sys, audio.io.native.Live }` at an authorized root.
-- **Platform status:** Linux, macOS, and Windows currently compile `audio_stub.c` (returning
-  `Error.Unsupported`). WebAssembly short-circuits to `Error.Unsupported` without invoking FFI.
-  Platform backends (ALSA via `dlopen`, CoreAudio, WASAPI) land in follow-up changes.
+- **Platform status:** Linux uses `linux/audio_linux.c`, loading `libasound.so.2` lazily via
+  `dlopen` (zero `libasound2-dev` build dependency, no `DT_NEEDED`, returning `Error.Unsupported`
+  when absent) with a monotonic `open_timeout_ms` wait and an atomic pre-spawn permit cap of 8
+  in-flight/orphaned opens so blocked `snd_pcm_hw_params` calls detach without `pthread_cancel`.
+  macOS and Windows still compile `audio_stub.c`; WebAssembly short-circuits to `Error.Unsupported`.
 
 ## Files
 
@@ -30,6 +32,8 @@ Opt-in native audio host package (`namespace audio.io.native`) implementing `aud
 - `audio_table.h` — 64-slot generation-tagged (`2^32 - 1` generations per slot, skipping `0`),
   borrow-counted handle table with per-slot non-RT I/O serialization locks and safe wakeup-and-drain
   close semantics.
+- `linux/audio_linux.c`, `linux/audio_linux_test.c`, `linux_tests.blood` — Linux ALSA `dlopen`
+  backend, hook-based C11 tests, and Blood harness.
 - `audio_stub.c` — `Unsupported` stub exporting all 7 `blood_audio_*` symbols.
 - `audio_ring_test.c`, `audio_table_test.c` — standalone C11 concurrency, wraparound, and ABA tests.
 - `abi_tests.blood`, `live_tests.blood` — ABI parity, C11 compilation, validation, and harness tests.
