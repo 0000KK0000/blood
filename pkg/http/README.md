@@ -130,7 +130,7 @@ test "a new note can be read back" {
 - **Tests:** `http.Call.Loopback` hands the client's requests straight to the app, without a socket. `http.call(.Get, "/notes")` does the same for a raw request.
 - **Address:** `http.serve` listens on `127.0.0.1` only. To listen on every IPv4 address of the machine, call `http.serve_with(8080, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?`. The server calls the last argument while it runs, and stops once it returns `.Stop`. `blood show http.ServeOptions` says how often.
 
-To stop cleanly on Ctrl-C or when a container is stopped, let `main` watch for the signals. Open requests then get up to 5 seconds to finish (`drain_ms` in `ServeOptions`). `http.listen` takes connections from this machine only, so in a container write `http.listen_on(http.ANY_ADDR, 8080)?`:
+To stop cleanly on Ctrl-C or when a container is stopped, let `main` watch for the signals. Open requests then get up to 5 seconds to finish (`drain_ms` in `ServeOptions`). When the task scope around a server is cancelled, for example by `with_timeout`, the server ends at once. `http.listen` takes connections from this machine only, so in a container write `http.listen_on(http.ANY_ADDR, 8080)?`:
 
 ```blood
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
