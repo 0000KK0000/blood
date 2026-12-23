@@ -446,6 +446,220 @@ pub fn test_host_env_for_store(store: Option<TestStoreEnv>, cwd: str) -> Vec<str
     apply_test_store_env_entries(move env, current, s, cwd, host_child_env_os())
 }
 
+/// POSIX descriptor-pinned handle retained by [[HostTempScope]]: keeps both the parent
+/// directory fd + single-component leaf and the opened child directory fd (`O_DIRECTORY |
+/// O_NOFOLLOW | O_CLOEXEC`) so teardown clears children strictly through `dir_fd` and removes
+/// `leaf` strictly through `parent_fd` without ever reopening by path.
+priv linear struct HostTempPosixHandle {
+    parent_fd: std.os.DirFd
+    dir_fd: std.os.DirFd
+    leaf: str
+}
+
+/// Runner-owned temporary directory scoped strictly to `HostEffectful` native tests.
+/// On POSIX, retains the opened `0o700` `DirFd` and `parent_fd` + `leaf` plus its creation-time
+/// [[std.sys.FileId]] so teardown never reopens by path. On Windows, retains the absolute path
+/// and pinned [[std.sys.FileId]] (failing closed whenever `FileId` is absent). `linear` so open
+/// directory descriptors cannot be leaked.
+pub linear struct HostTempScope {
+    path: str
+    file_id: Option<std.sys.FileId>
+    priv posix: Option<HostTempPosixHandle>
+}
+
+/// Whether `tier` requires a runner-owned [[HostTempScope]]: strictly `HostEffectful` tests
+/// (not `RunDependent` or cacheable tiers).
+pub fn test_host_temp_needed(tier: blood.query.TestTier) -> bool {
+    tier is blood.query.TestTier.HostEffectful
+}
+
+/// Owned copy of `scope`'s temp root path without consuming `scope`.
+pub fn HostTempScope.path(scope: HostTempScope) -> str {
+    scope.path.clone()
+}
+
+/// Pure env rewriter pointing `TMPDIR` (POSIX) or `TEMP`/`TMP`/`TMPDIR` (Windows) at
+/// `temp_dir` while preserving every other host environment variable intact.
+priv fn test_env_with_temp_dir_for(move env: Vec<str>, temp_dir: str, os: ChildEnvOs) -> Vec<str> {
+    if temp_dir == "" { return env }
+    match os {
+        ChildEnvOs.Posix => {
+            let out: Vec<str> = [e.clone() for e in env if env_entry_match_eq(e, "TMPDIR", os) is .None]
+            out.push("TMPDIR=${temp_dir}")
+            out
+        }
+        ChildEnvOs.Windows => {
+            let out: Vec<str> = [
+                e.clone()
+                for e in env
+                if env_entry_match_eq(e, "TEMP", os) is .None
+                    && env_entry_match_eq(e, "TMP", os) is .None
+                    && env_entry_match_eq(e, "TMPDIR", os) is .None
+            ]
+            out.push("TEMP=${temp_dir}")
+            out.push("TMP=${temp_dir}")
+            out.push("TMPDIR=${temp_dir}")
+            out
+        }
+    }
+}
+
+/// Points the host-effectful child env's temp root at `temp_dir` (no-op when `temp_dir` is empty).
+pub fn test_env_with_temp_dir(move env: Vec<str>, temp_dir: str) -> Vec<str> {
+    test_env_with_temp_dir_for(move env, temp_dir, host_child_env_os())
+}
+
+/// `fstat(raw_fd)` returning `Some(FileId)` iff the open descriptor is a directory with a
+/// non-zero file identity.
+priv fn host_temp_fd_dir_id(raw_fd: i32) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    let raw_st = std.sys.zero_stat()
+    let ok: bool = try {
+        let _ = std.os.Libc.fstat(raw_fd, mut raw_st)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+    if !ok { return .None }
+    let st = std.sys.stat_meta(raw_st)
+    if !(st.kind is std.sys.FileKind.Dir) { return .None }
+    st.file_id()
+}
+
+/// `fstatat(parent, leaf, AT_SYMLINK_NOFOLLOW)` returning `Some(FileId)` iff `leaf` under
+/// `parent` is still a real directory with a non-zero file identity.
+priv fn host_temp_at_dir_id(parent: std.os.DirFd, leaf: str) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    let raw_st = (try parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW)).ok() ?? return .None
+    let st = std.sys.stat_meta(raw_st)
+    if !(st.kind is std.sys.FileKind.Dir) { return .None }
+    st.file_id()
+}
+
+/// Creates a runner-owned temporary directory under the host temp root (absolutized against
+/// `cwd` without resolving symlinks) and pins its creation-time [[std.sys.FileId]] (and on
+/// POSIX its open `parent_fd` + `dir_fd`). Fails closed (returns `None`) if `FileId` is absent.
+pub fn test_host_temp_begin(cwd: str) -> Option<HostTempScope> needs { std.os.Libc } {
+    if std.os.windows() {
+        let created = (try blood.drive_core.scratch_work_dir("bt")).ok() ?? return .None
+        let path = abs_against(created, cwd)
+        let st = match (try std.os.lstat(path)) {
+            .Ok(raw) => std.sys.stat_meta(raw),
+            .Err(_) => return .None,
+        }
+        if !(st.kind is std.sys.FileKind.Dir) { return .None }
+        let .Some(fid) = st.file_id() else { return .None }
+        return .Some(HostTempScope { path, file_id: .Some(fid), posix: .None })
+    }
+    let parent_path = abs_against(blood.drive_core.host_temp_dir(), cwd)
+    if parent_path == "" { return .None }
+    let parent_fd = (try std.os.DirFd.open_dir(parent_path)).ok() ?? return .None
+    let pid: i32 = std.os.current_pid().to_i32()
+    let seed: u64 = std.rt.temp_nonce(pid, "bt")
+    let leaf = ""
+    for attempt in 0u64..64u64 {
+        let cand = std.os.temp_name("", "bt", pid, std.u64.wrapping_add(seed, attempt))
+        let made: bool = try {
+            parent_fd.mkdir_at_bytes(std.bytes.of_str(cand).view_of(), 448u32)?
+            true
+        } catch {
+            std.os.Errno { code } => if code == std.os.EEXIST { false } else {
+                std.os.DirFd.close_quiet(move parent_fd)
+                return .None
+            },
+        }
+        if made {
+            leaf = cand
+            break
+        }
+    }
+    if leaf == "" {
+        std.os.DirFd.close_quiet(move parent_fd)
+        return .None
+    }
+    let dir_fd = match (try parent_fd.open_dir_at_nofollow(leaf)) {
+        .Ok(d) => d,
+        .Err(_) => {
+            std.os.DirFd.close_quiet(move parent_fd)
+            return .None
+        }
+    }
+    let fd_id = host_temp_fd_dir_id(dir_fd.raw_fd())
+    let at_id = host_temp_at_dir_id(parent_fd, leaf)
+    let .Some(fid) = fd_id else {
+        std.os.DirFd.close_quiet(move dir_fd)
+        std.os.DirFd.close_quiet(move parent_fd)
+        return .None
+    }
+    if at_id != .Some(fid) {
+        std.os.DirFd.close_quiet(move dir_fd)
+        std.os.DirFd.close_quiet(move parent_fd)
+        return .None
+    }
+    let path = std.path.join_in(std.path.host_flavor(), parent_path, leaf)
+    .Some(HostTempScope {
+        path,
+        file_id: .Some(fid),
+        posix: .Some(HostTempPosixHandle { parent_fd, dir_fd, leaf }),
+    })
+}
+
+/// Safely removes `scope`'s temporary tree, failing closed if `scope.file_id` is absent.
+/// On POSIX, verifies `fstat(dir_fd)` matches `file_id` and `S_ISDIR`, clears all children
+/// strictly through the already-open `dir_fd` (zero path reopening), closes `dir_fd`, verifies
+/// `fstatat(parent_fd, leaf, AT_SYMLINK_NOFOLLOW)` still matches `file_id` and `S_ISDIR`, and
+/// removes `leaf` via `unlinkat(parent_fd, leaf, AT_REMOVEDIR)`.
+/// On Windows, requires `lstat(path)` to match `FileKind.Dir` and `file_id` before removal.
+pub fn test_host_temp_finish(move scope: HostTempScope) needs { std.os.Libc } {
+    let HostTempScope { path, file_id, posix } = scope
+    let .Some(want_id) = file_id else {
+        match posix {
+            .Some(h) => {
+                let HostTempPosixHandle { parent_fd, dir_fd, .. } = h
+                std.os.DirFd.close_quiet(move dir_fd)
+                std.os.DirFd.close_quiet(move parent_fd)
+            }
+            .None => ()
+        }
+        return
+    }
+    match posix {
+        .Some(h) => {
+            let HostTempPosixHandle { parent_fd, dir_fd, leaf } = h
+            defer std.os.DirFd.close_quiet(move parent_fd)
+            let cleared = {
+                defer std.os.DirFd.close_quiet(move dir_fd)
+                if host_temp_fd_dir_id(dir_fd.raw_fd()) == .Some(want_id) {
+                    std.os.DirFd.clear_tree(dir_fd) ?? ()
+                    true
+                } else {
+                    false
+                }
+            }
+            if !cleared { return }
+            if host_temp_at_dir_id(parent_fd, leaf) != .Some(want_id) { return }
+            parent_fd.unlink_at(leaf, std.os.AT_REMOVEDIR) ?? ()
+        }
+        .None => {
+            if path == "" { return }
+            let st = match (try std.os.lstat(path)) {
+                .Ok(raw) => std.sys.stat_meta(raw),
+                .Err(_) => return,
+            }
+            if !(st.kind is std.sys.FileKind.Dir) { return }
+            let .Some(got_id) = st.file_id() else { return }
+            if got_id != want_id { return }
+            std.os.remove_all(path) ?? ()
+        }
+    }
+}
+
+/// Consumes an optional [[HostTempScope]] on a `defer` exit path.
+pub fn test_host_temp_finish_opt(move scope: Option<HostTempScope>) needs { std.os.Libc } {
+    match scope {
+        .Some(s) => test_host_temp_finish(move s),
+        .None => (),
+    }
+}
+
 priv enum NativeSpecExecPlan {
     Single { cmd_idx: u64 }
     Seeded { cmd_start: u64, ring: u64, draws: Vec<Vec<u64>> }
