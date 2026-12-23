@@ -53,7 +53,7 @@ pub struct Quad {
 
 `blood build app.main --target wasm32-wasip1 -o app.wasm` (or `wasm32-unknown-unknown --emit cdylib`, adding `--export-memory`). WASI supports `std.sys.Stdio`; other syscalls may fail. SIMD128 on (`BLOOD_CPU=-mno-simd128` off). For other linker flags, use a `BLOOD_WASM_LD` script (`exec .../wasm-ld "$@"`); edit the script to relink.
 
-- No threads: code that uses `std.tasks`, `Mutex`, `Channel` or `WaitFlag` doesn't build (the error names `pthread_self`), and `wasm-ld` refuses `-pthread`.
+- One thread: `std.tasks`, `Mutex`, `Channel` and `WaitFlag` work, but tasks run one after another. A task that waits for a later one waits forever. `wasm-ld` refuses `-pthread`.
 - Imports: `extern service` + `ffi.symbols`; Wasm `common: Link { ld_flags: ["--allow-undefined"] }` needs its own package.
 - Buffers: `[T]`/`mut [T]` or `Option<Ptr<T>>`/`MutPtr` + `CSize`. JS: `u32` signed (`x >>> 0`), `u64` `BigInt`; rebuild views on `memory.grow`.
 - Scratch: `e.blood_alloc(n, 16) >>> 0` (0 fails), `e.blood_free(p, n)`; call `__wasm_call_ctors()` once if exported.
