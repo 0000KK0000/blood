@@ -171,6 +171,7 @@ priv struct ModeDemandScan {
     priv temp_val_id: Vec<ValId>
     priv local_val_id: Vec<Option<ValId>>
     priv unstable: Vec<bool>
+    priv mut_locals: Vec<bool> = []
     priv writes: Vec<u32>
     priv want_own: Vec<bool>
     priv const_temps: Vec<bool>
@@ -180,6 +181,7 @@ priv struct ModeDemandScan {
 priv struct ModeIndex {
     priv tf_dst: Vec<u32>
     priv tf_src: Vec<u32>
+    priv inout_read_cands: Vec<u32> = []
     priv read_val_temp: Vec<bool>
     priv has_arena: bool
     priv has_edge_args: bool
@@ -222,6 +224,7 @@ priv fn mode_scan_demands(g: blood.cfg.Cfg, domains: BodyDomains, rpo: RpoCfg, c
     let temp_val_id: Vec<ValId> = [blood.Ordinal.of(nl + i) for i in 0..nt]
     let local_val_id: Vec<Option<ValId>> = [Option<ValId>.Some(blood.Ordinal.of(i)) for i in 0..nl]
     let unstable = Vec.filled(nl, false)
+    let mut_locals = Vec.filled(nl, false)
     let local_needs_own = Vec.filled(nl, false)
     for ui in 0..g.uses.rows.len() {
         let how = g.uses.rows[ui].how
@@ -229,7 +232,10 @@ priv fn mode_scan_demands(g: blood.cfg.Cfg, domains: BodyDomains, rpo: RpoCfg, c
             if g.place_view(g.uses.rows[ui].place).root is blood.cfg.Root.Local { local } {
                 let li = blood.Ordinal.index(local)
                 local_needs_own[li] = true
-                if how == blood.cfg.Use.Mut { unstable[li] = true }
+                if how == blood.cfg.Use.Mut {
+                    unstable[li] = true
+                    mut_locals[li] = true
+                }
             }
         }
     }
@@ -297,7 +303,7 @@ priv fn mode_scan_demands(g: blood.cfg.Cfg, domains: BodyDomains, rpo: RpoCfg, c
         if g.op_view(w.set) is blood.cfg.Op.Intrinsic { args, .. } && args.len() == 3 && args[2] is blood.cfg.Arg.Temp { temp } { want_own[blood.Ordinal.index(temp)] = true }
     }
     for i in 0..nl { if writes[i] > 1 || unstable[i] { local_val_id[i] = Option<ValId>.None } }
-    ModeDemandScan { temp_val_id, local_val_id, unstable, writes, want_own, const_temps, empty_lit }
+    ModeDemandScan { temp_val_id, local_val_id, unstable, mut_locals, writes, want_own, const_temps, empty_lit }
 }
 
 /// Computes each local's mode at function entry from its parameter binder and type ownership.
@@ -370,7 +376,102 @@ priv fn mode_index_ops_and_uses(g: blood.cfg.Cfg, domains: BodyDomains, live_val
     }
     let has_edge_args = false
     for bi in 0..g.blocks.rows.len() { if g.blocks.rows[bi].edge_args.len() > 0 { has_edge_args = true; break } }
-    ModeIndex { tf_dst, tf_src, read_val_temp, has_arena, has_edge_args, use_read_dst, use_can_take_dead, use_const_elem, use_cell_copy, use_is_impl_copy }
+    let inout_read_cands = mode_inout_read_cands(g, domains, read_val_temp)
+    ModeIndex { tf_dst, tf_src, inout_read_cands, read_val_temp, has_arena, has_edge_args, use_read_dst, use_can_take_dead, use_const_elem, use_cell_copy, use_is_impl_copy }
+}
+
+/// Whether `ty` may lower to a borrow-bearing BIR type (`own_ty_borrows`, extended by
+/// `RtBindBorrow` aggregate roots when `has_rt_bind`).
+@inline
+priv fn mode_ty_may_borrow_bir(g: blood.cfg.Cfg, domains: BodyDomains, ty: blood.TyId, has_rt_bind: bool) -> bool {
+    let ti = blood.Ordinal.index(ty)
+    if ti >= domains.type_own.len() || ti >= g.types.nodes.len() { return true }
+    let own = domains.type_own[ti]
+    if own.holds_ref || own.has_closure || own.has_param || own.kind_refused is Option.Some { return true }
+    has_rt_bind && (g.types.nodes[ti] is blood.TyNode.Named | blood.TyNode.Variant | blood.TyNode.Tuple | blood.TyNode.Array)
+}
+
+/// Whether mutating `pid` in a call or stack-closure capture is a borrow-bearing target in
+/// `verify_bir_own`'s `own_push_inout_target` (skipping bare unprojected plain `[T]` slices).
+priv fn mode_place_is_inout_target(g: blood.cfg.Cfg, domains: BodyDomains, pid: blood.cfg.PlaceId, has_rt_bind: bool) -> bool {
+    let pi = blood.Ordinal.index(pid)
+    if pi >= g.places.rows.len() { return false }
+    let pl = g.places.rows[pi]
+    if !(pl.root is blood.cfg.Root.Local) { return false }
+    if !mode_ty_may_borrow_bir(g, domains, pl.ty, has_rt_bind) { return false }
+    let ti = blood.Ordinal.index(pl.ty)
+    if pl.steps.len() == 0 && ti < g.types.nodes.len() {
+        if g.types.nodes[ti] is blood.TyNode.Slice { elem } && !mode_ty_may_borrow_bir(g, domains, elem, has_rt_bind) {
+            return false
+        }
+    }
+    true
+}
+
+@inline
+priv fn mode_is_retainable_read_temp(g: blood.cfg.Cfg, domains: BodyDomains, read_val_temp: Vec<bool>, ti: u64) -> bool {
+    if ti >= read_val_temp.len() || !read_val_temp[ti] { return false }
+    let own = domains.type_own[blood.Ordinal.index(g.temps.rows[ti])]
+    !own.implicit_copy && own.copyable && !own.linear && !own.inline_cell && !own.holds_ref && own.kind_refused is Option.None
+}
+
+/// Finds non-`implicit_copy`, non-linear, ref-free copyable `Op.Read` value-temps passed directly
+/// as non-`Move` staged temp arguments to a call with a borrow-bearing `Binder.Mut` argument or
+/// mutated stack-closure capture (`verify_bir_own`'s `own_call_inout_loans`).
+priv fn mode_inout_read_cands(g: blood.cfg.Cfg, domains: BodyDomains, read_val_temp: Vec<bool>) -> Vec<u32> {
+    let nt = g.temps.rows.len()
+    let any_cand = for ti in 0..nt {
+        if mode_is_retainable_read_temp(g, domains, read_val_temp, ti) { break true }
+    } else { false }
+    if !any_cand { return [] }
+    let has_rt_bind = g.ops.rows.any(|op| op is blood.cfg.Op.Intrinsic { row: blood.intrinsics.IntrinsicId.RtBindBorrow | blood.intrinsics.IntrinsicId.RtSliceFromParts, .. })
+    let any_mut_clo = for oi in 0..g.ops.rows.len() {
+        if g.ops.rows[oi] is blood.cfg.Op.Closure { captures, .. }
+            && captures.any(|cs| !(g.use_site(cs).how is blood.cfg.Use.View) && mode_place_is_inout_target(g, domains, g.use_site(cs).place, has_rt_bind)) {
+            break true
+        }
+    } else { false }
+    let out: Vec<u32> = []
+    for oi in 0..g.ops.rows.len() {
+        let blood.cfg.Op.Call { args, conventions, .. } = g.ops.rows[oi] else { continue }
+        let has_target = any_mut_clo || (for j in 0..args.len() {
+            if j < conventions.len() && conventions[j] == blood.Binder.Mut && args[j] is blood.cfg.Arg.Site { site }
+                && mode_place_is_inout_target(g, domains, g.use_site(site).place, has_rt_bind) {
+                break true
+            }
+        } else { false })
+        if !has_target { continue }
+        for j in 0..args.len() {
+            if j >= conventions.len() || conventions[j] != blood.Binder.View { continue }
+            let cand: Option<u64> = match args[j] {
+                blood.cfg.Arg.Temp { temp } => Option.Some(blood.Ordinal.index(temp))
+                blood.cfg.Arg.Site { site } => match g.place_view(g.use_site(site).place).root {
+                    blood.cfg.Root.Temp { temp } => Option.Some(blood.Ordinal.index(temp))
+                    blood.cfg.Root.Local | blood.cfg.Root.Arena => Option.None
+                }
+            }
+            if cand is Option.Some(ti) && mode_is_retainable_read_temp(g, domains, read_val_temp, ti) {
+                let t32 = ti.to_u32()
+                if !out.contains(t32) { out.push(t32) }
+            }
+        }
+    }
+    out
+}
+
+/// Promotes copyable lent value-reads that reach a call with a borrow-bearing `mut` target to
+/// retained copies, so staging them into a scratch `Temp` slot does not turn the read's direct
+/// place loan into a stored `sloans` entry that `verify_bir_own`'s summary-less
+/// `own_call_inout_loans` propagates into the `mut` target (`OwnRule.LenderKilled`).
+priv fn mode_retain_inout_reads(cands: Vec<u32>, mut state: ModeFixState) -> bool {
+    let changed = false
+    for raw in cands {
+        let si = raw.to_u64()
+        if state.retained[si] || !(state.temp_mode[si] is ValMode.Lent) { continue }
+        state.retained[si] = true
+        changed = true
+    }
+    changed
 }
 
 /// Promotes copyable lent value-reads feeding a mixed owned/lent join temp to retained copies.
@@ -521,6 +622,15 @@ priv fn mode_propagate_ops(g: blood.cfg.Cfg, domains: BodyDomains, oracle: Calle
             _ => ()
         }
     }
+    let pc = g.header.param_count.to_u64()
+    for i in pc..nl {
+        if i < scan.mut_locals.len() && scan.mut_locals[i] && state.next_local[i] == ValMode.Static {
+            let own = domains.type_own[blood.Ordinal.index(g.locals.rows[i].ty)]
+            if !own.holds_ref && own.kind_refused is Option.None && !(own_kind_bits(own) || own_closure_lent(own)) {
+                state.next_local[i] = ValMode.Own
+            }
+        }
+    }
     for i in 0..nl { if state.local_mode[i] != state.next_local[i] { state.local_mode[i] = state.next_local[i]; changed = true } }
     // A join of a view and an empty literal (`if i < n { rows[i] } else { [] }`) is the view:
     // the literal's zero handle needs no drop where the join slot lends.
@@ -572,6 +682,7 @@ priv fn mode_solve_fixpoint(g: blood.cfg.Cfg, domains: BodyDomains, oracle: Call
     while changed {
         changed = false
         if ix.tf_dst.len() > 0 && mode_retain_join_fills(g, domains, ix, mut state) { changed = true }
+        if ix.inout_read_cands.len() > 0 && mode_retain_inout_reads(ix.inout_read_cands, mut state) { changed = true }
         mode_classify_releases(g, ix, scan.want_own, mut state)
         if mode_propagate_ops(g, domains, oracle, ix.use_cell_copy, entry_modes, mut scan, mut state) { changed = true }
         if ix.has_edge_args && mode_propagate_edge_args(g, rpo, mut state.temp_mode) { changed = true }
