@@ -43,6 +43,12 @@ pub struct Wave {
     memo: FrontMemo = FrontMemo {}
     domains: StageDomains
     parameters: Map<blood_core.InputKey, Vec<u8>>
+    // Dynamic `.Parameter` keys inserted after `copy_parameters` (via `.Parameters` outputs or operand restore).
+    priv dynamic_parameters: Set<blood_core.InputKey> = Set.new()
+    // `demand_only` products that emitted `.Parameters` (or depend on one) in this wave.
+    priv param_producers: Set<blood_core.Product> = Set.new()
+    // `demand_only` products verified not to reach any `.Parameters` output through `demand_only` reads.
+    priv param_free_demand: Set<blood_core.Product> = Set.new()
     changed: Set<blood_core.InputKey> = Set.new()
     source_changed: Set<blood_core.InputKey> = Set.new()
     clean_at_parent: Set<blood_core.Product> = Set.new()
@@ -160,18 +166,100 @@ priv fn copy_parameters(request: QueryRequest) -> Map<blood_core.InputKey, Vec<u
     pinned
 }
 
+/// Whether `key` is a dynamic `.Parameter` not pinned by the request.
+priv fn parameter_is_dynamic(wave: Wave, key: blood_core.InputKey) -> bool {
+    key.kind is .Parameter && key.argument is .Some(_) &&
+        (!wave.parameters.contains(key) || wave.dynamic_parameters.contains(key))
+}
+
+/// Whether any cached output facet carries discovered `.Parameter` entries.
+priv fn outputs_have_parameters(outputs: [CachedFacet]) -> bool {
+    for out in outputs {
+        if out.facet is .Parameters { return true }
+    }
+    false
+}
+
 /// A product may discover immutable specialization arguments. Their keys
-/// are checked again by the producer when it consumes the parameter.
-priv fn record_parameters(mut parameters: Map<blood_core.InputKey, Vec<u8>>, outputs: [blood_core.Output]) fails { QueryFault } {
+/// are checked again by the producer when it consumes the parameter. Only
+/// `demand_only` phases may publish them.
+priv fn record_parameters(product: blood_core.Product, mut parameters: Map<blood_core.InputKey, Vec<u8>>, mut dynamic: Set<blood_core.InputKey>, mut producers: Set<blood_core.Product>, outputs: [blood_core.Output]) -> bool fails { QueryFault } {
+    let had = false
     for output in outputs {
         if !(output.facet is .Parameters) { continue }
+        if !demand_only(product.phase) { fail QueryFault.Invalid }
         let .Ready(bytes) = output.answer else { fail QueryFault.Invalid }
         let entries = decode_answer<Vec<(blood_core.InputKey, Vec<u8>)>>(bytes) ?? fail QueryFault.Invalid
         for (key, value) in move entries {
             if !(key.kind is .Parameter) || key.argument is .None { fail QueryFault.Invalid }
             if parameters.get_view(key) is .Some(old) {
                 if old != value { fail QueryFault.Invalid }
-            } else { parameters.insert(key, value) }
+            } else {
+                parameters.insert(key, value)
+                let _ = dynamic.insert(key)
+            }
+        }
+        had = true
+    }
+    if had { let _ = producers.insert(product) }
+    had
+}
+
+/// Whether a `demand_only` product reaches any `.Parameters` output through
+/// `demand_only` reads, caching the verdict per wave.
+priv fn demand_reaches_parameters(mut cache: Cache, mut wave: Wave, start: blood_core.Product) -> bool needs { std.sys.Fs } fails { CacheFault } {
+    if !demand_only(start.phase) { return false }
+    if wave.param_producers.contains(start) { return true }
+    if wave.param_free_demand.contains(start) { return false }
+    if cache.mode is .Cold { return false }
+    let visited = Set.new<blood_core.Product>()
+    let queue: Vec<blood_core.Product> = [start]
+    let _ = visited.insert(start)
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        if wave.param_producers.contains(cur) {
+            let _ = wave.param_producers.insert(start)
+            return true
+        }
+        if wave.param_free_demand.contains(cur) { continue }
+        if cache.read_only && wave.produced.contains(cur) { continue }
+        let probe = blood_core.Probe { domain: wave.domains.at(cur.phase), product: cur }
+        if read_memo_slot(mut cache, probe)? is .Some((at, slot)) {
+            if outputs_have_parameters(cache.rows[at].memos[slot].outputs.view_of()) {
+                let _ = wave.param_producers.insert(cur)
+                let _ = wave.param_producers.insert(start)
+                return true
+            }
+            let n = cache.rows[at].memos[slot].reads.len()
+            for k in 0..n {
+                let read = cache.rows[at].memos[slot].reads[k]
+                if cache.ordinals.observation(read)? is .Output { task, .. } {
+                    let next = task_product(mut cache, task.to_u64())?
+                    if demand_only(next.phase) && visited.insert(next) { queue.push(next) }
+                }
+            }
+        }
+    }
+    if !cache.read_only {
+        for v in visited.items_view() { let _ = wave.param_free_demand.insert(v) }
+    }
+    false
+}
+
+/// Reject dynamic `.Parameters` and `.Parameters`-producing demand-only reads from
+/// any phase outside `demand_only`.
+priv fn check_eager_selector(mut cache: Cache, mut wave: Wave, phase: blood_core.Phase, selector: blood_core.Selector) needs { std.sys.Fs } fails { QueryFault } {
+    if demand_only(phase) { return }
+    match selector {
+        .Input(key) => if parameter_is_dynamic(wave, key) { fail QueryFault.Invalid }
+        .Output(key) => {
+            if wave.param_producers.len() != 0 && wave.param_producers.contains(key.provider) { fail QueryFault.Invalid }
+            if demand_only(key.provider.phase) {
+                let reaches = try { demand_reaches_parameters(mut cache, mut wave, key.provider)? } catch { fault => fail QueryFault.Cache(fault) }
+                if reaches { fail QueryFault.Invalid }
+            }
         }
     }
 }
@@ -249,6 +337,10 @@ priv fn has_lazy_facet(wave: Wave, product: blood_core.Product) -> bool {
 /// Supply a settled observation, or name the child group that must finish first.
 priv fn supply(mut cache: Cache, mut wave: Wave, mut recorder: WaveRecorder, key: blood_core.OutputKey, active: Set<blood_core.Product>) -> Option<Vec<blood_core.Product>> needs { std.sys.Fs } fails { QueryFault, RingDemand } {
     let needed = key.provider
+    if !demand_only(recorder.product.phase) && demand_only(needed.phase) &&
+        wave.param_producers.len() != 0 && wave.param_producers.contains(needed) {
+        fail QueryFault.Invalid
+    }
     if wave.facets_only && cache.parent is .Some(_) && !active.contains(needed) &&
         !wave.computed.contains(needed) && !wave.scheduled.contains(needed) &&
         needed.phase is .Access | .Contract && !wave.invalidated.contains(needed) {
@@ -267,13 +359,16 @@ priv fn supply(mut cache: Cache, mut wave: Wave, mut recorder: WaveRecorder, key
         }
         return .Some(order_members(ring))
     }
+    if !demand_only(recorder.product.phase) && demand_only(needed.phase) {
+        check_eager_selector(mut cache, mut wave, recorder.product.phase, .Output(key))?
+    }
     open_facet(mut cache, mut wave, key)?
     let .Some(outputs) = wave.computed.get_view(needed) else { fail QueryFault.Invalid }
     if outputs.len() == 0 && !has_lazy_facet(wave, needed) { fail QueryFault.Invalid }
     // A demanded provider is an ordinary observation: the retry records its projection digest as
     // a read, so a later value change invalidates this cache entry. Only ring peers are call sites.
     for i in 0..outputs.len() {
-        if refused(outputs[i].answer) is .Some(bytes) { recorder.blocked = .Some(bytes) }
+        if refused(outputs[i].answer) is .Some(bytes) && recorder.blocked is .None { recorder.blocked = .Some(bytes) }
         if outputs[i].facet == key.facet {
             recorder.outputs.insert(key, .Some(outputs[i].answer.clone()))
         }
@@ -389,6 +484,7 @@ priv fn wave_memo_inputs_fresh(wave: Wave, fence: blood_core.PublishFence) -> bo
 /// bytes it already paid for, so no retry, no later ring round and no other phase of the same member
 /// fetches the same page twice. A different fence drops the whole memo at once.
 priv fn admit_input(mut owner: blood.store_v2.Session, fence: blood_core.PublishFence, mut wave: Wave, mut recorder: WaveRecorder, key: blood_core.InputKey) -> () needs { std.sys.Fs } fails { QueryFault } {
+    if !demand_only(recorder.product.phase) && parameter_is_dynamic(wave, key) { fail QueryFault.Invalid }
     if key.kind is .Parameter | .Environment {
         let bytes = wave.parameters.get_cloned(key)
         recorder.inputs.insert(key, blood.store_v2.InputValue { bytes, stability: .Sealed })
@@ -659,7 +755,10 @@ priv fn restore_operands(mut cache: Cache, mut wave: Wave, mut saved: Map<blood_
             .Input(k) => {
                 let .Some(spec) = product.specialization else { fail CacheFault.Damaged }
                 if blood_core.digest(INSTANCE_DOMAIN, memo.operands[i].view_of()) != spec { fail CacheFault.Damaged }
-                if !wave.parameters.contains(k) { wave.parameters.insert(k, memo.operands[i].clone()) }
+                if !wave.parameters.contains(k) {
+                    wave.parameters.insert(k, memo.operands[i].clone())
+                    let _ = wave.dynamic_parameters.insert(k)
+                }
             }
             .Output(k) => {
                 if (k.provider.subject is .Member(id) && wave.removed.contains(id)) ||
@@ -896,6 +995,9 @@ priv fn attempt_task<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut ow
             WaveRecorder.retry(mut r)
         }
         if r.blocked is .Some(fault) {
+            if !demand_only(product.phase) {
+                for read in r.reads { check_eager_selector(mut cache, mut wave, product.phase, read.selector)? }
+            }
             let diagnostic = blood_core.Output { facet: .Diagnostics, answer: .Blocked(fault.clone()) }
             r.gap = .Some(.UnknownReach)
             return (move r, [diagnostic])
@@ -942,6 +1044,9 @@ priv fn attempt_task<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut ow
         let outputs = match move result {
             .Ok(rows) => rows
             .Err(fault) => fail QueryFault.Producer { product, fault }
+        }
+        if !demand_only(product.phase) {
+            for read in r.reads { check_eager_selector(mut cache, mut wave, product.phase, read.selector)? }
         }
         return (move r, move outputs)
     }
@@ -1013,10 +1118,19 @@ priv fn accept_ticket(mut cache: Cache, mut wave: Wave, product: blood_core.Prod
             if lazy { let _ = wave.lazy_facets.remove(key) }
         }
     }
+    if !demand_only(product.phase) && proposal.evidence is .Tracked(entry) {
+        for read in entry.key.reads.view_of() { check_eager_selector(mut cache, mut wave, product.phase, read.selector)? }
+        if wave.param_producers.len() != 0 {
+            for peer in entry.peers.view_of() {
+                if wave.param_producers.contains(peer.provider) { fail QueryFault.Invalid }
+            }
+        }
+    }
     let failed = false
     let first_refusal: Option<u64> = .None
     for i in 0..proposal.outputs.len() {
         let out = proposal.outputs[i]
+        if !demand_only(product.phase) && out.facet is .Parameters { fail QueryFault.Invalid }
         if product.phase is .Instance && out.facet is .Body { cache.stats.work.decoded_units += 1 }
         if out.facet is .LinkInputs && out.answer is .Ready(bytes) { cache.stats.work.link_bytes += bytes.len() }
         if out.facet is .DevInput {
@@ -1039,18 +1153,20 @@ priv fn accept_ticket(mut cache: Cache, mut wave: Wave, product: blood_core.Prod
     if proposal.evidence is .RunOnly(reason) { wave_note_gap(mut wave, reason) }
     let probe = blood_core.Probe { domain: wave.domains.at(product.phase), product }
     if failed {
+        let refusal: Option<Vec<u8>> = match first_refusal {
+            .Some(idx) => refused(proposal.outputs[idx].answer)
+            .None => .None
+        }
+        if wave.fast_block && !wave.fast_block_aborted {
+            if refusal is .Some(bytes) {
+                if wave.blocked_payload is .Some(prev) {
+                    if prev.view_of() != bytes.view_of() { abort_fast_block(mut wave) }
+                } else { wave.blocked_payload = .Some(bytes.clone()) }
+            }
+        }
         // A refusal withdraws every former facet, not just Diagnostics. Wake
         // all its subscribers so that none can return a previously green body.
         if !wave.blocked_settling && cache.parent is .Some(_) {
-            if wave.fast_block && !wave.fast_block_aborted {
-                if first_refusal is .Some(idx) {
-                    if refused(proposal.outputs[idx].answer) is .Some(bytes) {
-                        if wave.blocked_payload is .Some(prev) && prev.view_of() != bytes.view_of() {
-                            abort_fast_block(mut wave)
-                        }
-                    }
-                }
-            }
             try {
                 if read_memo_slot(mut cache, probe)? is .Some((at, i)) {
                     let prior = cache.rows[at].memos[i].clone()
@@ -1060,10 +1176,6 @@ priv fn accept_ticket(mut cache: Cache, mut wave: Wave, product: blood_core.Prod
                             abort_fast_block(mut wave)
                             withdraw(mut cache, mut wave, task, prior)?
                         } else {
-                            let refusal: Option<Vec<u8>> = match first_refusal {
-                                .Some(idx) => refused(proposal.outputs[idx].answer)
-                                .None => .None
-                            }
                             if move refusal is .Some(bytes) {
                                 withdraw_blocked(mut cache, mut wave, task, prior, bytes.view_of())?
                             } else { withdraw(mut cache, mut wave, task, prior)? }
@@ -1076,7 +1188,24 @@ priv fn accept_ticket(mut cache: Cache, mut wave: Wave, product: blood_core.Prod
         if wave.fast_block && !wave.fast_block_aborted && proposal.evidence is .RunOnly(_) {
             abort_fast_block(mut wave)
         }
-        record_parameters(mut wave.parameters, proposal.outputs.view_of())?
+        let had_params = record_parameters(product, mut wave.parameters, mut wave.dynamic_parameters, mut wave.param_producers, proposal.outputs.view_of())?
+        if had_params {
+            if proposal.evidence is .Tracked(entry) {
+                for peer in entry.peers.view_of() {
+                    if !demand_only(peer.provider.phase) { fail QueryFault.Invalid }
+                    let _ = wave.param_producers.insert(peer.provider)
+                }
+            }
+        } else if demand_only(product.phase) && wave.param_producers.len() != 0 {
+            if proposal.evidence is .Tracked(entry) {
+                for read in entry.key.reads.view_of() {
+                    if read.selector is .Output(key) && wave.param_producers.contains(key.provider) {
+                        let _ = wave.param_producers.insert(product)
+                        break
+                    }
+                }
+            }
+        }
         if wave.fast_block && !wave.fast_block_aborted && wave.parameters.len() != wave.blocked_param_count {
             abort_fast_block(mut wave)
         }
@@ -2024,7 +2153,17 @@ priv fn replay_group_in(mut cache: Cache, mut wave: Wave, product: blood_core.Pr
     if exact_root_trusted(cache, wave, product) {
         for (at, i) in ring { let _ = wave.verified_clean.insert(cache.rows[at].memos[i].probe.product) }
     } else if !reads_hold_slots(mut cache, mut wave, ring.view_of())? { return false }
-    for (at, i) in ring { replay_slot_outputs_in(mut cache, mut wave, at, i, cache_object)? }
+    let ring_has_params = false
+    for (at, i) in ring {
+        if replay_slot_outputs_in(mut cache, mut wave, at, i, cache_object)? { ring_has_params = true }
+    }
+    if ring_has_params {
+        for (at, i) in ring {
+            let rp = cache.rows[at].memos[i].probe.product
+            if !demand_only(rp.phase) { fail CacheFault.Damaged }
+            let _ = wave.param_producers.insert(rp)
+        }
+    }
     true
 }
 
@@ -2056,7 +2195,7 @@ priv fn replay_outputs(mut cache: Cache, mut wave: Wave, memo: Memo) needs { std
     certify(mut cache, mut wave.obs, memo, wave.task_facets.view_of())
     let outputs: Vec<blood_core.Output> = []
     for cached in memo.outputs { replay_one_facet(mut cache, mut wave, product, cached, mut outputs)? }
-    record_parameters(mut wave.parameters, outputs.view_of()) ?? fail CacheFault.Damaged
+    let _ = record_parameters(product, mut wave.parameters, mut wave.dynamic_parameters, mut wave.param_producers, outputs.view_of()) ?? fail CacheFault.Damaged
     if wave.fast_block && !wave.fast_block_aborted && wave.parameters.len() != wave.blocked_param_count {
         abort_fast_block(mut wave)
     }
@@ -2075,7 +2214,7 @@ priv fn certify_slot(mut cache: Cache, mut obs: ObsTables, at: u64, i: u64, face
     }
 }
 
-priv fn replay_slot_outputs_in(mut cache: Cache, mut wave: Wave, at: u64, i: u64, cache_object: bool) needs { std.sys.Fs } fails { CacheFault } {
+priv fn replay_slot_outputs_in(mut cache: Cache, mut wave: Wave, at: u64, i: u64, cache_object: bool) -> bool needs { std.sys.Fs } fails { CacheFault } {
     let product = cache.rows[at].memos[i].probe.product
     let rank = cache.rows[at].memos[i].rank
     certify_slot(mut cache, mut wave.obs, at, i, wave.task_facets.view_of())
@@ -2086,7 +2225,7 @@ priv fn replay_slot_outputs_in(mut cache: Cache, mut wave: Wave, at: u64, i: u64
         let cached = cache.rows[at].memos[i].outputs[j]
         replay_one_facet_in(mut cache, mut wave, product, cached, cache_object, mut outputs)?
     }
-    record_parameters(mut wave.parameters, outputs.view_of()) ?? fail CacheFault.Damaged
+    let had = record_parameters(product, mut wave.parameters, mut wave.dynamic_parameters, mut wave.param_producers, outputs.view_of()) ?? fail CacheFault.Damaged
     if wave.fast_block && !wave.fast_block_aborted && wave.parameters.len() != wave.blocked_param_count {
         abort_fast_block(mut wave)
     }
@@ -2094,10 +2233,11 @@ priv fn replay_slot_outputs_in(mut cache: Cache, mut wave: Wave, at: u64, i: u64
     if product.phase is .Behavior && product.subject is .Member(id) && !wave.decoded_programs.by_id.contains(id) && !wave.pending_programs.contains(id) {
         wave.pending_programs.push(id)
     }
+    had
 }
 
 priv fn replay_slot_outputs(mut cache: Cache, mut wave: Wave, at: u64, i: u64) needs { std.sys.Fs } fails { CacheFault } {
-    replay_slot_outputs_in(mut cache, mut wave, at, i, true)?
+    let _ = replay_slot_outputs_in(mut cache, mut wave, at, i, true)?
 }
 
 @derive(Copy)
@@ -2148,7 +2288,7 @@ priv fn replay_products_ordered(mut cache: Cache, mut wave: Wave, products: [blo
                 }
             }
             if !needs_block {
-                replay_slot_outputs_in(mut cache, mut wave, at, j, cache_object)?
+                let _ = replay_slot_outputs_in(mut cache, mut wave, at, j, cache_object)?
                 continue
             }
             let order = jobs.len()
@@ -2168,7 +2308,7 @@ priv fn replay_products_ordered(mut cache: Cache, mut wave: Wave, products: [blo
         for job in jobs {
             let p = cache.rows[job.at].memos[job.slot].probe.product
             if !wave.computed.contains(p) {
-                replay_slot_outputs_in(mut cache, mut wave, job.at, job.slot, cache_object)?
+                let _ = replay_slot_outputs_in(mut cache, mut wave, job.at, job.slot, cache_object)?
             }
         }
     } catch {
@@ -2581,56 +2721,33 @@ priv fn abort_fast_block(mut wave: Wave) {
 }
 
 priv fn prior_has_parameters(prior: Memo) -> bool {
-    for out in prior.outputs {
-        if out.facet is .Parameters { return true }
-    }
-    false
-}
-
-/// Dynamically discovered parameters (`kind is .Parameter && argument is .Some(_)`) are not
-/// pinned by `seal_coverage` and their `.Input` observations omit presence, so any unpinned
-/// read of one disqualifies synthetic settlement.
-priv fn memo_has_unpinned_param(mut cache: Cache, wave: Wave, at: u64, slot: u64) -> bool needs { std.sys.Fs } fails { CacheFault } {
-    let n = cache.rows[at].memos[slot].reads.len()
-    for k in 0..n {
-        let r = cache.rows[at].memos[slot].reads[k]
-        if cache.ordinals.observation(r)? is .Input(key) {
-            if key.kind is .Parameter && key.argument is .Some(_) && !wave.parameters.contains(key) {
-                return true
-            }
-        }
-    }
-    false
+    outputs_have_parameters(prior.outputs.view_of())
 }
 
 /// Whether a queued reader may settle as blocked without running its producer.
-priv fn blocked_wake_eligible(mut cache: Cache, wave: Wave, task: u64, obs: u32) -> bool needs { std.sys.Fs } fails { CacheFault } {
+priv fn blocked_wake_eligible(mut cache: Cache, wave: Wave, task: u64, obs: u32) -> Option<(u64, u64)> needs { std.sys.Fs } fails { CacheFault } {
     let product = task_product(mut cache, task)?
-    let .Member(id) = product.subject else { return false }
-    if wave.removed.contains(id) || demand_only(product.phase) { return false }
+    let .Member(id) = product.subject else { return .None }
+    if wave.removed.contains(id) || demand_only(product.phase) { return .None }
+    if recursive_phase(product.phase) && (link_of(mut cache, task)? is .Some(_)) { return .None }
     let probe = blood_core.Probe { domain: wave.domains.at(product.phase), product }
-    let .Some((at, i)) = read_memo_slot(mut cache, probe)? else { return false }
+    let .Some((at, i)) = read_memo_slot(mut cache, probe)? else { return .None }
     let peers = cache.rows[at].memos[i].peers.len()
     let read = memo_has_read(cache.rows[at].memos[i], obs)
-    if peers != 0 || !read { return false }
-    if memo_has_unpinned_param(mut cache, wave, at, i)? { return false }
-    if recursive_phase(product.phase) && (link_of(mut cache, task)? is .Some(_)) { return false }
-    true
+    if peers != 0 || !read { return .None }
+    .Some((at, i))
 }
 
 /// Queue one eligible product's parent readers during the pre-settlement cone walk so any
-/// transitive ineligible ring, unpinned parameter reader, demand-only product, or dirty
+/// transitive ineligible ring, parameter-emitting memo, demand-only product, or dirty
 /// reader surfaces before any queued product settles as blocked.
-priv fn expand_blocked_wake(mut cache: Cache, mut wave: Wave, product: blood_core.Product, task: u64, payload: [u8]) needs { std.sys.Fs } fails { CacheFault } {
-    let probe = blood_core.Probe { domain: wave.domains.at(product.phase), product }
-    if read_memo_slot(mut cache, probe)? is .Some((at, i)) {
-        let prior = cache.rows[at].memos[i].clone()
-        if prior_has_parameters(prior) {
-            abort_fast_block(mut wave)
-            return
-        }
-        withdraw_blocked(mut cache, mut wave, task, prior, payload)?
+priv fn expand_blocked_wake(mut cache: Cache, mut wave: Wave, task: u64, at: u64, slot: u64, payload: [u8]) needs { std.sys.Fs } fails { CacheFault } {
+    if outputs_have_parameters(cache.rows[at].memos[slot].outputs.view_of()) {
+        abort_fast_block(mut wave)
+        return
     }
+    let prior = cache.rows[at].memos[slot].clone()
+    withdraw_blocked(mut cache, mut wave, task, prior, payload)?
 }
 
 /// Run a blocked-pending product normally instead of settling it blocked.
@@ -2688,14 +2805,15 @@ priv fn drain_blocked_wakes(mut cache: Cache, owner: blood.store_v2.Session, mut
             let _ = wave.blocked_pending.remove(product)
             continue
         }
-        let ok = try { blocked_wake_eligible(mut cache, wave, task, obs)? } catch { fault => fail QueryFault.Cache(fault) }
-        if !ok {
+        let hit = try { blocked_wake_eligible(mut cache, wave, task, obs)? } catch { fault => fail QueryFault.Cache(fault) }
+        if hit is .None {
             promote_blocked(mut wave, product)
             fallback = true
             continue
         }
+        let .Some((at, slot)) = hit else { fail QueryFault.Invalid }
         try {
-            expand_blocked_wake(mut cache, mut wave, product, task, payload.view_of())?
+            expand_blocked_wake(mut cache, mut wave, task, at, slot, payload.view_of())?
         } catch { fault => fail QueryFault.Cache(fault) }
         if wave.fast_block_aborted { return }
     }
@@ -2981,6 +3099,9 @@ priv fn reserve_cold(mut cache: Cache, mut wave: Wave, roots: u64) {
 }
 
 /// Whether a wave satisfies every precondition for fast-blocking unchanged refusal readers.
+/// Dynamic `.Parameters` outputs and unpinned `.Parameter` observations are restricted to
+/// `demand_only` phases, and non-`demand_only` phases may not read `.Parameters`-producing
+/// `demand_only` products; the `abort_fast_block` guards remain defense in depth.
 priv fn can_fast_block(cache: Cache, wave: Wave, request: QueryRequest, publication: Publication) -> bool {
     let .Some(seal) = cache.parent else { return false }
     cache.mode is .Incremental && cache.seed is .None && !cache.seed_parent && !cache.foreign && !cache.certifying &&
@@ -3097,7 +3218,7 @@ pub fn run_wave<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Cache, 
     let target_dirty = seed_target_dirty || (!wave.selection && cache.parent is .Some(_) && !(cache.mode is .Cold) &&
         (cache.options_changed || cache.instance_changed) &&
         (wave.publication is .WhenClean || (cache.seed_parent && cache.foreign)))
-    if seeds.len() == 0 && wave.pending.len() == 0 && wave.deferred.len() == 0 && !target_dirty { return wave }
+    if seeds.len() == 0 && wave.pending.len() == 0 && wave.deferred.len() == 0 && !target_dirty { wave.fast_block = false; return wave }
     if wave.selection && cache.parent is .Some {
         try { mark_readers(mut cache, mut wave)? } catch { fault => fail QueryFault.Cache(fault) }
         wave.selection_from_parent = true
@@ -4417,6 +4538,10 @@ priv fn frontier_wait(mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.s
     for demand in demands {
         match demand {
             .Input(key) => {
+                if !demand_only(p.phase) && parameter_is_dynamic(wave, key) {
+                    if spec { f.drop_speculative(wave, i)?; return }
+                    fail QueryFault.Invalid
+                }
                 if spec {
                     if (try frontier_input(mut owner, mut wave, key)) is .Err(_) {
                         f.drop_speculative(wave, i)?
@@ -4427,6 +4552,17 @@ priv fn frontier_wait(mut f: ReadyFrontier, mut cache: Cache, mut owner: blood.s
                 }
             }
             .Output(key) => {
+                if !demand_only(p.phase) && (demand_only(key.provider.phase) || wave.param_producers.len() != 0) {
+                    if spec {
+                        match (try check_eager_selector(mut cache, mut wave, p.phase, .Output(key))) {
+                            .Ok(_) => ()
+                            .Err(QueryFault.Invalid) => { f.drop_speculative(wave, i)?; return }
+                            .Err(fault) => fail fault
+                        }
+                    } else {
+                        check_eager_selector(mut cache, mut wave, p.phase, .Output(key))?
+                    }
+                }
                 if spec {
                     // Propagate `Cache` (for cold retry) and fatal store/invariant faults
                     // (including `Unavailable`); drop only on non-cache per-claim missing-entry faults.
@@ -4881,9 +5017,10 @@ priv fn run_frontier<S: blood_core.Stage<WaveRecorder> + std.Copy>(mut cache: Ca
                 if !wave.reconcile && tasks.len() != 0 && warm_band_group(k) != warm_group { break }
                 if f.at[k] < f.bands[k].len() {
                     let before = tasks.len()
+                    let pending_before = wave.pending.len()
                     let stopped_ring = frontier_tasks(mut f, mut cache, mut owner, mut wave, stage, k, tile, mut tasks)?
                     if before == 0 && tasks.len() != 0 { warm_group = warm_band_group(k) }
-                    if stopped_ring { break }
+                    if stopped_ring || wave.pending.len() != pending_before { break }
                 }
                 if tasks.len() == tile { break }
                 if !wave.reconcile && k + 1 < 14 && warm_band_group(k + 1) != warm_band_group(k) {
