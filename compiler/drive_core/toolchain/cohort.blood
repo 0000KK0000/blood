@@ -1,0 +1,875 @@
+/// Foundational toolchain cohort types and single resolution entrypoint.
+///
+/// Separates host facts ([[ToolchainHost]]), target requirements ([[Target]]), and the resolved
+/// compiler/companion/sysroot/CPU snapshot ([[ToolchainCohort]]). This module is additive: it
+/// delegates discovery, Darwin shim stamping, and file-stamp caching to the existing helpers in
+/// `link_toolchain.blood`, `linux_clang.blood`, `direct_ld.blood`, `link_apple.blood`,
+/// `android_ndk.blood`, `host_tool.blood`, and `win_lld.blood` without altering any existing
+/// caller or behavior.
+namespace blood.drive_core;
+
+/// First Apple Clang major based on LLVM 16 (opaque `ptr` and `memory(...)`; Apple Clang 14 was
+/// based on LLVM 14). Kept distinct from [[MIN_CLANG_MAJOR]] because Apple Clang uses its own
+/// version numbering rather than upstream LLVM's.
+priv const MIN_APPLE_CLANG_MAJOR: u16 = 15u16
+
+/// First upstream LLVM/Clang major accepting `-mtls-dialect=gnu2` on x86-64 ELF.
+priv const MIN_CLANG_TLS_GNU2_MAJOR: u16 = 19u16
+
+/// Cache-key domain for probed compiler `--version` banners under `<cache_dir>/derived/`.
+priv const COHORT_CC_VERSION_DOMAIN: str = "b2.cohort-cc-version.path.v1"
+
+/// Environment variables scrubbed before spawning `<cc> --version` (matching `NATIVE_SCRUBBED_ENV`
+/// in `compiler/emit/native.blood`, notably `CCC_OVERRIDE_OPTIONS` which alters Clang's flags).
+priv const COHORT_SCRUBBED_ENV: [str; 6] = [
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
+    "OBJCPLUS_INCLUDE_PATH",
+    "CCC_OVERRIDE_OPTIONS",
+]
+
+/// Physical host running the compiler process, distinct from the compilation [[Target]].
+@derive(std.Eq, Copy)
+pub struct ToolchainHost {
+    pub os: std.os.Os,
+    pub arch: std.os.CpuArch,
+}
+
+/// The running compiler process's host OS and CPU architecture (ignoring `BLOOD_NATIVE_TARGET`).
+pub fn ToolchainHost.current() -> ToolchainHost {
+    let os = std.os.target()
+    let arch = if os is .Windows { windows_host_cpu() } else { std.os.host_cpu() }
+    ToolchainHost { os, arch }
+}
+
+/// Canonical host [[Target]] for `host`.
+pub fn ToolchainHost.target(host: ToolchainHost) -> Target {
+    host_target_of(host.arch, host.os)
+}
+
+/// Path syntax and executable naming convention for `host`.
+pub fn ToolchainHost.path_style(host: ToolchainHost) -> PathStyle {
+    if host.os is .Windows { PathStyle.Windows } else { PathStyle.Posix }
+}
+
+/// Closed compiler family and major version parsed from `<cc> --version`.
+///
+/// Apple Clang keeps its own major-version line separate from upstream LLVM so version checks
+/// never conflate the two numbering schemes.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, bind.Pack, Copy)
+pub enum Vendor {
+    Apple { major: u16 },
+    Llvm { major: u16 },
+    Gcc { major: u16 },
+}
+
+/// Numeric major version reported by `vendor`.
+pub fn Vendor.major(vendor: Vendor) -> u16 {
+    match vendor {
+        Vendor.Apple { major } => major
+        Vendor.Llvm { major } => major
+        Vendor.Gcc { major } => major
+    }
+}
+
+/// Whether `vendor` is a Clang frontend (Apple or upstream LLVM).
+pub fn Vendor.is_clang(vendor: Vendor) -> bool {
+    vendor is Vendor.Apple { .. } | Vendor.Llvm { .. }
+}
+
+/// LLVM IR and driver capabilities derived purely from [[Vendor]].
+@derive(std.Eq, std.Show, bind.Pack, Copy)
+pub struct IrCaps {
+    /// Upstream LLVM major when known; `None` for Apple Clang and GCC.
+    pub llvm_major: Option<u16>,
+    /// Accepts LLVM opaque `ptr` syntax.
+    pub opaque_pointers: bool,
+    /// Accepts LLVM `memory(...)` function attributes.
+    pub memory_attr: bool,
+    /// Accepts `-mtls-dialect=gnu2` on x86-64 ELF targets.
+    pub tls_gnu2: bool,
+    /// Accepts `-flto=thin` and LLVM ThinLTO bitcode.
+    pub thin_lto: bool,
+}
+
+/// Derive [[IrCaps]] from a parsed [[Vendor]].
+pub fn IrCaps.from_vendor(vendor: Vendor) -> IrCaps {
+    match vendor {
+        Vendor.Llvm { major } => {
+            let modern = major >= MIN_CLANG_MAJOR.to_u16()
+            IrCaps {
+                llvm_major: Option.Some(major),
+                opaque_pointers: modern,
+                memory_attr: modern,
+                tls_gnu2: major >= MIN_CLANG_TLS_GNU2_MAJOR,
+                thin_lto: true,
+            }
+        }
+        Vendor.Apple { major } => {
+            let modern = major >= MIN_APPLE_CLANG_MAJOR
+            IrCaps {
+                llvm_major: Option.None,
+                opaque_pointers: modern,
+                memory_attr: modern,
+                tls_gnu2: false,
+                thin_lto: true,
+            }
+        }
+        Vendor.Gcc { .. } => IrCaps {
+            llvm_major: Option.None,
+            opaque_pointers: false,
+            memory_attr: false,
+            tls_gnu2: false,
+            thin_lto: false,
+        },
+    }
+}
+
+/// Whether `caps` satisfy Blood's minimum LLVM IR contract (opaque pointers and `memory(...)`).
+pub fn IrCaps.supports_blood_ir(caps: IrCaps) -> bool {
+    caps.opaque_pointers && caps.memory_attr
+}
+
+/// Whether the resolved compiler is known to ship a code-generation backend for `target`.
+@derive(std.Eq, std.Show, bind.Pack, Copy)
+pub enum ToolchainBackend {
+    Available,
+    Missing { target: Target },
+    /// Backend support has not yet been probed by this resolver call.
+    Unprobed,
+}
+
+/// Linker selected alongside the resolved compiler driver.
+@derive(std.Eq)
+pub enum CompanionLinker {
+    /// Target uses the driver's default linker (e.g. Mach-O `ld64` or MSVC/COFF `lld-link`).
+    DriverDefault,
+    /// ELF target paired with an `ld.lld` probe result.
+    ElfLld { lld: LinkLld },
+    /// WebAssembly target paired with a resolved `wasm-ld` executable.
+    WasmLd { path: str },
+    /// Companion linker has not been resolved or was not found on the host.
+    Unresolved,
+}
+
+/// Companion tools resolved as part of a [[ToolchainCohort]].
+@derive(std.Eq)
+pub struct CompanionTools {
+    pub linker: CompanionLinker = CompanionLinker.Unresolved,
+    pub linker_major: Option<u16> = Option.None,
+    pub ar: Option<str> = Option.None,
+    pub profdata: Option<str> = Option.None,
+}
+
+/// Sysroot or platform SDK chosen for compilation and linking.
+@derive(std.Eq, std.Show, bind.Pack)
+pub enum SysrootSpec {
+    HostDefault,
+    Explicit { path: str },
+    AppleSdk { sdk: compiler.AppleSdk, path: str },
+    AndroidNdk { path: str },
+    Musl { path: str },
+    Unresolved,
+}
+
+/// Unprobed CPU selection request carried on a [[ToolchainCohort]].
+@derive(std.Eq, std.Show, bind.Pack)
+pub enum CpuPlan {
+    TargetDefault,
+    Generic,
+    Override { value: str },
+}
+
+/// How much of a [[ToolchainCohort]] [[resolve_toolchain_cohort]] populates.
+@derive(std.Eq, std.Show, Copy)
+pub enum CohortResolveScope {
+    /// Resolve compiler path, version banner, vendor, and IR capabilities only.
+    IdentityOnly,
+    /// Also populate the target companion linker and platform sysroot via existing helpers.
+    Full,
+}
+
+/// Inputs describing the toolchain cohort a caller needs for `(host, target)`.
+///
+/// `purpose` and `lto` are carried here so follow-up companion-tool and flag projections share one
+/// stable request shape without changing [[resolve_toolchain_cohort]]'s signature.
+pub struct ToolchainRequest {
+    pub kind: LinkKind = LinkKind.Executable,
+    pub purpose: EmitPurpose = EmitPurpose.Dev,
+    pub lto: LtoMode = LtoMode.Off,
+    pub sanitizer: compiler.Sanitizer = compiler.Sanitizer.None,
+    /// Explicit authoritative compiler override (analogous to `BLOOD_CC`); bypasses target
+    /// upgrades and automatic Linux sanitizer probing when non-empty.
+    pub cc_override: str = "",
+    /// Optional pre-selected raw compiler spelling (e.g. `"clang"` or a caller-provided path).
+    pub cc_hint: str = "",
+    /// Optional CPU override (analogous to `BLOOD_CPU`).
+    pub cpu_override: str = "",
+    /// Optional explicit sysroot path override.
+    pub sysroot_override: str = "",
+    pub scope: CohortResolveScope = CohortResolveScope.Full,
+}
+
+/// One resolved toolchain cohort for `(host, target)`.
+@derive(std.Eq)
+pub struct ToolchainCohort {
+    pub host: ToolchainHost,
+    pub target: Target,
+    /// Raw compiler spelling selected before resolving `PATH` or upgrading bare defaults (empty
+    /// when discovered automatically with no override or hint, preserving the Android
+    /// bare-default guard).
+    pub cc_raw: str,
+    /// Resolved executable path of the compiler driver. On macOS, an Apple `xcrun` shim path is
+    /// preserved here (while caching stamps the underlying real binary) so downstream callers can
+    /// still detect the shim.
+    pub cc: str,
+    /// Normalized `<cc> --version` stdout (blank, `InstalledDir:`, and `Target:` lines stripped).
+    pub version_banner: str,
+    pub vendor: Vendor,
+    pub tools: CompanionTools,
+    pub backend: ToolchainBackend,
+    pub ir: IrCaps,
+    pub sysroot: SysrootSpec,
+    pub cpu: CpuPlan,
+}
+
+/// Typed failure returned when a [[ToolchainCohort]] cannot be resolved.
+@derive(std.Eq, std.Show)
+pub enum ToolchainError {
+    InvalidRequest { detail: str },
+    MissingCompiler { cc: str, target: Target },
+    MissingSanitizerRuntime { sanitizer: str, target: Target },
+    ProbeFailed { cc: str },
+    UnrecognizedVendor { cc: str, banner: str },
+}
+
+/// Human-readable one-line summary of `err`.
+pub fn ToolchainError.message(err: ToolchainError) -> str {
+    match err {
+        ToolchainError.InvalidRequest { detail } => "invalid toolchain request: $detail"
+        ToolchainError.MissingCompiler { cc, target } => "compiler `$cc` was not found for `${target.triple()}`"
+        ToolchainError.MissingSanitizerRuntime { sanitizer, target } => "no Clang with `libclang_rt.$sanitizer` for `${target.triple()}`"
+        ToolchainError.ProbeFailed { cc } => "failed to probe compiler version from `$cc --version`"
+        ToolchainError.UnrecognizedVendor { cc, banner } => "unrecognized compiler version banner from `$cc`: `$banner`"
+    }
+}
+
+priv fn cohort_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn cohort_all_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i: u64 in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn cohort_parse_u16_major(line: str, start: u64) -> Option<u16> {
+    let end = start
+    while end < line.len() && line.byte(end) >= '0' && line.byte(end) <= '9' {
+        end += 1u64
+    }
+    if end == start { return Option.None }
+    if end < line.len() {
+        let next = line.byte(end)
+        if next == '.' {
+            if end + 1u64 >= line.len() || line.byte(end + 1u64) < '0' || line.byte(end + 1u64) > '9' {
+                return Option.None
+            }
+        } else if !cohort_is_ws(next) {
+            return Option.None
+        }
+    }
+    let val_opt: Option<u64> = try { Option.Some(std.num.parse_u64(line[start..end])?) } catch {
+        std.Malformed { .. } => Option.None
+        std.Overflow { .. } => Option.None
+    }
+    let Option.Some(val) = val_opt else { return Option.None }
+    if val == 0u64 || val > std.u16.MAX.to_u64() { return Option.None }
+    Option.Some(val.to_u16())
+}
+
+/// First byte index of `needle` in `line` at a start-of-line or ASCII-whitespace boundary.
+priv fn cohort_find_word_marker(line: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 || line.len() < needle.len() { return Option.None }
+    let from: u64 = 0u64
+    while from + needle.len() <= line.len() {
+        let hit: Option<u64> = try { Option.Some(std.text.find_from(line, needle, from)?) } catch {
+            NotFound {} => Option.None
+        }
+        let Option.Some(at) = hit else { return Option.None }
+        if at == 0u64 || cohort_is_ws(line.byte(at - 1u64)) {
+            return Option.Some(at)
+        }
+        from = at + 1u64
+    }
+    Option.None
+}
+
+priv fn cohort_first_nonempty_line(raw: str) -> str {
+    for line in std.text.split(raw, "\n") {
+        let t = line.trim()
+        if t.len() > 0u64 { return t }
+    }
+    ""
+}
+
+priv fn cohort_stem_is_versioned(stem: str, base: str) -> bool {
+    let prefix = "$base-"
+    stem.starts_with(prefix) && cohort_all_digits(stem[prefix.len()..stem.len()])
+}
+
+/// Whether `stem` (from [[tool_basename_stem]]) names a GCC/G++ compiler driver (`gcc`, `g++`,
+/// `gcc-14`, `g++-13`, `<triple>-gcc`, `<triple>-gcc-13`, `<triple>-g++-13`), excluding auxiliary
+/// GNU tools such as `gcc-ar`, `gcc-nm`, `gcc-ranlib`, `cpp`, `ld`, and `gfortran`.
+priv fn cohort_stem_is_gcc_driver(stem: str) -> bool {
+    if stem == "gcc" || stem == "g++" || cohort_stem_is_versioned(stem, "gcc") || cohort_stem_is_versioned(stem, "g++") {
+        return true
+    }
+    if stem.ends_with("-gcc") || stem.ends_with("-g++") { return true }
+    let last_dash: Option<u64> = Option.None
+    for i: u64 in 0u64..stem.len() {
+        if stem.byte(i) == '-' { last_dash = Option.Some(i) }
+    }
+    let Option.Some(pos) = last_dash else { return false }
+    if !cohort_all_digits(stem[(pos + 1u64)..stem.len()]) { return false }
+    let head = stem[0u64..pos]
+    head.ends_with("-gcc") || head.ends_with("-g++")
+}
+
+/// Parse GCC/G++ major version from the first non-empty banner line
+/// (`<prog> (<pkg>) <maj>.<min>...`). Accepts GCC/G++ driver tokens, or `cc`/`c++` when the
+/// first line carries `(GCC)` or the full banner names `Free Software Foundation` (covering
+/// Debian/Ubuntu/Alpine/SUSE `--with-pkgversion` overrides without matching `ld`/`cpp`/`sed`).
+priv fn cohort_parse_gcc_major(first_line: str, full_output: str) -> Option<u16> {
+    let tok_end: u64 = 0u64
+    while tok_end < first_line.len() && !cohort_is_ws(first_line.byte(tok_end)) {
+        tok_end += 1u64
+    }
+    if tok_end == 0u64 { return Option.None }
+    let stem = tool_basename_stem(first_line[0u64..tok_end])
+    let is_gcc = cohort_stem_is_gcc_driver(stem)
+        || ((stem == "cc" || stem == "c++") && (first_line.contains("(GCC)") || full_output.contains("Free Software Foundation")))
+    if !is_gcc { return Option.None }
+    let i = tok_end
+    while i < first_line.len() && cohort_is_ws(first_line.byte(i)) { i += 1u64 }
+    if i >= first_line.len() || first_line.byte(i) != '(' { return Option.None }
+    let depth: u64 = 0u64
+    while i < first_line.len() {
+        let b = first_line.byte(i)
+        if b == '(' { depth += 1u64 }
+        else if b == ')' {
+            depth -= 1u64
+            i += 1u64
+            if depth == 0u64 { break }
+            continue
+        }
+        i += 1u64
+    }
+    if depth != 0u64 { return Option.None }
+    while i < first_line.len() && cohort_is_ws(first_line.byte(i)) { i += 1u64 }
+    cohort_parse_u16_major(first_line, i)
+}
+
+/// `NN` when `name` is `clang-` followed strictly by non-zero decimal digits (plus optional
+/// ASCII case-insensitive matching and `.exe` suffix when `windows_style` is true). Rejects
+/// auxiliary tools such as `clang-cl-23`, `clang-cpp-18`, `clang-format-21`, and `clang-0`.
+pub fn parse_clang_name_major(name: str, windows_style: bool) -> Option<u64> {
+    let os_tag: u8 = if windows_style { 2u8 } else { 0u8 }
+    match host_tool_major_for(os_tag, name, "clang") {
+        Option.Some(v) if v > 0u64 => Option.Some(v)
+        _ => Option.None
+    }
+}
+
+/// Normalize `<cc> --version` output by trimming each line and dropping blank, `InstalledDir:`,
+/// and `Target:` lines so Xcode vs Command Line Tools prefixes do not perturb identity banners.
+pub fn normalize_compiler_banner(raw: str) -> str {
+    let out = ""
+    for line in std.text.split(raw.trim(), "\n") {
+        let l = line.trim()
+        if l == "" || l.starts_with("InstalledDir:") || l.starts_with("Target:") { continue }
+        if out.len() > 0u64 { out.push("\n") }
+        out.push(l)
+    }
+    out
+}
+
+/// Parse [[Vendor]] from the first non-empty line of `<cc> --version` output (also checking the
+/// full banner for `Free Software Foundation` only when the driver token is `cc` or `c++`).
+pub fn parse_compiler_vendor(version_output: str) -> Option<Vendor> {
+    let first = cohort_first_nonempty_line(version_output)
+    if first == "" { return Option.None }
+    let clang_marker = "clang version "
+    if cohort_find_word_marker(first, clang_marker) is Option.Some(at) {
+        let Option.Some(major) = cohort_parse_u16_major(first, at + clang_marker.len()) else { return Option.None }
+        // Check the ASCII boundary at `at - 7` before slicing `(at - 6)..at` so multibyte UTF-8
+        // characters preceding the marker cannot trap on a non-char boundary.
+        let is_apple = at >= 6u64
+            && (at == 6u64 || cohort_is_ws(first.byte(at - 7u64)))
+            && first[(at - 6u64)..at] == "Apple "
+        return if is_apple { Option.Some(Vendor.Apple { major }) } else { Option.Some(Vendor.Llvm { major }) }
+    }
+    if cohort_parse_gcc_major(first, version_output) is Option.Some(major) {
+        return Option.Some(Vendor.Gcc { major })
+    }
+    Option.None
+}
+
+/// Classify a raw `BLOOD_CPU`-style override string into a [[CpuPlan]] without running a probe.
+pub fn classify_cpu_plan(raw_override: str) -> CpuPlan {
+    let ov = raw_override.trim()
+    if ov == "" { return CpuPlan.TargetDefault }
+    if ov == "generic" || ov == "none" { return CpuPlan.Generic }
+    CpuPlan.Override { value: ov }
+}
+
+priv fn cohort_opt_str_has_nul(s: Option<str>) -> bool {
+    match s {
+        Option.Some(v) => host_tool_has_nul(v)
+        Option.None => false
+    }
+}
+
+priv fn cohort_tools_has_nul(tools: CompanionTools) -> bool {
+    let bad_linker = match tools.linker {
+        CompanionLinker.ElfLld { lld: LinkLld.At { path } } => host_tool_has_nul(path)
+        CompanionLinker.WasmLd { path } => host_tool_has_nul(path)
+        _ => false
+    }
+    bad_linker || cohort_opt_str_has_nul(tools.ar) || cohort_opt_str_has_nul(tools.profdata)
+}
+
+priv fn cohort_sysroot_has_nul(sysroot: SysrootSpec) -> bool {
+    match sysroot {
+        SysrootSpec.Explicit { path } => host_tool_has_nul(path)
+        SysrootSpec.AppleSdk { path, .. } => host_tool_has_nul(path)
+        SysrootSpec.AndroidNdk { path } => host_tool_has_nul(path)
+        SysrootSpec.Musl { path } => host_tool_has_nul(path)
+        SysrootSpec.HostDefault | SysrootSpec.Unresolved => false
+    }
+}
+
+/// Pure constructor assembling a [[ToolchainCohort]] from already-probed compiler metadata.
+pub fn resolve_cohort_from_banner(
+    host: ToolchainHost,
+    target: Target,
+    cc_raw: str,
+    cc: str,
+    raw_banner: str,
+    cpu_override: str,
+    tools: CompanionTools,
+    backend: ToolchainBackend,
+    sysroot: SysrootSpec,
+) -> ToolchainCohort fails { ToolchainError } {
+    if host_tool_has_nul(cc_raw)
+        || host_tool_has_nul(cc)
+        || host_tool_has_nul(raw_banner)
+        || host_tool_has_nul(cpu_override)
+        || cohort_tools_has_nul(tools)
+        || cohort_sysroot_has_nul(sysroot)
+    {
+        fail ToolchainError.InvalidRequest { detail: "toolchain metadata contains a NUL byte" }
+    }
+    let banner = normalize_compiler_banner(raw_banner)
+    let Option.Some(vendor) = parse_compiler_vendor(banner) else {
+        fail ToolchainError.UnrecognizedVendor { cc: cc.clone(), banner }
+    }
+    ToolchainCohort {
+        host,
+        target,
+        cc_raw: cc_raw.clone(),
+        cc: cc.clone(),
+        version_banner: banner,
+        vendor,
+        tools: tools.clone(),
+        backend,
+        ir: IrCaps.from_vendor(vendor),
+        sysroot: sysroot.clone(),
+        cpu: classify_cpu_plan(cpu_override),
+    }
+}
+
+@derive(std.Eq, bind.Pack)
+priv struct CohortVersionCacheEntry {
+    priv key: str,
+    priv banner: str,
+}
+
+/// Explicit environment snapshot consumed by [[resolve_toolchain_cohort_in]] for deterministic tests.
+priv struct CohortProbeEnv {
+    priv cache_dir: str = ""
+    priv path_env: str = ""
+    priv pathext_env: str = ""
+    priv extra_dirs: Vec<str> = []
+    priv blood_cc_env: str = ""
+    priv musl_sysroot_env: str = ""
+    priv verify_mode: VerifyMode = VerifyMode.Remember
+    priv probe_android_ndk: bool = true
+    priv darwin: DarwinStampEnv
+}
+
+priv fn cohort_live_darwin_env(host: ToolchainHost, path_env: str) -> DarwinStampEnv needs { std.os.Libc } {
+    let is_macos = (host.os is .MacOs) && (std.os.target() is .MacOs)
+    DarwinStampEnv {
+        is_macos,
+        path_env: path_env.clone(),
+        sdkroot: if is_macos { env_text("SDKROOT") } else { "" },
+        dev_dir: if is_macos { env_text("DEVELOPER_DIR") } else { "" },
+        toolchains: if is_macos { env_text("TOOLCHAINS") } else { "" },
+        library_path: if is_macos { env_text("LIBRARY_PATH") } else { "" },
+        deployment_target: if is_macos { env_text("MACOSX_DEPLOYMENT_TARGET") } else { "" },
+        select_link: XCODE_SELECT_LINK.clone(),
+        shim_ref: DARWIN_CLANG_SHIM.clone(),
+        shim_alt: DARWIN_CC_SHIM.clone(),
+        default_roots: [DARWIN_XCODE_DEFAULT_DEV.clone(), DARWIN_CLT_DEV.clone()],
+        xcrun_mode: if is_macos { XcrunProbe.Live } else { XcrunProbe.Disabled },
+    }
+}
+
+/// Cache key for `<exe> --version` matching `darwin_cache_key_for` in `direct_ld.blood`: on macOS,
+/// Apple's `xcrun` shims (`/usr/bin/clang`, `/usr/bin/cc`, or links sharing their `FileId`) stamp
+/// the underlying real compiler binary and fail closed to `None` when unresolved or looped so
+/// `xcode-select`, `DEVELOPER_DIR`, `TOOLCHAINS`, and Xcode/CLT upgrades cannot latch stale banners.
+priv fn cohort_cc_cache_key_for(exe: str, darwin: DarwinStampEnv) -> Option<str> needs { std.os.Libc } {
+    if darwin.is_macos {
+        let shim_fid = darwin_file_id_follow(darwin.shim_ref)
+        if darwin_is_shim_cc(exe, darwin, shim_fid) {
+            if shim_fid is Option.None { return Option.None }
+            let selected_dir = darwin_resolve_existing_opt(darwin.select_link)
+            let base = path_basename(exe)
+            let tool = darwin_shim_tool_name(base)
+            let Option.Some(real_cc) = darwin_resolve_shim_tool_for(darwin, selected_dir, tool, shim_fid) else {
+                return Option.None
+            }
+            let Option.Some(st) = link_file_stamp(real_cc) else { return Option.None }
+            let m = std.bytes.Bytes.new()
+            link_cache_field(mut m, st)
+            link_cache_field(mut m, base)
+            link_cache_field(mut m, darwin.dev_dir)
+            link_cache_field(mut m, darwin.toolchains)
+            return (try std.bytes.to_str(m.view_of())).ok()
+        }
+    }
+    link_file_stamp(exe)
+}
+
+priv fn cohort_version_cache_path(cache_dir: str, exe: str) -> str {
+    let m = std.bytes.Bytes.with_capacity(exe.len() + 21u64)
+    link_cache_field(mut m, exe)
+    let tag = blood.digest(COHORT_CC_VERSION_DOMAIN, m.view_of()).hex()
+    path_join_sep(path_join_sep(cache_dir, "derived"), "cohort-cc-version.v1-$tag.cache")
+}
+
+/// Inherited environment with [[COHORT_SCRUBBED_ENV]] removed so `CCC_OVERRIDE_OPTIONS` cannot
+/// skew `<exe> --version` output.
+priv fn cohort_scrubbed_probe_env() -> Vec<str> needs { std.os.Libc } {
+    let inherited = provide { std.sys.ProcSys } { std.sys.inherited_env() }
+    let out: Vec<str> = []
+    for entry in inherited {
+        let drop_it = for name in COHORT_SCRUBBED_ENV {
+            if ascii_starts_with_ignore_case(entry, "$name=") { break true }
+        } else { false }
+        if !drop_it { out.push(entry.clone()) }
+    }
+    out
+}
+
+priv fn cohort_run_cc_version(exe: str) -> Option<str> needs { std.os.Libc } {
+    let cmd = std.sys.command(exe)
+    cmd.env = Option.Some(cohort_scrubbed_probe_env())
+    std.sys.arg(mut cmd, "--version")
+    let Option.Some(out) = run_tool_ok(cmd) else { return Option.None }
+    Option.Some(out.stdout)
+}
+
+/// Probe `<exe> --version` stdout, reusing `<cache_dir>/derived/cohort-cc-version.v1-*.cache`
+/// keyed by [[cohort_cc_cache_key_for]] whenever `cache_dir` is non-empty and `verify_mode` is
+/// not [[VerifyMode.Verify]]. Fails closed (no cache read/write) on unstampable Darwin shims.
+priv fn cohort_probe_cc_version_cached(
+    cache_dir: str,
+    verify_mode: VerifyMode,
+    darwin: DarwinStampEnv,
+    exe: str,
+) -> Option<str> needs { std.os.Libc } {
+    let use_cache = cache_dir != "" && !(verify_mode is VerifyMode.Verify)
+    let before: Option<str> = if use_cache { cohort_cc_cache_key_for(exe, darwin) } else { Option.None }
+    let cache_path = if use_cache { cohort_version_cache_path(cache_dir, exe) } else { "" }
+    if before is Option.Some(key) {
+        if toolchain_cache_read<CohortVersionCacheEntry>(cache_path) is Option.Some(hit) && hit.key == key {
+            return Option.Some(hit.banner)
+        }
+    }
+    let Option.Some(banner) = cohort_run_cc_version(exe) else { return Option.None }
+    if use_cache {
+        if before is Option.Some(b) && cohort_cc_cache_key_for(exe, darwin) is Option.Some(a) && a == b {
+            let _ = toolchain_cache_write<CohortVersionCacheEntry>(
+                cache_path,
+                CohortVersionCacheEntry { key: b.clone(), banner: banner.clone() },
+            )
+        }
+    }
+    Option.Some(banner)
+}
+
+priv fn cohort_validate_inputs(request: ToolchainRequest, env: CohortProbeEnv) fails { ToolchainError } {
+    if host_tool_has_nul(request.cc_override)
+        || host_tool_has_nul(request.cc_hint)
+        || host_tool_has_nul(request.cpu_override)
+        || host_tool_has_nul(request.sysroot_override)
+        || host_tool_has_nul(env.cache_dir)
+        || host_tool_has_nul(env.blood_cc_env)
+        || host_tool_has_nul(env.musl_sysroot_env)
+    {
+        fail ToolchainError.InvalidRequest { detail: "toolchain request or environment contains a NUL byte" }
+    }
+}
+
+priv fn cohort_android_target_cc(
+    raw_cc: str,
+    resolved_cc: str,
+    eff_blood_cc: str,
+    ndk_clang: Option<str>,
+) -> Option<str> {
+    if eff_blood_cc == "" && cc_is_bare_default(raw_cc) {
+        ndk_clang.clone()
+    } else {
+        Option.Some(resolved_cc.clone())
+    }
+}
+
+priv fn cohort_resolve_linker(
+    target: Target,
+    raw_cc: str,
+    resolved_cc: str,
+    eff_blood_cc: str,
+    ndk_clang: Option<str>,
+    env: CohortProbeEnv,
+    style: PathStyle,
+) -> CompanionLinker needs { std.os.Libc } {
+    match target.obj_format() {
+        compiler.ObjFormat.Elf => {
+            if target.is_android() {
+                CompanionLinker.ElfLld {
+                    lld: link_elf_lld_for_android_with(
+                        raw_cc,
+                        resolved_cc,
+                        eff_blood_cc,
+                        ndk_clang,
+                        env.path_env,
+                        env.pathext_env,
+                        env.extra_dirs,
+                        style,
+                    ),
+                }
+            } else {
+                CompanionLinker.ElfLld { lld: link_elf_lld() }
+            }
+        }
+        compiler.ObjFormat.Wasm => {
+            let wasm_ld = link_wasm_ld_program()
+            match host_tool_find_in_path_with(wasm_ld, env.path_env, env.pathext_env, env.extra_dirs, style) {
+                Option.Some(found) => CompanionLinker.WasmLd { path: found }
+                Option.None => CompanionLinker.Unresolved
+            }
+        }
+        compiler.ObjFormat.MachO | compiler.ObjFormat.Coff => CompanionLinker.DriverDefault,
+    }
+}
+
+priv fn cohort_resolve_sysroot(
+    host: ToolchainHost,
+    target: Target,
+    raw_cc: str,
+    resolved_cc: str,
+    eff_blood_cc: str,
+    ndk_clang: Option<str>,
+    is_darwin_shim: bool,
+    sysroot_override: str,
+    env: CohortProbeEnv,
+    style: PathStyle,
+) -> SysrootSpec needs { std.os.Libc } {
+    let ov = sysroot_override.trim()
+    if ov != "" { return SysrootSpec.Explicit { path: ov } }
+    if target.is_android() {
+        let Option.Some(android_cc) = cohort_android_target_cc(raw_cc, resolved_cc, eff_blood_cc, ndk_clang) else {
+            return SysrootSpec.Unresolved
+        }
+        return match android_ndk_sysroot_in_path_with(android_cc, env.path_env, env.pathext_env, env.extra_dirs, style) {
+            Option.Some(path) => SysrootSpec.AndroidNdk { path }
+            Option.None => SysrootSpec.Unresolved
+        }
+    }
+    if target.is_apple_app() {
+        let Option.Some(sdk) = compiler.apple_sdk(target.os()) else { return SysrootSpec.Unresolved }
+        if !(host.os is .MacOs) { return SysrootSpec.Unresolved }
+        return match apple_sdk_path(target) {
+            Option.Some(path) => SysrootSpec.AppleSdk { sdk, path }
+            Option.None => SysrootSpec.Unresolved
+        }
+    }
+    if target.os() is compiler.TargetOsKind.MacOs {
+        if !(host.os is .MacOs) { return SysrootSpec.Unresolved }
+        // Apple's xcrun shim supplies its own SDK; other Clang drivers (e.g. Homebrew LLVM)
+        // resolve the host macOS SDK, matching `macos_link_sdk_for`.
+        if is_darwin_shim || !link_cc_is_clang(resolved_cc) { return SysrootSpec.HostDefault }
+        let sdk_opt = macos_host_sdk_path_with(MacOsSdkEnv {
+            sdkroot: env.darwin.sdkroot.clone(),
+            dev_dir: env.darwin.dev_dir.clone(),
+            select_link: env.darwin.select_link.clone(),
+            default_roots: env.darwin.default_roots.clone(),
+            xcrun_mode: env.darwin.xcrun_mode.clone(),
+        })
+        return match sdk_opt {
+            Option.Some(path) => SysrootSpec.AppleSdk { sdk: compiler.AppleSdk.MacOsx, path }
+            Option.None => SysrootSpec.Unresolved
+        }
+    }
+    if target.is_linux() && target.env() is compiler.ParsedEnv.Musl {
+        if env.musl_sysroot_env != "" { return SysrootSpec.Musl { path: env.musl_sysroot_env.clone() } }
+        return if host.os is .Linux { SysrootSpec.HostDefault } else { SysrootSpec.Unresolved }
+    }
+    SysrootSpec.HostDefault
+}
+
+/// Upgrade a bare default compiler spelling for WebAssembly targets (preferring LLVM 23) using
+/// the explicit snapshot rather than live `BLOOD_CC`.
+priv fn cohort_upgrade_bare_wasm_cc(style: PathStyle, hint: str, path_env: str, extra_dirs: Vec<str>) -> str needs { std.os.Libc } {
+    if style is PathStyle.Windows {
+        if link_on_path_style(path_env, "clang-23", style) is Option.Some(v) { return v }
+        if newest_versioned_clang_for(path_env, style) is Option.Some(v) { return v }
+        if link_on_path_style(path_env, "clang", style) is Option.Some(v) { return v }
+        if link_first_in_dirs_style(extra_dirs, "clang", style) is Option.Some(v) { return v }
+        return "clang.exe"
+    }
+    for p in ["/usr/bin/clang-23", "/bin/clang-23", "/usr/lib/llvm-23/bin/clang", "/opt/homebrew/opt/llvm@23/bin/clang", "/opt/homebrew/opt/llvm/bin/clang"] {
+        if host_tool_is_executable(p, PathStyle.Posix) { return p.clone() }
+    }
+    if link_on_path_style(path_env, "clang-23", PathStyle.Posix) is Option.Some(v) { return v }
+    if newest_versioned_clang_for(path_env, PathStyle.Posix) is Option.Some(v) { return v }
+    hint.clone()
+}
+
+/// [[resolve_toolchain_cohort]] with an explicit environment snapshot for deterministic tests.
+///
+/// Precedence is strictly `request.cc_override > request.cc_hint > env.blood_cc_env >
+/// cc_program_for_link`. When a caller omits `cc_override`, `cc_hint`, and `BLOOD_CC`, `cc_raw`
+/// stays empty so Android's bare-default guard cannot pair a fallback host LLVM's sibling `ld.lld`.
+priv fn resolve_toolchain_cohort_in(
+    host: ToolchainHost,
+    target: Target,
+    request: ToolchainRequest,
+    env: CohortProbeEnv,
+) -> ToolchainCohort needs { std.os.Libc } fails { ToolchainError } {
+    cohort_validate_inputs(request, env)?
+    let style = host.path_style()
+    let ov = request.cc_override.trim()
+    let hint = request.cc_hint.trim()
+    let env_cc = env.blood_cc_env
+    let eff_blood_cc = if ov != "" { ov.clone() } else if hint != "" { "" } else { env_cc.clone() }
+    let (cc_raw, cc_selected): (str, str) = if ov != "" {
+        (ov.clone(), ov.clone())
+    } else if hint != "" {
+        let sel = if !cc_is_bare_default(hint) {
+            hint.clone()
+        } else if target.is_android() {
+            if env.probe_android_ndk { android_ndk_clang() ?? hint.clone() } else { hint.clone() }
+        } else if target.obj_format() is compiler.ObjFormat.Wasm {
+            cohort_upgrade_bare_wasm_cc(style, hint, env.path_env, env.extra_dirs)
+        } else {
+            hint.clone()
+        }
+        (hint.clone(), sel)
+    } else if env_cc != "" {
+        (env_cc.clone(), env_cc.clone())
+    } else {
+        let picked: str = try {
+            cc_program_for_link(target, request.kind, request.sanitizer)?
+        } catch {
+            Fault { .. } => fail ToolchainError.MissingSanitizerRuntime {
+                sanitizer: request.sanitizer.tag().clone(),
+                target,
+            }
+        }
+        ("", picked)
+    }
+    let Option.Some(cc) = host_tool_find_in_path_with(cc_selected, env.path_env, env.pathext_env, env.extra_dirs, style) else {
+        fail ToolchainError.MissingCompiler { cc: cc_selected, target }
+    }
+    let is_darwin_shim = if env.darwin.is_macos {
+        darwin_is_shim_cc(cc, env.darwin, darwin_file_id_follow(env.darwin.shim_ref))
+    } else {
+        false
+    }
+    let Option.Some(raw_banner) = cohort_probe_cc_version_cached(env.cache_dir, env.verify_mode, env.darwin, cc) else {
+        fail ToolchainError.ProbeFailed { cc }
+    }
+    let (tools, sysroot): (CompanionTools, SysrootSpec) = match request.scope {
+        CohortResolveScope.IdentityOnly => (CompanionTools {}, SysrootSpec.Unresolved)
+        CohortResolveScope.Full => {
+            let ndk_clang: Option<str> = if env.probe_android_ndk && target.is_android() && eff_blood_cc == "" && cc_is_bare_default(cc_raw) {
+                android_ndk_clang()
+            } else {
+                Option.None
+            }
+            let linker = cohort_resolve_linker(target, cc_raw, cc, eff_blood_cc, ndk_clang, env, style)
+            let sr = cohort_resolve_sysroot(
+                host,
+                target,
+                cc_raw,
+                cc,
+                eff_blood_cc,
+                ndk_clang,
+                is_darwin_shim,
+                request.sysroot_override,
+                env,
+                style,
+            )
+            (CompanionTools { linker }, sr)
+        }
+    }
+    resolve_cohort_from_banner(
+        host,
+        target,
+        cc_raw,
+        cc,
+        raw_banner,
+        request.cpu_override,
+        tools,
+        ToolchainBackend.Unprobed,
+        sysroot,
+    )?
+}
+
+/// Resolve one [[ToolchainCohort]] for `(host, target, request)` using the live host environment
+/// and shared toolchain probe cache. Pass [[ToolchainHost.current]] for `host` on live calls.
+///
+/// Compiler selection honors `request.cc_override`, then `request.cc_hint`, then `BLOOD_CC`, then
+/// [[cc_program_for_link]]. Target-backend availability is reported as [[ToolchainBackend.Unprobed]]
+/// until follow-up probing is wired in.
+pub fn resolve_toolchain_cohort(
+    host: ToolchainHost,
+    target: Target,
+    request: ToolchainRequest,
+) -> ToolchainCohort needs { std.os.Libc } fails { ToolchainError } {
+    let style = host.path_style()
+    let path_env = env_text("PATH")
+    let extra_dirs: Vec<str> = if style is PathStyle.Windows { windows_llvm_dirs() } else { [] }
+    let cache_dir = toolchain_cache_path(style, env_text("LOCALAPPDATA"), env_text("USERPROFILE"), env_text("HOME"))
+    let env = CohortProbeEnv {
+        cache_dir,
+        path_env: path_env.clone(),
+        pathext_env: env_text("PATHEXT"),
+        extra_dirs,
+        blood_cc_env: env_text("BLOOD_CC"),
+        musl_sysroot_env: env_text("BLOOD_MUSL_SYSROOT"),
+        verify_mode: VerifyMode.from_env(),
+        darwin: cohort_live_darwin_env(host, path_env),
+    }
+    resolve_toolchain_cohort_in(host, target, request, env)?
+}
