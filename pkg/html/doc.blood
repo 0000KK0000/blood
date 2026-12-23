@@ -1,0 +1,1578 @@
+/// Flat `NodeId`-indexed arena HTML document with pragmatic core HTML5 tree building.
+///
+/// Storage uses contiguous `Vec` arenas and a single UTF-8 string pool (zero reference counts).
+/// `Document.text_content` and `Document.to_html_into` traverse strictly iteratively via parent,
+/// child, and sibling links so deep trees (up to `ParseOptions.max_depth`) never overflow the
+/// call stack.
+///
+/// Tree building handles the 13 WHATWG void elements plus the 6 obsolete parser-void tags
+/// (`basefont`, `bgsound`, `frame`, `keygen`, `menuitem`, `param`), ASCII-lowercases tag,
+/// attribute, and DOCTYPE names (replacing `NUL` with `U+FFFD`), deduplicates repeated attributes
+/// first-wins (switching to a length-seeded `std.hash.wyhash` table with a deterministic
+/// `O(m log m)` sort-based fallback when an element carries more than 16 attributes), closes
+/// mismatched end tags within WHATWG scope barriers, suppresses `Data`-mode `NUL` characters and
+/// a single leading LF after `pre`/`listing`/`textarea`, ignores duplicate or misplaced DOCTYPE
+/// tokens (after any non-whitespace/non-comment token), and applies common implicit sibling closes
+/// (`p` before block elements, `li`, `dt`/`dd`, `h1`–`h6`, `button`, `option`, `optgroup`,
+/// `hr` inside `select`, `head` before `body`/`frameset`, `rp`/`rt`/`rb`/`rtc` inside `ruby`,
+/// `caption`, `colgroup`, `thead`/`tbody`/`tfoot`, `tr`, `td`/`th`).
+///
+/// Intentionally out of scope (pragmatic core stack builder, no synthetic element insertion):
+/// foster parenting, the adoption agency algorithm, active-form pointer/non-LIFO `</form>`
+/// removal, after-body insertion mode (`</body>`/`</html>` leave the element open here only when
+/// out of scope — specifically `</body>` and `</html>` are left open once pushed to preserve
+/// trailing content inside `<body>` without a full insertion-mode machine), synthetic
+/// `<html>`/`<head>`/`<body>`/`<tbody>`/`<tr>` wrappers, synthetic elements for stray
+/// `</p>`/`</br>`, `<template>` inert contents, and foreign SVG/MathML rules.
+namespace html
+
+priv const NO_NODE: u32 = 0xFFFF_FFFFu32
+priv const MAX_NODE_COUNT: u64 = 0xFFFF_FFFFu64
+priv const MAX_ATTR_STORAGE: u64 = 0xFFFF_FFFFu64
+
+/// Opaque handle indexing a node inside a `Document` arena.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeId {
+    priv index: u32
+}
+
+/// Returns the root `Document` node handle (always present at index `0`).
+pub fn NodeId.root() -> NodeId {
+    NodeId { index: 0u32 }
+}
+
+/// Kind of node stored in a `Document`.
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Document
+    Element
+    Text
+    Comment
+    Doctype
+}
+
+/// Resource limits and scripting behavior for `parse_bytes`.
+///
+/// - `max_bytes`: maximum input byte length.
+/// - `max_nodes`: maximum total node count including the root `Document` node (`0` always fails).
+/// - `max_depth`: maximum element nesting depth beneath the root (`512` allows 512 nested elements;
+///   the 513th fails `Error.TooDeep`).
+/// - `max_attributes`: maximum raw attributes parsed on a single tag.
+/// - `scripting`: forwarded to `Scanner` (`<noscript>` parsed and serialized as raw text when
+///   `true`, or as normal HTML elements when `false`).
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    pub max_bytes: u64 = 16_777_216
+    pub max_nodes: u64 = 262_144
+    pub max_depth: u64 = 512
+    pub max_attributes: u64 = 4_096
+    pub scripting: bool = true
+}
+
+@derive(Copy)
+priv struct DocNode {
+    priv kind: NodeKind
+    priv parent: u32
+    priv first_child: u32
+    priv last_child: u32
+    priv prev_sibling: u32
+    priv next_sibling: u32
+    priv text_start: u64
+    priv text_end: u64
+    priv attr_start: u32
+    priv attr_len: u32
+}
+
+@derive(Copy)
+priv struct DocAttr {
+    priv name_start: u64
+    priv name_end: u64
+    priv value_start: u64
+    priv value_end: u64
+}
+
+@derive(Copy)
+priv struct AttrRaw {
+    priv order: u32
+    priv name_start: u64
+    priv name_end: u64
+    priv raw_val_start: u64
+    priv raw_val_end: u64
+}
+
+/// Per-stack-frame snapshot of the nearest open stack index (`0` = none) for each scope barrier
+/// and implicit-close category, giving O(1) scope-aware lookup regardless of nesting depth.
+/// 15 `u32` fields (60 bytes <= 64).
+@derive(Copy)
+priv struct ScopeTop {
+    priv p: u32
+    priv li: u32
+    priv dl_item: u32
+    priv option: u32
+    priv optgroup: u32
+    priv tr: u32
+    priv cell: u32
+    priv caption: u32
+    priv colgroup: u32
+    priv tsec: u32
+    priv button: u32
+    priv heading: u32
+    priv gen_bar: u32
+    priv list_stop: u32
+    priv select_bar: u32
+}
+
+priv fn ScopeTop.empty() -> ScopeTop {
+    ScopeTop {
+        p: 0u32,
+        li: 0u32,
+        dl_item: 0u32,
+        option: 0u32,
+        optgroup: 0u32,
+        tr: 0u32,
+        cell: 0u32,
+        caption: 0u32,
+        colgroup: 0u32,
+        tsec: 0u32,
+        button: 0u32,
+        heading: 0u32,
+        gen_bar: 0u32,
+        list_stop: 0u32,
+        select_bar: 0u32,
+    }
+}
+
+/// Companion stack-frame barrier snapshot for table, select, and special-element scopes (16 bytes).
+@derive(Copy)
+priv struct ScopeAux {
+    priv table_bar: u32
+    priv table_sec_bar: u32
+    priv special: u32
+    priv list_end_bar: u32
+}
+
+priv fn ScopeAux.empty() -> ScopeAux {
+    ScopeAux {
+        table_bar: 0u32,
+        table_sec_bar: 0u32,
+        special: 0u32,
+        list_end_bar: 0u32,
+    }
+}
+
+/// Immutable parsed HTML document stored in a flat arena.
+pub struct Document {
+    priv nodes: Vec<DocNode>
+    priv attrs: Vec<DocAttr>
+    priv pool: str
+    priv scripting: bool
+}
+
+@inline(always)
+priv fn is_obsolete_void_element(lower_name: str) -> bool {
+    match lower_name {
+        "basefont" | "bgsound" | "frame" | "keygen" | "menuitem" | "param" => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn is_void_like(lower_name: str) -> bool {
+    is_void_element(lower_name) || is_obsolete_void_element(lower_name)
+}
+
+@inline(always)
+priv fn is_raw_text_element(lower_name: str, scripting: bool) -> bool {
+    match lower_name {
+        "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" | "plaintext" => true,
+        "noscript" => scripting,
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn is_heading_tag(tag: [u8]) -> bool {
+    tag.len == 2u64 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6'
+}
+
+/// WHATWG HTML §13.2.4.2 special elements (HTML namespace).
+priv fn is_special_element(tag: [u8]) -> bool {
+    match tag.len {
+        1u64 => tag[0] == 'p',
+        2u64 => {
+            std.bytes.eq(tag, b"br") || std.bytes.eq(tag, b"dd") || std.bytes.eq(tag, b"dl")
+            || std.bytes.eq(tag, b"dt") || is_heading_tag(tag) || std.bytes.eq(tag, b"hr")
+            || std.bytes.eq(tag, b"li") || std.bytes.eq(tag, b"ol") || std.bytes.eq(tag, b"td")
+            || std.bytes.eq(tag, b"th") || std.bytes.eq(tag, b"tr") || std.bytes.eq(tag, b"ul")
+        },
+        3u64 => {
+            std.bytes.eq(tag, b"col") || std.bytes.eq(tag, b"dir") || std.bytes.eq(tag, b"div")
+            || std.bytes.eq(tag, b"img") || std.bytes.eq(tag, b"nav") || std.bytes.eq(tag, b"pre")
+            || std.bytes.eq(tag, b"wbr") || std.bytes.eq(tag, b"xmp")
+        },
+        4u64 => {
+            std.bytes.eq(tag, b"area") || std.bytes.eq(tag, b"base") || std.bytes.eq(tag, b"body")
+            || std.bytes.eq(tag, b"form") || std.bytes.eq(tag, b"head") || std.bytes.eq(tag, b"html")
+            || std.bytes.eq(tag, b"link") || std.bytes.eq(tag, b"main") || std.bytes.eq(tag, b"menu")
+            || std.bytes.eq(tag, b"meta")
+        },
+        5u64 => {
+            std.bytes.eq(tag, b"aside") || std.bytes.eq(tag, b"embed") || std.bytes.eq(tag, b"frame")
+            || std.bytes.eq(tag, b"input") || std.bytes.eq(tag, b"param") || std.bytes.eq(tag, b"style")
+            || std.bytes.eq(tag, b"table") || std.bytes.eq(tag, b"tbody") || std.bytes.eq(tag, b"tfoot")
+            || std.bytes.eq(tag, b"thead") || std.bytes.eq(tag, b"title") || std.bytes.eq(tag, b"track")
+        },
+        6u64 => {
+            std.bytes.eq(tag, b"applet") || std.bytes.eq(tag, b"button") || std.bytes.eq(tag, b"center")
+            || std.bytes.eq(tag, b"dialog") || std.bytes.eq(tag, b"figure") || std.bytes.eq(tag, b"footer")
+            || std.bytes.eq(tag, b"header") || std.bytes.eq(tag, b"hgroup") || std.bytes.eq(tag, b"iframe")
+            || std.bytes.eq(tag, b"keygen") || std.bytes.eq(tag, b"object") || std.bytes.eq(tag, b"script")
+            || std.bytes.eq(tag, b"search") || std.bytes.eq(tag, b"select") || std.bytes.eq(tag, b"source")
+        },
+        7u64 => {
+            std.bytes.eq(tag, b"address") || std.bytes.eq(tag, b"article") || std.bytes.eq(tag, b"bgsound")
+            || std.bytes.eq(tag, b"caption") || std.bytes.eq(tag, b"details") || std.bytes.eq(tag, b"listing")
+            || std.bytes.eq(tag, b"marquee") || std.bytes.eq(tag, b"noembed") || std.bytes.eq(tag, b"section")
+            || std.bytes.eq(tag, b"summary")
+        },
+        8u64 => {
+            std.bytes.eq(tag, b"basefont") || std.bytes.eq(tag, b"colgroup") || std.bytes.eq(tag, b"fieldset")
+            || std.bytes.eq(tag, b"frameset") || std.bytes.eq(tag, b"noframes") || std.bytes.eq(tag, b"noscript")
+            || std.bytes.eq(tag, b"template") || std.bytes.eq(tag, b"textarea")
+        },
+        9u64 => std.bytes.eq(tag, b"plaintext"),
+        10u64 => std.bytes.eq(tag, b"blockquote") || std.bytes.eq(tag, b"figcaption"),
+        _ => false,
+    }
+}
+
+/// WHATWG HTML §13.2.6.4.7 in-body start tags that close an open `<p>` in button scope.
+priv fn is_p_closing_tag(tag: [u8]) -> bool {
+    match tag.len {
+        1u64 => tag[0] == 'p',
+        2u64 => {
+            std.bytes.eq(tag, b"dd") || std.bytes.eq(tag, b"dl") || std.bytes.eq(tag, b"dt")
+            || is_heading_tag(tag) || std.bytes.eq(tag, b"hr") || std.bytes.eq(tag, b"li")
+            || std.bytes.eq(tag, b"ol") || std.bytes.eq(tag, b"ul")
+        },
+        3u64 => {
+            std.bytes.eq(tag, b"dir") || std.bytes.eq(tag, b"div") || std.bytes.eq(tag, b"nav")
+            || std.bytes.eq(tag, b"pre") || std.bytes.eq(tag, b"xmp")
+        },
+        4u64 => std.bytes.eq(tag, b"form") || std.bytes.eq(tag, b"main") || std.bytes.eq(tag, b"menu"),
+        5u64 => std.bytes.eq(tag, b"aside") || std.bytes.eq(tag, b"table"),
+        6u64 => {
+            std.bytes.eq(tag, b"center") || std.bytes.eq(tag, b"dialog") || std.bytes.eq(tag, b"figure")
+            || std.bytes.eq(tag, b"footer") || std.bytes.eq(tag, b"header") || std.bytes.eq(tag, b"hgroup")
+            || std.bytes.eq(tag, b"search")
+        },
+        7u64 => {
+            std.bytes.eq(tag, b"address") || std.bytes.eq(tag, b"article")
+            || std.bytes.eq(tag, b"details") || std.bytes.eq(tag, b"listing")
+            || std.bytes.eq(tag, b"section") || std.bytes.eq(tag, b"summary")
+        },
+        8u64 => std.bytes.eq(tag, b"fieldset"),
+        9u64 => std.bytes.eq(tag, b"plaintext"),
+        10u64 => std.bytes.eq(tag, b"blockquote") || std.bytes.eq(tag, b"figcaption"),
+        _ => false,
+    }
+}
+
+/// WHATWG HTML §13.2.6.4.7 in-body end tags resolved against general element scope rather than
+/// stopping at every special element.
+priv fn is_block_end_tag(tag: [u8]) -> bool {
+    match tag.len {
+        2u64 => {
+            std.bytes.eq(tag, b"dd") || std.bytes.eq(tag, b"dl") || std.bytes.eq(tag, b"dt")
+            || std.bytes.eq(tag, b"ol") || std.bytes.eq(tag, b"ul")
+        },
+        3u64 => {
+            std.bytes.eq(tag, b"dir") || std.bytes.eq(tag, b"div")
+            || std.bytes.eq(tag, b"nav") || std.bytes.eq(tag, b"pre")
+        },
+        4u64 => {
+            std.bytes.eq(tag, b"form") || std.bytes.eq(tag, b"main")
+            || std.bytes.eq(tag, b"menu")
+        },
+        5u64 => std.bytes.eq(tag, b"aside"),
+        6u64 => {
+            std.bytes.eq(tag, b"applet") || std.bytes.eq(tag, b"button")
+            || std.bytes.eq(tag, b"center") || std.bytes.eq(tag, b"dialog")
+            || std.bytes.eq(tag, b"figure") || std.bytes.eq(tag, b"footer")
+            || std.bytes.eq(tag, b"header") || std.bytes.eq(tag, b"hgroup")
+            || std.bytes.eq(tag, b"object") || std.bytes.eq(tag, b"search")
+        },
+        7u64 => {
+            std.bytes.eq(tag, b"address") || std.bytes.eq(tag, b"article")
+            || std.bytes.eq(tag, b"details") || std.bytes.eq(tag, b"listing")
+            || std.bytes.eq(tag, b"marquee") || std.bytes.eq(tag, b"section")
+            || std.bytes.eq(tag, b"summary")
+        },
+        8u64 => std.bytes.eq(tag, b"fieldset"),
+        10u64 => std.bytes.eq(tag, b"blockquote") || std.bytes.eq(tag, b"figcaption"),
+        _ => false,
+    }
+}
+
+priv fn is_general_scope_barrier(tag: [u8]) -> bool {
+    match tag.len {
+        2u64 => std.bytes.eq(tag, b"td") || std.bytes.eq(tag, b"th"),
+        4u64 => std.bytes.eq(tag, b"html"),
+        5u64 => std.bytes.eq(tag, b"table"),
+        6u64 => std.bytes.eq(tag, b"applet") || std.bytes.eq(tag, b"object") || std.bytes.eq(tag, b"select"),
+        7u64 => std.bytes.eq(tag, b"caption") || std.bytes.eq(tag, b"marquee"),
+        8u64 => std.bytes.eq(tag, b"template"),
+        _ => false,
+    }
+}
+
+priv fn is_table_root(tag: [u8]) -> bool {
+    std.bytes.eq(tag, b"table") || std.bytes.eq(tag, b"template") || std.bytes.eq(tag, b"html")
+}
+
+priv fn is_table_section_tag(tag: [u8]) -> bool {
+    std.bytes.eq(tag, b"tbody") || std.bytes.eq(tag, b"thead") || std.bytes.eq(tag, b"tfoot")
+}
+
+priv fn is_table_section_or_root(tag: [u8]) -> bool {
+    is_table_section_tag(tag) || is_table_root(tag)
+}
+
+priv fn is_list_end_scope_barrier(tag: [u8]) -> bool {
+    std.bytes.eq(tag, b"ul") || std.bytes.eq(tag, b"ol") || is_general_scope_barrier(tag)
+}
+
+/// WHATWG §13.2.6.4.7 `li`/`dd`/`dt` start-tag stop: any special element except `address`, `div`, `p`.
+priv fn is_list_start_stop(tag: [u8]) -> bool {
+    if !is_special_element(tag) { return false }
+    !std.bytes.eq(tag, b"address") && !std.bytes.eq(tag, b"div") && !std.bytes.eq(tag, b"p")
+}
+
+priv fn is_select_scope_barrier(tag: [u8]) -> bool {
+    std.bytes.eq(tag, b"select") || std.bytes.eq(tag, b"datalist")
+    || std.bytes.eq(tag, b"tbody") || std.bytes.eq(tag, b"thead")
+    || std.bytes.eq(tag, b"tfoot") || std.bytes.eq(tag, b"tr")
+    || is_general_scope_barrier(tag)
+}
+
+@inline(always)
+priv fn is_leading_lf_strip_tag(tag: [u8]) -> bool {
+    std.bytes.eq(tag, b"pre") || std.bytes.eq(tag, b"listing") || std.bytes.eq(tag, b"textarea")
+}
+
+@inline(always)
+priv fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+@inline(always)
+priv fn max_u32_3(a: u32, b: u32, c: u32) -> u32 {
+    max_u32(max_u32(a, b), c)
+}
+
+@inline(always)
+priv fn node_tag_bytes(nodes: Vec<DocNode>, pool: [u8], idx: u32) -> [u8] from { pool } {
+    if idx == 0u32 { return pool[0..0] }
+    let n: DocNode = nodes[idx.to_u64()]
+    if n.text_start < n.text_end && n.text_end <= pool.len {
+        pool[n.text_start..n.text_end]
+    } else {
+        pool[0..0]
+    }
+}
+
+/// Deterministic `O(log k)` AVL-balanced map from lowercase tag-name slice (stored in `pool` via
+/// a representative node index in `nodes`) to the stack index (`1..open.len()`) of the topmost
+/// open element with that tag name. Gives worst-case `O(|tag| log |distinct_open|)` end-tag
+/// lookup with zero hash-collision attack surface and zero `std.sys.Random` capability.
+/// Each node is 20 bytes (`<= 64`).
+@derive(Copy)
+priv struct TagTreeNode {
+    priv rep_node: u32
+    priv top_slot: u32
+    priv left: u32
+    priv right: u32
+    priv height: u8
+}
+
+priv struct OpenStack {
+    priv open: Vec<u32>
+    priv top: Vec<ScopeTop>
+    priv aux: Vec<ScopeAux>
+    priv prev_same: Vec<u32>
+    priv tree: Vec<TagTreeNode>
+    priv tree_root: u32
+    priv tree_path: Vec<u32>
+}
+
+priv fn OpenStack.new() -> OpenStack {
+    OpenStack {
+        open: [0u32],
+        top: [ScopeTop.empty()],
+        aux: [ScopeAux.empty()],
+        prev_same: [0u32],
+        tree: [],
+        tree_root: NO_NODE,
+        tree_path: [],
+    }
+}
+
+@inline(always)
+priv fn tt_height(tree: Vec<TagTreeNode>, idx: u32) -> i32 {
+    if idx == NO_NODE { 0 } else { tree[idx.to_u64()].height.to_i32() }
+}
+
+@inline(always)
+priv fn tt_fix_height(mut tree: Vec<TagTreeNode>, idx: u32) {
+    let n: TagTreeNode = tree[idx.to_u64()]
+    let hl: i32 = tt_height(tree, n.left)
+    let hr: i32 = tt_height(tree, n.right)
+    n.height = ((if hl > hr { hl } else { hr }) + 1).to_u8()
+    tree.items.set(idx.to_u64(), n)
+}
+
+priv fn tt_rot_left(mut tree: Vec<TagTreeNode>, x: u32) -> u32 {
+    let xn: TagTreeNode = tree[x.to_u64()]
+    let y: u32 = xn.right
+    let yn: TagTreeNode = tree[y.to_u64()]
+    xn.right = yn.left
+    yn.left = x
+    tree.items.set(x.to_u64(), xn)
+    tree.items.set(y.to_u64(), yn)
+    tt_fix_height(mut tree, x)
+    tt_fix_height(mut tree, y)
+    y
+}
+
+priv fn tt_rot_right(mut tree: Vec<TagTreeNode>, y: u32) -> u32 {
+    let yn: TagTreeNode = tree[y.to_u64()]
+    let x: u32 = yn.left
+    let xn: TagTreeNode = tree[x.to_u64()]
+    yn.left = xn.right
+    xn.right = y
+    tree.items.set(y.to_u64(), yn)
+    tree.items.set(x.to_u64(), xn)
+    tt_fix_height(mut tree, y)
+    tt_fix_height(mut tree, x)
+    x
+}
+
+priv fn tt_rebalance(mut tree: Vec<TagTreeNode>, idx: u32) -> u32 {
+    tt_fix_height(mut tree, idx)
+    let n: TagTreeNode = tree[idx.to_u64()]
+    let bal: i32 = tt_height(tree, n.left) - tt_height(tree, n.right)
+    if bal > 1 {
+        let ln: TagTreeNode = tree[n.left.to_u64()]
+        if tt_height(tree, ln.left) < tt_height(tree, ln.right) {
+            n.left = tt_rot_left(mut tree, n.left)
+            tree.items.set(idx.to_u64(), n)
+        }
+        return tt_rot_right(mut tree, idx)
+    }
+    if bal < -1 {
+        let rn: TagTreeNode = tree[n.right.to_u64()]
+        if tt_height(tree, rn.right) < tt_height(tree, rn.left) {
+            n.right = tt_rot_right(mut tree, n.right)
+            tree.items.set(idx.to_u64(), n)
+        }
+        return tt_rot_left(mut tree, idx)
+    }
+    idx
+}
+
+priv fn tt_lookup(nodes: Vec<DocNode>, pool: [u8], os: OpenStack, tag: [u8]) -> u32 {
+    let cur: u32 = os.tree_root
+    while cur != NO_NODE {
+        let tn: TagTreeNode = os.tree[cur.to_u64()]
+        match cmp_bytes(tag, node_tag_bytes(nodes, pool, tn.rep_node)) {
+            .Equal => return tn.top_slot,
+            .Less => { cur = tn.left },
+            .Greater => { cur = tn.right },
+        }
+    }
+    0u32
+}
+
+priv fn tt_set(nodes: Vec<DocNode>, pool: [u8], tag: [u8], rep_node: u32, new_slot: u32, mut os: OpenStack) -> u32 {
+    os.tree_path.clear()
+    let cur: u32 = os.tree_root
+    while cur != NO_NODE {
+        let tn: TagTreeNode = os.tree[cur.to_u64()]
+        match cmp_bytes(tag, node_tag_bytes(nodes, pool, tn.rep_node)) {
+            .Equal => {
+                let prev: u32 = tn.top_slot
+                tn.top_slot = new_slot
+                os.tree.items.set(cur.to_u64(), tn)
+                return prev
+            },
+            .Less => {
+                os.tree_path.push(cur)
+                cur = tn.left
+            },
+            .Greater => {
+                os.tree_path.push(cur)
+                cur = tn.right
+            },
+        }
+    }
+    if new_slot == 0u32 { return 0u32 }
+    let created: u32 = os.tree.len().to_u32()
+    os.tree.push(TagTreeNode {
+        rep_node,
+        top_slot: new_slot,
+        left: NO_NODE,
+        right: NO_NODE,
+        height: 1u8,
+    })
+    let child: u32 = created
+    while os.tree_path.len() > 0u64 {
+        let par: u32 = os.tree_path.pop() ?? NO_NODE
+        let pn: TagTreeNode = os.tree[par.to_u64()]
+        match cmp_bytes(tag, node_tag_bytes(nodes, pool, pn.rep_node)) {
+            .Less => { pn.left = child },
+            _ => { pn.right = child },
+        }
+        os.tree.items.set(par.to_u64(), pn)
+        child = tt_rebalance(mut os.tree, par)
+    }
+    os.tree_root = child
+    0u32
+}
+
+priv fn push_open(nodes: Vec<DocNode>, pool: [u8], tag: [u8], idx: u32, mut os: OpenStack) {
+    let slot: u32 = os.open.len().to_u32()
+    let st: ScopeTop = os.top[os.top.len() - 1u64]
+    let sa: ScopeAux = os.aux[os.aux.len() - 1u64]
+    if is_general_scope_barrier(tag) { st.gen_bar = slot }
+    if is_list_start_stop(tag) { st.list_stop = slot }
+    if is_select_scope_barrier(tag) { st.select_bar = slot }
+    if is_table_root(tag) { sa.table_bar = slot }
+    if is_table_section_or_root(tag) { sa.table_sec_bar = slot }
+    if is_special_element(tag) { sa.special = slot }
+    if is_list_end_scope_barrier(tag) { sa.list_end_bar = slot }
+    match tag.len {
+        1u64 => { if tag[0] == 'p' { st.p = slot } },
+        2u64 => {
+            if std.bytes.eq(tag, b"li") { st.li = slot }
+            else if std.bytes.eq(tag, b"dt") || std.bytes.eq(tag, b"dd") { st.dl_item = slot }
+            else if std.bytes.eq(tag, b"tr") { st.tr = slot }
+            else if std.bytes.eq(tag, b"td") || std.bytes.eq(tag, b"th") { st.cell = slot }
+            else if is_heading_tag(tag) { st.heading = slot }
+        },
+        5u64 => { if is_table_section_tag(tag) { st.tsec = slot } },
+        6u64 => {
+            if std.bytes.eq(tag, b"option") { st.option = slot }
+            else if std.bytes.eq(tag, b"button") { st.button = slot }
+        },
+        7u64 => { if std.bytes.eq(tag, b"caption") { st.caption = slot } },
+        8u64 => {
+            if std.bytes.eq(tag, b"optgroup") { st.optgroup = slot }
+            else if std.bytes.eq(tag, b"colgroup") { st.colgroup = slot }
+        },
+        _ => {},
+    }
+    let prev: u32 = tt_set(nodes, pool, tag, idx, slot, mut os)
+    os.open.push(idx)
+    os.top.push(st)
+    os.aux.push(sa)
+    os.prev_same.push(prev)
+}
+
+priv fn pop_open_to(nodes: Vec<DocNode>, pool: [u8], target_len: u64, mut os: OpenStack) {
+    while os.open.len() > target_len {
+        let popped: u32 = os.open.pop() ?? 0u32
+        let _ = os.top.pop() ?? ScopeTop.empty()
+        let _ = os.aux.pop() ?? ScopeAux.empty()
+        let prev: u32 = os.prev_same.pop() ?? 0u32
+        if popped != 0u32 {
+            let ptag: [u8] = node_tag_bytes(nodes, pool, popped)
+            let _ = tt_set(nodes, pool, ptag, popped, prev, mut os)
+        }
+    }
+}
+
+@inline(always)
+priv fn min_above(cut: u32, cand: u32, bar: u32) -> u32 {
+    if cand > bar && cand < cut { cand } else { cut }
+}
+
+priv fn close_select_options(nodes: Vec<DocNode>, pool: [u8], st: ScopeTop, mut os: OpenStack) {
+    let cur_len: u32 = os.open.len().to_u32()
+    let cut: u32 = cur_len
+    cut = min_above(cut, st.option, st.select_bar)
+    cut = min_above(cut, st.optgroup, st.select_bar)
+    if cut < cur_len {
+        pop_open_to(nodes, pool, cut.to_u64(), mut os)
+    }
+}
+
+/// Applies WHATWG-aligned implicit sibling closes before inserting `tag` (`O(1)` barrier lookup
+/// for core categories; `O(log |distinct_open|)` via `tt_lookup` for `head` and `ruby`).
+priv fn close_implicit_before_start(nodes: Vec<DocNode>, pool: [u8], tag: [u8], mut os: OpenStack) {
+    if is_p_closing_tag(tag) {
+        let st: ScopeTop = os.top[os.top.len() - 1u64]
+        let p_bar: u32 = max_u32(st.button, st.gen_bar)
+        if st.p > p_bar {
+            pop_open_to(nodes, pool, st.p.to_u64(), mut os)
+        }
+    }
+    let st: ScopeTop = os.top[os.top.len() - 1u64]
+    let sa: ScopeAux = os.aux[os.aux.len() - 1u64]
+    if is_heading_tag(tag) {
+        if os.open.len() > 1u64 && st.heading.to_u64() == os.open.len() - 1u64 {
+            pop_open_to(nodes, pool, os.open.len() - 1u64, mut os)
+        }
+        return
+    }
+    if std.bytes.eq(tag, b"button") {
+        if st.button > st.gen_bar {
+            pop_open_to(nodes, pool, st.button.to_u64(), mut os)
+        }
+        return
+    }
+    if std.bytes.eq(tag, b"li") {
+        if st.li > 0u32 && st.li == st.list_stop {
+            pop_open_to(nodes, pool, st.li.to_u64(), mut os)
+        }
+        return
+    }
+    if std.bytes.eq(tag, b"dt") || std.bytes.eq(tag, b"dd") {
+        if st.dl_item > 0u32 && st.dl_item == st.list_stop {
+            pop_open_to(nodes, pool, st.dl_item.to_u64(), mut os)
+        }
+        return
+    }
+    if std.bytes.eq(tag, b"option") {
+        let bar: u32 = max_u32(st.optgroup, st.select_bar)
+        if st.option > bar {
+            pop_open_to(nodes, pool, st.option.to_u64(), mut os)
+        }
+        return
+    }
+    if std.bytes.eq(tag, b"optgroup") {
+        close_select_options(nodes, pool, st, mut os)
+        return
+    }
+    if std.bytes.eq(tag, b"hr") {
+        if st.select_bar > 0u32 && std.bytes.eq(node_tag_bytes(nodes, pool, os.open[st.select_bar.to_u64()]), b"select") {
+            close_select_options(nodes, pool, st, mut os)
+        }
+        return
+    }
+    if std.bytes.eq(tag, b"tr") {
+        let bar: u32 = sa.table_sec_bar
+        let cur_len: u32 = os.open.len().to_u32()
+        let cut: u32 = cur_len
+        let top_cap: u32 = max_u32(st.caption, st.colgroup)
+        if top_cap > bar && top_cap > st.tr && top_cap > st.cell {
+            cut = min_above(cut, top_cap, bar)
+        } else {
+            let eff_bar: u32 = max_u32(bar, top_cap)
+            cut = min_above(cut, st.tr, eff_bar)
+            cut = min_above(cut, st.cell, eff_bar)
+        }
+        if cut < cur_len {
+            pop_open_to(nodes, pool, cut.to_u64(), mut os)
+        }
+        return
+    }
+    if std.bytes.eq(tag, b"td") || std.bytes.eq(tag, b"th") {
+        let bar: u32 = max_u32(st.tr, sa.table_sec_bar)
+        let target: u32 = max_u32_3(st.cell, st.caption, st.colgroup)
+        if target > bar {
+            pop_open_to(nodes, pool, target.to_u64(), mut os)
+        }
+        return
+    }
+    if is_table_section_tag(tag) || std.bytes.eq(tag, b"caption") || std.bytes.eq(tag, b"colgroup") {
+        let bar: u32 = sa.table_bar
+        let cur_len: u32 = os.open.len().to_u32()
+        let cut: u32 = cur_len
+        cut = min_above(cut, st.tsec, bar)
+        cut = min_above(cut, st.colgroup, bar)
+        cut = min_above(cut, st.caption, bar)
+        cut = min_above(cut, st.tr, bar)
+        cut = min_above(cut, st.cell, bar)
+        if cut < cur_len {
+            pop_open_to(nodes, pool, cut.to_u64(), mut os)
+        }
+        return
+    }
+    if std.bytes.eq(tag, b"col") {
+        let bar: u32 = sa.table_bar
+        let cur_len: u32 = os.open.len().to_u32()
+        let cut: u32 = cur_len
+        cut = min_above(cut, st.tsec, bar)
+        cut = min_above(cut, st.caption, bar)
+        cut = min_above(cut, st.tr, bar)
+        cut = min_above(cut, st.cell, bar)
+        if cut < cur_len {
+            pop_open_to(nodes, pool, cut.to_u64(), mut os)
+        }
+        return
+    }
+    if std.bytes.eq(tag, b"body") || std.bytes.eq(tag, b"frameset") {
+        let h: u32 = tt_lookup(nodes, pool, os, b"head")
+        if h > st.gen_bar {
+            pop_open_to(nodes, pool, h.to_u64(), mut os)
+        }
+        return
+    }
+    let is_rp_rt: bool = std.bytes.eq(tag, b"rp") || std.bytes.eq(tag, b"rt")
+    let is_rb_rtc: bool = std.bytes.eq(tag, b"rb") || std.bytes.eq(tag, b"rtc")
+    if is_rp_rt || is_rb_rtc {
+        let ruby: u32 = tt_lookup(nodes, pool, os, b"ruby")
+        if ruby > st.gen_bar {
+            let cut: u64 = os.open.len()
+            while cut > ruby.to_u64() + 1u64 {
+                let top_tag: [u8] = node_tag_bytes(nodes, pool, os.open[cut - 1u64])
+                let implied: bool = std.bytes.eq(top_tag, b"rp")
+                    || std.bytes.eq(top_tag, b"rt")
+                    || std.bytes.eq(top_tag, b"rb")
+                    || (is_rb_rtc && std.bytes.eq(top_tag, b"rtc"))
+                if !implied { break }
+                cut -= 1u64
+            }
+            if cut < os.open.len() {
+                pop_open_to(nodes, pool, cut, mut os)
+            }
+        }
+    }
+}
+
+/// Closes matching open elements on `tag` end tag using WHATWG-aligned scope barriers in
+/// worst-case `O(|tag| log |distinct_open|)` time (plus amortized `O(1)` per popped element).
+priv fn close_on_end_tag(nodes: Vec<DocNode>, pool: [u8], tag: [u8], mut os: OpenStack) {
+    // Per WHATWG §13.2.6.4.7, `</body>` and `</html>` transition insertion mode without popping
+    // the element from the open-elements stack so trailing content stays inside `<body>`.
+    if std.bytes.eq(tag, b"body") || std.bytes.eq(tag, b"html") {
+        return
+    }
+    let st: ScopeTop = os.top[os.top.len() - 1u64]
+    let sa: ScopeAux = os.aux[os.aux.len() - 1u64]
+    if is_heading_tag(tag) {
+        if st.heading > st.gen_bar {
+            pop_open_to(nodes, pool, st.heading.to_u64(), mut os)
+        }
+        return
+    }
+    if std.bytes.eq(tag, b"p") {
+        let bar: u32 = max_u32(st.button, st.gen_bar)
+        if st.p > bar {
+            pop_open_to(nodes, pool, st.p.to_u64(), mut os)
+        }
+        return
+    }
+    if std.bytes.eq(tag, b"li") {
+        if st.li > sa.list_end_bar {
+            pop_open_to(nodes, pool, st.li.to_u64(), mut os)
+        }
+        return
+    }
+    if std.bytes.eq(tag, b"tr") {
+        let bar: u32 = max_u32_3(sa.table_sec_bar, st.caption, st.colgroup)
+        if st.tr > bar {
+            pop_open_to(nodes, pool, st.tr.to_u64(), mut os)
+        }
+        return
+    }
+    if std.bytes.eq(tag, b"caption") {
+        if st.caption > sa.table_bar {
+            pop_open_to(nodes, pool, st.caption.to_u64(), mut os)
+        }
+        return
+    }
+    if std.bytes.eq(tag, b"colgroup") {
+        if st.colgroup > sa.table_bar {
+            pop_open_to(nodes, pool, st.colgroup.to_u64(), mut os)
+        }
+        return
+    }
+    if std.bytes.eq(tag, b"table") {
+        if sa.table_bar > 0u32 && std.bytes.eq(node_tag_bytes(nodes, pool, os.open[sa.table_bar.to_u64()]), b"table") {
+            pop_open_to(nodes, pool, sa.table_bar.to_u64(), mut os)
+        }
+        return
+    }
+    let found: u32 = tt_lookup(nodes, pool, os, tag)
+    if found == 0u32 { return }
+    let bar: u32 = if std.bytes.eq(tag, b"td") || std.bytes.eq(tag, b"th") {
+        max_u32_3(st.tr, sa.table_sec_bar, st.caption)
+    } else if is_table_section_tag(tag) {
+        sa.table_bar
+    } else if is_block_end_tag(tag) {
+        st.gen_bar
+    } else {
+        sa.special
+    }
+    if found > bar || (found == bar && std.bytes.eq(node_tag_bytes(nodes, pool, os.open[found.to_u64()]), tag)) {
+        pop_open_to(nodes, pool, found.to_u64(), mut os)
+    }
+}
+priv fn push_lower_name_into(raw: [u8], mut out: std.bytes.Bytes) {
+    let n: u64 = raw.len
+    if n == 0u64 { return }
+    let first_nul: u64 = std.bytes.find_byte(raw, 0u64, n, 0u8)
+    let first_non_ascii: u64 = std.bytes.find_non_ascii(raw, 0u64, n)
+    if first_nul == n && first_non_ascii == n {
+        out.reserve(n)
+        for i in 0..n {
+            out.push_byte(lower_ascii_byte(raw[i]))
+        }
+        return
+    }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b: u8 = raw[i]
+        if b == 0u8 {
+            tmp.push_byte(0xEFu8)
+            tmp.push_byte(0xBFu8)
+            tmp.push_byte(0xBDu8)
+        } else {
+            tmp.push_byte(lower_ascii_byte(b))
+        }
+    }
+    let s: str = std.bytes.Bytes.into_str_lossy(move tmp)
+    out.push_str(s)
+}
+
+priv fn cmp_bytes(a: [u8], b: [u8]) -> Ordering {
+    let common: u64 = if a.len < b.len { a.len } else { b.len }
+    for i in 0..common {
+        if a[i] < b[i] { return .Less }
+        if a[i] > b[i] { return .Greater }
+    }
+    if a.len < b.len { .Less } else if a.len > b.len { .Greater } else { .Equal }
+}
+
+priv fn is_dup_attr_small(attrs: Vec<DocAttr>, attr_start: u64, pool: std.bytes.Bytes, ns: u64, ne: u64) -> bool {
+    let pv: [u8] = pool.view_of()
+    let name: [u8] = pv[ns..ne]
+    let i: u64 = attr_start
+    let total: u64 = attrs.len()
+    while i < total {
+        let prev: DocAttr = attrs[i]
+        if std.bytes.eq(pv[prev.name_start..prev.name_end], name) { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Deterministic `O(m log m)` first-wins deduplication fallback invoked when adversarial
+/// collisions blow past the `wyhash` linear-probe budget. Preserves original document order.
+@cold
+priv fn insert_attrs_sorted_fallback(
+    tok: Token,
+    buf: [u8],
+    attr_start: u64,
+    pool_start: u64,
+    mut attrs: Vec<DocAttr>,
+    mut pool: std.bytes.Bytes,
+) fails { Error } {
+    while attrs.len() > attr_start {
+        let _ = attrs.pop() ?? DocAttr { name_start: 0u64, name_end: 0u64, value_start: 0u64, value_end: 0u64 }
+    }
+    pool.truncate(pool_start)
+    let entries: Vec<AttrRaw> = Vec.with_capacity<AttrRaw>(tok.attr_count.to_u64())
+    let it: Attributes = tok.attrs(buf)
+    let ord: u32 = 0u32
+    while it.next(buf) is .Some(a) {
+        let ns: u64 = pool.len()
+        push_lower_name_into(a.name_raw(buf), mut pool)
+        let ne: u64 = pool.len()
+        entries.push(AttrRaw {
+            order: ord,
+            name_start: ns,
+            name_end: ne,
+            raw_val_start: a.value_start,
+            raw_val_end: a.value_end,
+        })
+        ord += 1u32
+    }
+    let kept: Vec<AttrRaw> = {
+        let pv: [u8] = pool.view_of()
+        entries.sort_by { x, y =>
+            let c: Ordering = cmp_bytes(pv[x.name_start..x.name_end], pv[y.name_start..y.name_end])
+            match c {
+                .Equal => if x.order < y.order { .Less } else if x.order > y.order { .Greater } else { .Equal },
+                _ => c,
+            }
+        }
+        let uniq: Vec<AttrRaw> = Vec.with_capacity<AttrRaw>(entries.len())
+        let prev_ns: u64 = 0u64
+        let prev_ne: u64 = 0u64
+        for i in 0..entries.len() {
+            let e: AttrRaw = entries[i]
+            if i == 0u64 || !std.bytes.eq(pv[prev_ns..prev_ne], pv[e.name_start..e.name_end]) {
+                uniq.push(e)
+                prev_ns = e.name_start
+                prev_ne = e.name_end
+            }
+        }
+        uniq
+    }
+    kept.sort_by { x, y =>
+        if x.order < y.order { .Less } else if x.order > y.order { .Greater } else { .Equal }
+    }
+    for i in 0..kept.len() {
+        let e: AttrRaw = kept[i]
+        if attrs.len() >= MAX_ATTR_STORAGE {
+            fail Error.TooManyAttributes { at: tok.start, cap: MAX_ATTR_STORAGE }
+        }
+        let vs: u64 = pool.len()
+        let val: str = decode_html_bytes(slice_span(buf, e.raw_val_start, e.raw_val_end), true, .Attribute, true)
+        pool.push_str(val)
+        let ve: u64 = pool.len()
+        attrs.push(DocAttr { name_start: e.name_start, name_end: e.name_end, value_start: vs, value_end: ve })
+    }
+}
+
+@inline(always) @overflow(wrap)
+priv fn compute_attr_seed(count: u64, tok_len: u64, input_len: u64) -> u64 {
+    0x517c_c1b7_2722_0a95u64
+        ^ (count * 0x9e37_79b9_7f4a_7c15u64)
+        ^ (tok_len * 0xbf58_476d_1ce4_e5b9u64)
+        ^ (input_len * 0x94d0_49bb_1331_11ebu64)
+}
+
+priv fn insert_attrs_large(
+    tok: Token,
+    buf: [u8],
+    input_len: u64,
+    attr_start: u64,
+    mut attrs: Vec<DocAttr>,
+    mut pool: std.bytes.Bytes,
+) fails { Error } {
+    let count: u64 = tok.attr_count.to_u64()
+    let pool_start: u64 = pool.len()
+    let cap: u64 = 64u64
+    let target: u64 = if count > std.u64.MAX / 2u64 { std.u64.MAX } else { count * 2u64 }
+    while cap < target && cap <= std.u64.MAX / 2u64 {
+        cap *= 2u64
+    }
+    let slots: buf<u64> = std.buf.filled<u64>(cap, 0u64)
+    let mask: u64 = cap - 1u64
+    let seed: u64 = compute_attr_seed(count, tok.end - tok.start, input_len)
+    let probe_budget: u64 = if count > std.u64.MAX / 8u64 { std.u64.MAX } else { count * 8u64 }
+    let probes: u64 = 0u64
+    let it: Attributes = tok.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        let ns: u64 = pool.len()
+        push_lower_name_into(a.name_raw(buf), mut pool)
+        let ne: u64 = pool.len()
+        let status: u8 = {
+            let pv: [u8] = pool.view_of()
+            let name: [u8] = pv[ns..ne]
+            let slot: u64 = std.hash.wyhash(name, seed) & mask
+            let out_st: u8 = 0u8
+            loop {
+                probes += 1u64
+                if probes > probe_budget {
+                    out_st = 2u8
+                    break
+                }
+                let entry: u64 = slots.get(slot)
+                if entry == 0u64 {
+                    slots.set(slot, attrs.len() - attr_start + 1u64)
+                    out_st = 0u8
+                    break
+                }
+                let prev: DocAttr = attrs[attr_start + entry - 1u64]
+                if std.bytes.eq(pv[prev.name_start..prev.name_end], name) {
+                    out_st = 1u8
+                    break
+                }
+                slot = (slot + 1u64) & mask
+            }
+            out_st
+        }
+        if status == 2u8 {
+            insert_attrs_sorted_fallback(tok, buf, attr_start, pool_start, mut attrs, mut pool)?
+            return
+        }
+        if status == 1u8 {
+            pool.truncate(ns)
+            continue
+        }
+        if attrs.len() >= MAX_ATTR_STORAGE {
+            fail Error.TooManyAttributes { at: a.name_start, cap: MAX_ATTR_STORAGE }
+        }
+        let vs: u64 = pool.len()
+        let val: str = a.value(buf)
+        pool.push_str(val)
+        let ve: u64 = pool.len()
+        attrs.push(DocAttr { name_start: ns, name_end: ne, value_start: vs, value_end: ve })
+    }
+}
+
+priv fn insert_token_attrs(
+    tok: Token,
+    buf: [u8],
+    input_len: u64,
+    mut attrs: Vec<DocAttr>,
+    mut pool: std.bytes.Bytes,
+) -> (u32, u32) fails { Error } {
+    let count: u64 = tok.attr_count.to_u64()
+    if count == 0u64 { return (0u32, 0u32) }
+    let attr_start: u64 = attrs.len()
+    if attr_start >= MAX_ATTR_STORAGE {
+        fail Error.TooManyAttributes { at: tok.start, cap: MAX_ATTR_STORAGE }
+    }
+    if count > 16u64 {
+        insert_attrs_large(tok, buf, input_len, attr_start, mut attrs, mut pool)?
+    } else {
+        let it: Attributes = tok.attrs(buf)
+        while it.next(buf) is .Some(a) {
+            let ns: u64 = pool.len()
+            push_lower_name_into(a.name_raw(buf), mut pool)
+            let ne: u64 = pool.len()
+            if is_dup_attr_small(attrs, attr_start, pool, ns, ne) {
+                pool.truncate(ns)
+                continue
+            }
+            if attrs.len() >= MAX_ATTR_STORAGE {
+                fail Error.TooManyAttributes { at: a.name_start, cap: MAX_ATTR_STORAGE }
+            }
+            let vs: u64 = pool.len()
+            let val: str = a.value(buf)
+            pool.push_str(val)
+            let ve: u64 = pool.len()
+            attrs.push(DocAttr { name_start: ns, name_end: ne, value_start: vs, value_end: ve })
+        }
+    }
+    (attr_start.to_u32(), (attrs.len() - attr_start).to_u32())
+}
+
+priv fn append_node(
+    mut nodes: Vec<DocNode>,
+    parent_idx: u32,
+    kind: NodeKind,
+    text_start: u64,
+    text_end: u64,
+    attr_start: u32,
+    attr_len: u32,
+    max_nodes: u64,
+    at: u64,
+) -> u32 fails { Error } {
+    let eff_max: u64 = if max_nodes < MAX_NODE_COUNT { max_nodes } else { MAX_NODE_COUNT }
+    if nodes.len() >= eff_max {
+        fail Error.TooManyNodes { at, cap: eff_max }
+    }
+    let idx: u32 = nodes.len().to_u32()
+    let prev: u32 = nodes[parent_idx.to_u64()].last_child
+    nodes.push(DocNode {
+        kind,
+        parent: parent_idx,
+        first_child: NO_NODE,
+        last_child: NO_NODE,
+        prev_sibling: prev,
+        next_sibling: NO_NODE,
+        text_start,
+        text_end,
+        attr_start,
+        attr_len,
+    })
+    if prev == NO_NODE {
+        let pn: DocNode = nodes[parent_idx.to_u64()]
+        pn.first_child = idx
+        pn.last_child = idx
+        nodes.items.set(parent_idx.to_u64(), pn)
+    } else {
+        let sn: DocNode = nodes[prev.to_u64()]
+        sn.next_sibling = idx
+        nodes.items.set(prev.to_u64(), sn)
+        let pn: DocNode = nodes[parent_idx.to_u64()]
+        pn.last_child = idx
+        nodes.items.set(parent_idx.to_u64(), pn)
+    }
+    idx
+}
+
+priv fn tag_is_void_like_bytes(tag: [u8]) -> bool {
+    match tag.len {
+        2u64 => std.bytes.eq(tag, b"br") || std.bytes.eq(tag, b"hr"),
+        3u64 => std.bytes.eq(tag, b"col") || std.bytes.eq(tag, b"img") || std.bytes.eq(tag, b"wbr"),
+        4u64 => std.bytes.eq(tag, b"area") || std.bytes.eq(tag, b"base") || std.bytes.eq(tag, b"link") || std.bytes.eq(tag, b"meta"),
+        5u64 => std.bytes.eq(tag, b"embed") || std.bytes.eq(tag, b"frame") || std.bytes.eq(tag, b"input") || std.bytes.eq(tag, b"param") || std.bytes.eq(tag, b"track"),
+        6u64 => std.bytes.eq(tag, b"keygen") || std.bytes.eq(tag, b"source"),
+        7u64 => std.bytes.eq(tag, b"bgsound"),
+        8u64 => std.bytes.eq(tag, b"basefont") || std.bytes.eq(tag, b"menuitem"),
+        _ => false,
+    }
+}
+
+priv fn has_non_html_space(bs: [u8]) -> bool {
+    for i in 0..bs.len {
+        if !is_html_space(bs[i]) { return true }
+    }
+    false
+}
+
+/// Appends valid UTF-8 `bs` into `out`, stripping `NUL` (`0x00`) bytes when `strip_nul` is `true`
+/// (WHATWG §13.2.6.4.7 in-body character-token rule). Returns whether any byte was appended.
+priv fn push_tree_text_into(bs: [u8], strip_nul: bool, mut out: std.bytes.Bytes) -> bool {
+    let n: u64 = bs.len
+    if n == 0u64 { return false }
+    if !strip_nul {
+        out.push_bytes(bs)
+        return true
+    }
+    let first: u64 = std.bytes.find_byte(bs, 0u64, n, 0u8)
+    if first == n {
+        out.push_bytes(bs)
+        return true
+    }
+    let before: u64 = out.len()
+    let at: u64 = 0u64
+    let i: u64 = first
+    loop {
+        if at < i { out.push_bytes(bs[at..i]) }
+        if i >= n { break }
+        at = i + 1u64
+        if at >= n { break }
+        i = std.bytes.find_byte(bs, at, n, 0u8)
+    }
+    out.len() > before
+}
+
+/// Parses a UTF-8 HTML string into a `Document` using default `ParseOptions`.
+pub fn parse(input: str) -> Document fails { Error } {
+    parse_bytes(input, ParseOptions {})?
+}
+
+/// Parses raw HTML bytes into a `Document` with explicit `options`.
+pub fn parse_bytes(input: [u8], options: ParseOptions) -> Document fails { Error } {
+    if input.len > options.max_bytes {
+        fail Error.TooLarge { at: 0u64, cap: options.max_bytes }
+    }
+    if options.max_nodes == 0u64 {
+        fail Error.TooManyNodes { at: 0u64, cap: 0u64 }
+    }
+    let nodes: Vec<DocNode> = []
+    nodes.push(DocNode {
+        kind: .Document,
+        parent: NO_NODE,
+        first_child: NO_NODE,
+        last_child: NO_NODE,
+        prev_sibling: NO_NODE,
+        next_sibling: NO_NODE,
+        text_start: 0u64,
+        text_end: 0u64,
+        attr_start: 0u32,
+        attr_len: 0u32,
+    })
+    let attrs: Vec<DocAttr> = []
+    let pool: std.bytes.Bytes = std.bytes.Bytes.with_capacity(input.len)
+    let os: OpenStack = OpenStack.new()
+    let tmp_tag: std.bytes.Bytes = std.bytes.Bytes.new()
+    let strip_leading_lf: bool = false
+    let allow_doctype: bool = true
+    let scanner: Scanner = Scanner.with_options(Scanner.Options {
+        max_token_bytes: options.max_bytes,
+        max_attributes: options.max_attributes,
+        max_buffer_bytes: options.max_bytes,
+        scripting: options.scripting,
+    })
+    if input.len > 0u64 {
+        scanner.push(input)?
+    }
+    scanner.finish()
+    loop {
+        match scanner.next()? {
+            .Token { token } => {
+                let want_strip_lf: bool = strip_leading_lf
+                strip_leading_lf = false
+                match token.kind {
+                    .Text => {
+                        let txt: str = token.text(scanner.buffer())
+                        if txt.is_empty() { continue }
+                        let tb: [u8] = txt
+                        // Any non-ASCII-whitespace byte (including raw NUL before stripping) ends
+                        // the initial DOCTYPE-accepting phase per WHATWG §13.2.6.4.1.
+                        if allow_doctype && has_non_html_space(tb) {
+                            allow_doctype = false
+                        }
+                        let start_at: u64 = if want_strip_lf && tb[0] == '\n' { 1u64 } else { 0u64 }
+                        if start_at >= tb.len { continue }
+                        let slice: [u8] = tb[start_at..tb.len]
+                        let strip_nul: bool = token.mode is .Data
+                        let parent_idx: u32 = os.open[os.open.len() - 1u64]
+                        let last: u32 = nodes[parent_idx.to_u64()].last_child
+                        let ts: u64 = pool.len()
+                        if !push_tree_text_into(slice, strip_nul, mut pool) {
+                            continue
+                        }
+                        let te: u64 = pool.len()
+                        // Because this builder is append-only (end-tag names stage in `tmp_tag`
+                        // and every non-text child updates `last_child`), an extendable tail
+                        // `.Text` node stays contiguous with the pool end.
+                        if last != NO_NODE && (nodes[last.to_u64()].kind is .Text) && nodes[last.to_u64()].text_end == ts {
+                            let ln: DocNode = nodes[last.to_u64()]
+                            ln.text_end = te
+                            nodes.items.set(last.to_u64(), ln)
+                        } else {
+                            let _ = append_node(mut nodes, parent_idx, .Text, ts, te, 0u32, 0u32, options.max_nodes, token.start)?
+                        }
+                    },
+                    .StartTag => {
+                        allow_doctype = false
+                        tmp_tag.clear()
+                        push_lower_name_into(token.name_raw(scanner.buffer()), mut tmp_tag)
+                        close_implicit_before_start(nodes, pool.view_of(), tmp_tag.view_of(), mut os)
+                        if os.open.len() > options.max_depth {
+                            fail Error.TooDeep { at: token.start, cap: options.max_depth }
+                        }
+                        let ts: u64 = pool.len()
+                        pool.push_bytes(tmp_tag.view_of())
+                        let te: u64 = pool.len()
+                        let (attr_start, attr_len) = insert_token_attrs(
+                            token,
+                            scanner.buffer(),
+                            input.len,
+                            mut attrs,
+                            mut pool,
+                        )?
+                        let parent_idx: u32 = os.open[os.open.len() - 1u64]
+                        let idx: u32 = append_node(mut nodes, parent_idx, .Element, ts, te, attr_start, attr_len, options.max_nodes, token.start)?
+                        if !tag_is_void_like_bytes(tmp_tag.view_of()) {
+                            push_open(nodes, pool.view_of(), tmp_tag.view_of(), idx, mut os)
+                            if is_leading_lf_strip_tag(tmp_tag.view_of()) {
+                                strip_leading_lf = true
+                            }
+                        }
+                    },
+                    .EndTag => {
+                        allow_doctype = false
+                        tmp_tag.clear()
+                        push_lower_name_into(token.name_raw(scanner.buffer()), mut tmp_tag)
+                        close_on_end_tag(nodes, pool.view_of(), tmp_tag.view_of(), mut os)
+                    },
+                    .Comment => {
+                        let txt: str = token.text(scanner.buffer())
+                        let ts: u64 = pool.len()
+                        pool.push_str(txt)
+                        let te: u64 = pool.len()
+                        let parent_idx: u32 = os.open[os.open.len() - 1u64]
+                        let _ = append_node(mut nodes, parent_idx, .Comment, ts, te, 0u32, 0u32, options.max_nodes, token.start)?
+                    },
+                    .Doctype => {
+                        if !allow_doctype || os.open.len() != 1u64 {
+                            continue
+                        }
+                        allow_doctype = false
+                        let ts: u64 = pool.len()
+                        push_lower_name_into(token.name_raw(scanner.buffer()), mut pool)
+                        let te: u64 = pool.len()
+                        let _ = append_node(mut nodes, 0u32, .Doctype, ts, te, 0u32, 0u32, options.max_nodes, token.start)?
+                    },
+                }
+            },
+            .NeedMore => break,
+            .Eof => break,
+        }
+    }
+    Document {
+        nodes,
+        attrs,
+        pool: std.bytes.Bytes.into_str_lossy(move pool),
+        scripting: options.scripting,
+    }
+}
+
+/// Returns the root `Document` node handle.
+@inline(always)
+pub fn Document.root(doc: Document) -> NodeId {
+    let _ = doc
+    NodeId.root()
+}
+
+/// Returns the total number of nodes in `doc`, including the root `Document` node.
+@inline(always)
+pub fn Document.node_count(doc: Document) -> u64 {
+    doc.nodes.len()
+}
+
+/// Returns the kind of `id`, or `.None` if `id` is out of range.
+@inline(always)
+pub fn Document.kind(doc: Document, id: NodeId) -> Option<NodeKind> {
+    let i: u64 = id.index.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    .Some(doc.nodes[i].kind)
+}
+
+/// Returns the ASCII-lowercased tag name of an `Element` node, or `.None` otherwise.
+pub fn Document.tag_view(doc: Document, id: NodeId) -> Option<view str> from { doc } {
+    let i: u64 = id.index.to_u64()
+    if i >= doc.nodes.len() { return Option<view str>.None }
+    let n: DocNode = doc.nodes[i]
+    if !(n.kind is .Element) { return Option<view str>.None }
+    std.text.get_view(doc.pool, n.text_start, n.text_end)
+}
+
+/// Returns the text payload of a `Text` or `Comment` node, or the ASCII-lowercased name of a
+/// `Doctype` node, or `.None` otherwise.
+pub fn Document.text_view(doc: Document, id: NodeId) -> Option<view str> from { doc } {
+    let i: u64 = id.index.to_u64()
+    if i >= doc.nodes.len() { return Option<view str>.None }
+    let n: DocNode = doc.nodes[i]
+    match n.kind {
+        .Text | .Comment | .Doctype => std.text.get_view(doc.pool, n.text_start, n.text_end),
+        .Document | .Element => Option<view str>.None,
+    }
+}
+
+/// Concatenates the text of `id` (if a `Text` node) or all descendant `Text` nodes in document
+/// order (for `Document` or `Element`). Runs iteratively with zero recursion. Returns `""` for
+/// out-of-range handles, `Comment`, and `Doctype` nodes.
+pub fn Document.text_content(doc: Document, id: NodeId) -> str {
+    let i: u64 = id.index.to_u64()
+    if i >= doc.nodes.len() { return "" }
+    let root_node: DocNode = doc.nodes[i]
+    if root_node.kind is .Text {
+        if std.text.get_view(doc.pool, root_node.text_start, root_node.text_end) is .Some(v) {
+            let out: str = v.to_owned()
+            return out
+        }
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let root_idx: u32 = id.index
+    let cur: u32 = root_node.first_child
+    while cur != NO_NODE {
+        let n: DocNode = doc.nodes[cur.to_u64()]
+        if n.kind is .Text {
+            if std.text.get_view(doc.pool, n.text_start, n.text_end) is .Some(v) {
+                out.push_str(v)
+            }
+        }
+        if n.first_child != NO_NODE {
+            cur = n.first_child
+        } else {
+            while cur != root_idx && doc.nodes[cur.to_u64()].next_sibling == NO_NODE {
+                cur = doc.nodes[cur.to_u64()].parent
+            }
+            if cur == root_idx { break }
+            cur = doc.nodes[cur.to_u64()].next_sibling
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Looks up the first attribute of `id` matching `name` (ASCII case-insensitive), returning its
+/// decoded value or `.None` if absent, non-`Element`, or out of range.
+pub fn Document.attr_view(doc: Document, id: NodeId, name: str) -> Option<view str> from { doc } {
+    let i: u64 = id.index.to_u64()
+    if i >= doc.nodes.len() { return Option<view str>.None }
+    let n: DocNode = doc.nodes[i]
+    if !(n.kind is .Element) { return Option<view str>.None }
+    let a0: u64 = n.attr_start.to_u64()
+    let a1: u64 = a0 + n.attr_len.to_u64()
+    let ai: u64 = a0
+    while ai < a1 && ai < doc.attrs.len() {
+        let a: DocAttr = doc.attrs[ai]
+        if a.name_start <= a.name_end && a.name_end <= doc.pool.len()
+            && std.bytes.eq_ignore_ascii_case(doc.pool, a.name_start, a.name_end, name)
+        {
+            return std.text.get_view(doc.pool, a.value_start, a.value_end)
+        }
+        ai += 1u64
+    }
+    Option<view str>.None
+}
+
+/// Invokes `f(name, value)` for each deduplicated attribute of `id` in document order.
+/// Names are ASCII-lowercased and values are decoded. Does nothing for non-`Element` or
+/// out-of-range handles.
+pub fn Document.for_each_attr(doc: Document, id: NodeId, f: (str, str) -> () fails E) fails E {
+    let i: u64 = id.index.to_u64()
+    if i >= doc.nodes.len() { return }
+    let n: DocNode = doc.nodes[i]
+    if !(n.kind is .Element) { return }
+    let a0: u64 = n.attr_start.to_u64()
+    let a1: u64 = a0 + n.attr_len.to_u64()
+    let ai: u64 = a0
+    while ai < a1 && ai < doc.attrs.len() {
+        let a: DocAttr = doc.attrs[ai]
+        if std.text.get_view(doc.pool, a.name_start, a.name_end) is .Some(nv) {
+            if std.text.get_view(doc.pool, a.value_start, a.value_end) is .Some(vv) {
+                f(nv.to_owned(), vv.to_owned())?
+            }
+        }
+        ai += 1u64
+    }
+}
+
+@inline(always)
+priv fn opt_node(idx: u32, len: u64) -> Option<NodeId> {
+    if idx == NO_NODE || idx.to_u64() >= len { .None } else { .Some(NodeId { index: idx }) }
+}
+
+/// Returns the parent of `id`, or `.None` for the root or an out-of-range handle.
+@inline(always)
+pub fn Document.parent(doc: Document, id: NodeId) -> Option<NodeId> {
+    let i: u64 = id.index.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    opt_node(doc.nodes[i].parent, doc.nodes.len())
+}
+
+/// Returns the first child of `id`, or `.None` if empty or out of range.
+@inline(always)
+pub fn Document.first_child(doc: Document, id: NodeId) -> Option<NodeId> {
+    let i: u64 = id.index.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    opt_node(doc.nodes[i].first_child, doc.nodes.len())
+}
+
+/// Returns the last child of `id`, or `.None` if empty or out of range.
+@inline(always)
+pub fn Document.last_child(doc: Document, id: NodeId) -> Option<NodeId> {
+    let i: u64 = id.index.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    opt_node(doc.nodes[i].last_child, doc.nodes.len())
+}
+
+/// Returns the next sibling of `id`, or `.None` if last or out of range.
+@inline(always)
+pub fn Document.next_sibling(doc: Document, id: NodeId) -> Option<NodeId> {
+    let i: u64 = id.index.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    opt_node(doc.nodes[i].next_sibling, doc.nodes.len())
+}
+
+/// Returns the previous sibling of `id`, or `.None` if first or out of range.
+@inline(always)
+pub fn Document.prev_sibling(doc: Document, id: NodeId) -> Option<NodeId> {
+    let i: u64 = id.index.to_u64()
+    if i >= doc.nodes.len() { return .None }
+    opt_node(doc.nodes[i].prev_sibling, doc.nodes.len())
+}
+
+/// Serializes `doc` to HTML. See `Document.to_html_into` for escaping rules.
+pub fn Document.to_html(doc: Document) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(doc.pool.len())
+    doc.to_html_into(mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Appends serialized HTML for `doc` to `out` using stackless iterative traversal.
+///
+/// Normal text and RCDATA (`<title>`, `<textarea>`) are escaped via `escape_text_into`;
+/// attribute values are emitted double-quoted and escaped via `escape_attr_into`. Text inside
+/// `style`, `script`, `xmp`, `iframe`, `noembed`, `noframes`, `plaintext` (and `noscript` when
+/// parsed with `scripting: true`) is emitted raw as parsed by `Scanner` (except for `plaintext`,
+/// which runs verbatim to EOF, raw text produced by `parse`/`parse_bytes` cannot contain its own
+/// appropriate closing tag outside double-escaped script comments; programmatically constructed
+/// raw text would require separate validation). DOCTYPE nodes serialize using their normalized lowercase name (`<!DOCTYPE name>` or
+/// `<!DOCTYPE>` when empty). Closing tags are omitted for void and obsolete parser-void elements.
+pub fn Document.to_html_into(doc: Document, mut out: std.bytes.Bytes) {
+    if doc.nodes.is_empty() { return }
+    let cur: u32 = doc.nodes[0u64].first_child
+    while cur != NO_NODE {
+        let n: DocNode = doc.nodes[cur.to_u64()]
+        match n.kind {
+            .Document => {},
+            .Element => {
+                let is_void: bool = {
+                    if std.text.get_view(doc.pool, n.text_start, n.text_end) is .Some(tag) {
+                        out.push_byte('<')
+                        out.push_str(tag)
+                        let a0: u64 = n.attr_start.to_u64()
+                        let a1: u64 = a0 + n.attr_len.to_u64()
+                        let ai: u64 = a0
+                        while ai < a1 && ai < doc.attrs.len() {
+                            let a: DocAttr = doc.attrs[ai]
+                            if std.text.get_view(doc.pool, a.name_start, a.name_end) is .Some(an) {
+                                if std.text.get_view(doc.pool, a.value_start, a.value_end) is .Some(av) {
+                                    out.push_byte(' ')
+                                    out.push_str(an)
+                                    out.push_bytes(b"=\"")
+                                    escape_attr_into(av, mut out)
+                                    out.push_byte('"')
+                                }
+                            }
+                            ai += 1u64
+                        }
+                        out.push_byte('>')
+                        let v: bool = is_void_like(tag)
+                        if !v && n.first_child == NO_NODE {
+                            out.push_bytes(b"</")
+                            out.push_str(tag)
+                            out.push_byte('>')
+                        }
+                        v
+                    } else {
+                        false
+                    }
+                }
+                if !is_void && n.first_child != NO_NODE {
+                    cur = n.first_child
+                    continue
+                }
+            },
+            .Text => {
+                if std.text.get_view(doc.pool, n.text_start, n.text_end) is .Some(txt) {
+                    let is_raw: bool = if n.parent != NO_NODE && n.parent != 0u32 {
+                        let pn: DocNode = doc.nodes[n.parent.to_u64()]
+                        if pn.kind is .Element {
+                            if std.text.get_view(doc.pool, pn.text_start, pn.text_end) is .Some(ptag) {
+                                is_raw_text_element(ptag, doc.scripting)
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                    if is_raw {
+                        out.push_str(txt)
+                    } else {
+                        escape_text_into(txt, mut out)
+                    }
+                }
+            },
+            .Comment => {
+                if std.text.get_view(doc.pool, n.text_start, n.text_end) is .Some(txt) {
+                    out.push_bytes(b"<!--")
+                    out.push_str(txt)
+                    out.push_bytes(b"-->")
+                }
+            },
+            .Doctype => {
+                if std.text.get_view(doc.pool, n.text_start, n.text_end) is .Some(name) {
+                    if name.is_empty() {
+                        out.push_bytes(b"<!DOCTYPE>")
+                    } else {
+                        out.push_bytes(b"<!DOCTYPE ")
+                        out.push_str(name)
+                        out.push_byte('>')
+                    }
+                }
+            },
+        }
+        loop {
+            let next: u32 = doc.nodes[cur.to_u64()].next_sibling
+            if next != NO_NODE {
+                cur = next
+                break
+            }
+            let par: u32 = doc.nodes[cur.to_u64()].parent
+            if par == 0u32 || par == NO_NODE {
+                cur = NO_NODE
+                break
+            }
+            let pn: DocNode = doc.nodes[par.to_u64()]
+            if pn.kind is .Element {
+                if std.text.get_view(doc.pool, pn.text_start, pn.text_end) is .Some(ptag) {
+                    if !is_void_like(ptag) {
+                        out.push_bytes(b"</")
+                        out.push_str(ptag)
+                        out.push_byte('>')
+                    }
+                }
+            }
+            cur = par
+        }
+    }
+}

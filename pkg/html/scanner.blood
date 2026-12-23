@@ -1,0 +1,547 @@
+/// Bounded streaming HTML5 tokenizer over arbitrary UTF-8 byte chunks.
+///
+/// `Scanner` is pull-based and chunk-safe, returning `Token` byte spans into `Scanner.buffer()`
+/// (valid until the next `Scanner.push`). It implements WHATWG HTML5 tokenization states for
+/// `Data`, tags and attributes, comments (including bogus comments), DOCTYPE, `Rcdata`,
+/// `Rawtext`, `ScriptData` (including escaped and double-escaped `<!-- <script>` states), and
+/// `Plaintext`.
+///
+/// When a speculative prefix (such as a partial character reference or raw end-tag candidate)
+/// fills the entire effective `max_buffer_bytes` while already exceeding `max_token_bytes`,
+/// `Scanner.next` fails `Error.TooLarge` instead of stalling on `NeedMore`. Errors returned by
+/// `Scanner.next` (`TooLarge`, `TooManyAttributes`) are terminal and poison
+/// the scanner so subsequent `push` or `next` calls fail `Error.WrongState`. By contrast,
+/// `Scanner.push` failing `Error.TooLarge` leaves the scanner unmutated and unpoisoned so the
+/// caller can drain `next` or retry with a smaller slice.
+namespace html
+
+/// Quoting style of a scanned HTML attribute value.
+@derive(Copy, Eq, Show)
+pub enum AttrQuote {
+    None
+    Unquoted
+    Single
+    Double
+}
+
+/// Kind of token produced by `Scanner.next`.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Text
+    StartTag
+    EndTag
+    Comment
+    Doctype
+}
+
+/// Content model mode active in `Scanner`.
+@derive(Copy, Eq, Show)
+pub enum ScanMode {
+    Data
+    Rcdata
+    Rawtext
+    ScriptData
+    Plaintext
+}
+
+/// Resource limits and scripting behavior for `Scanner`.
+///
+/// - `max_token_bytes`: maximum byte length of any emitted token. Structured tokens (`StartTag`,
+///   `EndTag`, `Comment`, `Doctype`) and indivisible text sequences (such as a single character
+///   reference or UTF-8 scalar) exceeding this bound fail `Error.TooLarge`. Plain text runs split
+///   at safe boundaries (`<= max_token_bytes`) without splitting `\r\n`, character references,
+///   UTF-8 scalars, or markup delimiters.
+/// - `max_attributes`: maximum number of raw attributes parsed on any single tag.
+/// - `max_buffer_bytes`: maximum unread bytes buffered across calls to `Scanner.push`. `0` means
+///   `2 * max_token_bytes`, saturating at `std.u64.MAX`.
+/// - `scripting`: when `true`, `<noscript>` switches the scanner into `Rawtext`; when `false`,
+///   it remains in `Data`.
+@derive(Copy, Eq, Show)
+pub struct Scanner.Options {
+    pub max_token_bytes: u64 = 16_777_216
+    pub max_attributes: u64 = 65_536
+    pub max_buffer_bytes: u64 = 0
+    pub scripting: bool = true
+}
+
+/// Default scanner options (16 MiB token cap, 65,536 attributes per tag, 32 MiB buffer cap,
+/// `scripting: true`).
+pub fn Scanner.Options.standard() -> Scanner.Options {
+    Scanner.Options {}
+}
+
+/// One scanned HTML token with byte offsets into `Scanner.buffer()`.
+/// Offsets stay valid until the next `Scanner.push`.
+///
+/// - `start..end`: full raw span consumed from the buffer.
+/// - `name_start..name_end`: raw tag name (`StartTag`/`EndTag`) or DOCTYPE name (`Doctype`);
+///   empty for `Text` and `Comment`.
+/// - `body_start..body_end`: raw text (`Text`), comment data (`Comment`), DOCTYPE payload after
+///   leading ASCII whitespace (`Doctype`), or tag attribute region after the tag name and before
+///   the closing `>` or `/>` (`StartTag`/`EndTag`).
+/// - `self_closing`: `true` on a `StartTag` closed with `/>`; always `false` on `EndTag` and
+///   other token kinds (per WHATWG HTML, trailing `/` on end tags is ignored).
+/// - `attr_count`: raw attribute count on `StartTag` (before first-wins deduplication); `0` on
+///   `EndTag` and other token kinds (end-tag attributes are still parsed and capped against
+///   `max_attributes`, then discarded per WHATWG HTML).
+@derive(Copy, Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub mode: ScanMode
+    pub self_closing: bool
+    pub attr_count: u32
+    pub start: u64
+    pub end: u64
+    pub name_start: u64
+    pub name_end: u64
+    pub body_start: u64
+    pub body_end: u64
+}
+
+/// One attribute parsed from a `StartTag` token, with byte offsets into `Scanner.buffer()`.
+@derive(Copy, Eq, Show)
+pub struct Attribute {
+    pub name_start: u64
+    pub name_end: u64
+    pub value_start: u64
+    pub value_end: u64
+    pub quote: AttrQuote
+}
+
+/// Iterator over the raw attributes of a `StartTag` in source order (including duplicates).
+@derive(Copy, Eq, Show)
+pub struct Attributes {
+    priv at: u64
+    priv limit: u64
+    priv done: bool
+}
+
+/// Result of one pull from `Scanner.next`.
+@derive(Copy, Eq, Show)
+pub enum Scanner.Step {
+    Token { token: Token }
+    NeedMore
+    Eof
+}
+
+/// Pull-based streaming HTML5 tokenizer.
+pub struct Scanner {
+    priv options: Scanner.Options
+    priv buf: std.bytes.Bytes
+    priv pos: u64
+    priv base_offset: u64
+    priv eof: bool
+    priv poisoned: bool
+    priv mode: ScanMode
+    priv script_sub: ScriptSub
+    priv state: ScanState
+    priv last_start_tag: str
+}
+
+/// Creates a scanner with `Scanner.Options.standard()`.
+pub fn Scanner.new() -> Scanner {
+    Scanner.with_options(Scanner.Options.standard())
+}
+
+/// Creates a scanner with explicit `options`.
+pub fn Scanner.with_options(options: Scanner.Options) -> Scanner {
+    Scanner {
+        options,
+        buf: std.bytes.Bytes.new(),
+        pos: 0u64,
+        base_offset: 0u64,
+        eof: false,
+        poisoned: false,
+        mode: .Data,
+        script_sub: .Normal,
+        state: .Start,
+        last_start_tag: "",
+    }
+}
+
+@inline(always)
+priv fn effective_max_buffer(options: Scanner.Options) -> u64 {
+    if options.max_buffer_bytes > 0u64 { return options.max_buffer_bytes }
+    if options.max_token_bytes > std.u64.MAX / 2u64 {
+        std.u64.MAX
+    } else {
+        options.max_token_bytes * 2u64
+    }
+}
+
+/// Appends `chunk` to the scanner's unread buffer, compacting consumed prefix bytes first when
+/// beneficial (matching `xml.Scanner`, callers should drain with `next` before pushing to avoid
+/// shifting a nearly full contiguous buffer). Fails `Error.TooLarge` without mutating or
+/// poisoning the scanner when unread bytes plus `chunk.len` exceed the effective
+/// `max_buffer_bytes` cap or when the cumulative absolute stream offset would overflow `u64`.
+/// Fails `Error.WrongState` if the scanner is already poisoned or if called after `finish`
+/// (pushing after `finish` poisons the scanner).
+pub fn Scanner.push(mut s: Scanner, chunk: [u8]) fails { Error } {
+    if s.poisoned {
+        fail Error.WrongState { at: s.offset() }
+    }
+    if s.eof {
+        s.poisoned = true
+        fail Error.WrongState { at: s.offset() }
+    }
+    let cap: u64 = effective_max_buffer(s.options)
+    let unread: u64 = s.buffered_bytes()
+    if unread > cap || chunk.len > cap - unread {
+        fail Error.TooLarge { at: s.offset(), cap }
+    }
+    let n: u64 = s.buf.len()
+    if s.base_offset > std.u64.MAX - n || chunk.len > std.u64.MAX - (s.base_offset + n) {
+        fail Error.TooLarge { at: s.offset(), cap: std.u64.MAX }
+    }
+    if chunk.len == 0u64 { return }
+    let bcap: u64 = s.buf.cap()
+    if s.pos > 0u64 && (s.pos >= n / 2u64 || n > cap - chunk.len || (bcap >= n && chunk.len > bcap - n)) {
+        s.buf.consume(s.pos)
+        s.base_offset += s.pos
+        s.pos = 0u64
+    }
+    s.buf.push_bytes(chunk)
+}
+
+/// Marks the end of the input stream. Idempotent. Subsequent `Scanner.push` calls fail
+/// `Error.WrongState`.
+pub fn Scanner.finish(mut s: Scanner) {
+    s.eof = true
+}
+
+/// Overrides the current scanning mode and `last_start_tag` (stored ASCII-lowercased) used to
+/// match appropriate end tags in `Rcdata`, `Rawtext`, and `ScriptData`. Per WHATWG HTML
+/// §13.2.5.11/16/20/25, appropriate end tags only match ASCII-letter names; if `last_start_tag`
+/// is empty or contains any non-ASCII-letter byte, no end tag will match until `set_mode` is
+/// called again. Has no effect if the scanner is poisoned.
+pub fn Scanner.set_mode(mut s: Scanner, mode: ScanMode, last_start_tag: str) {
+    if s.poisoned { return }
+    s.mode = mode
+    s.script_sub = .Normal
+    s.state = .Start
+    if is_all_ascii_alpha(last_start_tag) {
+        s.last_start_tag = std.text.ascii_lower_str(last_start_tag)
+    } else {
+        s.last_start_tag = ""
+    }
+}
+
+/// Returns the scanner's backing buffer. Offsets on `Token` and `Attribute` index this slice
+/// until the next `Scanner.push`.
+@inline(always)
+pub fn Scanner.buffer(s: Scanner) -> [u8] from { s } {
+    s.buf.view_of()
+}
+
+/// Absolute byte offset of the next unconsumed byte in the stream.
+@inline(always)
+pub fn Scanner.offset(s: Scanner) -> u64 {
+    s.base_offset + s.pos
+}
+
+/// Number of unread bytes currently held in the scanner's buffer.
+@inline(always)
+pub fn Scanner.buffered_bytes(s: Scanner) -> u64 {
+    let n: u64 = s.buf.len()
+    if n > s.pos { n - s.pos } else { 0u64 }
+}
+
+/// Pulls the next `Token`, `NeedMore`, or `Eof`. Errors (`TooLarge`, `TooManyAttributes`) are
+/// terminal and poison the scanner; later calls fail `Error.WrongState`.
+pub fn Scanner.next(mut s: Scanner) -> Scanner.Step fails { Error } {
+    if s.poisoned {
+        fail Error.WrongState { at: s.offset() }
+    }
+    loop {
+        let step: InternalStep = try {
+            scan_step(
+                s.buf.view_of(),
+                s.pos,
+                s.base_offset,
+                s.eof,
+                s.options,
+                s.mode,
+                s.last_start_tag,
+                s.script_sub,
+                s.state,
+            )?
+        } catch {
+            e => {
+                s.poisoned = true
+                fail e
+            },
+        }
+        match step {
+            .Emit { token, new_pos, next_mode, next_sub, switch_tag } => {
+                s.pos = new_pos
+                s.state = .Start
+                s.mode = next_mode
+                s.script_sub = next_sub
+                match switch_tag {
+                    .Keep => {},
+                    .Clear => { s.last_start_tag = "" },
+                    .Static { name } => { s.last_start_tag = name },
+                }
+                return .Token { token }
+            },
+            .Continue { new_pos, next_sub, next_state } => {
+                s.pos = new_pos
+                s.script_sub = next_sub
+                s.state = next_state
+            },
+            .NeedMore { next_sub, next_state } => {
+                let unread: u64 = s.buffered_bytes()
+                let eff_buf: u64 = effective_max_buffer(s.options)
+                if !s.eof && unread > s.options.max_token_bytes && unread >= eff_buf {
+                    s.poisoned = true
+                    fail Error.TooLarge { at: s.offset(), cap: s.options.max_token_bytes }
+                }
+                s.script_sub = next_sub
+                s.state = next_state
+                return .NeedMore
+            },
+            .Eof { new_pos } => {
+                s.pos = new_pos
+                s.state = .Start
+                return .Eof
+            },
+        }
+    }
+}
+
+/// Returns `true` for the exact 13 WHATWG HTML §13.1.2 void elements (`area`, `base`, `br`,
+/// `col`, `embed`, `hr`, `img`, `input`, `link`, `meta`, `source`, `track`, `wbr`).
+/// `lower_name` must be ASCII-lowercased.
+pub fn is_void_element(lower_name: str) -> bool {
+    match lower_name {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img"
+        | "input" | "link" | "meta" | "source" | "track" | "wbr" => true,
+        _ => false,
+    }
+}
+
+@inline(always)
+priv fn slice_span(buf: [u8], start: u64, end: u64) -> [u8] from { buf } {
+    if start < end && end <= buf.len { buf[start..end] } else { buf[0..0] }
+}
+
+/// Returns the token's raw name bytes (tag name or DOCTYPE name), or empty if absent.
+@inline(always)
+pub fn Token.name_raw(t: Token, buf: [u8]) -> [u8] from { buf } {
+    slice_span(buf, t.name_start, t.name_end)
+}
+
+/// Returns `true` when the token's raw name equals `lower` ignoring ASCII case.
+@inline(always)
+pub fn Token.named(t: Token, buf: [u8], lower: str) -> bool {
+    if t.name_start > t.name_end || t.name_end > buf.len { return false }
+    std.bytes.eq_ignore_ascii_case(buf, t.name_start, t.name_end, lower)
+}
+
+/// Returns the token's raw body bytes (`body_start..body_end`).
+@inline(always)
+pub fn Token.content(t: Token, buf: [u8]) -> [u8] from { buf } {
+    slice_span(buf, t.body_start, t.body_end)
+}
+
+/// Returns the token's decoded text string:
+/// - `Text` in `Data`: normalizes CR/CRLF to LF, decodes entities in `DecodeContext.Data`,
+///   and replaces ill-formed UTF-8 with `U+FFFD` (raw `NUL` is preserved per WHATWG §13.2.5.1).
+/// - `Text` in `Rcdata`: normalizes CR/CRLF to LF, replaces raw `NUL` with `U+FFFD`, decodes
+///   entities in `DecodeContext.Data`, and replaces ill-formed UTF-8 with `U+FFFD`.
+/// - `Text` in `Rawtext`/`ScriptData`/`Plaintext`, and `Comment`/`Doctype`: normalizes CR/CRLF
+///   to LF, replaces raw `NUL` with `U+FFFD`, leaves entities untouched, and replaces ill-formed
+///   UTF-8 with `U+FFFD`.
+/// - `StartTag`/`EndTag`: returns `""`.
+pub fn Token.text(t: Token, buf: [u8]) -> str {
+    let raw: [u8] = slice_span(buf, t.body_start, t.body_end)
+    match t.kind {
+        .Text => match t.mode {
+            .Data => decode_html_bytes(raw, true, .Data, false),
+            .Rcdata => decode_html_bytes(raw, true, .Data, true),
+            .Rawtext | .ScriptData | .Plaintext => decode_html_bytes(raw, false, .Data, true),
+        },
+        .Comment | .Doctype => decode_html_bytes(raw, false, .Data, true),
+        .StartTag | .EndTag => "",
+    }
+}
+
+/// Returns an iterator over the raw attributes of a `StartTag` in document order.
+/// Returns an empty iterator for all other token kinds.
+@inline(always)
+pub fn Token.attrs(t: Token, buf: [u8]) -> Attributes {
+    if !(t.kind is .StartTag) || t.attr_count == 0u32 {
+        return Attributes { at: 0u64, limit: 0u64, done: true }
+    }
+    let limit: u64 = if t.body_end <= buf.len { t.body_end } else { buf.len }
+    let at: u64 = if t.body_start <= limit { t.body_start } else { limit }
+    Attributes { at, limit, done: at >= limit }
+}
+
+/// Returns the first attribute on `t` whose name matches `lower` ignoring ASCII case
+/// (first-wins per WHATWG HTML).
+pub fn Token.attr(t: Token, buf: [u8], lower: str) -> Option<Attribute> {
+    let it: Attributes = t.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        if a.named(buf, lower) { return .Some(a) }
+    }
+    .None
+}
+
+/// Advances the attribute iterator and returns the next attribute, or `.None`.
+pub fn Attributes.next(mut a: Attributes, buf: [u8]) -> Option<Attribute> {
+    if a.done { return .None }
+    let lim: u64 = if a.limit <= buf.len { a.limit } else { buf.len }
+    let q: u64 = a.at
+    while q < lim && (is_html_space(buf[q]) || buf[q] == '/') {
+        q += 1u64
+    }
+    if q >= lim {
+        a.at = q
+        a.done = true
+        return .None
+    }
+    let name_start: u64 = q
+    // Consume the first byte unconditionally so a leading `=` starts the name (WHATWG §13.2.5.32).
+    q += 1u64
+    while q < lim {
+        let b: u8 = buf[q]
+        if is_html_space(b) || b == '/' || b == '=' || b == '>' { break }
+        q += 1u64
+    }
+    let name_end: u64 = q
+    while q < lim && is_html_space(buf[q]) {
+        q += 1u64
+    }
+    if q >= lim || buf[q] != '=' {
+        a.at = q
+        a.done = q >= lim
+        return .Some(Attribute {
+            name_start,
+            name_end,
+            value_start: name_end,
+            value_end: name_end,
+            quote: .None,
+        })
+    }
+    q += 1u64
+    while q < lim && is_html_space(buf[q]) {
+        q += 1u64
+    }
+    if q >= lim {
+        a.at = q
+        a.done = true
+        return .Some(Attribute {
+            name_start,
+            name_end,
+            value_start: q,
+            value_end: q,
+            quote: .None,
+        })
+    }
+    let qb: u8 = buf[q]
+    if qb == '"' || qb == '\'' {
+        let vs: u64 = q + 1u64
+        let ve: u64 = std.bytes.find_byte(buf, vs, lim, qb)
+        a.at = if ve < lim { ve + 1u64 } else { lim }
+        a.done = a.at >= lim
+        let quote: AttrQuote = if qb == '"' { .Double } else { .Single }
+        return .Some(Attribute { name_start, name_end, value_start: vs, value_end: ve, quote })
+    }
+    let vs: u64 = q
+    while q < lim && !is_html_space(buf[q]) && buf[q] != '>' {
+        q += 1u64
+    }
+    a.at = q
+    a.done = q >= lim
+    .Some(Attribute { name_start, name_end, value_start: vs, value_end: q, quote: .Unquoted })
+}
+
+/// Returns the attribute's raw name bytes.
+@inline(always)
+pub fn Attribute.name_raw(a: Attribute, buf: [u8]) -> [u8] from { buf } {
+    slice_span(buf, a.name_start, a.name_end)
+}
+
+/// Returns `true` when the attribute's raw name equals `lower` ignoring ASCII case.
+@inline(always)
+pub fn Attribute.named(a: Attribute, buf: [u8], lower: str) -> bool {
+    if a.name_start > a.name_end || a.name_end > buf.len { return false }
+    std.bytes.eq_ignore_ascii_case(buf, a.name_start, a.name_end, lower)
+}
+
+/// Returns the attribute's raw value bytes without outer quotes, with entities still encoded.
+@inline(always)
+pub fn Attribute.raw_value(a: Attribute, buf: [u8]) -> [u8] from { buf } {
+    slice_span(buf, a.value_start, a.value_end)
+}
+
+/// Returns the attribute's decoded value: normalizes CR/CRLF to LF, replaces raw `NUL` with
+/// `U+FFFD`, decodes character references in `DecodeContext.Attribute`, and replaces ill-formed
+/// UTF-8 with `U+FFFD`.
+pub fn Attribute.value(a: Attribute, buf: [u8]) -> str {
+    decode_html_bytes(slice_span(buf, a.value_start, a.value_end), true, .Attribute, true)
+}
+
+priv fn finalize_normalized_bytes(move norm: std.bytes.Bytes, decode: bool, ctx: DecodeContext) -> str {
+    if !decode {
+        return std.bytes.Bytes.into_str_lossy(move norm)
+    }
+    let has_amp: bool = {
+        let nv: [u8] = norm.view_of()
+        std.bytes.find_byte(nv, 0u64, nv.len, '&') < nv.len
+    }
+    if !has_amp {
+        return std.bytes.Bytes.into_str_lossy(move norm)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(norm.len())
+    decode_entities_into(norm.view_of(), ctx, mut out)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Normalizes CR/CRLF to LF (and optionally `NUL` to `U+FFFD`) BEFORE decoding HTML character
+/// references so `&#13;` remains `\r`, matching WHATWG input-stream preprocessing (§13.2.2.5).
+priv fn decode_html_bytes(src: [u8], decode: bool, ctx: DecodeContext, replace_nul: bool) -> str {
+    let n: u64 = src.len
+    if n == 0u64 { return "" }
+    let first_cr: u64 = std.bytes.find_byte(src, 0u64, n, '\r')
+    let first_nul: u64 = if replace_nul { std.bytes.find_byte(src, 0u64, n, 0u8) } else { n }
+    if first_cr == n && first_nul == n {
+        if !decode {
+            return std.text.from_utf8_lossy(src)
+        }
+        if std.bytes.find_byte(src, 0u64, n, '&') == n {
+            return std.text.from_utf8_lossy(src)
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        decode_entities_into(src, ctx, mut out)
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    let norm: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let at: u64 = 0u64
+    let i: u64 = if first_cr < first_nul { first_cr } else { first_nul }
+    loop {
+        if at < i { norm.push_bytes(src[at..i]) }
+        if i >= n { break }
+        if src[i] == '\r' {
+            norm.push_byte('\n')
+            if i + 1u64 < n && src[i + 1u64] == '\n' {
+                at = i + 2u64
+            } else {
+                at = i + 1u64
+            }
+        } else {
+            norm.push_byte(0xEFu8)
+            norm.push_byte(0xBFu8)
+            norm.push_byte(0xBDu8)
+            at = i + 1u64
+        }
+        if at >= n { break }
+        i = if replace_nul {
+            std.bytes.find_byte2(src, at, n, '\r', 0u8)
+        } else {
+            std.bytes.find_byte(src, at, n, '\r')
+        }
+    }
+    finalize_normalized_bytes(move norm, decode, ctx)
+}
