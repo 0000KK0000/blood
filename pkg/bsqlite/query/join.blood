@@ -722,6 +722,9 @@ priv fn expr_has_src_ge(q: Query, t: TableRef, e: ExprId, min_src: u64, depth: u
         }
         .SetTest(x) => {
             if x.kind is .RowListIn(_, 0) { return false }
+            if x.kind is .DeferredErr(_) && x.id == std.u32.MAX {
+                return expr_has_src_ge(q, t, x.probe, min_src, depth + 1)
+            }
             let .Some((base, cnt, visit_probe)) = set_test_children(q, x) else { return true }
             if visit_probe && expr_has_src_ge(q, t, x.probe, min_src, depth + 1) { return true }
             for i in 0..cnt {
@@ -764,28 +767,317 @@ priv fn pass2_row_cmp_target(q: Query, e: ExprId) -> Option<(u8, u64)> {
     .None
 }
 
+/// Saved expression node and facts temporarily pinned after a nondeterministic
+/// TVF prefix guard passes in Pass 3 (restored in reverse on `join_next` exit).
+priv struct PinnedGuardExpr {
+    priv id: ExprId,
+    priv node: ExprNode,
+    priv facts: ExprFacts,
+    priv has_facts: bool,
+}
+
+/// Backing-block byte size for a `Vec<T>` of capacity `cap`, including cached
+/// slab rounding (`arena_slab_cap`) and the 8-byte trailing runtime guard.
+@inline
+priv fn vec_alloc_bytes(cap: u64, elem_size: u64) -> u64 {
+    if cap == 0 || elem_size == 0 { return 0 }
+    if cap > std.u64.MAX / elem_size { return std.u64.MAX }
+    let usable: u64 = arena_slab_cap(cap * elem_size)
+    if usable > std.u64.MAX - 8u64 { std.u64.MAX } else { usable + 8u64 }
+}
+
+/// Upper bound on the backing-block increase from `before` to `after` slots across
+/// both slab-rounded mode (`arena_slab_cap`) and exact `BLOOD_RT_GUARD=1` mode
+/// (e.g. `8 -> 16` 4-byte `ExprId`s grows `40 -> 72` = `32` B under guarded mode vs
+/// `72 - 64 = 8` B slab-rounded). Always `<= vec_grow_delta_bytes`.
+@inline
+priv fn vec_cap_delta(before: u64, after: u64, elem_size: u64) -> u64 {
+    if after <= before || elem_size == 0 { return 0u64 }
+    let b: u64 = vec_alloc_bytes(before, elem_size)
+    let a: u64 = vec_alloc_bytes(after, elem_size)
+    let slab_d: u64 = if a > b { a - b } else { 0u64 }
+    let diff: u64 = after - before
+    let exact_raw: u64 = if diff > std.u64.MAX / elem_size { std.u64.MAX } else { diff * elem_size }
+    let exact_d: u64 = if before == 0 && exact_raw <= std.u64.MAX - 8u64 { exact_raw + 8u64 } else { exact_raw }
+    std.num.max(slab_d, exact_d)
+}
+
+/// Upper bound on backing-block byte increase when growing a `Vec<T>` from `(len, cap)`
+/// to hold `add` more elements: covers both `push` (`buf_cap`: min 4, power of 2) and
+/// `reserve` (`max(want, cap * 2)`), `arena_slab_cap` rounding, and the 8-byte guard.
+priv fn vec_grow_delta_bytes(len: u64, cap: u64, add: u64, elem_size: u64) -> Option<u64> {
+    if add == 0 || elem_size == 0 { return .Some(0) }
+    if add > std.u64.MAX - len { return .None }
+    let want: u64 = len + add
+    if want <= cap { return .Some(0) }
+    let pow2: u64 = if want <= 4u64 { 4u64 }
+        else if want > (1u64 << 62u64) { return .None }
+        else { 1u64 << (64u64 - std.u64.leading_zeros(want - 1u64)) }
+    let doubled: u64 = if cap > std.u64.MAX / 2u64 { std.u64.MAX } else { std.num.max(want, cap * 2u64) }
+    let worst_cap: u64 = std.num.max(pow2, doubled)
+    if worst_cap > std.u64.MAX / elem_size || cap > std.u64.MAX / elem_size { return .None }
+    let new_usable: u64 = arena_slab_cap(worst_cap * elem_size)
+    if new_usable > std.u64.MAX - 8u64 { return .None }
+    let new_bytes: u64 = new_usable + 8u64
+    let old_bytes: u64 = if cap == 0 { 0u64 } else { cap * elem_size + 8u64 }
+    .Some(if new_bytes > old_bytes { new_bytes - old_bytes } else { 0u64 })
+}
+
+priv struct PinnedGuardState {
+    priv exprs: Vec<PinnedGuardExpr> = [],
+    priv orig_exprs: u64 = 0,
+    priv orig_facts: u64 = 0,
+    priv orig_args: u64 = 0,
+    priv orig_sets: u64 = 0,
+    priv one_id: Option<ExprId> = .None,
+    priv budget: u64 = 0,
+    priv charged: u64 = 0,
+    priv vec_charged: u64 = 0,
+    priv q_cap_bytes: u64 = 0,
+}
+
+priv fn new_pinned_guards(q: Query, budget: u64) -> PinnedGuardState {
+    PinnedGuardState {
+        orig_exprs: q.exprs.len(),
+        orig_facts: q.facts.len(),
+        orig_args: q.args.len(),
+        orig_sets: q.sets.len(),
+        budget,
+    }
+}
+
+@inline
+priv fn pin_remaining(pinned: PinnedGuardState) -> u64 {
+    if pinned.charged >= pinned.budget { 0u64 } else { pinned.budget - pinned.charged }
+}
+
+priv fn pin_record_deltas(mut pinned: PinnedGuardState, dq: u64, dv: u64) fails { Error } {
+    let rem: u64 = pin_remaining(pinned)
+    pinned.q_cap_bytes = if dq > std.u64.MAX - pinned.q_cap_bytes { std.u64.MAX } else { pinned.q_cap_bytes + dq }
+    pinned.vec_charged = if dv > std.u64.MAX - pinned.vec_charged { std.u64.MAX } else { pinned.vec_charged + dv }
+    let over: bool = dq > rem || dv > rem - dq
+    pinned.charged = if over { pinned.budget } else { pinned.charged + dq + dv }
+    if over { fail Error.ResourceLimit }
+}
+
+priv fn push_pinned_expr(mut q: Query, id: ExprId, repl: ExprNode, mut pinned: PinnedGuardState) {
+    let idx: u64 = id.raw.to_u64()
+    if idx >= q.exprs.len() { return }
+    let has_facts: bool = idx < q.facts.len()
+    let facts: ExprFacts = if has_facts { q.facts[idx] } else { ExprFacts {} }
+    pinned.exprs.push(PinnedGuardExpr { id, node: q.exprs[idx], facts, has_facts })
+    q.exprs[idx] = repl
+    if has_facts { q.facts[idx] = ExprFacts {} }
+}
+
+priv fn pin_guard_expr(mut q: Query, id: ExprId, repl: ExprNode, mut pinned: PinnedGuardState) fails { Error } {
+    if id.raw.to_u64() >= q.exprs.len() { return }
+    let vsz: u64 = std.mem.size_of<PinnedGuardExpr>()
+    let vc0: u64 = pinned.exprs.cap()
+    let .Some(need) = vec_grow_delta_bytes(pinned.exprs.len(), vc0, 1, vsz) else { fail Error.ResourceLimit }
+    if need > pin_remaining(pinned) { fail Error.ResourceLimit }
+    push_pinned_expr(mut q, id, repl, mut pinned)
+    pin_record_deltas(mut pinned, 0, vec_cap_delta(vc0, pinned.exprs.cap(), vsz))?
+}
+
+priv fn restore_pinned_guards(mut q: Query, pinned: PinnedGuardState) {
+    if pinned.exprs.len() == 0 && q.exprs.len() == pinned.orig_exprs &&
+        q.facts.len() == pinned.orig_facts && q.args.len() == pinned.orig_args && q.sets.len() == pinned.orig_sets {
+        return
+    }
+    let i: u64 = pinned.exprs.len()
+    while i > 0 {
+        i -= 1
+        let pe = pinned.exprs[i]
+        q.exprs[pe.id.raw] = pe.node
+        if pe.has_facts { q.facts[pe.id.raw] = pe.facts }
+    }
+    q.exprs.truncate(pinned.orig_exprs)
+    q.facts.truncate(pinned.orig_facts)
+    q.args.truncate(pinned.orig_args)
+    q.sets.truncate(pinned.orig_sets)
+}
+
+priv fn expr_at_level(q: Query, t: TableRef, e: ExprId, lvl: u64) -> bool {
+    !expr_has_src_ge(q, t, e, lvl + 1, 0) && (lvl == 0 || expr_has_src_ge(q, t, e, lvl, 0))
+}
+
+priv fn pair_at_level(q: Query, t: TableRef, a: ExprId, b: ExprId, lvl: u64) -> bool {
+    !expr_has_src_ge(q, t, a, lvl + 1, 0) && !expr_has_src_ge(q, t, b, lvl + 1, 0) &&
+        (lvl == 0 || expr_has_src_ge(q, t, a, lvl, 0) || expr_has_src_ge(q, t, b, lvl, 0))
+}
+
+/// True when `e` may raise a runtime error if evaluated after an earlier skipped
+/// same-prefix guard. Matches `expr_may_fail_mode(q, e, cols, depth, true)` with
+/// explicit bounds checks, except that 1-argument `json_valid(x)` (whose strict
+/// parser maps `Error.Sql` and `Error.ResourceLimit` to `0`) delegates to `x`,
+/// while JSON-subtype-producing TVF columns and `.Tvf`/`.Fn` text literals (which
+/// append to `tmp` via `computed_json` and can raise `Error.ResourceLimit`),
+/// `LIKE`, and all other calls remain fallible.
+priv fn guard_expr_may_fail(q: Query, e: ExprId, cols: [ColSpec], depth: u32) -> bool {
+    if depth >= MAX_EXPR_DEPTH || e.raw.to_u64() >= q.exprs.len() { return true }
+    let node = q.exprs[e.raw]
+    match node.kind {
+        .Lit(v) => (node.json_lit is .Tvf | .Fn) && (v is .LitText),
+        .Col(ci) => ci != ROWID_COL && (ci.to_u64() >= cols.len || cols[ci.to_u64()].is_json_tvf_val || cols[ci.to_u64()].generated_virtual),
+        .CmpCol(cc) => cc.col != ROWID_COL && (cc.col.to_u64() >= cols.len || cols[cc.col.to_u64()].is_json_tvf_val || cols[cc.col.to_u64()].generated_virtual),
+        .Alias(a) | .Not(a) | .Positive(a) | .Neg(a) => guard_expr_may_fail(q, a, cols, depth + 1),
+        .IsNull(ba) => guard_expr_may_fail(q, ba.operand, cols, depth + 1),
+        .And(a, b) | .Or(a, b) => guard_expr_may_fail(q, a, cols, depth + 1) || guard_expr_may_fail(q, b, cols, depth + 1),
+        .Bin(bn) if bn.op != OP_CONCAT && bn.op != OP_ARROW && bn.op != OP_ARROW2 =>
+            guard_expr_may_fail(q, bn.lhs, cols, depth + 1) || guard_expr_may_fail(q, bn.rhs, cols, depth + 1),
+        .Between(bt) =>
+            guard_expr_may_fail(q, bt.operand, cols, depth + 1) ||
+            guard_expr_may_fail(q, bt.lo, cols, depth + 1) ||
+            guard_expr_may_fail(q, bt.hi, cols, depth + 1),
+        .InList(il) => {
+            if !expr_args_in_bounds(q.args.len(), il.first.to_u64(), il.count.to_u64()) { return true }
+            if guard_expr_may_fail(q, il.operand, cols, depth + 1) { return true }
+            for k in 0..il.count.to_u64() {
+                if guard_expr_may_fail(q, q.args[il.first.to_u64() + k], cols, depth + 1) { return true }
+            }
+            false
+        }
+        .Call(c) => {
+            if c.func is .Json(.JsonValid) && c.count == 1u32 && expr_args_in_bounds(q.args.len(), c.first.to_u64(), 1u64) {
+                return guard_expr_may_fail(q, q.args[c.first.to_u64()], cols, depth + 1)
+            }
+            true
+        }
+        .Name(_) | .Star => true,
+        _ => expr_may_fail_mode(q, e, cols, depth, true),
+    }
+}
+
 /// Evaluate each independently eligible component of a top-level row `=`/`IS` comparison in
-/// forward order. Returns `false` if any component evaluates to false or NULL.
-priv fn eval_row_cmp_guard_parts(q: Query, t: TableRef, op: u8, set_id: u64, min_src: u64, pass2: bool, tuple: Tuple, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
-    let set: Membership = q.sets[set_id]
-    let w: u64 = set.width.to_u64()
-    let base: u64 = set.probe_first.to_u64()
-    if w == 0 || !expr_args_in_bounds(q.args.len(), base, w * 2) { return true }
+/// forward order. When `pass2` is `true`, evaluates only 0-column pure constants (ignoring
+/// `skipped_prior` and never mutating `q`). When `pass2` is `false`, evaluates components at
+/// prefix join level `lvl`, evaluating and pinning eligible nondeterministic components once.
+/// Returns `false` if any component evaluates to false or NULL.
+priv fn eval_row_cmp_guard_parts(mut q: Query, t: TableRef, ce: ExprId, op: u8, set_id: u64, lvl: u64, pass2: bool, tuple: Tuple, mut skipped_prior: bool, mut pinned: PinnedGuardState, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+    let w: u64 = q.sets[set_id].width.to_u64()
+    let base: u64 = q.sets[set_id].probe_first.to_u64()
+    if w == 0 { return true }
+    if w > std.u64.MAX / 2 || !expr_args_in_bounds(q.args.len(), base, w * 2) {
+        if !pass2 { skipped_prior = true }
+        return true
+    }
+    let arg_cnt: u64 = w * 2
+    let cloned: bool = false
+    let shadow_sid: u32 = 0
     let row: RowView = tuple_view(tuple, t, [])
     for j in 0..w {
         let ae: ExprId = q.args[base + j]
         let be: ExprId = q.args[base + w + j]
-        if ae.raw.to_u64() >= q.facts.len() || be.raw.to_u64() >= q.facts.len() { continue }
-        if expr_has_src_ge(q, t, ae, min_src, 0) || expr_has_src_ge(q, t, be, min_src, 0) { continue }
-        if expr_has_nondet(q, ae, 0) || expr_has_nondet(q, be, 0) { continue }
-        if pass2 {
-            if expr_has_param_or_sub_mode(q, ae, true, 0) || expr_has_param_or_sub_mode(q, be, true, 0) { continue }
-        } else {
-            if !expr_eval_safe_prefix(q, ae, 0) || !expr_eval_safe_prefix(q, be, 0) { continue }
+        if ae.raw.to_u64() >= q.facts.len() || be.raw.to_u64() >= q.facts.len() {
+            if !pass2 { skipped_prior = true }
+            continue
         }
+        if pass2 {
+            if expr_has_src_ge(q, t, ae, lvl, 0) || expr_has_src_ge(q, t, be, lvl, 0) { continue }
+            if expr_has_nondet(q, ae, 0) || expr_has_nondet(q, be, 0) ||
+                expr_has_param_or_sub_mode(q, ae, true, 0) || expr_has_param_or_sub_mode(q, be, true, 0) {
+                continue
+            }
+            tmp.clear()
+            let res: Val = cmp_row_exprs(q, row, op, 1, base + j, base + w + j, mut tmp)?
+            if !(res is .Int(1)) { return false }
+            continue
+        }
+        if !pair_at_level(q, t, ae, be, lvl) { continue }
+        if !expr_eval_safe_prefix(q, ae, 0) || !expr_eval_safe_prefix(q, be, 0) {
+            skipped_prior = true
+            continue
+        }
+        let is_nd: bool = expr_has_nondet(q, ae, 0) || expr_has_nondet(q, be, 0)
+        let in_proj: bool = ae.raw.to_u64() < q.projected || be.raw.to_u64() < q.projected
+        let can_copy: bool = ce.raw.to_u64() >= q.projected && ce.raw.to_u64() < q.exprs.len() && q.facts.len() == q.exprs.len()
+        if is_nd && ((in_proj && !can_copy) || ae.raw.to_u64() >= q.exprs.len() || be.raw.to_u64() >= q.exprs.len()) {
+            skipped_prior = true
+            continue
+        }
+        if skipped_prior && (guard_expr_may_fail(q, ae, t.cols, 0) || guard_expr_may_fail(q, be, t.cols, 0)) { continue }
         tmp.clear()
         let res: Val = cmp_row_exprs(q, row, op, 1, base + j, base + w + j, mut tmp)?
         if !(res is .Int(1)) { return false }
+        if is_nd {
+            if !in_proj && !cloned {
+                let vsz: u64 = std.mem.size_of<PinnedGuardExpr>()
+                let .Some(need2) = vec_grow_delta_bytes(pinned.exprs.len(), pinned.exprs.cap(), 2, vsz) else { fail Error.ResourceLimit }
+                if need2 > pin_remaining(pinned) { fail Error.ResourceLimit }
+                pin_guard_expr(mut q, ae, ExprNode { kind: ExprKind.Lit(Val.Int(1)) }, mut pinned)?
+                pin_guard_expr(mut q, be, ExprNode { kind: ExprKind.Lit(Val.Int(1)) }, mut pinned)?
+            } else {
+                // Operand aliases a SELECT-list node (< q.projected); shadow the RowListCmp at `ce`
+                // without mutating the projection AST (truncated back in `restore_pinned_guards`).
+                // Reuse one immutable literal-one ExprId per frame and preflight actual backing-vector
+                // capacity growth (including slab rounding and existing `Query` doubling) before
+                // allocating; `empty_row_membership` allocates no inner heap buffers.
+                let need_node: u64 = if pinned.one_id is .None { 1 } else { 0 }
+                let add_args: u64 = if !cloned { arg_cnt } else { 0 }
+                let add_one: u64 = if !cloned { 1 } else { 0 }
+                let new_base: u64 = q.args.len()
+                let new_sid: u64 = q.sets.len()
+                let one_idx: u64 = q.exprs.len()
+                if need_node == 1 && (one_idx > std.u32.MAX_U64 || q.facts.len() != one_idx) {
+                    fail Error.ResourceLimit
+                }
+                if !cloned && (arg_cnt > std.u32.MAX_U64 || new_base > std.u32.MAX_U64 - arg_cnt || new_sid > std.u32.MAX_U64) {
+                    fail Error.ResourceLimit
+                }
+                let esz: u64 = std.mem.size_of<ExprNode>()
+                let fsz: u64 = std.mem.size_of<ExprFacts>()
+                let asz: u64 = std.mem.size_of<ExprId>()
+                let ssz: u64 = std.mem.size_of<Membership>()
+                let vsz: u64 = std.mem.size_of<PinnedGuardExpr>()
+                let ec0: u64 = q.exprs.cap()
+                let fc0: u64 = q.facts.cap()
+                let ac0: u64 = q.args.cap()
+                let sc0: u64 = q.sets.cap()
+                let vc0: u64 = pinned.exprs.cap()
+                let .Some(de) = vec_grow_delta_bytes(q.exprs.len(), ec0, need_node, esz) else { fail Error.ResourceLimit }
+                let .Some(df) = vec_grow_delta_bytes(q.facts.len(), fc0, need_node, fsz) else { fail Error.ResourceLimit }
+                let .Some(da) = vec_grow_delta_bytes(q.args.len(), ac0, add_args, asz) else { fail Error.ResourceLimit }
+                let .Some(ds) = vec_grow_delta_bytes(q.sets.len(), sc0, add_one, ssz) else { fail Error.ResourceLimit }
+                let .Some(dv) = vec_grow_delta_bytes(pinned.exprs.len(), vc0, add_one, vsz) else { fail Error.ResourceLimit }
+                let rem: u64 = pin_remaining(pinned)
+                if de > rem || df > rem - de || da > rem - de - df ||
+                    ds > rem - de - df - da || dv > rem - de - df - da - ds {
+                    fail Error.ResourceLimit
+                }
+                let one_id: ExprId = match pinned.one_id {
+                    .Some(id) => id,
+                    .None => {
+                        let id = ExprId { raw: one_idx.to_u32() }
+                        q.exprs.push(ExprNode { kind: ExprKind.Lit(Val.Int(1)) })
+                        q.facts.push(ExprFacts {})
+                        pinned.one_id = .Some(id)
+                        id
+                    }
+                }
+                if !cloned {
+                    q.args.reserve(arg_cnt)
+                    for m in 0..arg_cnt { q.args.push(q.args[base + m]) }
+                    let probe0: ExprId = q.args[new_base]
+                    q.sets.push(empty_row_membership(new_base.to_u32(), w.to_u32()))
+                    shadow_sid = new_sid.to_u32()
+                    push_pinned_expr(mut q, ce, ExprNode { kind: ExprKind.SetTest(SetTest { probe: probe0, id: shadow_sid, kind: TestKind.RowListCmp(op) }) }, mut pinned)
+                    base = new_base
+                    cloned = true
+                }
+                q.args[base + j] = one_id
+                q.args[base + w + j] = one_id
+                if j == 0 {
+                    q.exprs[ce.raw].kind = ExprKind.SetTest(SetTest { probe: one_id, id: shadow_sid, kind: TestKind.RowListCmp(op) })
+                }
+                let dq_act: u64 = vec_cap_delta(ec0, q.exprs.cap(), esz) +
+                    vec_cap_delta(fc0, q.facts.cap(), fsz) +
+                    vec_cap_delta(ac0, q.args.cap(), asz) +
+                    vec_cap_delta(sc0, q.sets.cap(), ssz)
+                let dv_act: u64 = vec_cap_delta(vc0, pinned.exprs.cap(), vsz)
+                pin_record_deltas(mut pinned, dq_act, dv_act)?
+            }
+        }
     }
     true
 }
@@ -802,7 +1094,7 @@ priv fn eval_tvf_const_guards(q: Query, t: TableRef, e: ExprId, tuple: Tuple, mu
     true
 }
 
-priv fn eval_tvf_row_guards(q: Query, t: TableRef, min_src: u64, pass2: bool, e: ExprId, tuple: Tuple, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+priv fn eval_tvf_row_guards(mut q: Query, t: TableRef, lvl: u64, pass2: bool, e: ExprId, tuple: Tuple, mut skipped_prior: bool, mut pinned: PinnedGuardState, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
     let raw: Vec<ExprId> = []
     flatten_and(q, e, mut raw)
     let i: u64 = raw.len()
@@ -810,20 +1102,34 @@ priv fn eval_tvf_row_guards(q: Query, t: TableRef, min_src: u64, pass2: bool, e:
         i -= 1
         let ce: ExprId = raw[i]
         if pass2_row_cmp_target(q, ce) is .Some((op, sid)) {
-            if !eval_row_cmp_guard_parts(q, t, op, sid, min_src, pass2, tuple, mut tmp)? { return false }
+            if !eval_row_cmp_guard_parts(mut q, t, ce, op, sid, lvl, pass2, tuple, mut skipped_prior, mut pinned, mut tmp)? { return false }
         }
     }
     true
 }
 
-priv fn eval_tvf_pre_guards(q: Query, t: TableRef, tvf_src: u64, e: ExprId, tuple: Tuple, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
+priv fn eval_tvf_pre_guards(mut q: Query, t: TableRef, lvl: u64, e: ExprId, tuple: Tuple, mut skipped_prior: bool, mut pinned: PinnedGuardState, mut tmp: std.bytes.Bytes) -> bool fails { Error } {
     let raw: Vec<ExprId> = []
     flatten_and(q, e, mut raw)
     for ce in raw {
+        // RowListCmp conjuncts run in Pass 3b after Pass 3a scalar conjuncts at the same level
+        // (SQLite where.c order), so deferring them to Pass 3b is not a skipped predicate.
         if pass2_row_cmp_target(q, ce) is .Some { continue }
-        if expr_has_src_ge(q, t, ce, tvf_src, 0) { continue }
-        if expr_has_nondet(q, ce, 0) || !expr_eval_safe_prefix(q, ce, 0) { continue }
+        if !expr_at_level(q, t, ce, lvl) { continue }
+        if !expr_eval_safe_prefix(q, ce, 0) {
+            skipped_prior = true
+            continue
+        }
+        let is_nd: bool = expr_has_nondet(q, ce, 0)
+        if is_nd && (ce.raw.to_u64() < q.projected || ce.raw.to_u64() >= q.exprs.len()) {
+            skipped_prior = true
+            continue
+        }
+        if skipped_prior && guard_expr_may_fail(q, ce, t.cols, 0) { continue }
         if !eval_pred_fast(q, t, ce, tuple, mut tmp)? { return false }
+        if is_nd {
+            pin_guard_expr(mut q, ce, ExprNode { kind: ExprKind.Truth(true) }, mut pinned)?
+        }
     }
     true
 }
