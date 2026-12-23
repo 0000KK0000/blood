@@ -49,7 +49,7 @@ blood build --dev diff_fuzz.main -o /tmp/diff-fuzz
 | `--self-test` | `false` | Run offline self-tests without invoking the compiler. |
 | `--json` | `false` | Emit the final summary as JSON. |
 
-Exit code is `0` when every generated program checks and agrees on a verdict across all selected modes, `1` on any mismatch, compile rejection, timeout, or unanimous non-verdict, and `2` on usage or host I/O error.
+Exit code is `0` when every generated program checks and agrees on a verdict across all selected modes, `1` on any mismatch, compile rejection, timeout, or unanimous non-verdict, and `2` on usage, compiler CLI rejection, or host I/O error.
 
 ## Layout
 
