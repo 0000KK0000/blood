@@ -48,7 +48,7 @@ Package {
             allow_ffi: true
             allow_callbacks: ["blood_ui_live_relayout_cb"]
         },
-        Dep { name: "ui.android", source: .Blood },
+        Dep { name: "ui.android", source: .Blood, allow_ffi: true },
     ]
     ffi: Ffi {
         symbols: [
