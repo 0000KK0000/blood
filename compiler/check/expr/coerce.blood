@@ -280,11 +280,148 @@ priv fn coerce_bind_view(env: Env, mut s: State, value: u32, value_ty: blood.TyI
     Option.Some((local, Vec.new<VStep>()))
 }
 
-/// `value` held where a view can read it: a pure field place as it is, else a fresh view local
-/// bound to it, so it runs once and stays addressable for the borrow.
+priv enum CoerceViewPlace {
+    Place { local: u32, path: Vec<VStep> }
+    Dead
+    NotPlace
+}
+
+/// Whether a `TyNode.View` element `elem` is a thin shared target (or `[T]` followed immediately
+/// by `VStep.Index`), excluding nested borrows, `str`, refinements, and open type parameters.
+priv fn coerce_view_deref_ok(env: Env, s: State, elem: blood.TyId, next_step: Option<VStep>) -> bool {
+    if ty_open_in(s, elem) { return false }
+    let ei = blood.Ordinal.index(elem)
+    if ei >= s.b.g.types.nodes.len() { return false }
+    match s.b.g.types.nodes[ei] {
+        blood.TyNode.View { .. } | blood.TyNode.Mut { .. } | blood.TyNode.Str
+        | blood.TyNode.Param { .. } | blood.TyNode.Infer { .. } | blood.TyNode.Never => false
+        blood.TyNode.Slice { .. } => next_step is Option.Some(VStep.Index { .. })
+        blood.TyNode.Named { slot, .. } => {
+            if slot.slots.len() == 0 {
+                env.own.node is blood.SigNode.Struct { .. } | blood.SigNode.Enum { .. }
+            } else {
+                match blood.row_at(env.sigs, slot) {
+                    Option.Some(row) => row.to_u64() < env.sigs.sig_count()
+                        && env.sigs.sig_view(row.to_u64()).node is blood.SigNode.Struct { .. } | blood.SigNode.Enum { .. }
+                    Option.None => false
+                }
+            }
+        }
+        blood.TyNode.Unit | blood.TyNode.Bool | blood.TyNode.Int { .. } | blood.TyNode.Float { .. }
+        | blood.TyNode.Array { .. } | blood.TyNode.Tuple { .. } | blood.TyNode.Simd { .. }
+        | blood.TyNode.Buf { .. } | blood.TyNode.Fn { .. } | blood.TyNode.Closure { .. }
+        | blood.TyNode.Variant { .. } => true
+    }
+}
+
+/// Whether a place holder of type `holder_ty` can step in place to `next_step` via `v_step_one`.
+priv fn coerce_view_holder_ty_ok(env: Env, s: State, holder_ty: blood.TyId, next_step: Option<VStep>) -> bool {
+    if ty_open_in(s, holder_ty) { return false }
+    let i = blood.Ordinal.index(holder_ty)
+    if i >= s.b.g.types.nodes.len() { return false }
+    match s.b.g.types.nodes[i] {
+        blood.TyNode.View { elem } => coerce_view_deref_ok(env, s, elem, next_step)
+        blood.TyNode.Mut { .. } | blood.TyNode.Param { .. } | blood.TyNode.Infer { .. } | blood.TyNode.Never => false
+        blood.TyNode.Unit | blood.TyNode.Bool | blood.TyNode.Int { .. } | blood.TyNode.Float { .. }
+        | blood.TyNode.Str | blood.TyNode.Named { .. } | blood.TyNode.Slice { .. }
+        | blood.TyNode.Array { .. } | blood.TyNode.Tuple { .. } | blood.TyNode.Simd { .. }
+        | blood.TyNode.Buf { .. } | blood.TyNode.Fn { .. } | blood.TyNode.Closure { .. }
+        | blood.TyNode.Variant { .. } => true
+    }
+}
+
+/// Validates that `local` and every `Field`/`Index` step in `full` have closed, in-place-steppable types.
+priv fn coerce_view_chain_ok(env: Env, s: State, local: u32, full: Vec<VStep>) -> bool {
+    let Option.Some(lt) = closed_local_ty(s, local) else { return false }
+    let first: Option<VStep> = if full.len() > 0 { Option.Some(full[0]) } else { Option.None }
+    if !coerce_view_holder_ty_ok(env, s, lt, first) { return false }
+    for idx in 0..full.len() {
+        let step_ty = match full[idx] {
+            VStep.Field { ty: t, .. } | VStep.Index { ty: t, .. } => t
+            VStep.UnionField { .. } | VStep.VariantField { .. } => return false
+        }
+        let next: Option<VStep> = if idx + 1 < full.len() { Option.Some(full[idx + 1]) } else { Option.None }
+        if !coerce_view_holder_ty_ok(env, s, step_ty, next) { return false }
+    }
+    true
+}
+
+/// Unwinds a read-only place/projection/element-get chain `value` back to `(local, full)` without
+/// spilling into a temporary local, returning `Option.None` for non-places (`Temp`, `Copy`, `Lend`).
+priv fn coerce_find_view_place(env: Env, s: State, value: u32) -> Option<(u32, Vec<VStep>)> {
+    let rev: Vec<VStep> = Vec.new<VStep>()
+    let cur = value
+    for _ in 0..s.vals.len() {
+        if cur.to_u64() >= s.vals.len() { return Option.None }
+        match s.vals[cur.to_u64()].shape {
+            VShape.Place { local, path } => {
+                let full: Vec<VStep> = Vec.with_capacity(path.len() + rev.len())
+                full.append_copy(path)
+                let k = rev.len()
+                while k > 0u64 {
+                    k = k - 1u64
+                    full.push(rev[k])
+                }
+                if !coerce_view_chain_ok(env, s, local, full) { return Option.None }
+                return Option.Some((local, full))
+            }
+            VShape.Use { place, access, copy } => {
+                if copy || !(access is blood.Binder.View) { return Option.None }
+                cur = place
+            }
+            VShape.Project { base, path } => {
+                if v_is_lend(env, s, cur) { return Option.None }
+                if path.len() == 0 {
+                    let Option.Some(bt) = closed_ty(s, base) else { return Option.None }
+                    let Option.Some(ct) = closed_ty(s, cur) else { return Option.None }
+                    let Option.Some(elem) = v_view_elem(s, bt) else { return Option.None }
+                    if !v_same_ty(env, s, elem, ct) { return Option.None }
+                } else {
+                    let k = path.len()
+                    while k > 0u64 {
+                        k = k - 1u64
+                        if !(path[k] is VStep.Field { .. } | VStep.Index { .. }) { return Option.None }
+                        rev.push(path[k])
+                    }
+                }
+                cur = base
+            }
+            VShape.Get { buffer, at } => {
+                let Option.Some(elem_ty) = closed_ty(s, cur) else { return Option.None }
+                rev.push(VStep.Index { at, ty: elem_ty })
+                cur = buffer
+            }
+            VShape.Temp { .. } | VShape.Dead | VShape.Bytes => return Option.None
+        }
+    }
+    Option.None
+}
+
+/// Resolves an addressable local-rooted projection/index chain and settles each index expression
+/// into a temp once so `str_len`/`str_slice` and `buf_len`/`buf_slice` borrow the underlying
+/// root place directly instead of spilling into a loop-reused frame local (#470).
+priv fn coerce_settled_place(env: Env, mut s: State, value: u32) -> CoerceViewPlace fails { blood.Unsupported } {
+    let Option.Some((local, path)) = coerce_find_view_place(env, s, value) else { return CoerceViewPlace.NotPlace }
+    for step in path {
+        if step is VStep.Index { at, .. } {
+            if v_is_dead(s, at) { return CoerceViewPlace.Dead }
+            if !(s.vals[at.to_u64()].shape is VShape.Temp { .. }) {
+                if v_value(env, mut s, at)? is Option.None { return CoerceViewPlace.Dead }
+            }
+        }
+    }
+    CoerceViewPlace.Place { local, path }
+}
+
+/// `value` held where a view can read it: a pure or settled local-rooted place as it is, else a
+/// fresh view local bound to it, so it runs once and stays addressable for the borrow.
 priv fn coerce_hold_view(env: Env, mut s: State, value: u32, value_ty: blood.TyId) -> Option<(u32, Vec<VStep>)> fails { blood.Unsupported } {
     if coerce_pure_place(s, value) is Option.Some(held) { return Option.Some(held) }
-    coerce_bind_view(env, mut s, value, value_ty)?
+    match coerce_settled_place(env, mut s, value)? {
+        CoerceViewPlace.Place { local, path } => Option.Some((local, path))
+        CoerceViewPlace.Dead => Option.None
+        CoerceViewPlace.NotPlace => coerce_bind_view(env, mut s, value, value_ty)?
+    }
 }
 
 /// `value` held where an open slice can read it twice (once to slice, once for its length): a
@@ -389,9 +526,8 @@ priv fn coerce_spill_place(env: Env, mut s: State, value: u32, value_ty: blood.T
 pub fn coerce_spill_str(env: Env, mut s: State, value: u32, str_ty: blood.TyId, origin: std.meta.Expr) -> Option<u32> fails { blood.Unsupported } {
     if value.to_u64() < s.vals.len() && s.vals[value.to_u64()].info is VInfo.Text { return Option.Some(value) }
     if coerce_pure_local(s, value) is Option.Some { return Option.Some { value } }
-    let local = new_view_local(mut s, str_ty)
-    if !v_bind(env, mut s, local, value)? { return Option.None }
-    Option.Some(v_local_use(mut s, local, [], str_ty, origin))
+    let Option.Some((local, path)) = coerce_hold_view(env, mut s, value, str_ty)? else { return Option.None }
+    Option.Some(v_local_use(mut s, local, move path, str_ty, origin))
 }
 
 pub fn coerce_array_to_slice(env: Env, mut s: State, value: u32, array_ty: blood.TyId, len: u32, slice_ty: blood.TyId, access: blood.Binder, origin: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
@@ -443,9 +579,10 @@ priv fn coerce_str_to_view(env: Env, mut s: State, value: u32, view_ty: blood.Ty
     let (local, path, base): (u32, Vec<VStep>, u32) = match coerce_pure_place(s, value) {
         Option.Some((l, p)) => (l, p, value)
         Option.None => {
-            // A value that is no place is held in a frame local the view points at.
-            let Option.Some((l, p)) = coerce_bind_view(env, mut s, value, str_ty)? else { return v_dead(mut s, view_ty, origin) }
-            (l, p, v_local_use(mut s, l, [], str_ty, origin))
+            // A settled local-rooted place borrows in place; a non-place value spills into a frame local.
+            let Option.Some((l, p)) = coerce_hold_view(env, mut s, value, str_ty)? else { return v_dead(mut s, view_ty, origin) }
+            let b = v_local_use(mut s, l, p.clone(), str_ty, origin)
+            (l, p, b)
         }
     }
     let u1 = v_local_use(mut s, local, move path, str_ty, origin)
