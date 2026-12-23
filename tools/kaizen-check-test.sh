@@ -2585,7 +2585,7 @@ pub struct BirEnumDef {
 }
 BLOOD
     cat > "$_r/compiler/llvm/llvm_unit_input.blood" <<'BLOOD'
-pub struct UnitCallee { def: u32, syms: UnitFnSyms, params: Vec<BirFnParam>, return_type: u32, fails: Option<BirEnumDef>, caller_site: bool, clean_buf_params: u64 = 0, body_nocapture: bool = false, cold: bool = false, memory: FnMemory = FnMemory.Impure, willreturn: bool = false, with_capacity_empty: bool = false }
+pub struct UnitCallee { def: u32, syms: UnitFnSyms, params: Vec<BirFnParam>, return_type: u32, fails: Option<BirEnumDef>, caller_site: bool, clean_buf_params: u64 = 0, body_nocapture: bool = false, cold: bool = false, memory: FnMemory = FnMemory.Impure, willreturn: bool = false, with_capacity_empty: bool = false, switch_arm_inline: bool = false }
 pub struct UnitConstRef {
     def: u32, const_sym: UnitSym, ty: u32, static_text: Option<str> = Option<str>.None,
     baked_bufs: Vec<UnitBakedBuf> = [],
@@ -2600,8 +2600,8 @@ BLOOD
 new_repo
 write_el_base_pins "$repo"
 git -C "$repo" add compiler
-expect_ok_grep "Check #15 passes on pinned 8 structs (54 fields) with comments/strings/attrs/decoys" \
-    "ok   base-src.v1 remap struct pins (8 struct(s), 54 field(s) in declaration order)" --strict
+expect_ok_grep "Check #15 passes on pinned 8 structs (55 fields) with comments/strings/attrs/decoys" \
+    "ok   base-src.v1 remap struct pins (8 struct(s), 55 field(s) in declaration order)" --strict
 
 # Single target file without base.blood is checked independently.
 new_repo
