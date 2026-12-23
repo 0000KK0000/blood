@@ -1,0 +1,582 @@
+/// Focused regression tests for ordered ref and status key containers: packed-refs ordering and
+/// duplicate overwrite, loose and linked-worktree precedence, prefix filtering, status section
+/// ordering with ignored files and conflicts, and unsorted-index status fallback.
+namespace git
+
+// ---------------------------------------------------------------------------------------------
+// Local helpers (prefixed rs_ to stay disjoint from git_tests.blood and rev_tests.blood)
+// ---------------------------------------------------------------------------------------------
+
+priv fn rs_git_prog() -> str needs { std.sys.Env } {
+    std.sys.Env.var("GIT") ?? "git"
+}
+
+priv fn rs_git_env() -> Vec<str> needs { std.sys.Env } {
+    let path_v: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    [
+        "PATH=${path_v}",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=Blood Test",
+        "GIT_AUTHOR_EMAIL=test@blood.dev",
+        "GIT_COMMITTER_NAME=Blood Test",
+        "GIT_COMMITTER_EMAIL=test@blood.dev",
+        "GIT_AUTHOR_DATE=1700000000 +0000",
+        "GIT_COMMITTER_DATE=1700000000 +0000",
+    ]
+}
+
+priv fn rs_run_git(dir: str, words: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(rs_git_prog())
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    cmd.env = .Some(rs_git_env())
+    for w in words { std.sys.arg(mut cmd, w) }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn rs_exit_code(status: std.sys.Exit) -> Option<u8> {
+    match status {
+        .Code(c) => .Some(c),
+        .Signal { .. } | .Unknown => .None,
+    }
+}
+
+priv fn rs_git_ok(dir: str, words: Vec<str>) -> std.sys.Output needs { std.test.Asserts, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let out: std.sys.Output = rs_run_git(dir, words)?
+    assert rs_exit_code(out.status) == .Some(0u8)
+    out
+}
+
+priv fn rs_write_rel(dir: str, rel: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let parts: Vec<str> = rel.split("/")
+    let cur: str = dir.clone()
+    for i in 0u64..parts.len() {
+        if i + 1u64 < parts.len() {
+            cur = std.path.join_in(flavor, cur, parts[i])
+            std.sys.Fs.make_dir_all(cur)?
+        } else {
+            let p: str = std.path.join_in(flavor, cur, parts[i])
+            std.sys.Fs.write(p, std.bytes.of_str(content))?
+        }
+    }
+}
+
+priv fn rs_write_ref(git_dir: str, ref_name: str, oid: Oid) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let parts: Vec<str> = ref_name.split("/")
+    let cur: str = git_dir.clone()
+    for i in 0u64..parts.len() {
+        if i + 1u64 < parts.len() {
+            cur = std.path.join_in(flavor, cur, parts[i])
+            std.sys.Fs.make_dir_all(cur)?
+        } else {
+            let p: str = std.path.join_in(flavor, cur, parts[i])
+            std.sys.Fs.write(p, std.bytes.of_str("${oid.to_hex()}\n"))?
+        }
+    }
+}
+
+priv fn rs_write_packed_refs(common_dir: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p: str = std.path.join_in(std.path.host_flavor(), common_dir, "packed-refs")
+    std.sys.Fs.write(p, std.bytes.of_str(content))?
+}
+
+priv fn rs_oid(tag: str) -> Oid {
+    let raw: Vec<u8> = std.bytes.of_str(tag)
+    Oid.hash_object(ObjectFormat.Sha1, ObjectKind.Blob, raw.view_of())
+}
+
+priv fn rs_pad3(n: u64) -> str {
+    let s: str = ""
+    std.text.push_u64_pad_start(mut s, n, 3u64, std.text.Char(48))
+    s
+}
+
+priv fn rs_assert_ref_lines(refs: Vec<git.refs.Ref>, expected: Vec<str>) needs { std.test.Asserts } {
+    assert refs.len() == expected.len()
+    for i in 0u64..refs.len() {
+        let target: str = match refs[i].target {
+            git.refs.RefTarget.Direct { oid } => oid.to_hex(),
+            git.refs.RefTarget.Symbolic { target } => "symbolic:${target}",
+        }
+        assert "${refs[i].name} ${target}" == expected[i]
+        if i > 0u64 {
+            assert refs[i - 1u64].name.cmp(refs[i].name) is .Less
+        }
+    }
+}
+
+priv fn rs_rank(e: git.status.Entry) -> u8 {
+    if e.worktree is git.status.WorktreeState.Untracked { 1u8 }
+    else if e.worktree is git.status.WorktreeState.Ignored { 2u8 }
+    else { 0u8 }
+}
+
+priv fn rs_stage_mask(ix: git.index.Index, path: str) -> u8 {
+    let mask: u8 = 0u8
+    for i in 0u64..ix.len() {
+        let .Some(e) = ix.entry(i) else { continue }
+        if e.stage != 0u8 && std.text.from_utf8_lossy(e.path(ix)) == path {
+            mask = mask | (1u8 << (e.stage - 1u8))
+        }
+    }
+    mask
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1. Packed-refs ordering and duplicate overwrite
+// ---------------------------------------------------------------------------------------------
+
+test "list_refs returns packed refs in strict ascending order with duplicate last-wins" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-git-refs-packed-order")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let flavor: std.path.PathFlavor = std.path.host_flavor()
+        let repo_dir: str = std.path.join_in(flavor, tmp.path(), "repo")
+        let git_dir: str = std.path.join_in(flavor, repo_dir, ".git")
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, git_dir, "refs"))?
+
+        let dup_old_hex: str = rs_oid("dup-old").to_hex()
+        let dup_new_hex: str = rs_oid("dup-new").to_hex()
+        let packed: str = "# pack-refs with: peeled fully-peeled sorted\n${dup_old_hex} refs/heads/dup\n"
+        let expected: Vec<str> = ["refs/heads/dup ${dup_new_hex}"]
+        for i in 0u64..200u64 {
+            let idx: u64 = 199u64 - i
+            let name: str = "refs/heads/b-${rs_pad3(idx)}"
+            let hex: str = rs_oid("branch-${idx}").to_hex()
+            packed = "${packed}${hex} ${name}\n"
+            expected.push("${name} ${hex}")
+        }
+        for i in 0u64..40u64 {
+            let idx: u64 = 39u64 - i
+            let name: str = "refs/tags/t-${rs_pad3(idx)}"
+            let hex: str = rs_oid("tag-${idx}").to_hex()
+            packed = "${packed}${hex} ${name}\n"
+            expected.push("${name} ${hex}")
+        }
+        packed = "${packed}${dup_new_hex} refs/heads/dup\n"
+
+        rs_write_packed_refs(git_dir, packed)?
+        let repo: Repo = open(repo_dir)?
+        let refs: Vec<git.refs.Ref> = git.refs.list_refs(repo, "")?
+        expected.sort()
+        assert refs.len() == 241u64
+        for i in 0u64..refs.len() {
+            assert refs[i].peeled is .None
+        }
+        rs_assert_ref_lines(refs, expected)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2. Loose and linked-worktree precedence over packed-refs
+// ---------------------------------------------------------------------------------------------
+
+test "list_refs merges loose and worktree refs over packed-refs and clears peeled on override" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-git-refs-precedence")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let flavor: std.path.PathFlavor = std.path.host_flavor()
+        let repo_dir: str = std.path.join_in(flavor, tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        let _ = rs_git_ok(repo_dir, ["init", "-q", "-b", "main"])?
+        rs_write_rel(repo_dir, "seed.txt", "seed\n")?
+        let _ = rs_git_ok(repo_dir, ["add", "seed.txt"])?
+        let _ = rs_git_ok(repo_dir, ["commit", "-q", "-m", "seed"])?
+
+        let repo: Repo = open(repo_dir)?
+        let wt_dir: str = std.path.join_in(flavor, tmp.path(), "wt")
+        let _ = rs_git_ok(repo_dir, ["worktree", "add", "-q", "--detach", wt_dir.clone(), "HEAD"])?
+        let wt_repo: Repo = open(wt_dir)?
+        assert wt_repo.git_dir != wt_repo.common_dir
+
+        let oid_pack_main: Oid = rs_oid("packed-main")
+        let oid_pack_loose: Oid = rs_oid("packed-loose-wins")
+        let oid_pack_tag: Oid = rs_oid("packed-tag")
+        let oid_peel_tag: Oid = rs_oid("peeled-tag")
+        let oid_pack_loose_tag: Oid = rs_oid("packed-loose-tag")
+        let oid_old_peel: Oid = rs_oid("old-peel")
+        let oid_loose_main: Oid = rs_oid("loose-main")
+        let oid_loose_wins: Oid = rs_oid("loose-wins")
+        let oid_loose_tag: Oid = rs_oid("loose-tag")
+        let oid_only_loose: Oid = rs_oid("only-loose")
+        let oid_pack_wt: Oid = rs_oid("packed-wt")
+        let oid_pack_bisect: Oid = rs_oid("packed-bisect")
+        let oid_common_wt: Oid = rs_oid("common-wt")
+        let oid_common_bisect: Oid = rs_oid("common-bisect")
+        let oid_wt_wt: Oid = rs_oid("wt-worktree-wins")
+        let oid_wt_bisect: Oid = rs_oid("wt-bisect-wins")
+
+        let packed: str = "# pack-refs with: peeled fully-peeled sorted\n"
+        packed = "${packed}${oid_pack_main.to_hex()} refs/heads/main\n"
+        packed = "${packed}${oid_pack_loose.to_hex()} refs/heads/loose-wins\n"
+        packed = "${packed}${oid_pack_tag.to_hex()} refs/tags/v1\n^${oid_peel_tag.to_hex()}\n"
+        packed = "${packed}${oid_pack_loose_tag.to_hex()} refs/tags/loose-tag\n^${oid_old_peel.to_hex()}\n"
+        packed = "${packed}${oid_pack_wt.to_hex()} refs/worktree/wt-shared\n"
+        packed = "${packed}${oid_pack_bisect.to_hex()} refs/bisect/good-shared\n"
+        rs_write_packed_refs(repo.common_dir, packed)?
+
+        rs_write_ref(repo.common_dir, "refs/heads/main", oid_loose_main)?
+        rs_write_ref(repo.common_dir, "refs/heads/loose-wins", oid_loose_wins)?
+        rs_write_ref(repo.common_dir, "refs/heads/only-loose", oid_only_loose)?
+        rs_write_ref(repo.common_dir, "refs/tags/loose-tag", oid_loose_tag)?
+        rs_write_ref(repo.common_dir, "refs/worktree/wt-shared", oid_common_wt)?
+        rs_write_ref(repo.common_dir, "refs/bisect/good-shared", oid_common_bisect)?
+
+        let main_expected: Vec<str> = [
+            "refs/bisect/good-shared ${oid_common_bisect.to_hex()}",
+            "refs/heads/loose-wins ${oid_loose_wins.to_hex()}",
+            "refs/heads/main ${oid_loose_main.to_hex()}",
+            "refs/heads/only-loose ${oid_only_loose.to_hex()}",
+            "refs/tags/loose-tag ${oid_loose_tag.to_hex()}",
+            "refs/tags/v1 ${oid_pack_tag.to_hex()}",
+            "refs/worktree/wt-shared ${oid_common_wt.to_hex()}",
+        ]
+        let refs: Vec<git.refs.Ref> = git.refs.list_refs(repo, "")?
+        assert refs.len() == 7u64
+        assert refs[4u64].peeled is .None
+        let main_v1_peeled: bool = match refs[5u64].peeled {
+            .Some(peeled) => peeled == oid_peel_tag,
+            .None => false,
+        }
+        assert main_v1_peeled
+        rs_assert_ref_lines(refs, main_expected)
+
+        rs_write_ref(wt_repo.git_dir, "refs/worktree/wt-shared", oid_wt_wt)?
+        rs_write_ref(wt_repo.git_dir, "refs/bisect/good-shared", oid_wt_bisect)?
+
+        let wt_expected: Vec<str> = [
+            "refs/bisect/good-shared ${oid_wt_bisect.to_hex()}",
+            "refs/heads/loose-wins ${oid_loose_wins.to_hex()}",
+            "refs/heads/main ${oid_loose_main.to_hex()}",
+            "refs/heads/only-loose ${oid_only_loose.to_hex()}",
+            "refs/tags/loose-tag ${oid_loose_tag.to_hex()}",
+            "refs/tags/v1 ${oid_pack_tag.to_hex()}",
+            "refs/worktree/wt-shared ${oid_wt_wt.to_hex()}",
+        ]
+        let wt_refs: Vec<git.refs.Ref> = git.refs.list_refs(wt_repo, "")?
+        assert wt_refs.len() == 7u64
+        assert wt_refs[4u64].peeled is .None
+        let wt_v1_peeled: bool = match wt_refs[5u64].peeled {
+            .Some(peeled) => peeled == oid_peel_tag,
+            .None => false,
+        }
+        assert wt_v1_peeled
+        rs_assert_ref_lines(wt_refs, wt_expected)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3. Prefix filtering and list_branches
+// ---------------------------------------------------------------------------------------------
+
+test "list_refs filters prefixes and list_branches matches refs/heads" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-git-refs-prefix")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let flavor: std.path.PathFlavor = std.path.host_flavor()
+        let repo_dir: str = std.path.join_in(flavor, tmp.path(), "repo")
+        let git_dir: str = std.path.join_in(flavor, repo_dir, ".git")
+        std.sys.Fs.make_dir_all(std.path.join_in(flavor, git_dir, "refs"))?
+
+        let oid_packed_head: Oid = rs_oid("packed-head")
+        let oid_packed_tag: Oid = rs_oid("packed-tag")
+        let packed: str = "# pack-refs with: peeled fully-peeled sorted\n"
+        packed = "${packed}${oid_packed_head.to_hex()} refs/heads/packed-head\n"
+        packed = "${packed}${oid_packed_tag.to_hex()} refs/tags/packed-tag\n"
+        rs_write_packed_refs(git_dir, packed)?
+
+        let oid_main: Oid = rs_oid("main")
+        let oid_feature: Oid = rs_oid("feature")
+        let oid_v1: Oid = rs_oid("v1")
+        let oid_remote: Oid = rs_oid("remote")
+        let oid_notes: Oid = rs_oid("notes")
+        rs_write_ref(git_dir, "refs/heads/main", oid_main)?
+        rs_write_ref(git_dir, "refs/heads/feature", oid_feature)?
+        rs_write_ref(git_dir, "refs/tags/v1", oid_v1)?
+        rs_write_ref(git_dir, "refs/remotes/origin/main", oid_remote)?
+        rs_write_ref(git_dir, "refs/notes/commits", oid_notes)?
+
+        let repo: Repo = open(repo_dir)?
+        let all_expected: Vec<str> = [
+            "refs/heads/feature ${oid_feature.to_hex()}",
+            "refs/heads/main ${oid_main.to_hex()}",
+            "refs/heads/packed-head ${oid_packed_head.to_hex()}",
+            "refs/notes/commits ${oid_notes.to_hex()}",
+            "refs/remotes/origin/main ${oid_remote.to_hex()}",
+            "refs/tags/packed-tag ${oid_packed_tag.to_hex()}",
+            "refs/tags/v1 ${oid_v1.to_hex()}",
+        ]
+        let all_refs: Vec<git.refs.Ref> = git.refs.list_refs(repo, "")?
+        rs_assert_ref_lines(all_refs, all_expected)
+        let refs_slash: Vec<git.refs.Ref> = git.refs.list_refs(repo, "refs/")?
+        rs_assert_ref_lines(refs_slash, all_expected)
+
+        let heads_expected: Vec<str> = [
+            "refs/heads/feature ${oid_feature.to_hex()}",
+            "refs/heads/main ${oid_main.to_hex()}",
+            "refs/heads/packed-head ${oid_packed_head.to_hex()}",
+        ]
+        let heads: Vec<git.refs.Ref> = git.refs.list_refs(repo, "refs/heads/")?
+        rs_assert_ref_lines(heads, heads_expected)
+        let branches: Vec<git.refs.Ref> = git.refs.list_branches(repo)?
+        rs_assert_ref_lines(branches, heads_expected)
+
+        let tags_expected: Vec<str> = [
+            "refs/tags/packed-tag ${oid_packed_tag.to_hex()}",
+            "refs/tags/v1 ${oid_v1.to_hex()}",
+        ]
+        let tags: Vec<git.refs.Ref> = git.refs.list_refs(repo, "refs/tags/")?
+        rs_assert_ref_lines(tags, tags_expected)
+
+        let none_refs: Vec<git.refs.Ref> = git.refs.list_refs(repo, "refs/none/")?
+        assert none_refs.len() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 4. Status section ordering with staged, unstaged, untracked, and ignored entries
+// ---------------------------------------------------------------------------------------------
+
+test "status orders tracked, untracked, and ignored entries by section and path" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-git-status-order")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let flavor: std.path.PathFlavor = std.path.host_flavor()
+        let dir: str = std.path.join_in(flavor, tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = rs_git_ok(dir, ["init", "-q", "-b", "main"])?
+
+        rs_write_rel(dir, ".gitignore", "*.log\nignored_dir/\n")?
+        rs_write_rel(dir, "a_clean.txt", "clean\n")?
+        rs_write_rel(dir, "b_staged_mod.txt", "v1\n")?
+        rs_write_rel(dir, "c_staged_del.txt", "v1\n")?
+        rs_write_rel(dir, "d_wt_mod.txt", "v1\n")?
+        rs_write_rel(dir, "e_wt_del.txt", "v1\n")?
+        rs_write_rel(dir, "g_both.txt", "v1\n")?
+        let _ = rs_git_ok(dir, ["add", "-A"])?
+        let _ = rs_git_ok(dir, ["commit", "-q", "-m", "base"])?
+
+        rs_write_rel(dir, "b_staged_mod.txt", "v2\n")?
+        let _ = rs_git_ok(dir, ["add", "b_staged_mod.txt"])?
+        let _ = rs_git_ok(dir, ["rm", "-q", "c_staged_del.txt"])?
+        rs_write_rel(dir, "f_staged_add.txt", "new\n")?
+        let _ = rs_git_ok(dir, ["add", "f_staged_add.txt"])?
+        rs_write_rel(dir, "d_wt_mod.txt", "v2\n")?
+        std.sys.Fs.remove(std.path.join_in(flavor, dir, "e_wt_del.txt"))?
+        rs_write_rel(dir, "g_both.txt", "v2\n")?
+        let _ = rs_git_ok(dir, ["add", "g_both.txt"])?
+        rs_write_rel(dir, "g_both.txt", "v3-longer\n")?
+        rs_write_rel(dir, "aa_untracked.txt", "u\n")?
+        rs_write_rel(dir, "nested/u.txt", "u\n")?
+        rs_write_rel(dir, "zz_untracked.txt", "u\n")?
+        rs_write_rel(dir, "ignored.log", "ignored\n")?
+        rs_write_rel(dir, "ignored_dir/x.bin", "ignored\n")?
+
+        let repo: Repo = open(dir)?
+        let got: Vec<git.status.Entry> = git.status.status(repo, git.status.Options { include_untracked: true, include_ignored: true })?
+        let expected: Vec<str> = [
+            "M  b_staged_mod.txt",
+            "D  c_staged_del.txt",
+            " M d_wt_mod.txt",
+            " D e_wt_del.txt",
+            "A  f_staged_add.txt",
+            "MM g_both.txt",
+            "?? aa_untracked.txt",
+            "?? nested/u.txt",
+            "?? zz_untracked.txt",
+            "!! ignored.log",
+            "!! ignored_dir/x.bin",
+        ]
+        assert got.len() == expected.len()
+        for i in 0u64..got.len() {
+            assert "${got[i].xy()} ${got[i].path}" == expected[i]
+            if i > 0u64 {
+                let prev_rank: u8 = rs_rank(got[i - 1u64])
+                let cur_rank: u8 = rs_rank(got[i])
+                assert prev_rank <= cur_rank
+                if prev_rank == cur_rank {
+                    assert got[i - 1u64].path.cmp(got[i].path) is .Less
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 5. Status conflict stage masks and suppression of normal entries
+// ---------------------------------------------------------------------------------------------
+
+test "status merges conflict stage masks and suppresses normal entries for conflicted paths" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-git-status-conflicts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let flavor: std.path.PathFlavor = std.path.host_flavor()
+        let dir: str = std.path.join_in(flavor, tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = rs_git_ok(dir, ["init", "-q", "-b", "main"])?
+
+        rs_write_rel(dir, "conf_du.txt", "base\n")?
+        rs_write_rel(dir, "conf_ud.txt", "base\n")?
+        rs_write_rel(dir, "conf_uu.txt", "base\n")?
+        let _ = rs_git_ok(dir, ["add", "-A"])?
+        let _ = rs_git_ok(dir, ["commit", "-q", "-m", "base"])?
+
+        let _ = rs_git_ok(dir, ["checkout", "-q", "-b", "other"])?
+        rs_write_rel(dir, "conf_uu.txt", "theirs\n")?
+        rs_write_rel(dir, "conf_aa.txt", "theirs-add\n")?
+        let _ = rs_git_ok(dir, ["rm", "-q", "conf_ud.txt"])?
+        rs_write_rel(dir, "conf_du.txt", "theirs-mod\n")?
+        let _ = rs_git_ok(dir, ["add", "-A"])?
+        let _ = rs_git_ok(dir, ["commit", "-q", "-m", "theirs"])?
+
+        let _ = rs_git_ok(dir, ["checkout", "-q", "main"])?
+        rs_write_rel(dir, "conf_uu.txt", "ours\n")?
+        rs_write_rel(dir, "conf_aa.txt", "ours-add\n")?
+        rs_write_rel(dir, "conf_ud.txt", "ours-mod\n")?
+        let _ = rs_git_ok(dir, ["rm", "-q", "conf_du.txt"])?
+        let _ = rs_git_ok(dir, ["add", "-A"])?
+        let _ = rs_git_ok(dir, ["commit", "-q", "-m", "ours"])?
+
+        let merge_out: std.sys.Output = rs_run_git(dir, ["merge", "--no-edit", "other"])?
+        assert rs_exit_code(merge_out.status) != .Some(0u8)
+
+        // Worktree edits on conflicted paths must not replace or duplicate the conflict entries.
+        rs_write_rel(dir, "conf_uu.txt", "worktree-conflict-edit\n")?
+        rs_write_rel(dir, "conf_aa.txt", "worktree-aa-edit\n")?
+        rs_write_rel(dir, "conf_ud.txt", "worktree-ud-edit\n")?
+        rs_write_rel(dir, "conf_du.txt", "worktree-du-edit\n")?
+        // A normal staged entry alongside conflicts must still appear.
+        rs_write_rel(dir, "mm_normal.txt", "normal\n")?
+        let _ = rs_git_ok(dir, ["add", "mm_normal.txt"])?
+
+        let repo: Repo = open(dir)?
+        let ix: git.index.Index = git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())?
+        assert ix.has_conflicts()
+        assert rs_stage_mask(ix, "conf_uu.txt") == 7u8
+        assert rs_stage_mask(ix, "conf_aa.txt") == 6u8
+        assert rs_stage_mask(ix, "conf_du.txt") == 5u8
+        assert rs_stage_mask(ix, "conf_ud.txt") == 3u8
+        assert rs_stage_mask(ix, "mm_normal.txt") == 0u8
+
+        let got: Vec<git.status.Entry> = git.status.status(repo, git.status.Options.default())?
+        let expected: Vec<str> = [
+            "AA conf_aa.txt",
+            "DU conf_du.txt",
+            "UD conf_ud.txt",
+            "UU conf_uu.txt",
+            "A  mm_normal.txt",
+        ]
+        assert got.len() == expected.len()
+        for i in 0u64..got.len() {
+            assert "${got[i].xy()} ${got[i].path}" == expected[i]
+            if i > 0u64 {
+                assert got[i - 1u64].path.cmp(got[i].path) is .Less
+            }
+        }
+        assert got[0u64].conflict is git.status.ConflictState.BothAdded
+        assert got[1u64].conflict is git.status.ConflictState.DeletedByUs
+        assert got[2u64].conflict is git.status.ConflictState.DeletedByThem
+        assert got[3u64].conflict is git.status.ConflictState.BothModified
+        assert got[0u64].index is git.status.IndexState.Unchanged
+        assert got[0u64].worktree is git.status.WorktreeState.Unchanged
+        assert got[1u64].index is git.status.IndexState.Unchanged
+        assert got[1u64].worktree is git.status.WorktreeState.Unchanged
+        assert got[2u64].index is git.status.IndexState.Unchanged
+        assert got[2u64].worktree is git.status.WorktreeState.Unchanged
+        assert got[3u64].index is git.status.IndexState.Unchanged
+        assert got[3u64].worktree is git.status.WorktreeState.Unchanged
+        assert got[4u64].index is git.status.IndexState.Added
+        assert got[4u64].conflict is git.status.ConflictState.None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 6. Unsorted v2 index status fallback
+// ---------------------------------------------------------------------------------------------
+
+test "status on an unsorted v2 index uses the fallback walk and returns sorted entries" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("blood-git-status-unsorted")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let flavor: std.path.PathFlavor = std.path.host_flavor()
+        let dir: str = std.path.join_in(flavor, tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = rs_git_ok(dir, ["init", "-q", "-b", "main"])?
+        rs_write_rel(dir, ".gitignore", "*.log\nignored_dir/\n")?
+        rs_write_rel(dir, "a.txt", "a\n")?
+        rs_write_rel(dir, "b.txt", "b\n")?
+        rs_write_rel(dir, "c.txt", "c\n")?
+        let _ = rs_git_ok(dir, ["add", "-A"])?
+        let _ = rs_git_ok(dir, ["commit", "-q", "-m", "base"])?
+        let _ = rs_git_ok(dir, ["update-index", "--index-version", "2"])?
+
+        rs_write_rel(dir, "b.txt", "b-modified\n")?
+        std.sys.Fs.remove(std.path.join_in(flavor, dir, "c.txt"))?
+        rs_write_rel(dir, "untracked.txt", "u\n")?
+        rs_write_rel(dir, "zdir/file.txt", "z\n")?
+        rs_write_rel(dir, "ignored.log", "ignored\n")?
+        rs_write_rel(dir, "ignored_dir/x.bin", "ignored\n")?
+
+        let repo: Repo = open(dir)?
+        let idx_path: str = repo.index_path()
+        let raw: Vec<u8> = std.sys.Fs.read(idx_path)?
+        let data: [u8] = raw.view_of()
+        assert data.len >= 32u64
+        assert data[0u64] == 'D' && data[1u64] == 'I' && data[2u64] == 'R' && data[3u64] == 'C'
+        assert data[4u64] == 0u8 && data[5u64] == 0u8 && data[6u64] == 0u8 && data[7u64] == 2u8
+        let count: u64 = (data[8u64].to_u64() << 24u64) | (data[9u64].to_u64() << 16u64)
+            | (data[10u64].to_u64() << 8u64) | data[11u64].to_u64()
+        assert count == 4u64
+        let entries: Vec<Vec<u8>> = []
+        let pos: u64 = 12u64
+        for _ in 0u64..count {
+            let flags: u16 = (data[pos + 60u64].to_u16() << 8u16) | data[pos + 61u64].to_u16()
+            assert (flags & 0x4000u16) == 0u16
+            let plen: u64 = (flags & 0x0FFFu16).to_u64()
+            let body: u64 = 62u64 + plen + 1u64
+            let stride: u64 = ((body + 7u64) / 8u64) * 8u64
+            let rec: Vec<u8> = []
+            rec.push_bytes(data[pos..pos + stride])
+            entries.push(rec)
+            pos += stride
+        }
+        let out: Vec<u8> = []
+        for i in 0u64..12u64 { out.push(data[i]) }
+        for i in 0u64..entries.len() {
+            let idx: u64 = entries.len() - 1u64 - i
+            out.push_bytes(entries[idx].view_of())
+        }
+        let sum: [u8; 20] = std.crypto.sha1(out.view_of())
+        for b in sum { out.push(b) }
+        std.sys.Fs.write(idx_path, out)?
+
+        let ix: git.index.Index = git.index.read_with(repo.git_dir, git.index.Options.all_with_oids())?
+        assert !ix.is_sorted()
+        assert ix.len() == 4u64
+
+        let got: Vec<git.status.Entry> = git.status.status(repo, git.status.Options { include_untracked: true, include_ignored: true })?
+        let expected: Vec<str> = [
+            " M b.txt",
+            " D c.txt",
+            "?? untracked.txt",
+            "?? zdir/file.txt",
+            "!! ignored.log",
+            "!! ignored_dir/x.bin",
+        ]
+        assert got.len() == expected.len()
+        for i in 0u64..got.len() {
+            assert "${got[i].xy()} ${got[i].path}" == expected[i]
+            if i > 0u64 {
+                let prev_rank: u8 = rs_rank(got[i - 1u64])
+                let cur_rank: u8 = rs_rank(got[i])
+                assert prev_rank <= cur_rank
+                if prev_rank == cur_rank {
+                    assert got[i - 1u64].path.cmp(got[i].path) is .Less
+                }
+            }
+        }
+    }
+}
