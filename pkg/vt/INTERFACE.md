@@ -279,6 +279,9 @@ pub fn build_snapshot_into(t: Terminal, mut out: Snapshot)
      `?1005`/`?1006`/`?1015`/`?1016` (`mouse_encoding`), `?1007` (`alt_scroll`),
      `?2031` (`color_scheme_reports`), `?2048` (`in_band_resize`; enabling immediately queues
      `CSI 48 ; rows ; cols ; h_px ; w_px t`, using `0` when `pixel_size` is unset), `?9001` (`win32_input`).
+     ANSI modes also include ECMA-48 `BDSM` (`CSI 8 h` implicit, `CSI 8 l` explicit; default `true`,
+     reset on `DECSTR` and `RIS`), and ANSI `DECRQM` (`CSI Ps $ p` -> `CSI Ps ; Pm $ y`) for modes
+     `4` (`insert_mode`), `8` (`bidi_implicit`), and `20` (`newline_mode`).
   3. `ESC =` (`app_keypad = true`) and `ESC >` (`app_keypad = false`), `CSI > 4 ; m m` (`modify_other_keys`),
      `CSI > flags u` (push), `CSI < n u` (pop, default 1), `CSI = flags ; mode u` (set, default mode 1=Replace),
      `CSI ? u` (reply `CSI ? <flags> u`), using `s.kitty`.

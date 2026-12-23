@@ -272,17 +272,22 @@ priv fn index_set(f: ExprFacts, lookup: SetTest, lits: [u8], mut set: Membership
     let where_coll: Collation = if set.inner_first { set.coll } else { outer_coll }
     let coll: Collation = if lookup.kind is .SelfIn && where_coll != outer_coll { .Binary } else { where_coll }
     let is_scalar: bool = lookup.kind is .Scalar | .RowScalar
+    let has_deferred_errs: bool = set.poison_keys.len() > 0 || set.row_errs.len() > 0
     if is_scalar {
         // Grouping by the inner key is legal only when its equality
         // classes coincide with the equality used by the correlation.
         if coll != set.coll || (f.aff != set.aff && !(numeric_affinity(f.aff) && numeric_affinity(set.aff))) {
             fail Error.Unsupported
         }
+    } else if lookup.kind is .SelfIn && has_deferred_errs && coll != where_coll {
+        // Narrowing `coll` to BINARY could hide a deferred ORDER BY / filter error
+        // on an inner row that matched the correlation WHERE under `where_coll`.
+        fail Error.Unsupported
     }
     set.coll = coll
     set.probe_mode = coercion(f.aff, set.aff)
     let key_mode: KeyCoercion = coercion(set.aff, f.aff)
-    if !is_scalar && (coll is .Binary) && !(key_mode is .Text) && !(set.probe_mode is .Text) {
+    if !is_scalar && !has_deferred_errs && (coll is .Binary) && !(key_mode is .Text) && !(set.probe_mode is .Text) {
         let null_seen: bool = set.has_null
         if try_build_int_set_with_key(set.keys.view_of(), set.hash_key, mut null_seen, mut retained) is .Some(iset) {
             set.has_null = null_seen
@@ -348,6 +353,14 @@ priv fn index_set(f: ExprFacts, lookup: SetTest, lits: [u8], mut set: Membership
                             values[at] = i
                         }
                     }
+                }
+            } else if skip == 0 && (lookup.kind is .SelfIn) && rerr is .Some(re) && !re.skippable {
+                if set.index.values_view()[at] < SET_ERR_BIT {
+                    charge(mut retained, 16)?
+                    let ei: u64 = set.errs.len()
+                    set.errs.push(re.err)
+                    let values = set.index.values_view_mut()
+                    values[at] = SET_ERR_BIT | ei
                 }
             }
         } else {
@@ -421,10 +434,10 @@ priv fn eval_set(q: Query, row: RowView, lookup: SetTest, mut tmp: std.bytes.Byt
             tmp.truncate(mark)
         }
     }
-    if lookup.kind is .Scalar && pos is .Some(i) && !set.int_set.active {
+    if (lookup.kind is .Scalar | .SelfIn) && pos is .Some(i) && !set.int_set.active {
         let at: u64 = set.index.values_view()[i]
         if at >= SET_ERR_BIT { fail set.errs[at - SET_ERR_BIT] }
-        if at < set.payload_json.len() && set.payload_json[at] && at < set.payload.len() {
+        if lookup.kind is .Scalar && at < set.payload_json.len() && set.payload_json[at] && at < set.payload.len() {
             if set.payload[at] is .LitText { off, len } {
                 return computed_json(q.lits.view_of()[off.to_u64()..(off.to_u64() + len.to_u64())], mut tmp)?
             }
@@ -464,34 +477,104 @@ priv struct Correlation {
     priv kind: TestKind,
 }
 
-priv fn find_correlation(parent: Query, child: Query, e: ExprId, depth: u32) -> Option<Correlation> {
+priv struct InnerSourceCols {
+    priv loaded: bool = false,
+    priv ok: bool = false,
+    priv table_idx: Option<u64> = .None,
+    priv derived: Vec<ColSpec> = [],
+}
+
+priv fn parent_matches_qualifier(parent: Query, outside: str) -> bool {
+    for source in parent.sources {
+        if qualifier_matches(source, outside) { return true }
+    }
+    false
+}
+
+priv fn inner_source_has_col(
+    mut p: Pager,
+    child: Query,
+    s: Schema,
+    mut env: Scope,
+    depth: u64,
+    mut cache: InnerSourceCols,
+    name: str,
+) -> bool needs { std.sys.Fs } {
+    if !cache.loaded {
+        cache.loaded = true
+        if inspect_child_source(mut p, child, s, mut env, depth) is .Some((ti, dc, _)) {
+            cache.ok = true
+            cache.table_idx = ti
+            cache.derived = move dc
+        }
+    }
+    if !cache.ok { return false }
+    match (try resolve_single_source_col(child, s, cache.table_idx, cache.derived.view_of(), name, .None, false)) {
+        .Ok(hit) => hit,
+        .Err(_) => false,
+    }
+}
+
+priv fn find_correlation(
+    mut p: Pager,
+    parent: Query,
+    child: Query,
+    s: Schema,
+    mut env: Scope,
+    sub_depth: u64,
+    mut inner_cols: InnerSourceCols,
+    e: ExprId,
+    depth: u32,
+) -> Option<Correlation> needs { std.sys.Fs } {
     if depth >= MAX_EXPR_DEPTH { return .None }
     let kind: ExprKind = child.exprs[e.raw].kind
     if kind is .And(a, b) {
-        if find_correlation(parent, child, a, depth + 1) is .Some(c) { return .Some(c) }
-        return find_correlation(parent, child, b, depth + 1)
+        if find_correlation(mut p, parent, child, s, mut env, sub_depth, mut inner_cols, a, depth + 1) is .Some(c) { return .Some(c) }
+        return find_correlation(mut p, parent, child, s, mut env, sub_depth, mut inner_cols, b, depth + 1)
     }
     let .Bin(op) = kind else { return .None }
     if op.op != CMP_EQ { return .None }
     let a: ExprNode = child.exprs[op.lhs.raw]
     let b: ExprNode = child.exprs[op.rhs.raw]
-    if !(a.kind is .Name) || !(b.kind is .Name) || a.collate is .Some || b.collate is .Some { return .None }
-    let .Some(qa) = a.qualifier else { return .None }
-    let .Some(qb) = b.qualifier else { return .None }
-    let first: str = span_str(child.lits.view_of(), qa)
-    let second: str = span_str(child.lits.view_of(), qb)
-    let inner_first: bool = qualifier_matches(child.sources[0], first)
-    if qualifier_matches(child.sources[0], second) == inner_first { return .None }
-    let outside: str = if inner_first { second } else { first }
-    for source in parent.sources {
-        if qualifier_matches(source, outside) {
-            return .Some(Correlation {
-                comparison: e, inner: if inner_first { op.lhs } else { op.rhs },
-                outer: if inner_first { op.rhs } else { op.lhs }, inner_first, kind: TestKind.Exists(false),
-            })
+    let .Name(na) = a.kind else { return .None }
+    let .Name(nb) = b.kind else { return .None }
+    if a.collate is .Some || b.collate is .Some { return .None }
+    let inner_first: bool = false
+    let outside: str = ""
+    let unqual_span: Option<StrSpan> = .None
+    match (a.qualifier, b.qualifier) {
+        (.Some(qa), .Some(qb)) => {
+            let first: str = span_str(child.lits.view_of(), qa)
+            let second: str = span_str(child.lits.view_of(), qb)
+            inner_first = qualifier_matches(child.sources[0], first)
+            if qualifier_matches(child.sources[0], second) == inner_first { return .None }
+            outside = if inner_first { second } else { first }
         }
+        (.None, .Some(qb)) => {
+            if a.in_main { return .None }
+            outside = span_str(child.lits.view_of(), qb)
+            if qualifier_matches(child.sources[0], outside) { return .None }
+            inner_first = true
+            unqual_span = .Some(na)
+        }
+        (.Some(qa), .None) => {
+            if b.in_main { return .None }
+            outside = span_str(child.lits.view_of(), qa)
+            if qualifier_matches(child.sources[0], outside) { return .None }
+            inner_first = false
+            unqual_span = .Some(nb)
+        }
+        (.None, .None) => return .None,
     }
-    .None
+    if !parent_matches_qualifier(parent, outside) { return .None }
+    if unqual_span is .Some(us) {
+        let iname: str = span_str(child.lits.view_of(), us)
+        if !inner_source_has_col(mut p, child, s, mut env, sub_depth, mut inner_cols, iname) { return .None }
+    }
+    .Some(Correlation {
+        comparison: e, inner: if inner_first { op.lhs } else { op.rhs },
+        outer: if inner_first { op.rhs } else { op.lhs }, inner_first, kind: TestKind.Exists(false),
+    })
 }
 
 priv fn same_inner_col(child: Query, proj_id: ExprId, inner_id: ExprId) -> bool {
@@ -562,10 +645,20 @@ priv fn references_outer(parent: Query, child: Query) -> bool {
     false
 }
 
-/// Lift one qualified equality from the inner WHERE. EXISTS becomes a set
-/// lookup. A single aggregate becomes a GROUP BY with the correct empty-set
-/// fallback; a single non-aggregate projection retains the first row per key.
-priv fn decorrelate(mut q: Query, probe: ExprId, how: SubqueryKind, s: Schema, mut child: Query) -> Option<Correlation> {
+/// Lift one equi-correlation (qualified outer column, qualified or inner-owned
+/// unqualified inner column) from the inner WHERE. EXISTS becomes a set lookup.
+/// A single aggregate becomes a GROUP BY with the correct empty-set fallback;
+/// a single non-aggregate projection retains the first row per key.
+priv fn decorrelate(
+    mut p: Pager,
+    mut q: Query,
+    probe: ExprId,
+    how: SubqueryKind,
+    s: Schema,
+    mut env: Scope,
+    depth: u64,
+    mut child: Query,
+) -> Option<Correlation> needs { std.sys.Fs } {
     let row_sub: Option<u64> = find_sub_by_probe(q, probe)
     let is_row_scalar: bool = false
     let is_row_any: bool = false
@@ -612,7 +705,8 @@ priv fn decorrelate(mut q: Query, probe: ExprId, how: SubqueryKind, s: Schema, m
         if cap_single { clamp_single_row(mut child) }
         return .None
     }
-    let .Some(c) = find_correlation(q, child, filter, 0) else {
+    let inner_cols: InnerSourceCols = InnerSourceCols {}
+    let .Some(c) = find_correlation(mut p, q, child, s, mut env, depth, mut inner_cols, filter, 0) else {
         if cap_single { clamp_single_row(mut child) }
         return .None
     }
@@ -667,7 +761,7 @@ priv fn decorrelate(mut q: Query, probe: ExprId, how: SubqueryKind, s: Schema, m
     q.exprs[probe.raw].in_main = outer.in_main
     lift_sites(mut q, probe, child, c.outer)
     child.exprs[c.comparison.raw].kind = ExprKind.Lit(Val.Int(1))
-    if (kind is .Scalar | .RowScalar) && child.limit != .Some(0) {
+    if ((kind is .Scalar | .RowScalar) && child.limit != .Some(0)) || (kind is .SelfIn && child.order.len() > 0) {
         child.defer_key_err = true
     }
     // DISTINCT cannot change non-emptiness, and the projection below is the
@@ -675,12 +769,10 @@ priv fn decorrelate(mut q: Query, probe: ExprId, how: SubqueryKind, s: Schema, m
     // key's own collation.
     if !(kind is .SelfIn) && child.limit != .Some(0) { child.bad_limit = .None }
     if kind is .Exists { child.distinct = false }
-    if kind is .Exists | .SelfIn { child.cols.clear() }
-    else if grouped_agg {
+    if grouped_agg {
         child.group_by.push(c.inner)
         child.group_ord.push(Ordinal { is_ord: false, n: 0, at: 0 })
     }
-    child.cols.push(ProjCol { expr: c.inner, alias: .None, is_star: false })
     let result: Correlation = c
     result.kind = kind
     .Some(result)
@@ -736,6 +828,27 @@ priv fn inspect_single_source(mut p: Pager, s: Schema, mut env: Scope, src: Sour
     }
     let .Some((dc, dm)) = describe_source_cols(mut p, s, mut env, src, depth) else { return .None }
     .Some((.None, move dc, dm))
+}
+
+priv fn inspect_child_source(mut p: Pager, child: Query, s: Schema, mut env: Scope, depth: u64) -> Option<(Option<u64>, Vec<ColSpec>, bool)> needs { std.sys.Fs } {
+    let need_ctes: bool = child.ctes.len() > 0 &&
+        (child.sources[0].sql.len > 0 || is_child_cte([], child.ctes.view_of(), child.sources[0]))
+    if !need_ctes {
+        return inspect_single_source(mut p, s, mut env, child.sources[0], depth)
+    }
+    if env.statements >= 128 { return .None }
+    let saved_binds: u64 = env.bindings.len()
+    let saved_tbls: u64 = env.tables.len()
+    let saved_vis = env.visible
+    defer {
+        env.visible = saved_vis
+        env.bindings.truncate(saved_binds)
+        env.tables.truncate(saved_tbls)
+    }
+    let tmp: Query = empty_query()
+    for cte in child.ctes { tmp.ctes.push(cte.clone()) }
+    if (try declare_ctes(mut tmp, mut env)) is .Err { return .None }
+    inspect_single_source(mut p, s, mut env, child.sources[0], depth)
 }
 
 priv fn parent_has_alias(parent: Query, probe: ExprId, name: str) -> bool {
@@ -856,14 +969,14 @@ priv fn has_unqualified_outer_ref_mode(mut p: Pager, parent: Query, probe: ExprI
                                   depth: u64, lifted_alias: Option<str>, all_sources: bool) -> bool needs { std.sys.Fs } fails { Error } {
     let has_alias_scope: bool = probe.raw.to_u64() >= parent.projected && !parent.exprs[probe.raw].no_alias && parent.cols.len() > 0
     if (parent.sources.len() == 0 && !has_alias_scope) || child.sources.len() > 1 || child.arms.len() > 0 ||
-        child.ctes.len() > 0 || child.value_rows.len() > 0 { return false }
+        (child.ctes.len() > 0 && !all_sources) || child.value_rows.len() > 0 { return false }
     let has_local: bool = child.sources.len() == 1
     let table_idx: Option<u64> = .None
     let derived_cols: Vec<ColSpec> = []
     let saved_main: bool = false
     if has_local {
         saved_main = child.sources[0].is_main_table
-        let .Some((ti, dc, dm)) = inspect_single_source(mut p, s, mut env, child.sources[0], depth) else { return false }
+        let .Some((ti, dc, dm)) = inspect_child_source(mut p, child, s, mut env, depth) else { return false }
         table_idx = ti
         derived_cols = move dc
         child.sources[0].is_main_table = dm

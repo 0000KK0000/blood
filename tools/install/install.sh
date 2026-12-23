@@ -15,7 +15,8 @@
 #     (symlinks, hard links, fifos, devices).
 #   - Uses HTTPS-only curl with timeouts first, falling back to `gh release download`.
 #   - Extracts into a same-volume staging directory (preserving pax nanosecond mtimes
-#     under std-store/) and publishes atomically under a per-version lock directory.
+#     under std-store/), smoke-runs staged `blood --version`, and publishes atomically under
+#     a per-version lock directory.
 #   - Guard-safe: refuses to overwrite any non-symlink file or real directory at shim
 #     paths (including $HOME/.local/bin/blood).
 set -eu
@@ -456,6 +457,22 @@ main() {
       chmod +x "$stage_tmp/blood-dev"
     fi
     is_install_complete "$stage_tmp" || die "$archive_name did not unpack a complete toolchain (blood + std-store/sysroot.k2)"
+    stage_abs=$(CDPATH='' cd -P -- "$stage_tmp" && pwd -P) || die "cannot resolve staging directory: $stage_tmp"
+    smoke_cwd=$(CDPATH='' cd -P -- "${TMPDIR:-/tmp}" && pwd -P) || die "cannot resolve temporary directory: ${TMPDIR:-/tmp}"
+    smoke_err="$stage_abs/.smoke.err"
+    smoke_rc=0
+    smoke_out=$(CDPATH='' cd -- "$smoke_cwd" && unset BLOOD_DB BLOOD_HOME BLOOD_STD_STORE && TMPDIR="$smoke_cwd" BLOOD_TOOLCHAIN=local BLOOD_TOOLCHAIN_AUTO=0 BLOOD_CALLS=off "$stage_abs/blood" --version 2>"$smoke_err") || smoke_rc=$?
+    smoke_stderr=$(cat "$smoke_err" 2>/dev/null || true)
+    rm -f "$smoke_err"
+    if [ "$smoke_rc" -ne 0 ]; then
+      smoke_detail=${smoke_stderr:-$smoke_out}
+      die "staged blood binary failed to run --version (exit $smoke_rc; incompatible CPU/libc or corrupt archive): $smoke_detail"
+    fi
+    smoke_first=$(printf '%s\n' "$smoke_out" | head -n 1)
+    case "$smoke_first" in
+      "blood $ver" | "blood $ver "*) ;;
+      *) die "staged blood --version produced unexpected output: ${smoke_first:-<empty>}" ;;
+    esac
     rm -f "$stage_tmp/.source-repo"
     printf '%s\n' "$repo" > "$stage_tmp/.source-repo"
     rm -f "$stage_tmp/.archive-sha256"

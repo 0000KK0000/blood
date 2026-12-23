@@ -61,19 +61,118 @@ pub fn pkg_manifest_hash(mut disk: Disk, root: str) -> blood.Hash needs { std.os
     }
     blood.digest("b2.load.workspace.v4", bytes.view_of())
 }
+priv struct PkgLinkPath { root: str, dir: str, text: str }
+
+/// Descriptor-anchored component walk: once a directory is opened, later marker checks and
+/// descents stay on that directory even if its name is replaced during validation.
+priv fn pkg_link_nested_dirfd(parent: std.os.BorrowedDirFd, at: PkgLinkPath, cur: str, parts: Vec<str>, index: u64) needs { std.os.Libc } fails { WorkspaceFault, std.os.Errno } {
+    if index >= parts.len() { return }
+    let seg = parts[index]
+    if seg == "" || seg == "." {
+        pkg_link_nested_dirfd(parent, at, cur, parts, index + 1u64)?
+        return
+    }
+    let next = pkg_join(cur, seg)
+    let st = std.sys.stat_meta(parent.fstatat(seg, std.os.AT_SYMLINK_NOFOLLOW)?)
+    if st.kind is std.sys.FileKind.Symlink {
+        fail WorkspaceFault.Malformed { path: pkg_link_path(at.root, at.dir, at.text), at: "native link path contains symbolic link component $next" }
+    }
+    if !(st.kind is std.sys.FileKind.Dir) { return }
+    let child = parent.open_dir_at_nofollow(seg)?
+    defer std.os.DirFd.close_quiet(move child)
+    let marker: Option<std.sys.CStat> = try {
+        Option<std.sys.CStat>.Some(child.fstatat("package.blood", std.os.AT_SYMLINK_NOFOLLOW)?)
+    } catch {
+        std.os.Errno { code } => if code == std.os.ENOENT || code == std.os.ENOTDIR {
+            Option<std.sys.CStat>.None
+        } else {
+            fail std.os.Errno { code }
+        }
+    }
+    if marker is .Some(raw) {
+        let kind = std.sys.stat_meta(raw).kind
+        if kind is std.sys.FileKind.File {
+            fail WorkspaceFault.Malformed { path: pkg_link_path(at.root, at.dir, at.text), at: "native link path enters nested package directory $next" }
+        }
+        if !(kind is std.sys.FileKind.Dir) { fail pkg_walk_fault("$next/package.blood", kind) }
+    }
+    pkg_link_nested_dirfd(child.borrow_dir(), at, next, parts, index + 1u64)?
+}
+
+/// Refuse symbolic links and nested package directories along a package-relative native path.
+priv fn pkg_link_nested_path(mut disk: Disk, root: str, dir: str, p: str) needs { std.os.Libc } fails { WorkspaceFault } {
+    if disk.is_system() && !(std.os.target() is .Windows | .Wasm) {
+        let at = PkgLinkPath { root: root.clone(), dir: dir.clone(), text: p.clone() }
+        let full = pkg_link_path(root, dir, ".")
+        let parent = try { std.os.DirFd.open_dir_nofollow(full)? } catch {
+            std.os.Errno { .. } => fail WorkspaceFault.Unreadable { path: full.clone() }
+        }
+        defer std.os.DirFd.close_quiet(move parent)
+        try { pkg_link_nested_dirfd(parent.borrow_dir(), at, dir.clone(), p.split("/"), 0u64)? } catch {
+            WorkspaceFault.Malformed { path, at } => fail WorkspaceFault.Malformed { path, at }
+            WorkspaceFault.Missing { path } => fail WorkspaceFault.Missing { path }
+            WorkspaceFault.Unreadable { path } => fail WorkspaceFault.Unreadable { path }
+            std.os.Errno { code } => {
+                if code == std.os.ENOENT || code == std.os.ENOTDIR { return }
+                fail WorkspaceFault.Unreadable { path: pkg_link_path(root, dir, p) }
+            }
+        }
+        return
+    }
+    let cur = dir.clone()
+    for seg in p.split("/") {
+        if seg == "" || seg == "." { continue }
+        cur = pkg_join(cur, seg)
+        if pkg_disk_kind(mut disk, join_root_rel(root, cur)) is Option.Some(kind) && kind is std.sys.FileKind.Symlink {
+            fail WorkspaceFault.Malformed { path: pkg_link_path(root, dir, p), at: "native link path contains symbolic link component $cur" }
+        }
+        if pkg_is_nested_manifest(mut disk, root, cur)? {
+            fail WorkspaceFault.Malformed { path: pkg_link_path(root, dir, p), at: "native link path enters nested package directory $cur" }
+        }
+    }
+}
+
+/// Check the package-relative path carried by a joined `-I` or `-L` flag.
+priv fn pkg_link_nested_flag(mut disk: Disk, root: str, dir: str, flag: str) needs { std.os.Libc } fails { WorkspaceFault } {
+    let prefix: str = if flag.starts_with("-I") { "-I" } else if flag.starts_with("-L") { "-L" } else { "" }
+    if prefix == "" || flag.len() <= 2 { return }
+    let val = flag[2u64..flag.len()].clone()
+    if !path_is_abs(val) { pkg_link_nested_path(mut disk, root, dir, val)? }
+}
+
+/// Validate every native path in one manifest section without changing the merged link.
+priv fn pkg_link_validate_spec(mut disk: Disk, from: LinkSpec, root: str, dir: str) needs { std.os.Libc } fails { WorkspaceFault } {
+    for p in from.c_sources { pkg_link_nested_path(mut disk, root, dir, p)? }
+    for p in from.include_dirs { pkg_link_nested_path(mut disk, root, dir, p)? }
+    for p in from.lib_dirs { pkg_link_nested_path(mut disk, root, dir, p)? }
+    for x in from.c_flags { pkg_link_nested_flag(mut disk, root, dir, x)? }
+    for x in from.ld_flags { pkg_link_nested_flag(mut disk, root, dir, x)? }
+}
+
 /// `from` added to `into`, its paths resolved under the package at `dir` and each flag, library
 /// and framework named once. Its sources, include dirs and `c_flags` also join `dir`'s own
 /// `NativeUnitGroup`, so they compile that package's sources and no other's.
-priv fn pkg_link_add(mut into: LinkSpec, from: LinkSpec, root: str, dir: str, name: str) {
+priv fn pkg_link_add(mut disk: Disk, mut into: LinkSpec, from: LinkSpec, root: str, dir: str, name: str) needs { std.os.Libc } fails { WorkspaceFault } {
+    pkg_link_validate_spec(mut disk, from, root, dir)?
     let at: u64 = for k in 0..into.units.len() { if into.units[k].pkg == dir { break k } } else { into.units.len() }
     let unit = if at < into.units.len() {
         std.mem.replace(mut into.units[at], NativeUnitGroup {})
     } else {
         NativeUnitGroup { pkg: dir.clone(), name: name.clone(), root: pkg_link_path(root, dir, "."), is_external: pkg_external_dir(dir) }
     }
-    for p in from.c_sources { let q = pkg_link_path(root, dir, p); unit.sources.push(q.clone()); into.c_sources.push(q) }
-    for p in from.include_dirs { let q = pkg_link_path(root, dir, p); unit.include_dirs.push(q.clone()); into.include_dirs.push(q) }
-    for p in from.lib_dirs { into.lib_dirs.push(pkg_link_path(root, dir, p)) }
+    for p in from.c_sources {
+        let q = pkg_link_path(root, dir, p)
+        unit.sources.push(q.clone())
+        into.c_sources.push(q)
+    }
+    for p in from.include_dirs {
+        let q = pkg_link_path(root, dir, p)
+        unit.include_dirs.push(q.clone())
+        into.include_dirs.push(q)
+    }
+    for p in from.lib_dirs {
+        into.lib_dirs.push(pkg_link_path(root, dir, p))
+    }
     for x in from.c_flags {
         let f = pkg_flag_at(root, dir, x)
         if !unit.c_flags.contains(f) { unit.c_flags.push(f.clone()) }
@@ -82,7 +181,9 @@ priv fn pkg_link_add(mut into: LinkSpec, from: LinkSpec, root: str, dir: str, na
     if at < into.units.len() { into.units[at] = unit } else if unit.sources.len() + unit.include_dirs.len() + unit.c_flags.len() > 0 { into.units.push(unit) }
     for x in from.libs { if !into.libs.contains(x) { into.libs.push(x.clone()) } }
     for x in from.frameworks { if !into.frameworks.contains(x) { into.frameworks.push(x.clone()) } }
-    for x in from.ld_flags { into.ld_flags.push(pkg_flag_at(root, dir, x)) }
+    for x in from.ld_flags {
+        into.ld_flags.push(pkg_flag_at(root, dir, x))
+    }
 }
 
 /// Explicit `ffi.symbols` token required to admit `@indirect` extern ops (never matched by a
@@ -273,11 +374,11 @@ priv fn pkg_symbols_gate_inner(mut disk: Disk, found: Vec<PkgFound>, clean: str,
             let admitted: bool = f.manifest.ffi is Option.Some(ffi) && pkg_symbol_admitted(ffi.symbols, name)
             if !admitted {
                 let at: str = if f.manifest.ffi is Option.Some { .. } {
-                    "ffi.symbols does not admit C symbol $name"
+                    "ffi.symbols does not admit C symbol $name (named in ${mf.path})"
                 } else {
-                    "a package that names C symbol $name must declare the `ffi` it writes: `ffi: Ffi { symbols: [\"$name\"] }`"
+                    "a package that names C symbol $name (named in ${mf.path}) must declare the `ffi` it writes: `ffi: Ffi { symbols: [\"$name\"] }`"
                 }
-                fail WorkspaceFault.Malformed { path: mf.path.clone(), at }
+                fail WorkspaceFault.Malformed { path: pkg_manifest_name(f.dir), at }
             }
         }
     }
@@ -310,6 +411,9 @@ pub fn PkgNativeResolver.new(root: str, cache: Option<(str, blood.Hash)>) -> Pkg
 /// `true`, `test_deps` is walked on every reached local member (not only `home`) for exact parity
 /// with `pkg_table` and `pkg_local_granted_ffi_matches`, so every FFI-authorized local test
 /// dependency is linked and symbol-gated; external members' `test_deps` are still never walked.
+/// Memoized links revalidate their native paths on every use, with descriptor-anchored checks on
+/// POSIX. The external compiler reopens those path strings after this function returns, so later
+/// filesystem mutation is outside the validation boundary.
 pub fn PkgNativeResolver.resolve(mut r: PkgNativeResolver, mut disk: Disk, entry_path: str, target: str, takes_tests: bool) -> LinkSpec needs { std.os.Libc } fails { WorkspaceFault } {
     let os = try { Target.parse(target)?.os() } catch { TargetInvalid.Unrecognized { text } => fail WorkspaceFault.Malformed { path: r.root.clone(), at: unrecognized_target_message(text) } }
     if !r.loaded {
@@ -345,7 +449,19 @@ pub fn PkgNativeResolver.resolve(mut r: PkgNativeResolver, mut disk: Disk, entry
     }
     let Option.Some(home) = pkg_home_of(r.found, entry_path) else { return LinkSpec {} }
     let key = (home, target.clone(), takes_tests)
-    if r.by_home.get_cloned(key) is Option.Some(cached) { return cached }
+    if r.by_home.get_cloned(key) is Option.Some(cached) {
+        // A memoized link is reusable only while its current native paths still pass validation.
+        for k in pkg_ffi_reachable_order(r.found, [home], r.grants, takes_tests) {
+            let f = r.found[k]
+            if f.manifest.ffi is Option.Some(ffi) {
+                pkg_link_validate_spec(mut disk, ffi.common, r.clean, f.dir)?
+                if os is compiler.TargetOsKind.Linux { pkg_link_validate_spec(mut disk, ffi.linux, r.clean, f.dir)? }
+                else if os is compiler.TargetOsKind.MacOs { pkg_link_validate_spec(mut disk, ffi.macos, r.clean, f.dir)? }
+                else if os is compiler.TargetOsKind.Windows { pkg_link_validate_spec(mut disk, ffi.windows, r.clean, f.dir)? }
+            }
+        }
+        return cached
+    }
     let out = LinkSpec {}
     for k in pkg_ffi_reachable_order(r.found, [home], r.grants, takes_tests) {
         let f = r.found[k]
@@ -356,10 +472,10 @@ pub fn PkgNativeResolver.resolve(mut r: PkgNativeResolver, mut disk: Disk, entry
         }
         if f.manifest.ffi is Option.Some(ffi) {
             out.ffi_packages.push(f.manifest.name.clone())
-            pkg_link_add(mut out, ffi.common, r.clean, f.dir, f.manifest.name)
-            if os is compiler.TargetOsKind.Linux { pkg_link_add(mut out, ffi.linux, r.clean, f.dir, f.manifest.name) }
-            else if os is compiler.TargetOsKind.MacOs { pkg_link_add(mut out, ffi.macos, r.clean, f.dir, f.manifest.name) }
-            else if os is compiler.TargetOsKind.Windows { pkg_link_add(mut out, ffi.windows, r.clean, f.dir, f.manifest.name) }
+            pkg_link_add(mut disk, mut out, ffi.common, r.clean, f.dir, f.manifest.name)?
+            if os is compiler.TargetOsKind.Linux { pkg_link_add(mut disk, mut out, ffi.linux, r.clean, f.dir, f.manifest.name)? }
+            else if os is compiler.TargetOsKind.MacOs { pkg_link_add(mut disk, mut out, ffi.macos, r.clean, f.dir, f.manifest.name)? }
+            else if os is compiler.TargetOsKind.Windows { pkg_link_add(mut disk, mut out, ffi.windows, r.clean, f.dir, f.manifest.name)? }
         }
     }
     r.by_home.insert(move key, out.clone())

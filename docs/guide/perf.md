@@ -13,7 +13,9 @@ Measure first: same machine, one change, old and new runs interleaved.
 | Which traps and spills are left? | `blood profile ENTRY --static`; `--prove` counts checks before LLVM |
 | What runs most in a PGO profile? | `blood profile --profdata PATH` (counts, not time) |
 | Did it get slower? | `--save TAG`, later `--compare TAG`: exits 2 when instructions, allocations or copies go up |
-| Which of two programs is faster? | `--against CMD` runs them in pairs (`--runs` even, 6 or more). Add `--no-checksum` if their output varies |
+| Which of two programs is faster? | `--against CMD` runs them in pairs (`--runs` even, 6 or more) |
+
+`blood profile` checks stdout across runs, rivals and baselines; add `--no-checksum` if it varies.
 
 Inside a program: the clock `std.perf.now_ns()`, and for the current thread `heap_allocs()`, `heap_bytes()` and `buffer_copies()`. Keep a number or `bool` alive with `x.black_box()`.
 

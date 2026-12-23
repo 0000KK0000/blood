@@ -573,4 +573,59 @@ leftover27=$(find "$tmp/tmp27" \( -name 'blood-tar*' -o -name 'blood-install*' \
 [ -z "$leftover27" ] || { echo "FAIL: left temp files after corrupt gzip: $leftover27" >&2; exit 1; }
 [ ! -e "$tmp/r27/toolchains/v0.0.95" ] || { echo "FAIL: left target on corrupt gzip" >&2; exit 1; }
 
-echo "ok: install_sh_test (27/27)"
+# 28. Staged blood that exits non-zero fails closed before publishing or swapping symlinks
+mkdir -p "$tmp/badbin28/std-store"
+printf '#!/bin/sh\necho "illegal instruction" >&2\nexit 132\n' > "$tmp/badbin28/blood"
+printf 'k2\n' > "$tmp/badbin28/std-store/sysroot.k2"
+chmod +x "$tmp/badbin28/blood"
+arch28="$tmp/blood-0.0.94-$host.tar.gz"
+tar -czf "$arch28" -C "$tmp/badbin28" blood std-store
+printf '%s  blood-0.0.94-%s.tar.gz\n' "$(sha_of "$arch28")" "$host" > "$tmp/SUMS28.txt"
+HOME="$fake_home" sh "$INSTALLER" --version 0.0.99 --root "$tmp/r28" --archive "$arch99" --checksums "$tmp/SHA256SUMS.txt" >/dev/null
+rc28=0
+err28=$(HOME="$fake_home" sh "$INSTALLER" --version 0.0.94 --root "$tmp/r28" --archive "$arch28" --checksums "$tmp/SUMS28.txt" 2>&1) || rc28=$?
+[ "$rc28" -ne 0 ] || { echo "FAIL: crashing staged blood succeeded" >&2; exit 1; }
+printf '%s\n' "$err28" | grep -q "failed to run --version (exit 132" || { echo "FAIL: missing smoke exit diagnostic: $err28" >&2; exit 1; }
+[ ! -e "$tmp/r28/toolchains/v0.0.94" ] || { echo "FAIL: published crashing toolchain" >&2; exit 1; }
+[ "$(readlink "$tmp/r28/default")" = "toolchains/v0.0.99" ] || { echo "FAIL: default symlink changed after smoke failure" >&2; exit 1; }
+leftover28=$(find "$tmp/r28/toolchains" -name '.stage-*')
+[ -z "$leftover28" ] || { echo "FAIL: left staging dir after smoke failure: $leftover28" >&2; exit 1; }
+
+# 29. Staged blood with unexpected --version output fails closed; smoke check pins BLOOD_TOOLCHAIN=local
+mkdir -p "$tmp/empty29/std-store"
+printf '#!/bin/sh\nexit 0\n' > "$tmp/empty29/blood"
+printf 'k2\n' > "$tmp/empty29/std-store/sysroot.k2"
+chmod +x "$tmp/empty29/blood"
+arch29_bad="$tmp/blood-0.0.93-$host.tar.gz"
+tar -czf "$arch29_bad" -C "$tmp/empty29" blood std-store
+printf '%s  blood-0.0.93-%s.tar.gz\n' "$(sha_of "$arch29_bad")" "$host" > "$tmp/SUMS29_BAD.txt"
+rc29=0
+err29=$(HOME="$fake_home" sh "$INSTALLER" --version 0.0.93 --root "$tmp/r28" --archive "$arch29_bad" --checksums "$tmp/SUMS29_BAD.txt" 2>&1) || rc29=$?
+[ "$rc29" -ne 0 ] || { echo "FAIL: empty --version output succeeded" >&2; exit 1; }
+printf '%s\n' "$err29" | grep -q "unexpected output: <empty>" || { echo "FAIL: missing unexpected output diagnostic: $err29" >&2; exit 1; }
+[ "$(readlink "$tmp/r28/default")" = "toolchains/v0.0.99" ] || { echo "FAIL: default symlink changed after empty output" >&2; exit 1; }
+
+mkdir -p "$tmp/wrong29/std-store"
+printf '#!/bin/sh\necho "blood 0.0.1"\n' > "$tmp/wrong29/blood"
+printf 'k2\n' > "$tmp/wrong29/std-store/sysroot.k2"
+chmod +x "$tmp/wrong29/blood"
+arch29_wrong="$tmp/blood-0.0.91-$host.tar.gz"
+tar -czf "$arch29_wrong" -C "$tmp/wrong29" blood std-store
+printf '%s  blood-0.0.91-%s.tar.gz\n' "$(sha_of "$arch29_wrong")" "$host" > "$tmp/SUMS29_WRONG.txt"
+rc29w=0
+err29w=$(HOME="$fake_home" sh "$INSTALLER" --version 0.0.91 --root "$tmp/r28" --archive "$arch29_wrong" --checksums "$tmp/SUMS29_WRONG.txt" 2>&1) || rc29w=$?
+[ "$rc29w" -ne 0 ] || { echo "FAIL: mismatched --version output succeeded" >&2; exit 1; }
+printf '%s\n' "$err29w" | grep -q "unexpected output: blood 0.0.1" || { echo "FAIL: missing mismatched output diagnostic: $err29w" >&2; exit 1; }
+
+mkdir -p "$tmp/env29/std-store" "$tmp/reltmp29"
+printf '#!/bin/sh\n[ "${BLOOD_TOOLCHAIN:-}" = "local" ] && [ "${BLOOD_TOOLCHAIN_AUTO:-}" = "0" ] && [ "${BLOOD_CALLS:-}" = "off" ] && [ -z "${BLOOD_HOME:-}" ] && [ -z "${BLOOD_DB:-}" ] && [ -z "${BLOOD_STD_STORE:-}" ] || exit 9\ncase "$TMPDIR" in /*) ;; *) exit 10 ;; esac\necho "harmless loader warning" >&2\necho "blood 0.0.92 (#abc123)"\n' > "$tmp/env29/blood"
+printf 'k2\n' > "$tmp/env29/std-store/sysroot.k2"
+chmod +x "$tmp/env29/blood"
+arch29_ok="$tmp/blood-0.0.92-$host.tar.gz"
+tar -czf "$arch29_ok" -C "$tmp/env29" blood std-store
+printf '%s  blood-0.0.92-%s.tar.gz\n' "$(sha_of "$arch29_ok")" "$host" > "$tmp/SUMS29_OK.txt"
+(cd "$tmp" && TMPDIR=reltmp29 BLOOD_TOOLCHAIN=9.9.9 BLOOD_TOOLCHAIN_AUTO=1 BLOOD_CALLS=on BLOOD_HOME="$tmp/bogus" BLOOD_DB="$tmp/bogus.db" BLOOD_STD_STORE="$tmp/bogus-std" HOME="$fake_home" sh "$INSTALLER" --version 0.0.92 --root "$tmp/r28" --archive "$arch29_ok" --checksums "$tmp/SUMS29_OK.txt" >/dev/null)
+[ "$(readlink "$tmp/r28/default")" = "toolchains/v0.0.92" ] || { echo "FAIL: valid env-isolated smoke install failed" >&2; exit 1; }
+[ ! -e "$tmp/r28/toolchains/v0.0.92/.smoke.err" ] || { echo "FAIL: left .smoke.err in published toolchain" >&2; exit 1; }
+
+echo "ok: install_sh_test (29/29)"

@@ -120,6 +120,7 @@ pub linear struct Client {
     priv oversized_streams: std.SecureMap<u64, u8>,
     priv active_streams: std.SecureMap<u64, u8>,
     priv conn_closed: Option<(bool, u64, str)>,
+    priv closed_event_emitted: bool,
 }
 
 /// Connects to an HTTP/3 server at `remote`, enforces ALPN `"h3"`, and sends opening `SETTINGS`.
@@ -147,6 +148,7 @@ pub fn Client.connect(
         oversized_streams: std.SecureMap.with_key<u64, u8>(hash_key),
         active_streams: std.SecureMap.with_key<u64, u8>(hash_key),
         conn_closed: .None,
+        closed_event_emitted: false,
     }
     errdefer cli.destroy()
 
@@ -192,6 +194,17 @@ priv fn Client.closed_error(c: Client) -> Error needs { quic.Native } {
 priv fn Client.record_closed(mut c: Client, is_application: bool, code: u64, reason: str) {
     if c.conn_closed is .None {
         c.conn_closed = .Some((is_application, code, reason.clone()))
+    }
+}
+
+priv fn Client.emit_closed_once(mut c: Client, is_application: bool, code: u64) {
+    if !c.closed_event_emitted {
+        c.closed_event_emitted = true
+        let (emit_app, emit_code) = match c.conn_closed {
+            .Some((a, cd, _)) => (a, cd),
+            .None => (is_application, code),
+        }
+        c.state.events.push(.Closed { is_application: emit_app, code: emit_code })
     }
 }
 
@@ -337,7 +350,7 @@ priv fn Client.apply_actions(mut c: Client) -> bool needs { quic.Native, std.sys
                 if c.conn_closed is .None {
                     c.conn_closed = .Some((true, error_code, reason.clone()))
                 }
-                c.state.events.push(.Closed { is_application: true, code: error_code })
+                c.emit_closed_once(true, error_code)
             }
         }
     }
@@ -403,7 +416,7 @@ priv fn Client.pump_events(mut c: Client) -> bool needs { quic.Native, std.sys.N
                         .None => c.conn_closed = .Some((is_application, code, "QUIC connection closed")),
                     }
                 }
-                c.state.events.push(.Closed { is_application, code })
+                c.emit_closed_once(is_application, code)
             }
             _ => ()
         }
@@ -672,20 +685,24 @@ pub fn Client.send_request_bytes(
         }
         fail e
     }
-    if body.len() > 0u64 && body.len() <= COALESCE_BODY_MAX {
-        let _ = encode_data_frame(body, mut fbuf)?
-        let _ = c.flush_control_streams()
-        c.write_stream_bytes(sid, fbuf.view_of(), true)?
-    } else if body.len() == 0u64 {
-        let _ = c.flush_control_streams()
-        c.write_stream_bytes(sid, fbuf.view_of(), true)?
-    } else {
-        let _ = encode_frame_header(FRAME_DATA, body.len(), mut fbuf)?
-        let _ = c.flush_control_streams()
-        c.write_stream_bytes(sid, fbuf.view_of(), false)?
-        c.write_stream_bytes(sid, body, true)?
-    }
+    let send_res: Result<(), Error> = try {
+        if body.len() > 0u64 && body.len() <= COALESCE_BODY_MAX {
+            let _ = encode_data_frame(body, mut fbuf)?
+            let _ = c.flush_control_streams()
+            c.write_stream_bytes(sid, fbuf.view_of(), true)?
+        } else if body.len() == 0u64 {
+            let _ = c.flush_control_streams()
+            c.write_stream_bytes(sid, fbuf.view_of(), true)?
+        } else {
+            let _ = encode_frame_header(FRAME_DATA, body.len(), mut fbuf)?
+            let _ = c.flush_control_streams()
+            c.write_stream_bytes(sid, fbuf.view_of(), false)?
+            c.write_stream_bytes(sid, body, true)?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
     c.state.frame_scratch = move fbuf
+    if send_res is .Err(e) { fail e }
     c.active_streams.insert(sid.raw(), 1u8)
     sid
 }
@@ -743,14 +760,21 @@ pub fn Client.send_request(
         }
         fail e
     }
-    if body_v.len() > 0u64 {
-        let _ = encode_frame_header(FRAME_DATA, body_v.len(), mut fbuf)?
-        let _ = c.flush_control_streams()
-        c.write_stream_bytes(sid, fbuf.view_of(), false)?
-        c.write_stream_bytes(sid, body_v, false)?
-    } else {
-        let _ = c.flush_control_streams()
-        c.write_stream_bytes(sid, fbuf.view_of(), false)?
+    let body_res: Result<(), Error> = try {
+        if body_v.len() > 0u64 {
+            let _ = encode_frame_header(FRAME_DATA, body_v.len(), mut fbuf)?
+            let _ = c.flush_control_streams()
+            c.write_stream_bytes(sid, fbuf.view_of(), false)?
+            c.write_stream_bytes(sid, body_v, false)?
+        } else {
+            let _ = c.flush_control_streams()
+            c.write_stream_bytes(sid, fbuf.view_of(), false)?
+        }
+        .Ok(())
+    } catch { e => .Err(e) }
+    if body_res is .Err(e) {
+        c.state.frame_scratch = move fbuf
+        fail e
     }
     let tr_res: Result<(), Error> = try {
         fbuf.clear()
@@ -765,8 +789,12 @@ pub fn Client.send_request(
         fail e
     }
     let _ = c.flush_control_streams()
-    c.write_stream_bytes(sid, fbuf.view_of(), true)?
+    let end_res: Result<(), Error> = try {
+        c.write_stream_bytes(sid, fbuf.view_of(), true)?
+        .Ok(())
+    } catch { e => .Err(e) }
     c.state.frame_scratch = move fbuf
+    if end_res is .Err(e) { fail e }
     c.active_streams.insert(sid.raw(), 1u8)
     sid
 }
@@ -916,6 +944,32 @@ priv fn Client.fold_response_events(mut c: Client) -> bool {
     canceled
 }
 
+priv fn Client.take_stream_outcome(
+    mut c: Client,
+    raw: u64,
+) -> Option<Result<Response, Error>> needs { quic.Native, std.sys.Net, std.sys.Clock } {
+    if c.completed.remove(raw) is .Some(resp) {
+        let _ = c.active_streams.remove(raw)
+        return .Some(.Ok(move resp))
+    }
+    if c.oversized_streams.remove(raw) is .Some(_) {
+        let _ = c.active_streams.remove(raw)
+        let _ = c.reset_streams.remove(raw)
+        return .Some(.Err(Error.ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: "response body exceeds max_body_size" }))
+    }
+    if c.reset_streams.remove(raw) is .Some(code) {
+        let _ = c.active_streams.remove(raw)
+        return .Some(.Err(Error.StreamReset { stream_id: raw, code }))
+    }
+    if c.is_closed() {
+        if c.state.is_protocol_closed() {
+            let _ = c.apply_actions()
+        }
+        return .Some(.Err(c.closed_error()))
+    }
+    .None
+}
+
 /// Drives the client until the complete `Response` for `stream_id` arrives (or `timeout_ms` elapses).
 ///
 /// Safe to call with multiplexed / pipelined requests in any order.
@@ -925,7 +979,7 @@ pub fn Client.recv_response(
     timeout_ms: u64,
 ) -> Response needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error } {
     let raw = stream_id.raw()
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, 1_000_000u64))
     loop {
         let _ = c.fold_response_events()
         let ctrl_queued = if !c.is_closed() { c.flush_control_streams() } else { false }
@@ -940,24 +994,10 @@ pub fn Client.recv_response(
                 .Err(e) => { flush_err = .Some(map_quic_err(e)) }
             }
         }
-        if c.completed.remove(raw) is .Some(resp) {
-            let _ = c.active_streams.remove(raw)
-            return resp
-        }
-        if c.oversized_streams.remove(raw) is .Some(_) {
-            let _ = c.active_streams.remove(raw)
-            let _ = c.reset_streams.remove(raw)
-            fail Error.ProtocolError { code: ERR_EXCESSIVE_LOAD, detail: "response body exceeds max_body_size" }
-        }
-        if c.reset_streams.remove(raw) is .Some(code) {
-            let _ = c.active_streams.remove(raw)
-            fail Error.StreamReset { stream_id: raw, code }
-        }
-        if c.is_closed() {
-            if c.state.is_protocol_closed() {
-                let _ = c.apply_actions()
-            }
-            fail c.closed_error()
+        match c.take_stream_outcome(raw) {
+            .Some(.Ok(resp)) => return move resp
+            .Some(.Err(e)) => fail e
+            .None => ()
         }
         if flush_err is .Some(e) { fail e }
         let now = std.sys.Clock.now()
@@ -967,7 +1007,19 @@ pub fn Client.recv_response(
         match (try c.drive_once(wait_ms)) {
             .Ok(()) => ()
             .Err(.Closed { is_application, code, reason }) => c.record_closed(is_application, code, reason)
-            .Err(e) => fail e
+            .Err(e) => {
+                if c.fold_response_events() {
+                    if !c.is_closed() {
+                        let _ = c.flush_control_streams()
+                    }
+                    let _ = c.apply_actions()
+                }
+                match c.take_stream_outcome(raw) {
+                    .Some(.Ok(resp)) => return move resp
+                    .Some(.Err(term)) => fail term
+                    .None => fail e
+                }
+            }
         }
     }
 }

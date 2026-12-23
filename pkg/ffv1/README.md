@@ -13,8 +13,8 @@ fn read_frame(width: u64, height: u64, config: [u8], packet: [u8]) -> Vec<u8> fa
 }
 ```
 
-Keep the decoder for the whole stream. In `intra = 1` streams (including encoder
-output), every packet is an independent keyframe; in `intra = 0` streams, keep
+Keep the decoder for the whole stream. In `intra = 1` streams (including default
+`gop = 1` encoder output), every packet is an independent keyframe; in `intra = 0` streams, keep
 feeding packets in order—each non-keyframe reuses the preceding frame's per-slice
 entropy-coder states—and start (or call `decoder.reset()` before seeking) on a
 keyframe. Inspect `decoder.format()` and `decoder.frame_bytes()`
@@ -62,23 +62,33 @@ length (`size.byte_len()` is the `Yuv420p` shorthand).
 For default 2 × 2 CRC-protected `Yuv420p` streams, write `ffv1.configuration()`
 once as the track configuration and call `ffv1.encode(size, pixels)` per frame.
 For other formats (including RGB/RGBA and high-bit-depth layouts), custom slice
-grids, optional CRC, or buffer reuse across frames, construct
-`ffv1.Encoder.new(size, options)` with `EncoderOptions`, write
+grids, optional CRC, stateful multi-frame GOPs (`gop`), or buffer reuse across
+frames, construct `ffv1.Encoder.new(size, options)` with `EncoderOptions`, write
 `encoder.configuration()`, and call `encoder.encode(pixels)` or
 `encoder.encode_into(pixels, mut packet)` (reusing quantization tables,
 range-coder state buffers, RCT line buffers, the high-bit-depth line ring, and
-`packet` capacity). Use a finer grid (such as 4 × 4 or 8 × 2) for incompressible
-4K RGB, alpha, or high-bit-depth frames so each slice stays within the 24-bit
-`slice_size` limit (16 MiB − 1). Encoding rejects 10- or 12-bit input samples
-with nonzero upper bits (`>= 1 << bits`) as `Error.InvalidBuffer`.
+`packet` capacity). Set `gop` to `1` (default) for intra-only (`intra = 1`)
+streams, `0` for one initial keyframe followed by inter frames until
+`encoder.reset()`, or `N >= 2` for a keyframe every `N` frames (`intra = 0`,
+retaining per-slice range-coder states across non-keyframes; note that FFmpeg's
+`-g 0` means intra-only rather than infinite GOP). Call
+`encoder.next_is_keyframe()` before encoding to record container keyframe flags.
+Use a finer grid (such as 4 × 4 or 8 × 2) for incompressible 4K RGB, alpha, or
+high-bit-depth frames so each slice stays within the 24-bit `slice_size` limit
+(16 MiB − 1). Encoding rejects 10- or 12-bit input samples with nonzero upper bits
+(`>= 1 << bits`) as `Error.InvalidBuffer`. On `gop != 1` streams, a wrong input
+length leaves GOP state unchanged, while a mid-frame error (an invalid 10/12-bit
+sample or a slice exceeding 16 MiB − 1) clears `packet` and resets the encoder so
+the next frame starts a fresh keyframe.
 Packets mark the picture progressive with unspecified sample aspect ratio.
 
 ## Supported profile
 
 The encoder writes [FFV1 version 3](https://www.rfc-editor.org/rfc/rfc9043.html),
 micro-version 4, in either YCbCr (`colorspace_type = 0`) or JPEG 2000 RCT
-(`colorspace_type = 1`), using the default range coder and initial states, intra
-frames, three gradients, and one slice per grid cell (`1 <= cols * rows <= 256`,
+(`colorspace_type = 1`), using the default range coder and initial states,
+intra-only (`intra = 1`, `gop = 1`) or stateful multi-frame (`intra = 0`,
+`gop != 1`) streams, three gradients, and one slice per grid cell (`1 <= cols * rows <= 256`,
 at least 4 slices above 101,376 pixels per RFC 9043 §5).
 
 The decoder accepts compatible later version 3 micro-versions using any of the
