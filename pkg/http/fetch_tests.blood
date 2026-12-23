@@ -1165,7 +1165,23 @@ priv layer FetchDialNet: std.sys.Net needs { FetchDialCtrl } {
     fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOSYS, "mock") }
     fn connect(_addr: std.sys.SocketAddr, timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } {
         let (ns, has): (u64, bool) = match timeout {
-            .Some(ts) => ((ts.sec * 1000000000i64 + ts.nsec).to_u64(), true),
+            .Some(ts) => {
+                let ns: u64 = if ts.sec < 0i64 {
+                    0u64
+                } else {
+                    let sec: u64 = ts.sec.to_u64()
+                    let nsec: u64 = if ts.nsec <= 0i64 { 0u64 } else { ts.nsec.to_u64() }
+                    let cap: u64 = std.u64.MAX / 1_000_000_000u64
+                    if sec > cap {
+                        std.u64.MAX
+                    } else {
+                        let base: u64 = sec * 1_000_000_000u64
+                        let room: u64 = std.u64.MAX - base
+                        if nsec > room { std.u64.MAX } else { base + nsec }
+                    }
+                }
+                (ns, true)
+            },
             .None => (0u64, false),
         }
         std.os.from_raw(FetchDialCtrl.on_connect(ns, has)?)
@@ -1192,6 +1208,29 @@ priv layer FetchDialNet: std.sys.Net needs { FetchDialCtrl } {
     fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
         let _ = std.os.into_raw(move fd)
     }
+}
+
+priv struct FetchDialCancelGate {
+    abort: bool = false,
+    fired: bool = false,
+}
+
+priv layer FetchDialCancelClock(
+    now_ns: u64,
+    should_cancel: bool,
+    fire: std.sync.Shared<std.sync.WaitFlag>,
+    done: std.sync.Shared<std.sync.WaitFlag>,
+): std.sys.Clock {
+    fn now() -> u64 {
+        if should_cancel {
+            std.sync.Shared.with<std.sync.WaitFlag, ()>(fire, |wf: std.sync.WaitFlag| { wf.notify_all() })
+            let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(done, |wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(5_000_000_000u64) })
+        }
+        now_ns
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
 }
 
 test "fetch_dial splits remaining connect timeout across dialable IPv4 addresses" {
@@ -1265,6 +1304,73 @@ test "fetch_dial splits remaining connect timeout across dialable IPv4 addresses
             FetchDialCtrl.reset()
             std.sys.Clock.Test.reset()
             assert fetch_attempt_deadline(1u64, 4u64)? == 1u64
+
+            // A zero or single remaining address keeps the full deadline unchanged.
+            assert fetch_attempt_deadline(deadline, 0u64)? == deadline
+            assert fetch_attempt_deadline(deadline, 1u64)? == deadline
+
+            // At and past the deadline, splitting fails Timeout.
+            std.sys.Clock.Test.reset()
+            std.sys.Clock.sleep(std.time.nanos(deadline))
+            assert (try fetch_attempt_deadline(deadline, 2u64)) is .Err(http.FetchError.Timeout { .. })
+            std.sys.Clock.sleep(std.time.nanos(1u64))
+            assert (try fetch_attempt_deadline(deadline, 2u64)) is .Err(http.FetchError.Timeout { .. })
+        }
+    }
+}
+
+test "fetch_dial prefers Cancelled over Timeout when cancelled during Clock.now" {
+    let fire: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let done: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let gate: std.sync.Shared<std.sync.Mutex<FetchDialCancelGate>> = std.sync.Shared.new_mutex<FetchDialCancelGate>(FetchDialCancelGate {})
+    defer {
+        std.sync.Shared.release<std.sync.WaitFlag>(move done)
+        std.sync.Shared.release<std.sync.WaitFlag>(move fire)
+        std.sync.Shared.release_mutex<FetchDialCancelGate>(move gate)
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, FetchDialCtrlMem, std.sys.Clock.Test } {
+        provide { FetchDialNet } {
+            // Uncancelled: past the deadline, splitting fails Timeout without dialing.
+            FetchDialCtrl.reset()
+            let uncancelled: Option<http.FetchError> = provide { FetchDialCancelClock(100u64, false, fire, done) } {
+                try {
+                    let fd: std.os.Fd = fetch_dial(["127.0.0.1", "127.0.0.2"], 80u16, "example.com", 100u64)?
+                    std.sys.Net.close(move fd) ?? ()
+                    Option.None
+                } catch { err => Option.Some(err) }
+            }
+            assert uncancelled is Option.Some { value: http.FetchError.Timeout { .. } }
+            assert FetchDialCtrl.timeouts_ns().len() == 0u64
+
+            // Cancelled during Clock.now: cancellation is observed before Timeout is reported.
+            FetchDialCtrl.reset()
+            let cancelled: Option<http.FetchError> = scope {
+                let tok: std.tasks.CancelToken = std.tasks.scope_token()
+                let canceler = fork {
+                    let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(fire, |wf: std.sync.WaitFlag| -> bool { wf.wait_timeout(5_000_000_000u64) })
+                    let aborted: bool = std.sync.Shared.with_mutex<FetchDialCancelGate, bool>(gate, |mut g: FetchDialCancelGate| -> bool { g.abort })
+                    if !aborted {
+                        tok.cancel()
+                        std.sync.Shared.with_mutex<FetchDialCancelGate, ()>(gate, |mut g: FetchDialCancelGate| { g.fired = true })
+                    }
+                    std.sync.Shared.with<std.sync.WaitFlag, ()>(done, |wf: std.sync.WaitFlag| { wf.notify_all() })
+                }
+                let res: Option<http.FetchError> = provide { FetchDialCancelClock(100u64, true, fire, done) } {
+                    try {
+                        let fd: std.os.Fd = fetch_dial(["127.0.0.1", "127.0.0.2"], 80u16, "example.com", 100u64)?
+                        std.sys.Net.close(move fd) ?? ()
+                        Option.None
+                    } catch { err => Option.Some(err) }
+                }
+                std.sync.Shared.with_mutex<FetchDialCancelGate, ()>(gate, |mut g: FetchDialCancelGate| { g.abort = true })
+                std.sync.Shared.with<std.sync.WaitFlag, ()>(fire, |wf: std.sync.WaitFlag| { wf.notify_all() })
+                let _ = std.tasks.Task.join_ok<()>(move canceler)
+                res
+            }
+            assert cancelled is Option.Some { value: http.FetchError.Cancelled { .. } }
+            let fired: bool = std.sync.Shared.with_mutex<FetchDialCancelGate, bool>(gate, |mut g: FetchDialCancelGate| -> bool { g.fired })
+            assert fired
+            assert FetchDialCtrl.timeouts_ns().len() == 0u64
         }
     }
 }

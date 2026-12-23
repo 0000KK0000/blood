@@ -48,7 +48,7 @@ Three switches help find memory bugs. The `BLOOD_RT_` prefix is part of the name
 | Set | Effect |
 |---|---|
 | `BLOOD_RT_SCRUB=1` | Fills freed memory with `0xDD` and checks it before reuse |
-| `BLOOD_RT_NOCACHE=1` | Sends every allocation to the system allocator, for ASan, `leaks` and Instruments |
+| `BLOOD_RT_NOCACHE=1` | Sends every allocation to the system allocator, for `leaks` and Instruments; `--asan` implies it on Linux and macOS |
 | `BLOOD_RT_GUARD=1` | Puts allocations next to guard pages |
 
 ## CPU

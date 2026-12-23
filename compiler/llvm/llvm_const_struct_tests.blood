@@ -1,0 +1,1040 @@
+/// Reading fields or read-only borrows of a standalone baked `const` struct without full
+/// materialization (#978):
+/// - `ConstBacking.BakedStruct` proves the struct global was packed (not `ZeroedTrap` / `Unknown`)
+///   and verifies it is non-union, non-`@interior_mut`, and not `std.Box`.
+/// - Register-level `StagedConstReg` elides `LoadConstDef` and chained `ExtractField` copies,
+///   retains, sibling drops, and stack allocas; leaf `str` fields load `(ptr, len)` with literal
+///   `cap = 0`, scalars load directly, and owning non-`str` fields emit `retained_load` on only
+///   that field.
+/// - Slot-level `StagedConst` elides single-fill `Consume` slots used strictly for field reads,
+///   read-only whole/projected `ByPlace` calls, and read-only buffer/slice/view operations, while
+///   rejecting mutation, `Inout`/`Move`, `Acquire`/`Inspect`, multi-fill, `Take`, `Replace`,
+///   `ScopeEnd`, interior mutability, unions, `std.Box`, and unbaked/trapped constants.
+namespace compiler;
+
+@derive(Copy)
+priv enum CsRegCase {
+    ScalarField
+    NestedScalar
+    StrField
+    PartialInner
+    DropValueNeedsZero
+    ReorderedField
+}
+
+@derive(Copy)
+priv enum CsSlotCase {
+    CallWholeRead
+    CallFieldRead
+    LocalReadCopyAndBorrow
+    FieldArrayStr
+    FieldArrayU64
+    FieldBufLen
+    ExtractPlusFillBufGet
+    FieldBufSliceRo
+    FieldSliceLen
+    LendViewField
+}
+
+@derive(Copy)
+priv enum CsBadCase {
+    BackingUnknown
+    BackingZeroedTrap
+    TransitiveInteriorMut
+    MutateField
+    CallInout
+    CallMovePlace
+    CallByValue
+    WholeLoadPlace
+    TakeField
+    ReplaceSlot
+    ScopeEndSlot
+    LendOwnOp
+    LendMut
+    BufGetTake
+    BufSliceWritable
+    FillAcquire
+    FillInspect
+    FillSrcMismatch
+    MultiFillTwoSlots
+    CopyRegOnRoot
+    LendValueOnRoot
+    ReturnRoot
+    UnusedLoad
+    CyclicExtract
+}
+
+priv struct CsTypes {
+    priv u0: u32
+    priv u8_ty: u32
+    priv u64_ty: u32
+    priv str_ty: u32
+    priv buf_u64: u32
+    priv arr_u64: u32
+    priv arr_str: u32
+    priv slice_u64: u32
+    priv view_str: u32
+    priv mut_u64: u32
+    priv inner_ty: u32
+    priv inner_def: u32
+    priv style_ty: u32
+    priv style_def: u32
+    priv vec_ty: u32
+    priv vec_def: u32
+    priv cdef: u32
+}
+
+priv fn cs_empty_own() -> InstOwnership {
+    InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option<u32>.None, changes: [] }
+}
+
+priv fn cs_no_rc() -> RcFlags { RcFlags { borrowed: false, needs_zero: false } }
+
+priv fn cs_inst_with(op: BirOp, ownership: Option<OwnershipOp>) -> BirInst {
+    BirInst { ownership: ownership.clone(), origin: Option<u32>.None, op: op.clone(), body_start: 0, body_len: 0 }
+}
+
+priv fn cs_add_types(mut m: BirModule) -> CsTypes {
+    let u0: u32 = 0u32
+    let u8_ty: u32 = 1u32
+    let u64_ty: u32 = 2u32
+    let str_ty: u32 = m.types.len().to_u32(); m.types.push(BirTypeNode.Str)
+    let buf_u64: u32 = m.types.len().to_u32(); m.types.push(BirTypeNode.Buf { elem: u64_ty })
+    let arr_u64: u32 = m.types.len().to_u32(); m.types.push(ty_array(u64_ty, 4))
+    let arr_str: u32 = m.types.len().to_u32(); m.types.push(ty_array(str_ty, 4))
+    let slice_u64: u32 = m.types.len().to_u32(); m.types.push(ty_slice(u64_ty))
+    let view_str: u32 = m.types.len().to_u32(); m.types.push(BirTypeNode.View { elem: str_ty })
+    let mut_u64: u32 = m.types.len().to_u32(); m.types.push(BirTypeNode.Mut { elem: u64_ty })
+    let inner_def: u32 = m.refs.len().to_u32(); m.refs.push(tlayout(0x9781))
+    let style_def: u32 = m.refs.len().to_u32(); m.refs.push(tlayout(0x9782))
+    let vec_def: u32 = m.refs.len().to_u32(); m.refs.push(tlayout(0x9783))
+    let cdef: u32 = m.refs.len().to_u32(); m.refs.push(tcallee(0x978C))
+    let inner_ty: u32 = m.types.len().to_u32(); m.types.push(BirTypeNode.Struct { def: inner_def })
+    let style_ty: u32 = m.types.len().to_u32(); m.types.push(BirTypeNode.Struct { def: style_def })
+    let vec_ty: u32 = m.types.len().to_u32(); m.types.push(BirTypeNode.Struct { def: vec_def })
+    m.structs.push(BirStructDef {
+        def: inner_def,
+        fields: [
+            BirField { name: "x", ty: u64_ty, align: 0, private: false },
+            BirField { name: "label", ty: str_ty, align: 0, private: false },
+        ],
+        field_ranges: [Option.None, Option.None],
+        repr: BirRepr.Default, align: 0, linear: false, interior_mut: false, copy: false,
+    })
+    m.structs.push(BirStructDef {
+        def: vec_def,
+        fields: [BirField { name: "buf", ty: buf_u64, align: 0, private: false }],
+        field_ranges: [Option.None],
+        repr: BirRepr.Default, align: 0, linear: false, interior_mut: false, copy: false,
+    })
+    // Include a leading u8 before str/u64 fields so layout reordering is exercised too.
+    m.structs.push(BirStructDef {
+        def: style_def,
+        fields: [
+            BirField { name: "flag", ty: u8_ty, align: 0, private: false },
+            BirField { name: "a", ty: str_ty, align: 0, private: false },
+            BirField { name: "b", ty: str_ty, align: 0, private: false },
+            BirField { name: "width", ty: u64_ty, align: 0, private: false },
+            BirField { name: "inner", ty: inner_ty, align: 0, private: false },
+            BirField { name: "arr", ty: arr_str, align: 0, private: false },
+            BirField { name: "nums", ty: arr_u64, align: 0, private: false },
+            BirField { name: "v", ty: vec_ty, align: 0, private: false },
+            BirField { name: "sl", ty: slice_u64, align: 0, private: false },
+        ],
+        field_ranges: [Option.None for _ in 0..9],
+        repr: BirRepr.Default, align: 0, linear: false, interior_mut: false, copy: false,
+    })
+    m.struct_order = [inner_def, vec_def, style_def]
+    let rt_names: Vec<str> = ["std.rt.str_clone_val", "std.rt.str_free_val", "std.rt.buf_copy_val_aligned", "std.rt.buf_free_sized"]
+    for ri in 0..rt_names.len() {
+        let rd: u32 = m.refs.len().to_u32()
+        m.refs.push(tcallee(0x97D0 + ri))
+        m.runtime.push(BirName { def: rd, name: rt_names[ri].clone() })
+        m.functions.push(BirFunctionEntry { def: rd, function: const_init_stub(rd, u0) })
+    }
+    CsTypes { u0, u8_ty, u64_ty, str_ty, buf_u64, arr_u64, arr_str, slice_u64, view_str, mut_u64, inner_ty, inner_def, style_ty, style_def, vec_ty, vec_def, cdef }
+}
+
+priv fn cs_emit(tag: str, u: UnitInput) -> str needs { std.test.Asserts } {
+    try { emit_fn_unit(u)? } catch {
+        BodyGap { reason } => { assert "$tag: BodyGap $reason" == ""; "" }
+        _ => { assert "$tag: other" == ""; "" }
+    }
+}
+
+priv fn cs_callee_body(ir: str) -> str {
+    let pos: u64 = 0u64
+    while pos < ir.len() {
+        let end = match (try ir[pos..ir.len()].find("\n")) { Result.Ok(off) => pos + off, Result.Err => ir.len() }
+        let line = ir[pos..end]
+        if line.starts_with("define ") && !line.contains("@__blood_retain_") && !line.contains("@__blood_drop_") {
+            let tail = ir[pos..ir.len()]
+            let out: str = ""
+            match (try tail.find("\n}\n")) {
+                Result.Ok(close) => out.push(tail[0..(close + 3u64)])
+                Result.Err => out.push(tail)
+            }
+            return out
+        }
+        pos = end + 1u64
+    }
+    ""
+}
+
+priv fn cs_judge(triple: str, tag: str, ir: str) needs { std.os.Libc, std.test.Asserts } fails { std.os.Errno, std.sys.IoError, std.sys.Nonzero } {
+    let target = target_from_triple(triple) ?? LlvmTarget.X86_64Linux
+    let cc = ir_judge_cc()
+    assert cc != ""
+    let full = "target datalayout = \"${shard_layout(target)}\"\ntarget triple = \"$triple\"\n$ir"
+    ir_judge(cc, tag, full)?
+}
+
+priv fn cs_finish_unit(mut w: BirWire, cdef: u32, const_ty: u32, backing: ConstBacking, f: BirFunction) -> (UnitInput, str, str) fails { Malformed, BodyGap } {
+    w.module.consts = [BirConstDef { def: cdef, ty: const_ty, init_fn: const_init_stub(2u32, 0u32), value: Option<u32>.None, blob: Option<DefHash>.None, baked: Option<BirConstValue>.None }]
+    w.module.const_order = [cdef]
+    w.module.functions[2].function = f.clone()
+    let cref = fixture_const_ref(w.module, cdef, [])?
+    let sym = unit_sym_text(cref.const_sym)
+    cref.backing = backing
+    let rts: Vec<str> = ["std.rt.str_clone_val", "std.rt.str_free_val", "std.rt.buf_copy_val_aligned", "std.rt.buf_free_sized"]
+    let u = fixture_with_runtime(fixture_unit_input_with(w, 2, StepCount.Off, false, [cref])?, w.module, rts)?
+    let target = target_from_triple(u.target) ?? LlvmTarget.X86_64Linux
+    let um = unit_input_module(u, u.function)
+    let umemo = unit_emit_memo_for(um, target, build_emit_syms(u))
+    let sty = mem_ty(um, mut umemo, const_ty)
+    (u, sym, sty)
+}
+
+test "ConstBacking.BakedStruct verification accepts plain structs and rejects non-struct, union, interior_mut, and std.Box" {
+    let w = three_fn_wire(1, true)
+    let buf_u64 = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Buf { elem: 2u32 })
+    let s_ok_def: u32 = w.module.refs.len().to_u32(); w.module.refs.push(tlayout(0xA1))
+    let s_uni_def: u32 = w.module.refs.len().to_u32(); w.module.refs.push(tlayout(0xA2))
+    let s_mut_def: u32 = w.module.refs.len().to_u32(); w.module.refs.push(tlayout(0xA3))
+    let s_box_def: u32 = w.module.refs.len().to_u32(); w.module.refs.push(tlayout(0xA4))
+    let s_ok_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Struct { def: s_ok_def })
+    let s_uni_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Struct { def: s_uni_def })
+    let s_mut_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Struct { def: s_mut_def })
+    let s_box_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Struct { def: s_box_def })
+    w.module.structs = [
+        BirStructDef { def: s_ok_def, fields: [BirField { name: "x", ty: 2u32, align: 0, private: false }], field_ranges: [Option.None], repr: BirRepr.Default, align: 0, linear: false, interior_mut: false, copy: false },
+        BirStructDef { def: s_uni_def, fields: [BirField { name: "x", ty: 2u32, align: 0, private: false }], field_ranges: [Option.None], repr: BirRepr.Union, align: 0, linear: false, interior_mut: false, copy: false },
+        BirStructDef { def: s_mut_def, fields: [BirField { name: "x", ty: 2u32, align: 0, private: false }], field_ranges: [Option.None], repr: BirRepr.Default, align: 0, linear: false, interior_mut: true, copy: false },
+        BirStructDef { def: s_box_def, fields: [BirField { name: "slot", ty: buf_u64, align: 0, private: true }], field_ranges: [Option.Some(STD_BOX_FIELD_RANGE)], repr: BirRepr.Default, align: 0, linear: false, interior_mut: false, copy: false },
+    ]
+    w.module.struct_order = [s_ok_def, s_uni_def, s_mut_def, s_box_def]
+    let base = fixture_unit_input(w, 2, StepCount.Off, false)?
+    let ok = base.clone()
+    ok.consts.push(UnitConstRef { def: 20u32, const_sym: unit_sym("@k_ok")?, ty: s_ok_ty, static_text: Option.None, baked_bufs: [], backing: ConstBacking.BakedStruct })
+    verify_unit_input(ok)?
+    for bad_ty in [2u32, s_uni_ty, s_mut_ty, s_box_ty] {
+        let bad = base.clone()
+        bad.consts.push(UnitConstRef { def: 20u32, const_sym: unit_sym("@k_bad")?, ty: bad_ty, static_text: Option.None, baked_bufs: [], backing: ConstBacking.BakedStruct })
+        assert try { verify_unit_input(bad)?; false } catch { BodyGap { reason } => reason.contains("baked struct") }
+    }
+}
+
+priv fn cs_reg_unit(case: CsRegCase, triple: str) -> (UnitInput, str, str, str) fails { Malformed, BodyGap } {
+    let w = three_fn_wire(0, true)
+    w.target = triple.clone()
+    let t = cs_add_types(mut w.module)
+    let inner_ty_id = t.inner_ty
+    let (reg_types, ret_ty, ret_val, insts, regs_rc, iowns): (Vec<u32>, u32, u32, Vec<BirInst>, Vec<RcFlags>, Vec<InstOwnership>) = match case {
+        CsRegCase.ScalarField => (
+            [t.style_ty, t.u64_ty], t.u64_ty, 1u32,
+            [
+                const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: t.cdef }),
+                const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: t.style_ty, base: 0u32, field_idx: 3u64 }),
+            ],
+            [cs_no_rc(), cs_no_rc()],
+            [cs_empty_own(), InstOwnership { dead_uses: [0u32], single_use_dead: [0u32], unused_def: Option.None, changes: [] }],
+        )
+        CsRegCase.NestedScalar => (
+            [t.style_ty, t.inner_ty, t.u64_ty], t.u64_ty, 2u32,
+            [
+                const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: t.cdef }),
+                const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: t.style_ty, base: 0u32, field_idx: 4u64 }),
+                const_index_inst(BirOp.ExtractField { dst: 2u32, base_ty: t.inner_ty, base: 1u32, field_idx: 0u64 }),
+            ],
+            [cs_no_rc(), cs_no_rc(), cs_no_rc()],
+            [
+                cs_empty_own(),
+                InstOwnership { dead_uses: [0u32], single_use_dead: [0u32], unused_def: Option.None, changes: [] },
+                InstOwnership { dead_uses: [1u32], single_use_dead: [1u32], unused_def: Option.None, changes: [] },
+            ],
+        )
+        CsRegCase.StrField => (
+            [t.style_ty, t.str_ty, t.u64_ty], t.u64_ty, 2u32,
+            [
+                const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: t.cdef }),
+                const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: t.style_ty, base: 0u32, field_idx: 1u64 }),
+                const_index_inst(BirOp.StrLen { dst: 2u32, src: 1u32 }),
+            ],
+            [cs_no_rc(), cs_no_rc(), cs_no_rc()],
+            [
+                cs_empty_own(),
+                InstOwnership { dead_uses: [0u32], single_use_dead: [0u32], unused_def: Option.None, changes: [] },
+                InstOwnership { dead_uses: [1u32], single_use_dead: [1u32], unused_def: Option.None, changes: [] },
+            ],
+        )
+        CsRegCase.PartialInner => (
+            [t.style_ty, t.inner_ty], t.inner_ty, 1u32,
+            [
+                const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: t.cdef }),
+                const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: t.style_ty, base: 0u32, field_idx: 4u64 }),
+            ],
+            [cs_no_rc(), cs_no_rc()],
+            [cs_empty_own(), InstOwnership { dead_uses: [0u32], single_use_dead: [0u32], unused_def: Option.None, changes: [] }],
+        )
+        CsRegCase.DropValueNeedsZero => (
+            [t.style_ty, t.u64_ty], t.u64_ty, 1u32,
+            [
+                const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: t.cdef }),
+                const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: t.style_ty, base: 0u32, field_idx: 3u64 }),
+                cs_inst_with(BirOp.ContractEnd, Option.Some(OwnershipOp.DropValue { src: BirValueUse.Consume { reg: 0u32 } })),
+            ],
+            [RcFlags { borrowed: false, needs_zero: true }, cs_no_rc()],
+            [cs_empty_own(), cs_empty_own(), cs_empty_own()],
+        )
+        CsRegCase.ReorderedField => (
+            [t.style_ty, t.u8_ty, t.u64_ty], t.u64_ty, 2u32,
+            [
+                const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: t.cdef }),
+                const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: t.style_ty, base: 0u32, field_idx: 0u64 }),
+                const_index_inst(BirOp.Cast { dst: 2u32, src: 1u32, src_ty: t.u8_ty, dst_ty: t.u64_ty, kind: BirCastKind.IntExtendUnsigned }),
+            ],
+            [cs_no_rc(), cs_no_rc(), cs_no_rc()],
+            [cs_empty_own(), InstOwnership { dead_uses: [0u32], single_use_dead: [0u32], unused_def: Option.None, changes: [] }, cs_empty_own()],
+        )
+    }
+    let f = BirFunction {
+        def: 2u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: ret_ty, slots: [], reg_types,
+        blocks: [BirBlock { id: 0u32, label: "", insts, term: BirTerminator.Return { value: ret_val, origin: Option.None }, loop_origin: Option.None }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        counted: Option.Some(FnOwnership { regs: regs_rc, slots: [], blocks: [BlockOwnership { dead_on_entry: [], entry: [], insts: iowns }] }),
+    }
+    let (u, sym, sty) = cs_finish_unit(mut w, t.cdef, t.style_ty, ConstBacking.BakedStruct, f)?
+    let tg = target_from_triple(u.target) ?? LlvmTarget.X86_64Linux
+    let um = unit_input_module(u, u.function)
+    let umemo = unit_emit_memo_for(um, tg, build_emit_syms(u))
+    let inner_ll = mem_ty(um, mut umemo, inner_ty_id)
+    (u, sym, sty, inner_ll)
+}
+
+test "staged const struct ExtractField skips full alloca, memcpy, retain, and drop on x86_64 and wasm32 (#978)" {
+    for triple in ["x86_64-unknown-linux-gnu", "wasm32-unknown-unknown"] {
+        let pw = target_ptr_width(target_from_triple(triple) ?? LlvmTarget.X86_64Linux)
+        let (u_sc, sym_sc, sty_sc, _): (UnitInput, str, str, str) = cs_reg_unit(CsRegCase.ScalarField, triple)?
+        let ir_sc = cs_emit("sc_$triple", u_sc)
+        assert !ir_sc.contains("alloca $sty_sc") && !ir_sc.contains("%areg_0")
+        assert !ir_sc.contains("call void @llvm.memcpy") && !ir_sc.contains("call void @__blood_retain_") && !ir_sc.contains("call void @__blood_drop_")
+        assert ir_sc.contains("ptr $sym_sc")
+
+        let (u_ns, sym_ns, sty_ns, in_ns): (UnitInput, str, str, str) = cs_reg_unit(CsRegCase.NestedScalar, triple)?
+        let ir_ns = cs_emit("ns_$triple", u_ns)
+        assert !ir_ns.contains("alloca $sty_ns") && !ir_ns.contains("alloca $in_ns")
+        assert !ir_ns.contains("%areg_0") && !ir_ns.contains("%areg_1") && !ir_ns.contains("%tfs_")
+        assert !ir_ns.contains("call void @llvm.memcpy") && !ir_ns.contains("call void @__blood_retain_") && !ir_ns.contains("call void @__blood_drop_")
+        assert ir_ns.contains("ptr $sym_ns")
+
+        let (u_st, sym_st, sty_st, _): (UnitInput, str, str, str) = cs_reg_unit(CsRegCase.StrField, triple)?
+        let ir_st = cs_emit("st_$triple", u_st)
+        let body_st = cs_callee_body(ir_st)
+        assert !body_st.contains("alloca $sty_st") && !body_st.contains("%areg_0") && !body_st.contains("%tfs_")
+        assert !body_st.contains("call void @llvm.memcpy") && !body_st.contains("call void @__blood_retain_")
+        assert body_st.contains("ptr $sym_st")
+        const_expect_staged_str(ir_st, pw)
+
+        let (u_pi, sym_pi, sty_pi, _): (UnitInput, str, str, str) = cs_reg_unit(CsRegCase.PartialInner, triple)?
+        let ir_pi = cs_emit("pi_$triple", u_pi)
+        let body_pi = cs_callee_body(ir_pi)
+        assert body_pi != ""
+        assert !body_pi.contains("alloca $sty_pi") && !body_pi.contains("%areg_0") && !body_pi.contains("%tfs_")
+        assert !body_pi.contains("call void @__blood_drop_")
+        assert body_pi.contains("i64 32, i1 false") && body_pi.contains("call void @__blood_retain_")
+        assert body_pi.contains("ptr $sym_pi") || body_pi.contains("%exf_")
+
+        let (u_dv, _, sty_dv, _): (UnitInput, str, str, str) = cs_reg_unit(CsRegCase.DropValueNeedsZero, triple)?
+        let ir_dv = cs_emit("dv_$triple", u_dv)
+        assert !ir_dv.contains("alloca $sty_dv") && !ir_dv.contains("call void @llvm.memset") && !ir_dv.contains("call void @llvm.memcpy")
+        assert !ir_dv.contains("call void @__blood_retain_") && !ir_dv.contains("call void @__blood_drop_")
+
+        let (u_ro, sym_ro, sty_ro, _): (UnitInput, str, str, str) = cs_reg_unit(CsRegCase.ReorderedField, triple)?
+        let ir_ro = cs_emit("ro_$triple", u_ro)
+        assert !ir_ro.contains("alloca $sty_ro") && !ir_ro.contains("call void @llvm.memcpy") && ir_ro.contains("ptr $sym_ro")
+
+        provide { std.os.Libc } {
+            let tag = if pw is PtrWidth.B32 { "cs_reg_w32" } else { "cs_reg_x64" }
+            cs_judge(triple, "${tag}_sc", ir_sc)?
+            cs_judge(triple, "${tag}_ns", ir_ns)?
+            cs_judge(triple, "${tag}_st", ir_st)?
+            cs_judge(triple, "${tag}_pi", ir_pi)?
+            cs_judge(triple, "${tag}_dv", ir_dv)?
+            cs_judge(triple, "${tag}_ro", ir_ro)?
+        }
+    }
+}
+
+priv fn cs_slot_unit(case: CsSlotCase) -> (UnitInput, str, str) fails { Malformed, BodyGap } {
+    let w = three_fn_wire(0, true)
+    w.target = "x86_64-unknown-linux-gnu"
+    let t = cs_add_types(mut w.module)
+    let whole = BirPlace { root: 0u32, projections: [] }
+    let fill0 = cs_inst_with(BirOp.StorePlace { place: whole.clone(), src: 0u32 }, Option.Some(OwnershipOp.Fill { access: BirMem.Root { at: whole.clone() }, src: BirValueUse.Consume { reg: 0u32 } }))
+    let drop0 = cs_inst_with(BirOp.DropSlot { slot: 0u32 }, Option.Some(OwnershipOp.Drop { access: BirMem.Root { at: whole.clone() }, flag: Option.None, reuse: Option.None }))
+    let p_width = BirPlace { root: 0u32, projections: [BirProj.Field { field_idx: 3u64, field_ty: t.u64_ty }] }
+    let p_a = BirPlace { root: 0u32, projections: [BirProj.Field { field_idx: 1u64, field_ty: t.str_ty }] }
+    let p_inner = BirPlace { root: 0u32, projections: [BirProj.Field { field_idx: 4u64, field_ty: t.inner_ty }] }
+    let p_vbuf = BirPlace { root: 0u32, projections: [BirProj.Field { field_idx: 7u64, field_ty: t.vec_ty }, BirProj.Field { field_idx: 0u64, field_ty: t.buf_u64 }] }
+    let p_nums = BirPlace { root: 0u32, projections: [BirProj.Field { field_idx: 6u64, field_ty: t.arr_u64 }] }
+    let p_sl = BirPlace { root: 0u32, projections: [BirProj.Field { field_idx: 8u64, field_ty: t.slice_u64 }] }
+    let load0 = const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: t.cdef })
+    let slots: Vec<BirSlot> = [BirSlot { id: 0u32, name: "s", ty: t.style_ty, kind: BirSlotKind.Temp }]
+    let entry: Vec<SlotState> = [SlotState.Uninit]
+    let (reg_types, ret_val, insts): (Vec<u32>, u32, Vec<BirInst>) = match case {
+        CsSlotCase.CallWholeRead => {
+            w.module.functions[1].function.return_type = t.u64_ty
+            w.module.functions[1].function.params = [BirParam { slot: 0u32, name: "x", ty: t.style_ty, convention: ParamConvention.Read }]
+            w.module.functions[1].function.slots = [BirSlot { id: 0u32, name: "x", ty: t.style_ty, kind: BirSlotKind.ParamBorrow }]
+            ([t.style_ty, t.u64_ty], 1u32, [load0, fill0, const_index_inst(BirOp.Call { dst: 1u32, callee: 1u32, args: [BirCallArg.ByPlace { place: whole, convention: ParamConvention.Read }] }), drop0])
+        }
+        CsSlotCase.CallFieldRead => {
+            w.module.functions[1].function.return_type = t.u64_ty
+            w.module.functions[1].function.params = [BirParam { slot: 0u32, name: "x", ty: t.inner_ty, convention: ParamConvention.Read }]
+            w.module.functions[1].function.slots = [BirSlot { id: 0u32, name: "x", ty: t.inner_ty, kind: BirSlotKind.ParamBorrow }]
+            ([t.style_ty, t.u64_ty], 1u32, [load0, fill0, const_index_inst(BirOp.Call { dst: 1u32, callee: 1u32, args: [BirCallArg.ByPlace { place: p_inner, convention: ParamConvention.Read }] }), drop0])
+        }
+        CsSlotCase.LocalReadCopyAndBorrow => {
+            slots[0].kind = BirSlotKind.Local
+            slots[0].ownership = BirSlotOwn.Lexical
+            ([t.style_ty, t.u64_ty, t.str_ty, t.u64_ty, t.u64_ty], 4u32, [
+                load0, fill0,
+                cs_inst_with(BirOp.LoadPlace { dst: 1u32, place: p_width.clone() }, Option.Some(OwnershipOp.Copy { dst: 1u32, access: BirMem.Root { at: p_width } })),
+                cs_inst_with(BirOp.LoadPlace { dst: 2u32, place: p_a.clone() }, Option.Some(OwnershipOp.Read { dst: 2u32, access: BirMem.Root { at: p_a }, loan: 0u32 })),
+                const_index_inst(BirOp.StrLen { dst: 3u32, src: 2u32 }),
+                const_index_inst(BirOp.Binary { dst: 4u32, operand_ty: t.u64_ty, op: BirBinOp.IntAddWrap, lhs: 1u32, rhs: 3u32 }),
+                drop0,
+            ])
+        }
+        CsSlotCase.FieldArrayStr => {
+            let pa = BirPlace { root: 0u32, projections: [BirProj.Field { field_idx: 5u64, field_ty: t.arr_str }, BirProj.Index { index: 1u32, elem_ty: t.str_ty, bounds: Bounds.Proved }] }
+            ([t.style_ty, t.u64_ty, t.str_ty, t.u64_ty], 3u32, [
+                load0, fill0,
+                const_index_inst(BirOp.Const { dst: 1u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2u64 } }),
+                cs_inst_with(BirOp.LoadPlace { dst: 2u32, place: pa.clone() }, Option.Some(OwnershipOp.Copy { dst: 2u32, access: BirMem.Root { at: pa } })),
+                const_index_inst(BirOp.StrLen { dst: 3u32, src: 2u32 }),
+                drop0,
+            ])
+        }
+        CsSlotCase.FieldArrayU64 => {
+            let pn = BirPlace { root: 0u32, projections: [BirProj.Field { field_idx: 6u64, field_ty: t.arr_u64 }, BirProj.Index { index: 1u32, elem_ty: t.u64_ty, bounds: Bounds.Proved }] }
+            ([t.style_ty, t.u64_ty, t.u64_ty], 2u32, [
+                load0, fill0,
+                const_index_inst(BirOp.Const { dst: 1u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1u64 } }),
+                cs_inst_with(BirOp.LoadPlace { dst: 2u32, place: pn.clone() }, Option.Some(OwnershipOp.Copy { dst: 2u32, access: BirMem.Root { at: pn } })),
+                drop0,
+            ])
+        }
+        CsSlotCase.FieldBufLen => (
+            [t.style_ty, t.u64_ty], 1u32,
+            [load0, fill0, const_index_inst(BirOp.BufLen { dst: 1u32, source: BirBufRead.Place { place: p_vbuf } }), drop0],
+        )
+        CsSlotCase.ExtractPlusFillBufGet => (
+            [t.style_ty, t.vec_ty, t.buf_u64, t.u64_ty, t.u64_ty], 4u32,
+            [
+                load0,
+                const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: t.style_ty, base: 0u32, field_idx: 7u64 }),
+                const_index_inst(BirOp.ExtractField { dst: 2u32, base_ty: t.vec_ty, base: 1u32, field_idx: 0u64 }),
+                fill0,
+                const_index_inst(BirOp.Const { dst: 3u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0u64 } }),
+                const_index_inst(BirOp.BufGet { dst: 4u32, source: BirBufRead.Place { place: p_vbuf }, index: 3u32, bounds: Bounds.Checked, take: false }),
+                drop0,
+            ],
+        )
+        CsSlotCase.FieldBufSliceRo => {
+            slots.push(BirSlot { id: 1u32, name: "sl", ty: t.slice_u64, kind: BirSlotKind.Temp })
+            entry.push(SlotState.Uninit)
+            ([t.style_ty, t.u64_ty, t.u64_ty, t.slice_u64, t.u64_ty], 4u32, [
+                load0, fill0,
+                const_index_inst(BirOp.Const { dst: 1u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0u64 } }),
+                const_index_inst(BirOp.Const { dst: 2u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 2u64 } }),
+                const_index_inst(BirOp.BufSlice { dst: 3u32, elem_ty: t.u64_ty, place: p_nums, start: 1u32, end: 2u32, writable: false, bounds: Bounds.Proved }),
+                const_index_inst(BirOp.StorePlace { place: BirPlace { root: 1u32, projections: [] }, src: 3u32 }),
+                const_index_inst(BirOp.SliceLen { dst: 4u32, place: BirPlace { root: 1u32, projections: [] } }),
+                drop0,
+            ])
+        }
+        CsSlotCase.FieldSliceLen => (
+            [t.style_ty, t.u64_ty], 1u32,
+            [load0, fill0, const_index_inst(BirOp.SliceLen { dst: 1u32, place: p_sl }), drop0],
+        )
+        CsSlotCase.LendViewField => (
+            [t.style_ty, t.view_str, t.u64_ty], 2u32,
+            [load0, fill0, const_index_inst(BirOp.LendPlace { dst: 1u32, place: p_a }), const_index_inst(BirOp.StrLen { dst: 2u32, src: 1u32 }), drop0],
+        )
+    }
+    let regs_rc: Vec<RcFlags> = [cs_no_rc() for _ in 0..reg_types.len()]
+    if case is CsSlotCase.LocalReadCopyAndBorrow { regs_rc[2].borrowed = true }
+    let slots_rc: Vec<RcFlags> = [cs_no_rc() for _ in 0..slots.len()]
+    let iowns: Vec<InstOwnership> = [cs_empty_own() for _ in 0..insts.len()]
+    if case is CsSlotCase.FieldArrayStr { iowns[4].dead_uses = [2u32]; iowns[4].single_use_dead = [2u32] }
+    let f = BirFunction {
+        def: 2u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: t.u64_ty, slots, reg_types,
+        blocks: [BirBlock { id: 0u32, label: "", insts, term: BirTerminator.Return { value: ret_val, origin: Option.None }, loop_origin: Option.None }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+        counted: Option.Some(FnOwnership { regs: regs_rc, slots: slots_rc, blocks: [BlockOwnership { dead_on_entry: [], entry, insts: iowns }] }),
+    }
+    if case is CsSlotCase.ExtractPlusFillBufGet {
+        // Add runtime stub only if needed; retain of buf<u64> needs std.rt.buf_copy_val_aligned.
+        let _ = w.module.refs.len()
+    }
+    cs_finish_unit(mut w, t.cdef, t.style_ty, ConstBacking.BakedStruct, f)?
+}
+
+test "staged const struct slot reads pass .rodata pointers without full alloca or memcpy (#978)" {
+    let cases: Vec<CsSlotCase> = [
+        CsSlotCase.CallWholeRead,
+        CsSlotCase.CallFieldRead,
+        CsSlotCase.LocalReadCopyAndBorrow,
+        CsSlotCase.FieldArrayStr,
+        CsSlotCase.FieldArrayU64,
+        CsSlotCase.FieldBufLen,
+        CsSlotCase.FieldBufSliceRo,
+        CsSlotCase.FieldSliceLen,
+        CsSlotCase.LendViewField,
+    ]
+    for ci in 0..cases.len() {
+        let case = cases[ci]
+        let (u, sym, sty): (UnitInput, str, str) = cs_slot_unit(case)?
+        let ir = cs_emit("slot_$ci", u)
+        assert !ir.contains("alloca $sty") && !ir.contains("%slot_0") && !ir.contains("%areg_0")
+        assert !ir.contains("call void @llvm.memcpy") && !ir.contains("call void @__blood_retain_")
+        if !(case is CsSlotCase.FieldArrayStr) { assert !ir.contains("call void @__blood_drop_") }
+        assert ir.contains("ptr $sym")
+        if case is CsSlotCase.CallWholeRead {
+            assert ir.contains("(ptr $sym)")
+        }
+        if case is CsSlotCase.FieldArrayStr {
+            assert ir.contains("load { ptr, i64 }, ptr %gep_a_, align 8") || ir.contains("  %lcs_")
+            assert ir.contains("insertvalue { ptr, i64, i64 }") && ir.contains(", i64 0, 2")
+            assert ir.contains(", ptr %areg_2, align 8")
+        }
+        provide { std.os.Libc } {
+            cs_judge("x86_64-unknown-linux-gnu", "cs_slot_$ci", ir)?
+        }
+    }
+    // ExtractField reservation + single Consume Fill + BufGet stages both reg 0, reg 1, and slot 0.
+    let w = three_fn_wire(0, true)
+    let t = cs_add_types(mut w.module)
+    let (u_eb, _, _): (UnitInput, str, str) = cs_slot_unit(CsSlotCase.ExtractPlusFillBufGet)?
+    let m_eb = unit_input_module(u_eb, u_eb.function)
+    let memo_eb = unit_emit_memo_for(m_eb, LlvmTarget.X86_64Linux, build_emit_syms(u_eb))
+    let (st, sr) = plan_staged_consts(u_eb.function, m_eb, mut memo_eb)?
+    assert st.len() == 1u64 && st[0].slot == 0u32 && st[0].reg == 0u32
+    assert sr.len() == 2u64
+    let _ = t
+}
+
+priv fn cs_check_bad_unstaged(case: CsBadCase) needs { std.test.Asserts } fails { BodyGap } {
+    let w = three_fn_wire(0, true)
+    w.target = "x86_64-unknown-linux-gnu"
+    let t = cs_add_types(mut w.module)
+    let backing = match case {
+        CsBadCase.BackingUnknown => ConstBacking.Unknown
+        CsBadCase.BackingZeroedTrap => ConstBacking.ZeroedTrap
+        _ => ConstBacking.BakedStruct
+    }
+    let whole = BirPlace { root: 0u32, projections: [] }
+    let p_width = BirPlace { root: 0u32, projections: [BirProj.Field { field_idx: 3u64, field_ty: t.u64_ty }] }
+    let p_vbuf = BirPlace { root: 0u32, projections: [BirProj.Field { field_idx: 7u64, field_ty: t.vec_ty }, BirProj.Field { field_idx: 0u64, field_ty: t.buf_u64 }] }
+    let p_nums = BirPlace { root: 0u32, projections: [BirProj.Field { field_idx: 6u64, field_ty: t.arr_u64 }] }
+    let load0 = const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: t.cdef })
+    let fill0 = cs_inst_with(BirOp.StorePlace { place: whole.clone(), src: 0u32 }, Option.Some(OwnershipOp.Fill { access: BirMem.Root { at: whole.clone() }, src: BirValueUse.Consume { reg: 0u32 } }))
+    let drop0 = cs_inst_with(BirOp.DropSlot { slot: 0u32 }, Option.Some(OwnershipOp.Drop { access: BirMem.Root { at: whole.clone() }, flag: Option.None, reuse: Option.None }))
+    let read_w = cs_inst_with(BirOp.LoadPlace { dst: 1u32, place: p_width.clone() }, Option.Some(OwnershipOp.Copy { dst: 1u32, access: BirMem.Root { at: p_width.clone() } }))
+    let cty = t.style_ty
+    let slots: Vec<BirSlot> = [BirSlot { id: 0u32, name: "s", ty: t.style_ty, kind: BirSlotKind.Local }]
+    let reg_types: Vec<u32> = [t.style_ty, t.u64_ty]
+    let ret_ty = t.u64_ty
+    let ret_val = 1u32
+    let insts: Vec<BirInst> = match case {
+        CsBadCase.BackingUnknown | CsBadCase.BackingZeroedTrap => [load0, const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: t.style_ty, base: 0u32, field_idx: 3u64 })]
+        CsBadCase.TransitiveInteriorMut => {
+            let cell_def = w.module.refs.len().to_u32(); w.module.refs.push(tlayout(0x9790))
+            let outer_def = w.module.refs.len().to_u32(); w.module.refs.push(tlayout(0x9791))
+            let cell_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Struct { def: cell_def })
+            let outer_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Struct { def: outer_def })
+            w.module.structs.push(BirStructDef { def: cell_def, fields: [BirField { name: "v", ty: t.u64_ty, align: 0, private: false }], field_ranges: [Option.None], repr: BirRepr.Default, align: 0, linear: false, interior_mut: true, copy: false })
+            w.module.structs.push(BirStructDef { def: outer_def, fields: [BirField { name: "c", ty: cell_ty, align: 0, private: false }, BirField { name: "a", ty: t.str_ty, align: 0, private: false }, BirField { name: "w", ty: t.u64_ty, align: 0, private: false }], field_ranges: [Option.None, Option.None, Option.None], repr: BirRepr.Default, align: 0, linear: false, interior_mut: false, copy: false })
+            w.module.struct_order.push(cell_def); w.module.struct_order.push(outer_def)
+            cty = outer_ty; slots[0].ty = outer_ty; reg_types[0] = outer_ty
+            [const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: t.cdef }), const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: outer_ty, base: 0u32, field_idx: 2u64 })]
+        }
+        CsBadCase.MutateField => [load0, fill0, const_index_inst(BirOp.Const { dst: 1u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 5u64 } }), const_index_inst(BirOp.StorePlace { place: p_width, src: 1u32 }), drop0]
+        CsBadCase.CallInout => [load0, fill0, const_index_inst(BirOp.Call { dst: 1u32, callee: 1u32, args: [BirCallArg.ByPlace { place: whole, convention: ParamConvention.Inout }] }), drop0]
+        CsBadCase.CallMovePlace => [load0, fill0, const_index_inst(BirOp.Call { dst: 1u32, callee: 1u32, args: [BirCallArg.ByPlace { place: whole, convention: ParamConvention.Move }] }), drop0]
+        CsBadCase.CallByValue => [load0, const_index_inst(BirOp.Call { dst: 1u32, callee: 1u32, args: [BirCallArg.ByValue { reg: 0u32, convention: ParamConvention.Move }] })]
+        CsBadCase.WholeLoadPlace => {
+            reg_types = [t.style_ty, t.style_ty, t.u64_ty]; ret_val = 2u32
+            [load0, fill0, read_w, cs_inst_with(BirOp.LoadPlace { dst: 1u32, place: whole.clone() }, Option.Some(OwnershipOp.Copy { dst: 1u32, access: BirMem.Root { at: whole } })), drop0]
+        }
+        CsBadCase.TakeField => [load0, fill0, cs_inst_with(BirOp.LoadPlace { dst: 1u32, place: p_width.clone() }, Option.Some(OwnershipOp.Take { dst: 1u32, access: BirMem.Root { at: p_width } })), drop0]
+        CsBadCase.ReplaceSlot => [load0, cs_inst_with(BirOp.StorePlace { place: whole.clone(), src: 0u32 }, Option.Some(OwnershipOp.Replace { access: BirMem.Root { at: whole }, src: BirValueUse.Consume { reg: 0u32 } })), read_w, drop0]
+        CsBadCase.ScopeEndSlot => [load0, fill0, read_w, cs_inst_with(BirOp.ContractEnd, Option.Some(OwnershipOp.ScopeEnd { slots: [0u32] })), drop0]
+        CsBadCase.LendOwnOp => {
+            reg_types = [t.style_ty, t.view_str, t.u64_ty]; ret_val = 2u32
+            [load0, fill0, cs_inst_with(BirOp.LendPlace { dst: 1u32, place: p_width.clone() }, Option.Some(OwnershipOp.Lend { loan: 0u32, access: BirMem.Root { at: p_width }, kind: BirLoanKind.View, parent: Option.None })), drop0]
+        }
+        CsBadCase.LendMut => {
+            reg_types = [t.style_ty, t.mut_u64, t.u64_ty]; ret_val = 2u32
+            [load0, fill0, const_index_inst(BirOp.LendPlace { dst: 1u32, place: p_width }), drop0]
+        }
+        CsBadCase.BufGetTake => {
+            reg_types = [t.style_ty, t.u64_ty, t.u64_ty]; ret_val = 2u32
+            [load0, fill0, const_index_inst(BirOp.Const { dst: 1u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0u64 } }), const_index_inst(BirOp.BufGet { dst: 2u32, source: BirBufRead.Place { place: p_vbuf }, index: 1u32, bounds: Bounds.Proved, take: true }), drop0]
+        }
+        CsBadCase.BufSliceWritable => {
+            reg_types = [t.style_ty, t.u64_ty, t.u64_ty, t.slice_u64]; ret_val = 1u32
+            [load0, fill0, const_index_inst(BirOp.Const { dst: 1u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0u64 } }), const_index_inst(BirOp.Const { dst: 2u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 1u64 } }), const_index_inst(BirOp.BufSlice { dst: 3u32, elem_ty: t.u64_ty, place: p_nums, start: 1u32, end: 2u32, writable: true, bounds: Bounds.Proved }), drop0]
+        }
+        CsBadCase.FillAcquire => [load0, cs_inst_with(BirOp.StorePlace { place: whole.clone(), src: 0u32 }, Option.Some(OwnershipOp.Fill { access: BirMem.Root { at: whole }, src: BirValueUse.Acquire { reg: 0u32 } })), read_w, drop0]
+        CsBadCase.FillInspect => [load0, cs_inst_with(BirOp.StorePlace { place: whole.clone(), src: 0u32 }, Option.Some(OwnershipOp.Fill { access: BirMem.Root { at: whole }, src: BirValueUse.Inspect { reg: 0u32 } })), read_w, drop0]
+        CsBadCase.FillSrcMismatch => {
+            reg_types = [t.style_ty, t.u64_ty, t.style_ty]
+            [load0, cs_inst_with(BirOp.StorePlace { place: whole.clone(), src: 0u32 }, Option.Some(OwnershipOp.Fill { access: BirMem.Root { at: whole }, src: BirValueUse.Consume { reg: 2u32 } })), read_w, drop0]
+        }
+        CsBadCase.MultiFillTwoSlots => {
+            slots.push(BirSlot { id: 1u32, name: "s1", ty: t.style_ty, kind: BirSlotKind.Temp })
+            let whole1 = BirPlace { root: 1u32, projections: [] }
+            let pw1 = BirPlace { root: 1u32, projections: [BirProj.Field { field_idx: 3u64, field_ty: t.u64_ty }] }
+            [
+                load0, fill0, read_w, drop0,
+                cs_inst_with(BirOp.StorePlace { place: whole1.clone(), src: 0u32 }, Option.Some(OwnershipOp.Fill { access: BirMem.Root { at: whole1.clone() }, src: BirValueUse.Consume { reg: 0u32 } })),
+                cs_inst_with(BirOp.LoadPlace { dst: 1u32, place: pw1.clone() }, Option.Some(OwnershipOp.Copy { dst: 1u32, access: BirMem.Root { at: pw1 } })),
+                cs_inst_with(BirOp.DropSlot { slot: 1u32 }, Option.Some(OwnershipOp.Drop { access: BirMem.Root { at: whole1 }, flag: Option.None, reuse: Option.None })),
+            ]
+        }
+        CsBadCase.CopyRegOnRoot => {
+            reg_types = [t.style_ty, t.u64_ty, t.style_ty]
+            [load0, const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: t.style_ty, base: 0u32, field_idx: 3u64 }), cs_inst_with(BirOp.Copy { dst: 2u32, src: 0u32 }, Option.Some(OwnershipOp.CopyReg { dst: 2u32, src: BirValueUse.Acquire { reg: 0u32 } }))]
+        }
+        CsBadCase.LendValueOnRoot => [load0, const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: t.style_ty, base: 0u32, field_idx: 3u64 }), cs_inst_with(BirOp.ContractEnd, Option.Some(OwnershipOp.LendValue { loan: 0u32, src: 0u32, parent: Option.None }))]
+        CsBadCase.ReturnRoot => {
+            ret_ty = t.style_ty; ret_val = 0u32
+            [load0, const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: t.style_ty, base: 0u32, field_idx: 3u64 })]
+        }
+        CsBadCase.UnusedLoad => [load0, const_index_inst(BirOp.Const { dst: 1u32, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits: 0u64 } })]
+        CsBadCase.CyclicExtract => {
+            reg_types = [t.style_ty, t.style_ty, t.style_ty, t.u64_ty]; ret_val = 3u32
+            [
+                load0,
+                const_index_inst(BirOp.ExtractField { dst: 3u32, base_ty: t.style_ty, base: 0u32, field_idx: 3u64 }),
+                const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: t.style_ty, base: 2u32, field_idx: 4u64 }),
+                const_index_inst(BirOp.ExtractField { dst: 2u32, base_ty: t.style_ty, base: 1u32, field_idx: 4u64 }),
+            ]
+        }
+    }
+    w.module.consts = [BirConstDef { def: t.cdef, ty: cty, init_fn: const_init_stub(2u32, 0u32), value: Option.None, blob: Option.None, baked: Option.None }]
+    w.module.const_order = [t.cdef]
+    let f = BirFunction {
+        def: 2u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: ret_ty, slots, reg_types,
+        blocks: [BirBlock { id: 0u32, label: "", insts, term: BirTerminator.Return { value: ret_val, origin: Option.None }, loop_origin: Option.None }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    let es = empty_emit_syms("test")
+    es.const_syms.insert(t.cdef, "@k_style")
+    if backing is ConstBacking.BakedStruct { let _ = es.baked_structs.insert(t.cdef) }
+    let memo = unit_emit_memo_for(w.module, LlvmTarget.X86_64Linux, es)
+    let (st, sr) = plan_staged_consts(f, w.module, mut memo)?
+    if case is CsBadCase.CyclicExtract {
+        // Root reg 0 (with a valid ExtractField into reg 3) may stage; the cyclic pair 1 <-> 2 must not.
+        for r in sr { assert r.reg == 0u32 }
+    } else {
+        assert st.len() == 0u64 && sr.len() == 0u64
+    }
+}
+
+test "staged const struct rejects unbaked, trapped, interior-mut, mutating, multi-fill, and invalid forms (#978)" {
+    let cases: Vec<CsBadCase> = [
+        CsBadCase.BackingUnknown,
+        CsBadCase.BackingZeroedTrap,
+        CsBadCase.TransitiveInteriorMut,
+        CsBadCase.MutateField,
+        CsBadCase.CallInout,
+        CsBadCase.CallMovePlace,
+        CsBadCase.CallByValue,
+        CsBadCase.WholeLoadPlace,
+        CsBadCase.TakeField,
+        CsBadCase.ReplaceSlot,
+        CsBadCase.ScopeEndSlot,
+        CsBadCase.LendOwnOp,
+        CsBadCase.LendMut,
+        CsBadCase.BufGetTake,
+        CsBadCase.BufSliceWritable,
+        CsBadCase.FillAcquire,
+        CsBadCase.FillInspect,
+        CsBadCase.FillSrcMismatch,
+        CsBadCase.MultiFillTwoSlots,
+        CsBadCase.CopyRegOnRoot,
+        CsBadCase.LendValueOnRoot,
+        CsBadCase.ReturnRoot,
+        CsBadCase.UnusedLoad,
+        CsBadCase.CyclicExtract,
+    ]
+    for case in cases { cs_check_bad_unstaged(case)? }
+
+    // Module mode: stages baked structs, rejects None, Trap, unrelated trapping const, union, and std.Box.
+    let w = three_fn_wire(0, true)
+    let t = cs_add_types(mut w.module)
+    let trap = BirConstTrap { kind: BirTrapKind.BoundsCheck, def: 9u32, expr_id: Option.None }
+    let f = BirFunction {
+        def: 2u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: t.u64_ty, slots: [], reg_types: [t.style_ty, t.u64_ty],
+        blocks: [BirBlock {
+            id: 0u32, label: "",
+            insts: [
+                const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: t.cdef }),
+                const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: t.style_ty, base: 0u32, field_idx: 3u64 }),
+            ],
+            term: BirTerminator.Return { value: 1u32, origin: Option.None },
+            loop_origin: Option.None,
+        }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    w.module.consts = [BirConstDef { def: t.cdef, ty: t.style_ty, init_fn: const_init_stub(2u32, 0u32), value: Option.None, blob: Option.None, baked: Option.Some(BirConstValue.Value { value: 0u32 }) }]
+    w.module.const_order = [t.cdef]
+    let memo_ok = emit_memo(w.module)
+    let (_, sr_ok) = plan_staged_consts(f, w.module, mut memo_ok)?
+    assert sr_ok.len() == 1u64
+    for bad_baked in [Option<BirConstValue>.None, Option<BirConstValue>.Some(BirConstValue.Trap { trap })] {
+        let mb = w.module.clone()
+        mb.consts[0].baked = bad_baked.clone()
+        let memo_b = emit_memo(mb)
+        let (stb, srb) = plan_staged_consts(f, mb, mut memo_b)?
+        assert stb.len() == 0u64 && srb.len() == 0u64
+    }
+    let mt = w.module.clone()
+    let other_cdef = mt.refs.len().to_u32(); mt.refs.push(tcallee(0x979F))
+    mt.consts.push(BirConstDef { def: other_cdef, ty: t.u64_ty, init_fn: const_init_stub(2u32, 0u32), value: Option.None, blob: Option.None, baked: Option.Some(BirConstValue.Trap { trap }) })
+    mt.const_order.push(other_cdef)
+    let memo_t = emit_memo(mt)
+    let (stt, srt) = plan_staged_consts(f, mt, mut memo_t)?
+    assert stt.len() == 0u64 && srt.len() == 0u64
+
+    // Unit-mode emission fallback when backing is Unknown or ZeroedTrap keeps the stack alloca and memcpy.
+    for bad_back in [ConstBacking.Unknown, ConstBacking.ZeroedTrap] {
+        let wb = three_fn_wire(0, true)
+        wb.target = "x86_64-unknown-linux-gnu"
+        let tb = cs_add_types(mut wb.module)
+        let fb = BirFunction {
+            def: 2u32, always_inline: false, budget: Option.None, overflow: Option.None,
+            params: [], return_type: tb.u64_ty, slots: [], reg_types: [tb.style_ty, tb.u64_ty],
+            blocks: [BirBlock {
+                id: 0u32, label: "",
+                insts: [
+                    const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: tb.cdef }),
+                    const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: tb.style_ty, base: 0u32, field_idx: 3u64 }),
+                ],
+                term: BirTerminator.Return { value: 1u32, origin: Option.None },
+                loop_origin: Option.None,
+            }],
+            uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+            counted: Option.Some(FnOwnership { regs: [cs_no_rc(), cs_no_rc()], slots: [], blocks: [BlockOwnership { dead_on_entry: [], entry: [], insts: [cs_empty_own(), cs_empty_own()] }] }),
+        }
+        let (ub, _, styb): (UnitInput, str, str) = cs_finish_unit(mut wb, tb.cdef, tb.style_ty, bad_back, fb)?
+        let irb = cs_emit("bad_back", ub)
+        assert irb.contains("alloca $styb") && irb.contains("call void @llvm.memcpy")
+    }
+}
+test "check_unit_consts rejects static_text on non-str consts including BakedStruct (#978)" {
+    let w = three_fn_wire(1, true)
+    let str_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Str)
+    let arr_ty = w.module.types.len().to_u32(); w.module.types.push(ty_array(2u32, 2))
+    let s_def = w.module.refs.len().to_u32(); w.module.refs.push(tlayout(0xA9))
+    let s_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Struct { def: s_def })
+    w.module.structs = [
+        BirStructDef { def: s_def, fields: [BirField { name: "x", ty: 2u32, align: 0, private: false }], field_ranges: [Option.None], repr: BirRepr.Default, align: 0, linear: false, interior_mut: false, copy: false },
+    ]
+    w.module.struct_order = [s_def]
+    let base = fixture_unit_input(w, 2, StepCount.Off, false)?
+
+    // Valid static_text on BirTypeNode.Str passes.
+    let ok = base.clone()
+    ok.consts.push(UnitConstRef { def: 20u32, const_sym: unit_sym("@k_str")?, ty: str_ty, static_text: Option.Some("hi"), baked_bufs: [], backing: ConstBacking.Unknown })
+    verify_unit_input(ok)?
+
+    // static_text paired with BakedStruct, plain Struct (Unknown), u64, or BakedArray is rejected.
+    let bads: Vec<(u32, ConstBacking)> = [
+        (s_ty, ConstBacking.BakedStruct),
+        (s_ty, ConstBacking.Unknown),
+        (2u32, ConstBacking.Unknown),
+        (arr_ty, ConstBacking.BakedArray { len: 2 }),
+    ]
+    for (bty, bback) in bads {
+        let bad = base.clone()
+        bad.consts.push(UnitConstRef { def: 20u32, const_sym: unit_sym("@k_bad_st")?, ty: bty, static_text: Option.Some("x"), baked_bufs: [], backing: bback })
+        assert try { verify_unit_input(bad)?; false } catch { BodyGap { reason } => reason.contains("static_text") && reason.contains("non-str") }
+    }
+
+    // Defense-in-depth: even if an unverified UnitInput mixes static_text with BakedStruct,
+    // push_unit_table_syms ignores non-str static_text, and plan_staged_consts refuses any const
+    // present in memo.syms.const_texts.
+    let unv = base.clone()
+    unv.consts.push(UnitConstRef { def: 20u32, const_sym: unit_sym("@k_unv")?, ty: s_ty, static_text: Option.Some("x"), baked_bufs: [], backing: ConstBacking.BakedStruct })
+    let es = build_emit_syms(unv)
+    assert es.const_texts.lookup(20u32) is Option.None
+
+    let wb = three_fn_wire(0, true)
+    let tb = cs_add_types(mut wb.module)
+    wb.module.consts = [BirConstDef { def: tb.cdef, ty: tb.style_ty, init_fn: const_init_stub(2u32, 0u32), value: Option.None, blob: Option.None, baked: Option.None }]
+    wb.module.const_order = [tb.cdef]
+    let fb = BirFunction {
+        def: 2u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: tb.u64_ty, slots: [], reg_types: [tb.style_ty, tb.u64_ty],
+        blocks: [BirBlock {
+            id: 0u32, label: "",
+            insts: [
+                const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: tb.cdef }),
+                const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: tb.style_ty, base: 0u32, field_idx: 3u64 }),
+            ],
+            term: BirTerminator.Return { value: 1u32, origin: Option.None },
+            loop_origin: Option.None,
+        }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    let es_txt = empty_emit_syms("test")
+    es_txt.const_syms.insert(tb.cdef, "@k_style")
+    let _ = es_txt.baked_structs.insert(tb.cdef)
+    es_txt.const_texts.insert(tb.cdef, "x")
+    let memo_txt = unit_emit_memo_for(wb.module, LlvmTarget.X86_64Linux, es_txt)
+    let (st_txt, sr_txt) = plan_staged_consts(fb, wb.module, mut memo_txt)?
+    assert st_txt.len() == 0u64 && sr_txt.len() == 0u64
+}
+
+@derive(Copy)
+priv enum CsAllocCase {
+    DirectRecEnum
+    BufOfRecEnum
+    ArrayOfRecEnum
+    NestedStructWithRecEnum
+    NestedStdBox
+    MultiRecEnumExtractOne
+    SlotReadWithRecEnum
+}
+
+test "staged const struct excludes structs reaching recursive enum cells or nested std.Box for VM/native budget parity (#978)" {
+    let cases: Vec<CsAllocCase> = [
+        CsAllocCase.DirectRecEnum,
+        CsAllocCase.BufOfRecEnum,
+        CsAllocCase.ArrayOfRecEnum,
+        CsAllocCase.NestedStructWithRecEnum,
+        CsAllocCase.NestedStdBox,
+        CsAllocCase.MultiRecEnumExtractOne,
+        CsAllocCase.SlotReadWithRecEnum,
+    ]
+    for ci in 0..cases.len() {
+        let case = cases[ci]
+        let w = three_fn_wire(0, true)
+        w.target = "x86_64-unknown-linux-gnu"
+        let u0: u32 = 0u32
+        let u64_ty: u32 = 2u32
+        let buf_u64 = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Buf { elem: u64_ty })
+        let list_def = w.module.refs.len().to_u32(); w.module.refs.push(tlayout(0x9801))
+        let list_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Enum { def: list_def })
+        w.module.enums.push(BirEnumDef {
+            def: list_def,
+            group: [list_def],
+            variants: [
+                BirVariantDef { name: "Nil", fields: [], field_ranges: [] },
+                BirVariantDef {
+                    name: "Cons",
+                    fields: [
+                        BirField { name: "head", ty: u64_ty, align: 0, private: false },
+                        BirField { name: "tail", ty: list_ty, align: 0, private: false },
+                    ],
+                    field_ranges: [Option.None, Option.None],
+                },
+            ],
+            repr: BirRepr.Default, align: 0, linear: false, copy: false,
+        })
+        w.module.enum_order.push(list_def)
+        assert has_cells(w.module.enums[0], w.module)
+        let buf_list = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Buf { elem: list_ty })
+        let arr_list = w.module.types.len().to_u32(); w.module.types.push(ty_array(list_ty, 2))
+        let inner_def = w.module.refs.len().to_u32(); w.module.refs.push(tlayout(0x9802))
+        let inner_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Struct { def: inner_def })
+        let box_def = w.module.refs.len().to_u32(); w.module.refs.push(tlayout(0x9803))
+        let box_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Struct { def: box_def })
+        let holder_def = w.module.refs.len().to_u32(); w.module.refs.push(tlayout(0x9804))
+        let holder_ty = w.module.types.len().to_u32(); w.module.types.push(BirTypeNode.Struct { def: holder_def })
+        let cdef = w.module.refs.len().to_u32(); w.module.refs.push(tcallee(0x980C))
+        let payload_fields: Vec<BirField> = match case {
+            CsAllocCase.DirectRecEnum | CsAllocCase.SlotReadWithRecEnum => [
+                BirField { name: "list", ty: list_ty, align: 0, private: false },
+                BirField { name: "width", ty: u64_ty, align: 0, private: false },
+            ]
+            CsAllocCase.BufOfRecEnum => [
+                BirField { name: "items", ty: buf_list, align: 0, private: false },
+                BirField { name: "width", ty: u64_ty, align: 0, private: false },
+            ]
+            CsAllocCase.ArrayOfRecEnum => [
+                BirField { name: "items", ty: arr_list, align: 0, private: false },
+                BirField { name: "width", ty: u64_ty, align: 0, private: false },
+            ]
+            CsAllocCase.NestedStructWithRecEnum => [
+                BirField { name: "inner", ty: inner_ty, align: 0, private: false },
+                BirField { name: "width", ty: u64_ty, align: 0, private: false },
+            ]
+            CsAllocCase.NestedStdBox => [
+                BirField { name: "boxed", ty: box_ty, align: 0, private: false },
+                BirField { name: "width", ty: u64_ty, align: 0, private: false },
+            ]
+            CsAllocCase.MultiRecEnumExtractOne => [
+                BirField { name: "a", ty: list_ty, align: 0, private: false },
+                BirField { name: "b", ty: list_ty, align: 0, private: false },
+            ]
+        }
+        w.module.structs = [
+            BirStructDef { def: inner_def, fields: [BirField { name: "list", ty: list_ty, align: 0, private: false }], field_ranges: [Option.None], repr: BirRepr.Default, align: 0, linear: false, interior_mut: false, copy: false },
+            BirStructDef { def: box_def, fields: [BirField { name: "slot", ty: buf_u64, align: 0, private: true }], field_ranges: [Option.Some(STD_BOX_FIELD_RANGE)], repr: BirRepr.Default, align: 0, linear: false, interior_mut: false, copy: false },
+            BirStructDef { def: holder_def, fields: payload_fields, field_ranges: [Option.None, Option.None], repr: BirRepr.Default, align: 0, linear: false, interior_mut: false, copy: false },
+        ]
+        w.module.struct_order = [inner_def, box_def, holder_def]
+        let (slots, reg_types, ret_ty, ret_val, insts, entry, iowns): (Vec<BirSlot>, Vec<u32>, u32, u32, Vec<BirInst>, Vec<SlotState>, Vec<InstOwnership>) = match case {
+            CsAllocCase.SlotReadWithRecEnum => {
+                let whole = BirPlace { root: 0u32, projections: [] }
+                let pw = BirPlace { root: 0u32, projections: [BirProj.Field { field_idx: 1u64, field_ty: u64_ty }] }
+                (
+                    [BirSlot { id: 0u32, name: "s", ty: holder_ty, kind: BirSlotKind.Temp }],
+                    [holder_ty, u64_ty], u64_ty, 1u32,
+                    [
+                        const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: cdef }),
+                        cs_inst_with(BirOp.StorePlace { place: whole.clone(), src: 0u32 }, Option.Some(OwnershipOp.Fill { access: BirMem.Root { at: whole.clone() }, src: BirValueUse.Consume { reg: 0u32 } })),
+                        cs_inst_with(BirOp.LoadPlace { dst: 1u32, place: pw.clone() }, Option.Some(OwnershipOp.Copy { dst: 1u32, access: BirMem.Root { at: pw } })),
+                        cs_inst_with(BirOp.DropSlot { slot: 0u32 }, Option.Some(OwnershipOp.Drop { access: BirMem.Root { at: whole }, flag: Option.None, reuse: Option.None })),
+                    ],
+                    [SlotState.Uninit],
+                    [cs_empty_own(), cs_empty_own(), cs_empty_own(), cs_empty_own()],
+                )
+            }
+            CsAllocCase.MultiRecEnumExtractOne => (
+                [], [holder_ty, list_ty], list_ty, 1u32,
+                [
+                    const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: cdef }),
+                    const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: holder_ty, base: 0u32, field_idx: 0u64 }),
+                ],
+                [],
+                [cs_empty_own(), InstOwnership { dead_uses: [0u32], single_use_dead: [0u32], unused_def: Option.None, changes: [] }],
+            )
+            _ => (
+                [], [holder_ty, u64_ty], u64_ty, 1u32,
+                [
+                    const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: cdef }),
+                    const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: holder_ty, base: 0u32, field_idx: 1u64 }),
+                ],
+                [],
+                [cs_empty_own(), InstOwnership { dead_uses: [0u32], single_use_dead: [0u32], unused_def: Option.None, changes: [] }],
+            )
+        }
+        w.module.consts = [BirConstDef { def: cdef, ty: holder_ty, init_fn: const_init_stub(2u32, u0), value: Option.None, blob: Option.None, baked: Option.Some(BirConstValue.Value { value: 0u32 }) }]
+        w.module.const_order = [cdef]
+        let f = BirFunction {
+            def: 2u32, always_inline: false,
+            budget: Option.Some(BirBudget { max_buffer_copies: Option.None, max_heap_allocs: Option.Some(0u64), max_steps: Option.None }),
+            overflow: Option.None, params: [], return_type: ret_ty, slots: slots.clone(), reg_types: reg_types.clone(),
+            blocks: [BirBlock { id: 0u32, label: "", insts, term: BirTerminator.Return { value: ret_val, origin: Option.None }, loop_origin: Option.None }],
+            uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+            counted: Option.Some(FnOwnership {
+                regs: [cs_no_rc() for _ in 0..reg_types.len()],
+                slots: [cs_no_rc() for _ in 0..slots.len()],
+                blocks: [BlockOwnership { dead_on_entry: [], entry, insts: iowns }],
+            }),
+        }
+        // Module mode: excluded.
+        let memo_m = emit_memo(w.module)
+        let (stm, srm) = plan_staged_consts(f, w.module, mut memo_m)?
+        assert stm.len() == 0u64 && srm.len() == 0u64
+
+        // Unit mode (even with ConstBacking.BakedStruct): excluded and retains the full struct.
+        let es = empty_emit_syms("test")
+        es.const_syms.insert(cdef, "@k_holder")
+        let _ = es.baked_structs.insert(cdef)
+        let memo_u = unit_emit_memo_for(w.module, LlvmTarget.X86_64Linux, es)
+        let (stu, sru) = plan_staged_consts(f, w.module, mut memo_u)?
+        assert stu.len() == 0u64 && sru.len() == 0u64
+        if case is CsAllocCase.DirectRecEnum {
+            let rt_names: Vec<str> = ["std.rt.buf_copy_val_aligned", "std.rt.buf_free_sized"]
+            for ri in 0..rt_names.len() {
+                let rd = w.module.refs.len().to_u32()
+                w.module.refs.push(tcallee(0x9820 + ri))
+                w.module.runtime.push(BirName { def: rd, name: rt_names[ri].clone() })
+                w.module.functions.push(BirFunctionEntry { def: rd, function: const_init_stub(rd, u0) })
+            }
+            w.module.consts[0].baked = Option.None
+            w.module.functions[2].function = f
+            let cref = fixture_const_ref(w.module, cdef, [])?
+            cref.backing = ConstBacking.BakedStruct
+            let u = fixture_with_runtime(fixture_unit_input_with(w, 2, StepCount.Off, false, [cref])?, w.module, rt_names)?
+            let ir = cs_emit("rec_$ci", u)
+            let body = cs_callee_body(ir)
+            assert body.contains("call void @llvm.memcpy") && body.contains("call void @__blood_retain_") && body.contains("call void @__blood_drop_")
+            provide { std.os.Libc } {
+                cs_judge("x86_64-unknown-linux-gnu", "cs_rec_enum_excl", ir)?
+            }
+        }
+    }
+
+    // Contrast: a struct holding a non-recursive enum (e.g. Option<str>) and a non-recursive buf<u64>
+    // has no recursive enum cell and still stages (0 allocs in both VM and native).
+    let w_ok = three_fn_wire(0, true)
+    let u64_ty: u32 = 2u32
+    let str_ty = w_ok.module.types.len().to_u32(); w_ok.module.types.push(BirTypeNode.Str)
+    let buf_u64 = w_ok.module.types.len().to_u32(); w_ok.module.types.push(BirTypeNode.Buf { elem: u64_ty })
+    let opt_def = w_ok.module.refs.len().to_u32(); w_ok.module.refs.push(tlayout(0x9810))
+    let opt_ty = w_ok.module.types.len().to_u32(); w_ok.module.types.push(BirTypeNode.Enum { def: opt_def })
+    w_ok.module.enums.push(BirEnumDef {
+        def: opt_def, group: [],
+        variants: [
+            BirVariantDef { name: "None", fields: [], field_ranges: [] },
+            BirVariantDef { name: "Some", fields: [BirField { name: "value", ty: str_ty, align: 0, private: false }], field_ranges: [Option.None] },
+        ],
+        repr: BirRepr.Default, align: 0, linear: false, copy: false,
+    })
+    w_ok.module.enum_order.push(opt_def)
+    let s_def = w_ok.module.refs.len().to_u32(); w_ok.module.refs.push(tlayout(0x9811))
+    let s_ty = w_ok.module.types.len().to_u32(); w_ok.module.types.push(BirTypeNode.Struct { def: s_def })
+    let c_def = w_ok.module.refs.len().to_u32(); w_ok.module.refs.push(tcallee(0x9812))
+    w_ok.module.structs.push(BirStructDef {
+        def: s_def,
+        fields: [
+            BirField { name: "o", ty: opt_ty, align: 0, private: false },
+            BirField { name: "b", ty: buf_u64, align: 0, private: false },
+            BirField { name: "w", ty: u64_ty, align: 0, private: false },
+        ],
+        field_ranges: [Option.None, Option.None, Option.None],
+        repr: BirRepr.Default, align: 0, linear: false, interior_mut: false, copy: false,
+    })
+    w_ok.module.struct_order.push(s_def)
+    w_ok.module.consts = [BirConstDef { def: c_def, ty: s_ty, init_fn: const_init_stub(2u32, 0u32), value: Option.None, blob: Option.None, baked: Option.Some(BirConstValue.Value { value: 0u32 }) }]
+    w_ok.module.const_order = [c_def]
+    let f_ok = BirFunction {
+        def: 2u32, always_inline: false, budget: Option.None, overflow: Option.None,
+        params: [], return_type: u64_ty, slots: [], reg_types: [s_ty, u64_ty],
+        blocks: [BirBlock {
+            id: 0u32, label: "",
+            insts: [
+                const_index_inst(BirOp.LoadConstDef { dst: 0u32, def_hash: c_def }),
+                const_index_inst(BirOp.ExtractField { dst: 1u32, base_ty: s_ty, base: 0u32, field_idx: 2u64 }),
+            ],
+            term: BirTerminator.Return { value: 1u32, origin: Option.None },
+            loop_origin: Option.None,
+        }],
+        uses_arena: false, fails: Option.None, wired: [], needs: [], call_caps: [],
+    }
+    let memo_ok = emit_memo(w_ok.module)
+    let (_, sr_ok) = plan_staged_consts(f_ok, w_ok.module, mut memo_ok)?
+    assert sr_ok.len() == 1u64
+}
