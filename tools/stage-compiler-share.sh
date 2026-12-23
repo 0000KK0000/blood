@@ -1307,6 +1307,8 @@ mode_stage() {
     _upgrade=$share_out/migrations/UPGRADE.md
     if [ -e "$_pending" ] || [ -L "$_pending" ]; then
         [ -f "$_pending" ] && [ ! -L "$_pending" ] || die "pending release notes are not a regular file: $_pending"
+        _pending_dir_phys=$(cd_phys "$(dirname -- "$_pending")") || die "cannot resolve pending release notes directory"
+        [ "$_pending_dir_phys" = "$_root/releases/pending" ] || die "pending release notes resolve outside repository root: $_pending"
         [ -s "$_pending" ] || die "pending release notes are empty: $_pending"
         file_has_no_nul "$_pending" || die "pending release notes contain NUL bytes: $_pending"
         _pending_bdev=$(to_bdev_path "$_pending") || die "cannot convert path for bdev"
@@ -1393,6 +1395,7 @@ mode_stage() {
     done
 
     if [ -n "$_upgrade_out" ]; then
+        [ -f "$_upgrade" ] && [ ! -L "$_upgrade" ] || die "missing staged UPGRADE.md"
         copy_file_atomic "$_upgrade" "$_upgrade_out"
     fi
     if [ -n "$_diff_out" ]; then

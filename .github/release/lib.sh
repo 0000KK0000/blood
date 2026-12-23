@@ -100,6 +100,73 @@ file_size() {
   wc -c < "$1" | tr -d '[:space:]'
 }
 
+# require_real_dir <path> <label>: fail closed unless <path> is a real, non-symlink directory.
+# Trailing slashes are stripped before the symlink test so 'link/' is still detected as a symlink.
+require_real_dir() {
+  local dir=$1 label=$2
+  [ -n "$dir" ] || die "$label is empty."
+  while [ "$dir" != "/" ] && [[ "$dir" == */ ]]; do
+    dir=${dir%/}
+  done
+  [ -d "$dir" ] && [ ! -L "$dir" ] ||
+    die "$label is not a directory (or is a symlink): '$1'."
+}
+
+# require_confined_regular_file <root> <rel> <label>: require <root> to be a real directory,
+# reject unsafe relative segments and symlinks along <rel>, require the target to be a regular
+# non-symlink file, and verify its resolved physical parent stays inside <root>.
+require_confined_regular_file() {
+  local root=$1 rel=$2 label=$3 root_clean root_real cur rest comp parent_real
+  require_real_dir "$root" "$label root"
+  root_clean=$root
+  while [ "$root_clean" != "/" ] && [[ "$root_clean" == */ ]]; do
+    root_clean=${root_clean%/}
+  done
+  root_real=$(CDPATH='' cd -P -- "$root_clean" && pwd -P) ||
+    die "Could not resolve $label root: '$root'."
+  case "$rel" in
+    '' | /* | */ | *//* | . | .. | ./* | ../* | */. | */.. | */./* | */../*)
+      die "Invalid relative path for $label: '$rel'."
+      ;;
+  esac
+  cur=$root_clean
+  [ "$cur" = "/" ] && cur=""
+  rest=$rel
+  while :; do
+    case "$rest" in
+      */*)
+        comp=${rest%%/*}
+        rest=${rest#*/}
+        cur="$cur/$comp"
+        [ -d "$cur" ] && [ ! -L "$cur" ] ||
+          die "$label requires '$cur' to be a real directory (missing or symlink)."
+        ;;
+      *)
+        cur="$cur/$rest"
+        break
+        ;;
+    esac
+  done
+  [ -f "$cur" ] && [ ! -L "$cur" ] ||
+    die "$label is not a regular non-symlink file: '$cur'."
+  parent_real=$(CDPATH='' cd -P -- "$(dirname -- "$cur")" && pwd -P) ||
+    die "Could not resolve parent directory of $label: '$cur'."
+  case "$root_real" in
+    /)
+      case "$parent_real" in
+        /*) ;;
+        *) die "$label resolves outside its root directory: '$cur'." ;;
+      esac
+      ;;
+    *)
+      case "$parent_real" in
+        "$root_real" | "$root_real"/*) ;;
+        *) die "$label resolves outside its root directory: '$cur'." ;;
+      esac
+      ;;
+  esac
+}
+
 # is_semver <value>: true for canonical X.Y.Z without leading zeros or suffixes.
 is_semver() {
   [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]

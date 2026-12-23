@@ -686,6 +686,62 @@ stage_compiler_share shsigsym
 printf 'ver=0.0.2\n' > shsigsym/README.md
 ln -s "$work/host-clean.txt" shsigsym/share/skill/std.sig
 pack_compiler_share "shsigsym/$version_asset" shsigsym
+
+# Bundled share/migrations/ and share/skill/ leak, tooling, and symlink fixtures.
+stage_compiler_share shpkgleak
+printf 'ver=0.0.2\n' > shpkgleak/README.md
+printf 'Source: %s\n' "$repo_private" > shpkgleak/share/skill/pkg.sig
+pack_compiler_share "shpkgleak/$version_asset" shpkgleak
+stage_compiler_share shskillleak
+printf 'ver=0.0.2\n' > shskillleak/README.md
+printf 'ver=0.0.2\nBuilt at %s/work\n' "$home_dir" > shskillleak/share/skill/SKILL.md
+pack_compiler_share "shskillleak/$version_asset" shskillleak
+stage_compiler_share miggood
+mkdir -p miggood/share/migrations
+printf 'ver=0.0.2\n' > miggood/README.md
+printf '  ver=0.0.2\n' > miggood/share/skill/SKILL.md
+printf '0.0.2\n' > miggood/share/skill/.version
+printf 'fn std.ok() -> u8\n' > miggood/share/skill/std.sig
+printf 'fn pkg.ok() -> u8\n' > miggood/share/skill/pkg.sig
+printf '# Upgrading to Blood 0.0.2\n\nNo breaking changes.\n' > miggood/share/migrations/UPGRADE.md
+printf '# api-diff: 0 removed, 0 changed, 0 added\n' > miggood/share/migrations/api-diff.txt
+pack_compiler_share "miggood/$version_asset" miggood
+stage_compiler_share migupgleak
+mkdir -p migupgleak/share/migrations
+printf 'ver=0.0.2\n' > migupgleak/README.md
+printf 'See %s\n' "$repo_private" > migupgleak/share/migrations/UPGRADE.md
+pack_compiler_share "migupgleak/$version_asset" migupgleak
+stage_compiler_share migdiffleak
+mkdir -p migdiffleak/share/migrations
+printf 'ver=0.0.2\n' > migdiffleak/README.md
+printf '+ fn x() // %s/src\n' "$home_dir" > migdiffleak/share/migrations/api-diff.txt
+pack_compiler_share "migdiffleak/$version_asset" migdiffleak
+stage_compiler_share migupgtool
+mkdir -p migupgtool/share/migrations
+printf 'ver=0.0.2\n' > migupgtool/README.md
+printf 'Run %s locally.\n' "$bench_cmd" > migupgtool/share/migrations/UPGRADE.md
+pack_compiler_share "migupgtool/$version_asset" migupgtool
+stage_compiler_share migdifftool
+mkdir -p migdifftool/share/migrations
+printf 'ver=0.0.2\n' > migdifftool/README.md
+printf '+ fn %s()\n' "$bench_cmd" > migdifftool/share/migrations/api-diff.txt
+pack_compiler_share "migdifftool/$version_asset" migdifftool
+stage_compiler_share migupgsym
+mkdir -p migupgsym/share/migrations
+printf 'ver=0.0.2\n' > migupgsym/README.md
+ln -s "$work/host-secret.txt" migupgsym/share/migrations/UPGRADE.md
+pack_compiler_share "migupgsym/$version_asset" migupgsym
+stage_compiler_share migdiffsym
+mkdir -p migdiffsym/share/migrations
+printf 'ver=0.0.2\n' > migdiffsym/README.md
+ln -s "$work/host-clean.txt" migdiffsym/share/migrations/api-diff.txt
+pack_compiler_share "migdiffsym/$version_asset" migdiffsym
+mkdir -p "$work/mig-target-dir"
+printf '# external\n' > "$work/mig-target-dir/UPGRADE.md"
+stage_compiler_share migdirsym
+printf 'ver=0.0.2\n' > migdirsym/README.md
+ln -s "$work/mig-target-dir" migdirsym/share/migrations
+pack_compiler_share "migdirsym/$version_asset" migdirsym
 stage_compiler_share verhardlink
 printf 'ver=0.0.2\n' > verhardlink/README.md
 printf 'fn std.ok() -> u8\n' > verhardlink/share/skill/std.sig
@@ -1096,6 +1152,34 @@ if command -v clang >/dev/null 2>&1 && command -v lld-link >/dev/null 2>&1 && co
             bin/bdev.exe=win/bgrep.exe LICENSE=win/LICENSE README.md=win/README.md \
             THIRD-PARTY-NOTICES.md=win/THIRD-PARTY-NOTICES.md \
             UNICODE-LICENSE.txt=win/NOTICE sym:share/blood/skill/std.sig="$work/win-clean-target.txt"
+        printf 'ver=0.0.3\n' > "$work/win-skill.md"
+        printf '0.0.3\n' > "$work/win-skill.ver"
+        printf 'fn std.ok() -> u8\n' > "$work/win-std.sig"
+        printf 'fn pkg.ok() -> u8\n' > "$work/win-pkg.sig"
+        printf '# Upgrading to Blood 0.0.3\n\nClean notes.\n' > "$work/win-upgrade-ok.md"
+        printf 'See %s\n' "$repo_private" > "$work/win-upgrade-leak.md"
+        printf '# api-diff: 0 removed, 0 changed, 0 added\n' > "$work/win-api-diff.txt"
+        mkzip "$work/winmiggood/$compiler_zip" bin/blood.exe=win/bgrep.exe \
+            bin/bdev.exe=win/bgrep.exe LICENSE=win/LICENSE README.md=win/README.md \
+            THIRD-PARTY-NOTICES.md=win/THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt=win/NOTICE \
+            share/blood/skill/SKILL.md="$work/win-skill.md" \
+            share/blood/skill/.version="$work/win-skill.ver" \
+            share/blood/skill/std.sig="$work/win-std.sig" \
+            share/blood/skill/pkg.sig="$work/win-pkg.sig" \
+            share/blood/migrations/UPGRADE.md="$work/win-upgrade-ok.md" \
+            share/blood/migrations/api-diff.txt="$work/win-api-diff.txt"
+        mkzip "$work/winmigleak/$compiler_zip" bin/blood.exe=win/bgrep.exe \
+            bin/bdev.exe=win/bgrep.exe LICENSE=win/LICENSE README.md=win/README.md \
+            THIRD-PARTY-NOTICES.md=win/THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt=win/NOTICE \
+            share/blood/migrations/UPGRADE.md="$work/win-upgrade-leak.md"
+        mkzip "$work/winmigupgsym/$compiler_zip" bin/blood.exe=win/bgrep.exe \
+            bin/bdev.exe=win/bgrep.exe LICENSE=win/LICENSE README.md=win/README.md \
+            THIRD-PARTY-NOTICES.md=win/THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt=win/NOTICE \
+            sym:share/blood/migrations/UPGRADE.md="$work/win-sym-target.txt"
+        mkzip "$work/winmigdiffsym/$compiler_zip" bin/blood.exe=win/bgrep.exe \
+            bin/bdev.exe=win/bgrep.exe LICENSE=win/LICENSE README.md=win/README.md \
+            THIRD-PARTY-NOTICES.md=win/THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt=win/NOTICE \
+            sym:share/blood/migrations/api-diff.txt="$work/win-clean-target.txt"
         # A host-OS-30 (AtheOS) symlink entry: bsdtar ignores its Unix mode nibble, unzip honors it.
         mkzip "$work/winsymos/$compiler_zip" bin/blood.exe=win/bgrep.exe \
             bin/bdev.exe=win/bgrep.exe LICENSE=win/LICENSE README.md=win/README.md \
@@ -1785,6 +1869,26 @@ else
     esac
 fi
 expect_fail_diag "a symlinked share/skill/std.sig fails manifest even with clean target" "shsigsym/$version_asset" --max-glibc 2.34
+expect_fail "a private reference in share/skill/pkg.sig fails" "shpkgleak/$version_asset" leak
+expect_fail "a private reference in share/skill/SKILL.md fails" "shskillleak/$version_asset" leak
+expect_ok "clean share/skill and share/migrations bundle passes" "miggood/$version_asset" --max-glibc 2.34
+expect_fail "a private reference in share/migrations/UPGRADE.md fails" "migupgleak/$version_asset" leak
+expect_fail "a private reference in share/migrations/api-diff.txt fails" "migdiffleak/$version_asset" leak
+expect_fail "an unreleased-tooling reference in share/migrations/UPGRADE.md fails" "migupgtool/$version_asset" leak
+expect_fail "an unreleased-tooling reference in share/migrations/api-diff.txt fails" "migdifftool/$version_asset" leak
+expect_fail_diag "a symlinked share/migrations/UPGRADE.md fails manifest" "migupgsym/$version_asset" --max-glibc 2.34
+_migsym_rc=0
+_migsym_out=$(sh "$gate" --max-glibc 2.34 "migupgsym/$version_asset" 2>&1) || _migsym_rc=$?
+if [ "$_migsym_rc" -eq 0 ]; then
+    no "the gate accepted a symlinked share/migrations/UPGRADE.md"
+else
+    case $_migsym_out in
+        *HOST_SYMLINK_LEAK_TAR*|*"[leak]"*) no "a symlinked share/migrations/UPGRADE.md leaked its target contents" ;;
+        *) ok "a symlinked share/migrations/UPGRADE.md fails closed without dumping its target" ;;
+    esac
+fi
+expect_fail_diag "a symlinked share/migrations/api-diff.txt fails manifest" "migdiffsym/$version_asset" --max-glibc 2.34
+expect_fail_diag "a symlinked share/migrations directory fails manifest" "migdirsym/$version_asset" --max-glibc 2.34
 expect_fail_diag "a hardlink member in a tarball fails manifest" "verhardlink/$version_asset" --max-glibc 2.34
 expect_fail "a NUL byte in share/skill/.version fails manifest" "vernul/$version_asset" manifest
 case $(sh "$gate" --max-glibc 2.34 "vernul/$version_asset" 2>&1) in
@@ -1803,6 +1907,20 @@ if [ "$pe_ok" = 1 ]; then
     expect_fail "a FAT-origin compiler zip with a mismatched ver= pin fails" "winfatbad/$compiler_zip" manifest
     expect_fail_diag "a .zip symlink member fails manifest" "winsym/$compiler_zip"
     expect_fail_diag "a .zip symlinked std.sig fails manifest even with clean target" "winsigsym/$compiler_zip"
+    expect_ok "a Windows compiler zip with clean share/blood/skill and migrations passes" "winmiggood/$compiler_zip"
+    expect_fail "a private reference in Windows share/blood/migrations/UPGRADE.md fails" "winmigleak/$compiler_zip" leak
+    expect_fail_diag "a .zip symlinked share/blood/migrations/UPGRADE.md fails manifest" "winmigupgsym/$compiler_zip"
+    _winmigsym_rc=0
+    _winmigsym_out=$(sh "$gate" "winmigupgsym/$compiler_zip" 2>&1) || _winmigsym_rc=$?
+    if [ "$_winmigsym_rc" -eq 0 ]; then
+        no "the gate accepted a .zip symlinked share/blood/migrations/UPGRADE.md"
+    else
+        case $_winmigsym_out in
+            *HOST_SYMLINK_LEAK_TAR*|*"[leak]"*) no "a .zip symlinked share/blood/migrations/UPGRADE.md leaked its target contents" ;;
+            *) ok "a .zip symlinked share/blood/migrations/UPGRADE.md fails closed without dumping its target" ;;
+        esac
+    fi
+    expect_fail_diag "a .zip symlinked share/blood/migrations/api-diff.txt fails manifest" "winmigdiffsym/$compiler_zip"
     _symos_rc=0
     _symos_out=$(sh "$gate" "winsymos/$compiler_zip" 2>&1) || _symos_rc=$?
     if [ "$_symos_rc" -eq 0 ]; then

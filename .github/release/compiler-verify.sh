@@ -100,13 +100,13 @@ verify_one() {
   local sums="$dir/SHA256SUMS.txt"
   local expected_list actual_list got_manifest got_sha expected_line
 
-  [ -d "$dir" ] || die "Missing artifact directory for $platform: $dir."
+  require_real_dir "$dir" "Artifact directory for $platform"
   expected_list=$(printf '%s\n%s\n' "SHA256SUMS.txt" "$archive" | LC_ALL=C sort)
   actual_list=$(cd "$dir" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort)
   [ "$actual_list" = "$expected_list" ] ||
     die "Unexpected files in $platform artifact (expected: SHA256SUMS.txt, $archive; got: $(tr '\n' ' ' <<< "$actual_list"))."
-  [ -f "$sums" ] && [ ! -L "$sums" ] || die "$platform SHA256SUMS.txt is not a regular file."
-  [ -f "$dir/$archive" ] && [ ! -L "$dir/$archive" ] || die "$platform $archive is not a regular file."
+  require_confined_regular_file "$dir" "SHA256SUMS.txt" "$platform SHA256SUMS.txt"
+  require_confined_regular_file "$dir" "$archive" "$platform $archive"
 
   got_manifest=$(sha256_of "$sums")
   [ "$got_manifest" = "$want_manifest" ] ||
@@ -133,15 +133,13 @@ if [ "$include_windows" = true ]; then
   verify_one windows-x86_64 zip "$windows_dir" "$windows_manifest" "$windows_sha"
 fi
 
-[ -d "$meta_dir" ] && [ ! -L "$meta_dir" ] ||
-  die "META_DIR is not a directory (or is a symlink): '$meta_dir'."
+require_real_dir "$meta_dir" "META_DIR"
 meta_expected_list=$(printf '%s\n' "SHA256SUMS.txt" "$upgrade_name" "$api_diff_name" "$api_sigs_name" | LC_ALL=C sort)
 meta_actual_list=$(cd "$meta_dir" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort)
 [ "$meta_actual_list" = "$meta_expected_list" ] ||
   die "Unexpected files in release metadata directory (expected: SHA256SUMS.txt, $upgrade_name, $api_diff_name, $api_sigs_name; got: $(tr '\n' ' ' <<< "$meta_actual_list"))."
 for f in SHA256SUMS.txt "$upgrade_name" "$api_diff_name" "$api_sigs_name"; do
-  [ -f "$meta_dir/$f" ] && [ ! -L "$meta_dir/$f" ] ||
-    die "Release metadata $f is not a regular non-symlink file."
+  require_confined_regular_file "$meta_dir" "$f" "Release metadata $f"
 done
 
 meta_sums="$meta_dir/SHA256SUMS.txt"

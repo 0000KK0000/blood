@@ -140,7 +140,7 @@ api_diff="$staged/$api_diff_name"
 api_sigs="$staged/$api_sigs_name"
 sums="$staged/$sums_name"
 
-[ -d "$staged" ] || die "Missing staged directory: $staged."
+require_real_dir "$staged" "Staged directory"
 expected_names=("$sums_name" "$linux_name" "$macos_name" "$upgrade_name" "$api_diff_name" "$api_sigs_name")
 staged_files=("$linux")
 if [ "$include_linux_arm64" = true ]; then
@@ -161,8 +161,8 @@ expected_list=$(printf '%s\n' "${expected_names[@]}" | LC_ALL=C sort)
 actual_list=$(cd "$staged" && find . -mindepth 1 | sed 's|^\./||' | LC_ALL=C sort)
 [ "$actual_list" = "$expected_list" ] ||
   die "Unexpected files in staged artifact: $(tr '\n' ' ' <<< "$actual_list")."
-for f in "${staged_files[@]}"; do
-  [ -f "$f" ] && [ ! -L "$f" ] || die "Staged file is not a regular file: $f."
+for name in "${expected_names[@]}"; do
+  require_confined_regular_file "$staged" "$name" "Staged file $name"
 done
 
 got_combined=$(sha256_of "$sums")

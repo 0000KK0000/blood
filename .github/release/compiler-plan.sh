@@ -115,6 +115,7 @@ if [ "$publish" = true ]; then
     pending="$root/$pending_path"
     [ -f "$pending" ] && [ ! -L "$pending" ] ||
       die "Publish requires $pending_path to be a regular non-symlink file (missing or symlink). Generate it with \`sh tools/release-diff.sh\` and commit it first."
+    require_confined_regular_file "$root" "$pending_path" "$pending_path"
     cp "$pending" "$plan_tmp/pending.md" || die "Could not read $pending."
   fi
   pending_size=$(file_size "$plan_tmp/pending.md")
