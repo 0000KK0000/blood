@@ -626,13 +626,104 @@ priv fn chan_signal_room_slow(a: ChanAddrs) {
 
 priv const CHAN_SPIN_RETRIES: u32 = 4u32;
 
-@inline
-priv fn chan_spin_step(word_a: u64, attempt: u32) {
-    let reps: u64 = 64u64 << (if attempt < 4u32 { attempt.to_u64() } else { 4u64 });
-    let k: u64 = 0u64;
-    while k < reps {
-        let _ = std.rt.atomic_load_at<u32>(word_a, Ordering.Relaxed);
-        k = k + 1u64;
+/// Bounded exponential pause (`256 << min(attempt, 7)`) touching no shared memory so the
+/// winning peer retains exclusive ownership of its cache line.
+@cold
+@overflow(wrap)
+priv fn chan_pause(attempt: u32) {
+    let shift: u32 = if attempt < 7u32 { attempt } else { 7u32 };
+    let reps: u32 = 256u32 << shift;
+    for k: u32 in 0u32..reps { let _ = std.u32.black_box(k) }
+}
+
+/// Out-of-line exponential backoff + ticket reload after a lost Vyukov ring CAS.
+@cold
+@overflow(wrap)
+priv fn ring_try_send_contended<T: ?Discard + std.Portable>(
+    rp: u64, mask: u64, stride: u64, tail_a: u64, move item: T,
+) -> RingSendRes<T> {
+    let lost: u32 = 0u32;
+    let inflight_i: u32 = 0u32;
+    if chan_can_spin() { chan_pause(0u32); lost = 1u32 }
+    let pos: u64 = std.rt.atomic_load_at<u64>(tail_a, Ordering.Acquire);
+    loop {
+        if (pos & RING_SLOW_BIT) != 0 || pos >= RING_POS_MASK { return RingSendRes<T>.Slow { item } }
+        let slot: u64 = rp + RING_SLOTS_OFF + (pos & mask) * stride;
+        let seq: u64 = std.rt.atomic_load_at<u64>(slot, Ordering.Acquire);
+        let want_w: u64 = pos << 1;
+        if seq == want_w {
+            let (_, won) = std.rt.atomic_cas_at<u64>(tail_a, pos, pos + 1, Ordering.SeqCst, Ordering.Relaxed);
+            if won {
+                let vo: u64 = std.rt.atomic_load_at<u64>(rp + RING_VAL_OFF, Ordering.Relaxed);
+                std.rt.cell_store_at<T>(slot + vo, move item);
+                std.rt.atomic_store_at<u64>(slot, want_w | 1, Ordering.Release);
+                return RingSendRes<T>.Ok
+            }
+            if chan_can_spin() { chan_pause(lost); if lost < 7u32 { lost = lost + 1u32 } }
+            pos = std.rt.atomic_load_at<u64>(tail_a, Ordering.Acquire);
+        } else if seq < want_w {
+            let h: u64 = std.rt.atomic_load_at<u64>(rp + RING_HEAD_OFF, Ordering.Acquire);
+            if (h & RING_SLOW_BIT) != 0 { return RingSendRes<T>.Slow { item } }
+            if pos < h + mask + 1 {
+                let cur: u64 = std.rt.atomic_load_at<u64>(tail_a, Ordering.Acquire);
+                if cur != pos { pos = cur } else {
+                    inflight_i = ring_wait_inflight(slot, seq, inflight_i, 1_000);
+                    pos = std.rt.atomic_load_at<u64>(tail_a, Ordering.Acquire)
+                }
+            } else {
+                return RingSendRes<T>.Full { item }
+            }
+        } else {
+            pos = std.rt.atomic_load_at<u64>(tail_a, Ordering.Acquire);
+        }
+    }
+}
+
+/// Out-of-line exponential backoff + ticket reload after a lost Vyukov ring receive CAS.
+@cold
+@overflow(wrap)
+priv fn ring_try_recv_contended<T: ?Discard + std.Portable>(
+    rp: u64, mask: u64, stride: u64, head_a: u64, has_deadline: bool, deadline: u64,
+) -> RingRecvRes<T> {
+    let lost: u32 = 0u32;
+    let inflight_i: u32 = 0u32;
+    if chan_can_spin() { chan_pause(0u32); lost = 1u32 }
+    let pos: u64 = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire);
+    loop {
+        if (pos & RING_SLOW_BIT) != 0 { return RingRecvRes<T>.Slow }
+        let slot: u64 = rp + RING_SLOTS_OFF + (pos & mask) * stride;
+        let seq: u64 = std.rt.atomic_load_at<u64>(slot, Ordering.Acquire);
+        let want: u64 = (pos << 1) | 1;
+        if seq == want {
+            let (_, won) = std.rt.atomic_cas_at<u64>(head_a, pos, pos + 1, Ordering.SeqCst, Ordering.Relaxed);
+            if won {
+                let vo: u64 = std.rt.atomic_load_at<u64>(rp + RING_VAL_OFF, Ordering.Relaxed);
+                let value: T = std.rt.cell_load_at<T>(slot + vo);
+                std.rt.atomic_store_at<u64>(slot, (pos + mask + 1) << 1, Ordering.Release);
+                return RingRecvRes<T>.Ok { value }
+            }
+            if chan_can_spin() { chan_pause(lost); if lost < 7u32 { lost = lost + 1u32 } }
+            pos = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire);
+        } else if seq < want {
+            let t: u64 = std.rt.atomic_load_at<u64>(rp + RING_TAIL_OFF, Ordering.Acquire);
+            if (t & RING_SLOW_BIT) != 0 { return RingRecvRes<T>.Slow }
+            if t > pos {
+                let cur: u64 = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire);
+                if cur != pos { pos = cur } else {
+                    let wait_ns: u64 = if has_deadline {
+                        let w = ring_inflight_wait_ns(deadline);
+                        if w == 0 { return RingRecvRes<T>.InFlight }
+                        w
+                    } else { 1_000 };
+                    inflight_i = ring_wait_inflight(slot, seq, inflight_i, wait_ns);
+                    pos = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire)
+                }
+            } else {
+                return RingRecvRes<T>.Empty
+            }
+        } else {
+            pos = std.rt.atomic_load_at<u64>(head_a, Ordering.Acquire);
+        }
     }
 }
 
@@ -683,7 +774,7 @@ priv fn chan_can_spin() -> bool {
 @overflow(wrap)
 priv fn ring_wait_inflight(slot: u64, seq: u64, inflight_i: u32, wait_ns: u64) -> u32 {
     if inflight_i < CHAN_SPIN_RETRIES && chan_can_spin() {
-        chan_spin_step(slot, inflight_i);
+        chan_pause(inflight_i);
         return inflight_i + 1
     }
     let lo: u32 = std.rt.atomic_load_at<u32>(slot, Ordering.Relaxed);
@@ -723,14 +814,14 @@ priv fn ring_try_send_fast<T: ?Discard + std.Portable>(sa: u64, rp: u64, move it
         let seq: u64 = std.rt.atomic_load_at<u64>(slot, Ordering.Acquire);
         let want_w: u64 = pos << 1;
         if seq == want_w {
-            let (prev, won) = std.rt.atomic_cas_at<u64>(tail_a, pos, pos + 1, Ordering.SeqCst, Ordering.Acquire);
+            let (_, won) = std.rt.atomic_cas_at<u64>(tail_a, pos, pos + 1, Ordering.SeqCst, Ordering.Relaxed);
             if won {
                 let vo: u64 = std.rt.atomic_load_at<u64>(rp + RING_VAL_OFF, Ordering.Relaxed);
                 std.rt.cell_store_at<T>(slot + vo, move item);
                 std.rt.atomic_store_at<u64>(slot, want_w | 1, Ordering.Release);
                 return RingSendRes<T>.Ok
             }
-            pos = prev;
+            return ring_try_send_contended<T>(rp, mask, stride, tail_a, move item)
         } else if seq < want_w {
             let h: u64 = std.rt.atomic_load_at<u64>(rp + RING_HEAD_OFF, Ordering.Acquire);
             if (h & RING_SLOW_BIT) != 0 {
@@ -777,14 +868,14 @@ priv fn ring_try_recv_fast<T: ?Discard + std.Portable>(sa: u64, rp: u64, has_dea
         let seq: u64 = std.rt.atomic_load_at<u64>(slot, Ordering.Acquire);
         let want: u64 = (pos << 1) | 1;
         if seq == want {
-            let (prev, won) = std.rt.atomic_cas_at<u64>(head_a, pos, pos + 1, Ordering.SeqCst, Ordering.Acquire);
+            let (_, won) = std.rt.atomic_cas_at<u64>(head_a, pos, pos + 1, Ordering.SeqCst, Ordering.Relaxed);
             if won {
                 let vo: u64 = std.rt.atomic_load_at<u64>(rp + RING_VAL_OFF, Ordering.Relaxed);
                 let value: T = std.rt.cell_load_at<T>(slot + vo);
                 std.rt.atomic_store_at<u64>(slot, (pos + mask + 1) << 1, Ordering.Release);
                 return RingRecvRes<T>.Ok { value }
             }
-            pos = prev;
+            return ring_try_recv_contended<T>(rp, mask, stride, head_a, has_deadline, deadline)
         } else if seq < want {
             let t: u64 = std.rt.atomic_load_at<u64>(rp + RING_TAIL_OFF, Ordering.Acquire);
             if (t & RING_SLOW_BIT) != 0 {
@@ -948,7 +1039,7 @@ priv fn ring_await_published_until(rp: u64, has_deadline: bool, deadline: u64, h
         }
         let slot: u64 = rp + RING_SLOTS_OFF + (pending_p & mask) * stride;
         if wait_i < CHAN_SPIN_RETRIES && chan_can_spin() {
-            chan_spin_step(slot, wait_i);
+            chan_pause(wait_i);
             wait_i = wait_i + 1
         } else {
             let lo: u32 = std.rt.atomic_load_at<u32>(slot, Ordering.Relaxed);
@@ -990,7 +1081,7 @@ priv fn ring_demote_some_locked<T: ?Discard>(rp: u64, mut q: ChanQueue<T>, parti
         let wait_i: u32 = 0;
         while std.rt.atomic_load_at<u64>(slot, Ordering.Acquire) != want {
             if partial { return (true, pos) }
-            chan_spin_step(slot, wait_i);
+            chan_pause(wait_i);
             wait_i = if wait_i < CHAN_SPIN_RETRIES { wait_i + 1 } else { CHAN_SPIN_RETRIES };
         }
         let item: T = std.rt.cell_load_at<T>(slot + vo);
@@ -1370,7 +1461,7 @@ priv fn chan_wait_drain(firing_a: u64) {
         if pins == 0u32 { break () }
         std.tasks.fiber_yield();
         if spin < CHAN_SPIN_RETRIES && chan_can_spin() {
-            chan_spin_step(firing_a, spin);
+            chan_pause(spin);
             continue(spin + 1u32)
         }
         std.rt.park_point(firing_a, pins, .Some(CHAN_WAIT_DRAIN_NS));
