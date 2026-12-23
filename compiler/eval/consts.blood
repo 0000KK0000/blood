@@ -42,6 +42,10 @@ priv struct ConstBake {
     // Per-walk stable-prefix types whose digest failed (cyclic or out-of-bounds), keyed raw
     // without retrying the failed digests for every value of the same type.
     priv bad_stable_tys: Set<u32> = Set.new<u32>(),
+    // Per-walk structural digest cache indexed by the current cloned type arena node; entries
+    // are safe only when every dependency has a lower node id, so truncating the arena
+    // invalidates exactly the entries at or past the new length.
+    priv ty_cache: Vec<Option<blood.Hash>> = [],
     priv ty_stable: u64 = 0,
     priv bake_visits: u64 = 0,
     max_depth: u64 = 0,
@@ -123,12 +127,23 @@ pub fn const_bake_scalar(t: blood.TyNode) -> compiler.BirScalar fails { Gap } {
     }
 }
 
+priv fn const_bake_u8_item(mut out: ConstBake, v: Val) -> u32 fails { Gap } {
+    match v {
+        Val.Bits { bits } => {
+            if bits > 255u64 { fail Gap { what: "const scalar bits outside width" } }
+            const_bake_push_u8(mut out, bits.to_u8())?
+        }
+        _ => fail Gap { what: "const value/type mismatch" },
+    }
+}
+
 priv fn const_bake_buf(w: World, def: blood.Hash, mut types: blood.Types, elem: blood.TyId, v: Val, id: CellId, h: Heap, mut active: Vec<u32>, mut out: ConstBake) -> compiler.BirConstNode fails { Gap } {
     if elem.raw.to_u64() >= types.nodes.len() { fail Gap { what: "const type outside arena" } }
+    let is_u8 = types.nodes[elem.raw.to_u64()] is blood.TyNode.Int { signed: false, bits: 8 }
     match heap_bake_shape(h, id)? {
         HeapBakeShape.Bytes { len } => {
             let items: Vec<u32> = Vec.with_capacity(len)
-            if types.nodes[elem.raw.to_u64()] is blood.TyNode.Int { signed: false, bits: 8 } {
+            if is_u8 {
                 if out.u8_ids.len() == 0 { out.u8_ids = Vec.filled(256, std.u32.MAX) }
                 for i in 0..len { items.push(const_bake_push_u8(mut out, heap_bytes_at_raw(h, id, i))?) }
             } else {
@@ -138,12 +153,20 @@ priv fn const_bake_buf(w: World, def: blood.Hash, mut types: blood.Types, elem: 
         }
         HeapBakeShape.Prefix { len: n } => {
             let items: Vec<u32> = Vec.with_capacity(n)
-            for i in 0..n { items.push(const_bake_walk_at(w, def, mut types, elem, heap_prefix_at(h, id, i), h, mut active, mut out)?) }
+            if is_u8 {
+                for i in 0..n { items.push(const_bake_u8_item(mut out, heap_prefix_at(h, id, i))?) }
+            } else {
+                for i in 0..n { items.push(const_bake_walk_at(w, def, mut types, elem, heap_prefix_at(h, id, i), h, mut active, mut out)?) }
+            }
             compiler.BirConstNode.Array { items }
         }
         HeapBakeShape.View | HeapBakeShape.DiffPrefix | HeapBakeShape.DiffBytes | HeapBakeShape.DiffOther => {
             let n = heap_buf_len(h, v)?; let items: Vec<u32> = Vec.with_capacity(n)
-            for i in 0..n { items.push(const_bake_walk_at(w, def, mut types, elem, heap_buf_at(h, v, i)?, h, mut active, mut out)?) }
+            if is_u8 {
+                for i in 0..n { items.push(const_bake_u8_item(mut out, heap_buf_at(h, v, i)?)?) }
+            } else {
+                for i in 0..n { items.push(const_bake_walk_at(w, def, mut types, elem, heap_buf_at(h, v, i)?, h, mut active, mut out)?) }
+            }
             compiler.BirConstNode.Array { items }
         }
         HeapBakeShape.Plain => fail Gap { what: "expected buffer length" }
@@ -155,46 +178,99 @@ priv fn const_bake_array_buf(w: World, def: blood.Hash, mut types: blood.Types, 
     const_bake_buf(w, def, mut types, elem, v, id, h, mut active, mut out)?
 }
 
-/// Stable structural digest of `types.nodes[root]` (independent of `TyId` indices across
-/// `types.nodes.truncate` boundaries). Uses an iterative post-order walk with `memo` so deep or
-/// diamond-shaped unused types (e.g. an empty `Buf<T>`) never hit recursion limits or expand
-/// exponentially; returns `None` only on out-of-bounds or cyclic type nodes. Nodes at or past
-/// `limit` count as out of bounds, so every `memo` entry depends only on nodes below `limit`.
-/// `bad` records every node `< limit` already known to fail: cycles, or nodes reaching an
-/// out-of-bounds/at-or-past-`limit` index when `record_oob` is true. With `record_oob`, `bad`
-/// stays scoped to the effective `limit` and must not be reused at a larger `limit` (callers
-/// retry with a fresh set over the full arena, as `const_bake_walk_at` does); with `record_oob`
-/// false, cyclic or already-`bad` hits still populate `bad` while out-of-bounds hits do not.
-priv fn const_bake_ty_hash(types: blood.Types, root: blood.TyId, limit: u64, mut memo: Map<u32, blood.Hash>, mut bad: Set<u32>, record_oob: bool) -> Option<blood.Hash> {
+@inline
+priv fn const_bake_ty_lookup(cache: Vec<Option<blood.Hash>>, memo: Map<u32, blood.Hash>, id: u32, n: u64) -> (Option<blood.Hash>, bool) {
+    let at = id.to_u64()
+    if at >= n { return (Option<blood.Hash>.None, false) }
+    if at < cache.len() {
+        if cache[at] is Option.Some(hash) { return (Option<blood.Hash>.Some(hash), true) }
+    }
+    (memo.get_cloned(id), false)
+}
+
+@inline
+priv fn const_bake_ty_child(cache: Vec<Option<blood.Hash>>, memo: Map<u32, blood.Hash>, child: blood.TyId, parent: u32, n: u64) -> (Option<blood.Hash>, bool) {
+    let (hit, cached) = const_bake_ty_lookup(cache, memo, child.raw, n)
+    (hit, cached && child.raw < parent)
+}
+
+/// Schedules a pending traversal frame only while the remaining visit budget covers it, so a
+/// single wide node cannot inflate `stack` past `visit_limit`.
+@inline
+priv fn const_bake_ty_schedule(mut stack: Vec<(u32, bool)>, id: u32, visits: u64, mut pending: u64, visit_limit: u64) -> bool {
+    if visits >= visit_limit { return false }
+    if pending >= visit_limit - visits { return false }
+    pending = pending + 1u64
+    stack.push((id, false)); true
+}
+
+@inline
+priv fn const_bake_ty_edge(mut stack: Vec<(u32, bool)>, cache: Vec<Option<blood.Hash>>, memo: Map<u32, blood.Hash>, child: u32, n: u64, mut visits: u64, mut pending: u64, visit_limit: u64) -> bool {
+    let (hit, _) = const_bake_ty_lookup(cache, memo, child, n)
+    if hit is Option.Some(_) {
+        if visits >= visit_limit { return false }
+        if pending >= visit_limit - visits { return false }
+        visits = visits + 1u64
+        return true
+    }
+    const_bake_ty_schedule(mut stack, child, visits, mut pending, visit_limit)
+}
+
+priv fn const_bake_ty_hash_inner(
+    types: blood.Types, root: blood.TyId, limit: u64,
+    mut memo: Map<u32, blood.Hash>, mut bad: Set<u32>, record_oob: bool,
+    mut cache: Vec<Option<blood.Hash>>, mut visits: u64, visit_limit: u64, write_memo: bool,
+) -> (Option<blood.Hash>, bool) {
     let n = if limit < types.nodes.len() { limit } else { types.nodes.len() }
-    if root.raw.to_u64() >= n || bad.contains(root.raw) { return .None }
-    if memo.get_cloned(root.raw) is .Some(h) { return .Some(h) }
+    if root.raw.to_u64() >= n || bad.contains(root.raw) { return (Option<blood.Hash>.None, false) }
+    let (root_hit, _) = const_bake_ty_lookup(cache, memo, root.raw, n)
+    if root_hit is Option.Some(hash) { return (Option<blood.Hash>.Some(hash), false) }
     // State: 0 = enter, 1 = post-order finalize.
     let stack: Vec<(u32, bool)> = [(root.raw, false)]
+    let pending: u64 = 1u64
     let visiting = Set.new<u32>()
     while stack.len() > 0 {
-        let .Some((id, done)) = (try stack.pop()).ok() else { return .None }
+        let .Some((id, done)) = (try stack.pop()).ok() else { return (Option<blood.Hash>.None, false) }
+        let id_u = id.to_u64()
         if !done {
-            if memo.contains(id) { continue }
-            let is_oob = id.to_u64() >= n
+            pending = pending - 1u64
+            if visits >= visit_limit { return (Option<blood.Hash>.None, true) }
+            visits = visits + 1u64
+            let (hit, _) = const_bake_ty_lookup(cache, memo, id, n)
+            if hit is Option.Some(_) { continue }
+            let is_oob = id_u >= n
             if is_oob || bad.contains(id) || !visiting.insert(id) {
                 if !is_oob || record_oob {
                     for v in visiting.items_view() { let _ = bad.insert(v) }
                 }
-                return .None
+                return (Option<blood.Hash>.None, false)
             }
             stack.push((id, true))
-            match types.nodes[id.to_u64()] {
-                blood.TyNode.Named { args, .. } => { for a in args { if !memo.contains(a.raw) { stack.push((a.raw, false)) } } }
+            match types.nodes[id_u] {
+                blood.TyNode.Named { args, .. } => {
+                    for a in args {
+                        if !const_bake_ty_edge(mut stack, cache, memo, a.raw, n, mut visits, mut pending, visit_limit) { return (Option<blood.Hash>.None, true) }
+                    }
+                }
                 blood.TyNode.Slice { elem } | blood.TyNode.Array { elem, .. } | blood.TyNode.Buf { elem }
                 | blood.TyNode.View { elem } | blood.TyNode.Mut { elem } => {
-                    if !memo.contains(elem.raw) { stack.push((elem.raw, false)) }
+                    let (eh, _) = const_bake_ty_lookup(cache, memo, elem.raw, n)
+                    if eh is Option.None && !const_bake_ty_schedule(mut stack, elem.raw, visits, mut pending, visit_limit) { return (Option<blood.Hash>.None, true) }
                 }
-                blood.TyNode.Tuple { items } => { for it in items { if !memo.contains(it.raw) { stack.push((it.raw, false)) } } }
-                blood.TyNode.Simd { lane, .. } => { if !memo.contains(lane.raw) { stack.push((lane.raw, false)) } }
+                blood.TyNode.Tuple { items } => {
+                    for it in items {
+                        if !const_bake_ty_edge(mut stack, cache, memo, it.raw, n, mut visits, mut pending, visit_limit) { return (Option<blood.Hash>.None, true) }
+                    }
+                }
+                blood.TyNode.Simd { lane, .. } => {
+                    let (lh, _) = const_bake_ty_lookup(cache, memo, lane.raw, n)
+                    if lh is Option.None && !const_bake_ty_schedule(mut stack, lane.raw, visits, mut pending, visit_limit) { return (Option<blood.Hash>.None, true) }
+                }
                 blood.TyNode.Fn { params, ret } | blood.TyNode.Closure { params, ret, .. } => {
-                    for p in params { if !memo.contains(p.ty.raw) { stack.push((p.ty.raw, false)) } }
-                    if !memo.contains(ret.raw) { stack.push((ret.raw, false)) }
+                    for p in params {
+                        if !const_bake_ty_edge(mut stack, cache, memo, p.ty.raw, n, mut visits, mut pending, visit_limit) { return (Option<blood.Hash>.None, true) }
+                    }
+                    if !const_bake_ty_edge(mut stack, cache, memo, ret.raw, n, mut visits, mut pending, visit_limit) { return (Option<blood.Hash>.None, true) }
                 }
                 blood.TyNode.Unit | blood.TyNode.Never | blood.TyNode.Bool | blood.TyNode.Int { .. }
                 | blood.TyNode.Float { .. } | blood.TyNode.Str | blood.TyNode.Param { .. }
@@ -202,9 +278,9 @@ priv fn const_bake_ty_hash(types: blood.Types, root: blood.TyId, limit: u64, mut
             }
         } else {
             let _ = visiting.remove(id)
-            if memo.contains(id) { continue }
             let b: Vec<u8> = []
-            match types.nodes[id.to_u64()] {
+            let safe: bool = true
+            match types.nodes[id_u] {
                 blood.TyNode.Unit => b.push(0u8)
                 blood.TyNode.Never => b.push(1u8)
                 blood.TyNode.Bool => b.push(2u8)
@@ -215,36 +291,116 @@ priv fn const_bake_ty_hash(types: blood.Types, root: blood.TyId, limit: u64, mut
                     b.push(6u8)
                     bind.Pack.pack(slot, mut b.items)
                     blood.codec.put_le(mut b, args.len(), 4)
-                    for a in args { blood.codec.put_hash(mut b, memo.get_cloned(a.raw) ?? return .None) }
+                    for a in args {
+                        let (ah, a_ok) = const_bake_ty_child(cache, memo, a, id, n)
+                        if !a_ok { safe = false }
+                        let ah = ah ?? return (Option<blood.Hash>.None, false)
+                        blood.codec.put_hash(mut b, ah)
+                    }
                 }
                 blood.TyNode.Param { index } => { b.push(7u8); blood.codec.put_le(mut b, index.to_u64(), 4) }
-                blood.TyNode.Slice { elem } => { b.push(8u8); blood.codec.put_hash(mut b, memo.get_cloned(elem.raw) ?? return .None) }
-                blood.TyNode.Array { len, elem } => { b.push(9u8); blood.codec.put_le(mut b, len.to_u64(), 4); blood.codec.put_hash(mut b, memo.get_cloned(elem.raw) ?? return .None) }
+                blood.TyNode.Slice { elem } => {
+                    b.push(8u8)
+                    let (eh, e_ok) = const_bake_ty_child(cache, memo, elem, id, n)
+                    if !e_ok { safe = false }
+                    blood.codec.put_hash(mut b, eh ?? return (Option<blood.Hash>.None, false))
+                }
+                blood.TyNode.Array { len, elem } => {
+                    b.push(9u8); blood.codec.put_le(mut b, len.to_u64(), 4)
+                    let (eh, e_ok) = const_bake_ty_child(cache, memo, elem, id, n)
+                    if !e_ok { safe = false }
+                    blood.codec.put_hash(mut b, eh ?? return (Option<blood.Hash>.None, false))
+                }
                 blood.TyNode.Tuple { items } => {
                     b.push(10u8); blood.codec.put_le(mut b, items.len(), 4)
-                    for it in items { blood.codec.put_hash(mut b, memo.get_cloned(it.raw) ?? return .None) }
+                    for it in items {
+                        let (ih, i_ok) = const_bake_ty_child(cache, memo, it, id, n)
+                        if !i_ok { safe = false }
+                        let ih = ih ?? return (Option<blood.Hash>.None, false)
+                        blood.codec.put_hash(mut b, ih)
+                    }
                 }
-                blood.TyNode.Simd { lane, width } => { b.push(11u8); blood.codec.put_le(mut b, width.to_u64(), 4); blood.codec.put_hash(mut b, memo.get_cloned(lane.raw) ?? return .None) }
-                blood.TyNode.Buf { elem } => { b.push(12u8); blood.codec.put_hash(mut b, memo.get_cloned(elem.raw) ?? return .None) }
-                blood.TyNode.View { elem } => { b.push(13u8); blood.codec.put_hash(mut b, memo.get_cloned(elem.raw) ?? return .None) }
-                blood.TyNode.Mut { elem } => { b.push(14u8); blood.codec.put_hash(mut b, memo.get_cloned(elem.raw) ?? return .None) }
+                blood.TyNode.Simd { lane, width } => {
+                    b.push(11u8); blood.codec.put_le(mut b, width.to_u64(), 4)
+                    let (lh, l_ok) = const_bake_ty_child(cache, memo, lane, id, n)
+                    if !l_ok { safe = false }
+                    blood.codec.put_hash(mut b, lh ?? return (Option<blood.Hash>.None, false))
+                }
+                blood.TyNode.Buf { elem } => {
+                    b.push(12u8)
+                    let (eh, e_ok) = const_bake_ty_child(cache, memo, elem, id, n)
+                    if !e_ok { safe = false }
+                    blood.codec.put_hash(mut b, eh ?? return (Option<blood.Hash>.None, false))
+                }
+                blood.TyNode.View { elem } => {
+                    b.push(13u8)
+                    let (eh, e_ok) = const_bake_ty_child(cache, memo, elem, id, n)
+                    if !e_ok { safe = false }
+                    blood.codec.put_hash(mut b, eh ?? return (Option<blood.Hash>.None, false))
+                }
+                blood.TyNode.Mut { elem } => {
+                    b.push(14u8)
+                    let (eh, e_ok) = const_bake_ty_child(cache, memo, elem, id, n)
+                    if !e_ok { safe = false }
+                    blood.codec.put_hash(mut b, eh ?? return (Option<blood.Hash>.None, false))
+                }
                 blood.TyNode.Variant { slot, variant } => { b.push(15u8); bind.Pack.pack(slot, mut b.items); blood.codec.put_le(mut b, variant.to_u64(), 4) }
                 blood.TyNode.Fn { params, ret } => {
                     b.push(16u8); blood.codec.put_le(mut b, params.len(), 4)
-                    for p in params { bind.Pack.pack(p.binder, mut b.items); blood.codec.put_hash(mut b, memo.get_cloned(p.ty.raw) ?? return .None) }
-                    blood.codec.put_hash(mut b, memo.get_cloned(ret.raw) ?? return .None)
+                    for p in params {
+                        bind.Pack.pack(p.binder, mut b.items)
+                        let (ph, p_ok) = const_bake_ty_child(cache, memo, p.ty, id, n)
+                        if !p_ok { safe = false }
+                        let ph = ph ?? return (Option<blood.Hash>.None, false)
+                        blood.codec.put_hash(mut b, ph)
+                    }
+                    let (rh, r_ok) = const_bake_ty_child(cache, memo, ret, id, n)
+                    if !r_ok { safe = false }
+                    blood.codec.put_hash(mut b, rh ?? return (Option<blood.Hash>.None, false))
                 }
                 blood.TyNode.Closure { params, ret, forwards_fails } => {
                     b.push(17u8); b.push(if forwards_fails { 1u8 } else { 0u8 }); blood.codec.put_le(mut b, params.len(), 4)
-                    for p in params { bind.Pack.pack(p.binder, mut b.items); blood.codec.put_hash(mut b, memo.get_cloned(p.ty.raw) ?? return .None) }
-                    blood.codec.put_hash(mut b, memo.get_cloned(ret.raw) ?? return .None)
+                    for p in params {
+                        bind.Pack.pack(p.binder, mut b.items)
+                        let (ph, p_ok) = const_bake_ty_child(cache, memo, p.ty, id, n)
+                        if !p_ok { safe = false }
+                        let ph = ph ?? return (Option<blood.Hash>.None, false)
+                        blood.codec.put_hash(mut b, ph)
+                    }
+                    let (rh, r_ok) = const_bake_ty_child(cache, memo, ret, id, n)
+                    if !r_ok { safe = false }
+                    blood.codec.put_hash(mut b, rh ?? return (Option<blood.Hash>.None, false))
                 }
                 blood.TyNode.Infer { var } => { b.push(18u8); bind.Pack.pack(var, mut b.items) }
             }
-            memo.insert(id, blood.hash_from_bytes(std.hash.blake3(b.view_of())))
+            let hash = blood.hash_from_bytes(std.hash.blake3(b.view_of()))
+            if write_memo || !safe { memo.insert(id, hash) }
+            if safe {
+                compiler.grow_to(mut cache, id_u + 1u64, Option<blood.Hash>.None)
+                cache[id_u] = Option<blood.Hash>.Some(hash)
+            }
         }
     }
-    memo.get_cloned(root.raw)
+    let (root_hit, _) = const_bake_ty_lookup(cache, memo, root.raw, n)
+    (root_hit, false)
+}
+
+/// Stable structural digest of `types.nodes[root]` (independent of `TyId` indices across
+/// `types.nodes.truncate` boundaries). Uses an iterative post-order walk with `memo` and a
+/// node-indexed `ty_cache` so deep or diamond-shaped unused types (e.g. an empty `Buf<T>`) never
+/// hit recursion limits or expand exponentially; returns `None` only on out-of-bounds or cyclic
+/// type nodes. Nodes at or past `limit` count as out of bounds, so every `memo` entry depends
+/// only on nodes below `limit`. `bad` records every node `< limit` already known to fail: cycles,
+/// or nodes reaching an out-of-bounds/at-or-past-`limit` index when `record_oob` is true. With
+/// `record_oob`, `bad` stays scoped to the effective `limit` and must not be reused at a larger
+/// `limit` (callers retry with a fresh set over the full arena, as `const_bake_walk_at` does);
+/// with `record_oob` false, cyclic or already-`bad` hits still populate `bad` while out-of-bounds
+/// hits do not.
+priv fn const_bake_ty_hash(types: blood.Types, root: blood.TyId, limit: u64, mut memo: Map<u32, blood.Hash>, mut bad: Set<u32>, record_oob: bool) -> Option<blood.Hash> {
+    let cache: Vec<Option<blood.Hash>> = []
+    let visits: u64 = 0u64
+    let (digest, _) = const_bake_ty_hash_inner(types, root, limit, mut memo, mut bad, record_oob, mut cache, mut visits, std.u64.MAX, true)
+    digest
 }
 priv fn const_bake_cell_at(w: World, def: blood.Hash, mut types: blood.Types, root: blood.TyId, named: Option<u64>, v: Val, h: Heap, mut active: Vec<u32>, mut out: ConstBake) -> compiler.BirConstNode fails { Gap } {
     let id = heap_check_id(h, heap_id(v)?)?
@@ -289,9 +445,11 @@ priv fn const_bake_cell_at(w: World, def: blood.Hash, mut types: blood.Types, ro
                 }
                 _ => fail Gap { what: "const aggregate shape" }
             }
+            // `Plain` (`Cell.Record`) `[u8; N]` arrays are capped at `EVAL_PLAN_VISIT_LIMIT` (262,144) via `const_bake_walk_at`, unlike bulk `u8` buffers in `const_bake_buf`.
             (CellTyShape.Array { len, elem }, HeapBakeShape.Plain) => match heap_get(h, id)? {
                 Cell.Record { fields } => {
                     if fields.len() != len.to_u64() { fail Gap { what: "const array length" } }
+                    if elem.raw.to_u64() >= types.nodes.len() { fail Gap { what: "const type outside arena" } }
                     compiler.BirConstNode.Array { items: [const_bake_walk_at(w, def, mut types, elem, f, h, mut active, mut out)? for f in fields] }
                 }
                 _ => fail Gap { what: "const aggregate shape" }
@@ -301,6 +459,7 @@ priv fn const_bake_cell_at(w: World, def: blood.Hash, mut types: blood.Types, ro
             (CellTyShape.Simd { lane, width }, HeapBakeShape.Plain) => match heap_get(h, id)? {
                 Cell.Record { fields } => {
                     if fields.len() != width.to_u64() { fail Gap { what: "const simd lane count" } }
+                    if lane.raw.to_u64() >= types.nodes.len() { fail Gap { what: "const type outside arena" } }
                     compiler.BirConstNode.Array { items: [const_bake_walk_at(w, def, mut types, lane, f, h, mut active, mut out)? for f in fields] }
                 }
                 _ => fail Gap { what: "const aggregate shape" }
@@ -319,9 +478,22 @@ priv fn const_bake_cell_at(w: World, def: blood.Hash, mut types: blood.Types, ro
     let _ = active.pop() ?? fail Gap { what: "const bake recursion stack underflow" }; res
 }
 
+/// Charges every walk entry; type-node digest work charges the same budget in
+/// `const_bake_ty_hash_inner`, so a walk whose type hash survives a memo hit still stays bounded.
+priv fn const_bake_charge(mut out: ConstBake) fails { Gap } {
+    if out.bake_visits >= EVAL_PLAN_VISIT_LIMIT { fail Gap { what: "const bake visit limit" } }
+    out.bake_visits = out.bake_visits + 1u64
+}
+
 priv fn const_bake_walk_at(w: World, def: blood.Hash, mut types: blood.Types, root: blood.TyId, v: Val, h: Heap, mut active: Vec<u32>, mut out: ConstBake) -> u32 fails { Gap } {
+    const_bake_charge(mut out)?
     let base_len = types.nodes.len()
-    defer { if types.nodes.len() != base_len { types.nodes.truncate(base_len) } }
+    defer {
+        if types.nodes.len() != base_len {
+            types.nodes.truncate(base_len)
+            if out.ty_cache.len() > base_len { out.ty_cache.truncate(base_len) }
+        }
+    }
     let cur = root
     let named_idx: Option<u64> = .None
     let hops: u64 = 0
@@ -357,11 +529,13 @@ priv fn const_bake_walk_at(w: World, def: blood.Hash, mut types: blood.Types, ro
             let stable = out.ty_stable
             let record_oob = types.nodes.len() == stable
             if record_oob && cur.raw.to_u64() < stable && out.bad_stable_tys.contains(cur.raw) {
-                if out.bake_visits >= EVAL_PLAN_VISIT_LIMIT { fail Gap { what: "const bake visit limit" } }
-                out.bake_visits = out.bake_visits + 1
                 Option.Some(BakeCellKey { def, cell: raw_id.raw, ty: BakeTyKey.Raw { id: cur.raw } })
             } else {
-                let digest: Option<blood.Hash> = match const_bake_ty_hash(types, cur, stable, mut out.ty_hashes, mut out.bad_stable_tys, record_oob) {
+                let visits0 = out.bake_visits
+                let (d0, x0) = const_bake_ty_hash_inner(types, cur, stable, mut out.ty_hashes, mut out.bad_stable_tys, record_oob, mut out.ty_cache, mut visits0, EVAL_PLAN_VISIT_LIMIT, true)
+                out.bake_visits = visits0
+                if x0 { fail Gap { what: "const bake visit limit" } }
+                let digest: Option<blood.Hash> = match d0 {
                     .Some(t) => .Some(t)
                     .None => {
                         if cur.raw.to_u64() < stable && record_oob {
@@ -369,7 +543,11 @@ priv fn const_bake_walk_at(w: World, def: blood.Hash, mut types: blood.Types, ro
                         } else {
                             let tm = Map.new<u32, blood.Hash>()
                             let tb = Set.new<u32>()
-                            const_bake_ty_hash(types, cur, types.nodes.len(), mut tm, mut tb, true)
+                            let visits1 = out.bake_visits
+                            let (d1, x1) = const_bake_ty_hash_inner(types, cur, types.nodes.len(), mut tm, mut tb, true, mut out.ty_cache, mut visits1, EVAL_PLAN_VISIT_LIMIT, false)
+                            out.bake_visits = visits1
+                            if x1 { fail Gap { what: "const bake visit limit" } }
+                            d1
                         }
                     }
                 }
@@ -377,8 +555,6 @@ priv fn const_bake_walk_at(w: World, def: blood.Hash, mut types: blood.Types, ro
                     .Some(th) => BakeTyKey.Digest { hash: th }
                     .None => {
                         if cur.raw.to_u64() >= stable { fail Gap { what: "const type cycle or out-of-bounds" } }
-                        if out.bake_visits >= EVAL_PLAN_VISIT_LIMIT { fail Gap { what: "const bake visit limit" } }
-                        out.bake_visits = out.bake_visits + 1
                         BakeTyKey.Raw { id: cur.raw }
                     }
                 }
@@ -472,10 +648,11 @@ priv fn const_bake_walk(w: World, def: blood.Hash, ty: blood.TyTree, v: Val, h: 
     errdefer const_bake_rollback(mut out, saved_nodes, saved_refs, saved_refs_indexed, saved_u8_len, saved_unit, saved_bool_false, saved_bool_true)
     let saved_cells = std.mem.replace<Map<BakeCellKey, (u32, u32)>>(mut out.cells, Map.new<BakeCellKey, (u32, u32)>())
     let saved_ty = std.mem.replace<Map<u32, blood.Hash>>(mut out.ty_hashes, Map.new<u32, blood.Hash>())
+    let saved_cache = std.mem.replace<Vec<Option<blood.Hash>>>(mut out.ty_cache, [])
     let saved_bad = std.mem.replace<Set<u32>>(mut out.bad_stable_tys, Set.new<u32>())
     let saved_depth = out.max_depth; let saved_stable = out.ty_stable; let saved_visits = out.bake_visits
     out.max_depth = active.len(); out.ty_stable = ty.types.nodes.len(); out.bake_visits = 0
-    defer { out.cells = saved_cells; out.ty_hashes = saved_ty; out.bad_stable_tys = saved_bad; out.max_depth = saved_depth; out.ty_stable = saved_stable; out.bake_visits = saved_visits }
+    defer { out.cells = saved_cells; out.ty_hashes = saved_ty; out.ty_cache = saved_cache; out.bad_stable_tys = saved_bad; out.max_depth = saved_depth; out.ty_stable = saved_stable; out.bake_visits = saved_visits }
     let types = ty.types.clone(); let act = active.clone()
     const_bake_walk_at(w, def, mut types, ty.root, v, h, mut act, mut out)?
 }
@@ -696,9 +873,17 @@ priv fn const_bake_fields(w: World, owner: blood.Hash, mut types: blood.Types, s
     let def = const_layout_ref(slot, args, types, mut out)?
     let fields: Vec<compiler.BirConstField> = Vec.with_capacity(fs.len())
     let base_len = types.nodes.len()
-    defer { if types.nodes.len() != base_len { types.nodes.truncate(base_len) } }
+    defer {
+        if types.nodes.len() != base_len {
+            types.nodes.truncate(base_len)
+            if out.ty_cache.len() > base_len { out.ty_cache.truncate(base_len) }
+        }
+    }
     for i in 0..fs.len() {
-        if types.nodes.len() != base_len { types.nodes.truncate(base_len) }
+        if types.nodes.len() != base_len {
+            types.nodes.truncate(base_len)
+            if out.ty_cache.len() > base_len { out.ty_cache.truncate(base_len) }
+        }
         let root = const_field_type(d, slot, fs[i].ty, args, mut types, 0)?
         fields.push(compiler.BirConstField { name: fs[i].name.clone(), value: const_bake_walk_at(w, owner, mut types, root, vs[i], h, mut active, mut out)? })
     }

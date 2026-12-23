@@ -1,4 +1,4 @@
-# `jni`
+# jni
 
 Minimal, opt-in pure-Blood JNI 1.6 `JNIEnv*` vtable bindings (`namespace jni`).
 

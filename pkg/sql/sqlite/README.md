@@ -5,8 +5,8 @@ SQLite adapter implementing `sql.Db` over `pkg/bsqlite` (`namespace sql.sqlite`)
 ## Layers
 
 - `Open(path: str, options: OpenOptions)` — file-backed database with `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, and `PRAGMA foreign_keys = ON`. Pass trailing labeled arguments (`readers: 4`, `busy_ms: 2_000`, `stmt_cache: .Off`, `trusted: true`, `scratch: .Some(dir)`) or `.{}` for defaults (`readers = 0`, `busy_ms = 5000`, `stmt_cache = .Lru { cap: 64 }`, `trusted = false`, `scratch = .None`). `trusted: true` is strictly opt-in for caller-vouched local databases (skips the full-DB B-tree/freelist admission walk and enables trusted-gated secondary-index fast paths; never use on untrusted files). `scratch: .Some(dir)` passes a temporary spill directory directly to `open_writer` / `open_writer_trusted` without creating missing parent directories (`""` selects the DB parent; embedded NUL fails `sql.Error.Usage`). When `readers > 0`, opens read-only WAL reader connections, falling back to the writer outside Linux/macOS, when WAL mode is unavailable, or when the file cannot yet be opened as a reader.
-- `Memory` — fresh isolated in-memory writer with `PRAGMA foreign_keys = ON`, `busy_ms = 5000`, and default statement caching (no `std.sys.Fs` required).
-- `MemoryWith(options: MemoryOptions)` — like `Memory` with optional `busy_ms`, `stmt_cache`, and initial `migrations` applied via `sql.migrate` before entering the scope (no `std.sys.Fs` required).
+- `Memory` — fresh isolated in-memory writer with `PRAGMA foreign_keys = ON`, `busy_ms = 5000`, and default statement caching (requires `std.sys.Clock`; no `std.sys.Fs` required).
+- `MemoryWith(options: MemoryOptions)` — like `Memory` with optional `busy_ms`, `stmt_cache`, and initial `migrations` applied via `sql.migrate` before entering the scope (requires `std.sys.Clock`; no `std.sys.Fs` required).
 
 Every layer provides both `sql.Db` and the SQLite-specific peer service `Sqlite` (`pragma_i64`, `pragma_str`, `pragma_exec`, `last_insert_rowid`, `changes`, `wal_checkpoint`, `wal_checkpoint_mode`), maintains a bounded per-connection LRU prepared-statement cache (configurable via `sql.StmtCache`, default `DEFAULT_STMT_CACHE_CAP = 64`, keyed by `(stmt_id, sql)`, bypassed on `stmt_id == 0` or `StmtCache.Off`; `Lru { cap: 0 }` fails with `sql.Error.Usage`), and drains/closes all cached statements and open connections on `provide` exit (rolling back any uncommitted active transaction best-effort).
 
@@ -19,7 +19,7 @@ pub struct Item {
     pub name: str,
 }
 
-provide { sql.sqlite.Memory } {
+provide { std.sys.Clock.Live, sql.sqlite.Memory } {
     sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
     let created = sql.returning_one<Item>(
         "INSERT INTO items(name) VALUES(?) RETURNING id, name",
@@ -51,3 +51,4 @@ provide { sql.sqlite.Memory } {
 - `sql.Val.Bool` binds as `1` / `0` (`INTEGER`); SQLite `TEXT` is validated as UTF-8 on read (failing `sql.Error.Decode` on invalid UTF-8).
 - Passing more than `32_766` bound parameters (matching `sql.Dialect.Sqlite.caps().max_bind_params`) fails with `sql.Error.Usage` in both uncached and cached statement execution.
 - `Db.dialect()` returns `sql.Dialect.Sqlite`.
+- **Clock:** `Open`, `Memory`, and `MemoryWith` require `std.sys.Clock` (auto-wired to `std.sys.Clock.Live` in eligible `main` entry points; provide `std.sys.Clock` explicitly in `test` blocks and non-`main` code, or declare `needs { std.sys.Clock }`) and stamp each connection's UTC wall clock from `std.sys.Clock.wall()` before each `run` statement, each operation in `run_batch`, `exec_script` (once on entry), `commit`, and writer pragma query. Provide `std.sys.Clock.Fixed` or `std.sys.Clock.Test` in tests for deterministic timestamps. `'localtime'` and `'utc'` modifiers remain at UTC offset 0 (matching `bsqlite`'s real-clock mode).

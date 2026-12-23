@@ -1,4 +1,4 @@
-# Scoped CPU waves
+# tasks
 
 [Register and build the benchmarks](../concurrency.md). From the
 resulting workspace, run a fresh process for each shape and width, for example:

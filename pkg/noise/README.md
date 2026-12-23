@@ -1,4 +1,4 @@
-# `noise`
+# noise
 
 Deterministic seeded procedural noise in pure Blood: no capabilities (`caps: []`), no FFI,
 no `unsafe`. All functions are allocation-free (`@budget(max_heap_allocs: 0)`) and return

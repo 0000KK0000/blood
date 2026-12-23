@@ -1,4 +1,4 @@
-# `pkg/secp256k1`
+# secp256k1
 
 > [!WARNING]
 > **The Blood `pkg/secp256k1` bindings are early pre-alpha and unaudited. Do not use them in production.** APIs will change. Upstream `bitcoin-core/secp256k1` is maintained and reviewed separately (see upstream for its review status); these Blood bindings and wrappers have not yet been independently audited.

@@ -1,4 +1,4 @@
-# `bench/wasm/` — the honest Blood vs Rust `wasm32-unknown-unknown` duel
+# wasm
 
 Six real workloads, one ABI, both halves compiled for freestanding `wasm32-unknown-unknown`, run in
 both JS engines on this machine (Bun 1.4.4 / JSC and Node 26.14.0 / V8). Blood runs with zero

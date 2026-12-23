@@ -1,4 +1,4 @@
-# Run a Slab view in the browser
+# ui-preview
 
 This wrapper stages a single-file UI view on top of the reusable
 `pkg/ui/web` package and its zero-npm browser host (`pkg/ui/web/js/`).

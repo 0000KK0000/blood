@@ -1,4 +1,4 @@
-# core (`blood_core`)
+# core
 
 Relocatable workspace member (`namespace blood_core`) providing shared value types and content-addressed helpers for assets, snapshots, caching, identity, and queries. Consumers can mount this directory under any name.
 

@@ -1,4 +1,4 @@
-# `pkg/jsonrpc`
+# jsonrpc
 
 Pure-Blood, zero-`unsafe`, zero-FFI, transport-independent JSON-RPC 2.0 implementation
 (`namespace jsonrpc`, `caps: []`, `deps: []`).

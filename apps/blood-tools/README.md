@@ -1,4 +1,4 @@
-# `blood-tools`
+# blood-tools
 
 Adoption switcher for the Blood CLI suite (`bgrep`, `bfd`, `bdu`, `bjq`, `bawk`). Installs safe
 `PATH` shims or interactive shell aliases so everyday Unix commands (`rg`, `fd`, `du`, `jq`, `awk`)

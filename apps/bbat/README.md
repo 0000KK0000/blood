@@ -1,4 +1,4 @@
-# `bbat`
+# bbat
 
 A `cat` clone with wings, written in Blood: syntax highlighting for 24 languages, git change marks in
 the gutter, line ranges and a pager, behind `bat 0.26.1`'s command line (`0` `unsafe`,

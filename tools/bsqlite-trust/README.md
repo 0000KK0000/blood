@@ -1,4 +1,4 @@
-# bsqlite trust fuzzing
+# bsqlite-trust
 
 Coverage-guided libFuzzer + ASan targets for `tools/bsqlite-trust/fuzz_pkg`, a
 fuzz-only package exercising `bsqlite` without touching the host filesystem:

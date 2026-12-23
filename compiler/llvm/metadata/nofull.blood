@@ -1707,3 +1707,338 @@ priv fn body_is_with_capacity_empty_core(
     }
     saw_return
 }
+
+priv fn vec_lit_rt_ready(m: BirModule, mut memo: EmitMemo, elem_ty: u32) -> bool {
+    if elem_ty.to_u64() >= m.types.len() { return false }
+    let ok_ty = try {
+        check_type_ids_in_bounds(m, mut memo.abi, elem_ty, "vec literal element")?
+        let _ = layout_or_gap(m, mut memo.abi, elem_ty, "vec literal element")?
+        let _ = require_owns_buf(m, elem_ty, mut memo.abi, "vec literal element")?
+        true
+    } catch {
+        BodyGap { .. } => false
+    }
+    if !ok_ty { return false }
+    let esa = type_size_align(m, mut memo.abi, elem_ty)
+    try {
+        let _ = buf_rt_symbol(m, memo, "std.rt.buf_grow_val", esa.size, esa.align)?
+        true
+    } catch {
+        BodyGap { .. } => false
+    }
+}
+
+priv fn vec_lit_overlaps_dest_buf(buf_pushes: Vec<BufPushPlan>, lo: u64, hi_incl: u64) -> bool {
+    for bp in buf_pushes {
+        if (bp.reserve_inst >= lo && bp.reserve_inst <= hi_incl)
+            || (bp.push_inst >= lo && bp.push_inst <= hi_incl) {
+            return true
+        }
+    }
+    false
+}
+
+/// Plans single-allocation lowering for straight-line `BufNew -> StorePlace(slot) -> k * BufPush`
+/// sequences within one basic block (`k >= 1`), eliminating per-element grow diamonds and exposing
+/// constant `len == k` immediately to LLVM.
+pub fn plan_vec_literals(
+    c: FnCtx, m: BirModule, mut memo: EmitMemo, ops: Vec<BirOp>,
+    frame: ValueFrame, slot_homes: Vec<SlotHome>, buf_pushes: Vec<BufPushPlan>,
+) -> Vec<VecLitPlan> {
+    let empty_out: Vec<VecLitPlan> = Vec.new()
+    if !c.hoist_buf_grow || c.f.budget is Option.Some || c.recoverable_handles { return empty_out }
+    let f = c.f
+    let nb = f.blocks.len()
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    if nb == 0u64 || ns == 0u64 || nr == 0u64 { return empty_out }
+    if c.ownership.blocks.len() != nb || c.ownership.regs.len() != nr { return empty_out }
+    if frame.slots.len() != ns || frame.homes.len() != nr || slot_homes.len() != ns { return empty_out }
+    let has_buf_new = false
+    let has_buf_push = false
+    let has_alloc_perf = false
+    for op in ops {
+        match op {
+            BirOp.BufNew { .. } => { has_buf_new = true }
+            BirOp.BufPush { .. } => { has_buf_push = true }
+            BirOp.PerfCounter { counter: PerfCounter.HeapAllocs | PerfCounter.HeapBytes | PerfCounter.BufferCopies, .. } => {
+                has_alloc_perf = true
+            }
+            BirOp.CCall { sig, .. } => if sig.symbol == "_setjmp" || sig.symbol == "_setjmpex" { return empty_out }
+            _ => ()
+        }
+    }
+    if !has_buf_new || !has_buf_push { return empty_out }
+    let reg_defs = std.buf.filled<u32>(nr, 0u32)
+    let reg_uses = std.buf.filled<u32>(nr, 0u32)
+    let reg_pinned = std.buf.filled<bool>(nr, false)
+    let sc_defs: Vec<u32> = Vec.new()
+    let sc_reads: Vec<u32> = Vec.new()
+    let sc_slots: Vec<u32> = Vec.new()
+    let total_ops: u64 = 0u64
+    for b: u64 in 0u64..nb {
+        let ni = f.blocks[b].insts.len()
+        if c.ownership.blocks[b].insts.len() != ni { return empty_out }
+        for r in c.ownership.blocks[b].dead_on_entry {
+            if r.to_u64() < nr { reg_pinned.set(r.to_u64(), true) }
+        }
+        for j: u64 in 0u64..ni {
+            let flat = total_ops + j
+            if flat >= ops.len() { return empty_out }
+            sc_defs.clear(); sc_reads.clear(); sc_slots.clear()
+            home_push_operands(ops[flat], mut sc_defs, mut sc_reads, mut sc_slots)
+            for d in sc_defs {
+                let du = d.to_u64()
+                if du < nr {
+                    let cur = reg_defs.get(du)
+                    reg_defs.set(du, if cur < 2u32 { cur + 1u32 } else { 2u32 })
+                }
+            }
+            for r in sc_reads {
+                let ru = r.to_u64()
+                if ru < nr {
+                    let cur = reg_uses.get(ru)
+                    reg_uses.set(ru, if cur < 2u32 { cur + 1u32 } else { 2u32 })
+                }
+            }
+            if c.ownership.blocks[b].insts[j].unused_def is Option.Some(ur) && ur.to_u64() < nr {
+                reg_pinned.set(ur.to_u64(), true)
+            }
+        }
+        if term_read(f.blocks[b].term) is Option.Some(tr) && tr.to_u64() < nr {
+            let tru = tr.to_u64()
+            let cur = reg_uses.get(tru)
+            reg_uses.set(tru, if cur < 2u32 { cur + 1u32 } else { 2u32 })
+            reg_pinned.set(tru, true)
+        }
+        total_ops += ni
+    }
+    if total_ops != ops.len() { return empty_out }
+    let max_k: u64 = if has_alloc_perf { 4u64 } else { 4096u64 }
+    let plans: Vec<VecLitPlan> = Vec.new()
+    let bstart: u64 = 0u64
+    for b: u64 in 0u64..nb {
+        let ni = f.blocks[b].insts.len()
+        let j: u64 = 0u64
+        while j + 2u64 < ni {
+            let f_new = bstart + j
+            let f_store = f_new + 1u64
+            let matched: u64 = match (ops[f_new], ops[f_store]) {
+                (BirOp.BufNew { dst: empty_reg, elem_ty }, BirOp.StorePlace { place, src })
+                    if src == empty_reg && place.projections.len() == 0u64 => {
+                    let eu = empty_reg.to_u64()
+                    let slot = place.root
+                    let su = slot.to_u64()
+                    let head_ok = eu < nr
+                        && su < ns
+                        && reg_defs.get(eu) == 1u32
+                        && reg_uses.get(eu) == 1u32
+                        && !reg_pinned.get(eu)
+                        && f.blocks[b].insts[j].ownership is Option.None
+                        && c.ownership.blocks[b].insts[j].dead_uses.len() == 0u64
+                        && c.ownership.blocks[b].insts[j].unused_def is Option.None
+                        && f.slots[su].id == slot
+                        && !f.slots[su].guarded
+                        && (f.slots[su].kind is BirSlotKind.Local | BirSlotKind.Temp)
+                        && (f.slots[su].ownership is BirSlotOwn.Ordinary | BirSlotOwn.Lexical)
+                        && f.slots[su].ty == f.reg_types[eu]
+                        && f.reg_types[eu].to_u64() < m.types.len()
+                        && (match m.types[f.reg_types[eu].to_u64()] {
+                            BirTypeNode.Buf { elem } => elem == elem_ty,
+                            _ => false,
+                        })
+                        && slot_homes[su] is SlotHome.Own
+                        && frame.slots[su] is SlotStorage.Ptr
+                        && staged_def(c, slot) is Option.None
+                        && (match f.blocks[b].insts[j + 1u64].ownership {
+                            Option.Some(OwnershipOp.Fill { access, src: BirValueUse.Consume { reg } }) =>
+                                nofull_mem_whole_at(access, slot) && reg == empty_reg,
+                            _ => false,
+                        })
+                        && c.ownership.blocks[b].insts[j + 1u64].unused_def is Option.None
+                        && (for dr in c.ownership.blocks[b].insts[j + 1u64].dead_uses {
+                            if dr != empty_reg { break false }
+                        } else { true })
+                        && !vec_lit_overlaps_dest_buf(buf_pushes, f_new, f_store)
+                        && vec_lit_rt_ready(m, mut memo, elem_ty)
+                    if !head_ok {
+                        0u64
+                    } else {
+                        let k: u64 = 0u64
+                        while j + 2u64 + k < ni && k < max_k {
+                            let pj = j + 2u64 + k
+                            let pflat = bstart + pj
+                            if vec_lit_overlaps_dest_buf(buf_pushes, pflat, pflat) { break }
+                            let BirOp.BufPush { place: pp, elem } = ops[pflat] else { break }
+                            if pp.root != slot || pp.projections.len() != 0u64 { break }
+                            if !(f.blocks[b].insts[pj].ownership is Option.None) { break }
+                            if !(c.ownership.blocks[b].insts[pj].unused_def is Option.None) { break }
+                            let pe_u = elem.to_u64()
+                            if pe_u >= nr || elem == empty_reg || f.reg_types[pe_u] != elem_ty { break }
+                            let home_bad = match frame.homes[pe_u] {
+                                RegHome.DestBuf { .. } => true,
+                                RegHome.BorrowedPtr { slot: rs } | RegHome.DestPlace { slot: rs, .. } => rs == slot,
+                                _ => false,
+                            }
+                            if home_bad { break }
+                            let kills_ok = for dr in c.ownership.blocks[b].insts[pj].dead_uses {
+                                if dr != elem {
+                                    let dru = dr.to_u64()
+                                    if dru >= nr || c.ownership.regs[dru].needs_zero || owns_buf_or_unknown(m, f.reg_types[dru], mut memo.abi) {
+                                        break false
+                                    }
+                                }
+                            } else { true }
+                            if !kills_ok { break }
+                            k += 1u64
+                        }
+                        if k >= 1u64 {
+                            plans.push(VecLitPlan { block_idx: b, buf_new_inst: f_new, count: k, slot, elem_ty })
+                            k
+                        } else {
+                            0u64
+                        }
+                    }
+                }
+                _ => 0u64,
+            }
+            if matched > 0u64 {
+                j += 2u64 + matched
+            } else {
+                j += 1u64
+            }
+        }
+        bstart += ni
+    }
+    plans
+}
+
+/// Marks straight-line intra-block `BufNew -> StorePlace(slot) -> BufGrowU8(slot, 0, K)`
+/// `[-> BufTruncate(slot, 0)] -> m * BufPush(slot, ...)` (`1 <= m <= K < CAP_LIMIT`) pushes
+/// in `nofull_out` without disturbing loop-counter `scan_used` accounting.
+pub fn mark_straight_line_nofull_pushes(c: FnCtx, m: BirModule, ops: Vec<BirOp>, mut nofull_out: buf<u64>) {
+    if !c.hoist_buf_grow || c.f.budget is Option.Some || c.recoverable_handles { return }
+    let f = c.f
+    let nb = f.blocks.len()
+    let ns = f.slots.len()
+    let nr = f.reg_types.len()
+    if nb == 0u64 || ns == 0u64 || nr == 0u64 || ops.len() == 0u64 { return }
+    let has_grow = false
+    let has_push = false
+    for op in ops {
+        if op is BirOp.BufGrowU8 { .. } { has_grow = true }
+        else if op is BirOp.BufPush { .. } { has_push = true }
+        else if op is BirOp.CCall { sig, .. } && (sig.symbol == "_setjmp" || sig.symbol == "_setjmpex") { return }
+    }
+    if !has_grow || !has_push { return }
+    let const_u64 = std.buf.filled<u64>(nr, std.u64.MAX)
+    let has_const = std.buf.filled<bool>(nr, false)
+    let def_count = std.buf.filled<u32>(nr, 0u32)
+    for op in ops {
+        let (d0, d1) = op_defs(op)
+        if d0 is Option.Some(r) && r.to_u64() < nr {
+            let ru = r.to_u64()
+            let c0 = def_count.get(ru)
+            def_count.set(ru, if c0 < 2u32 { c0 + 1u32 } else { 2u32 })
+            if op is BirOp.Const { dst, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits } } && dst == r {
+                const_u64.set(ru, bits)
+                has_const.set(ru, true)
+            }
+        }
+        if d1 is Option.Some(r) && r.to_u64() < nr {
+            let ru = r.to_u64()
+            let c0 = def_count.get(ru)
+            def_count.set(ru, if c0 < 2u32 { c0 + 1u32 } else { 2u32 })
+        }
+    }
+    for r: u64 in 0u64..nr {
+        if def_count.get(r) != 1u32 { has_const.set(r, false) }
+    }
+    let sc_d: Vec<u32> = Vec.new()
+    let sc_r: Vec<u32> = Vec.new()
+    let sc_s: Vec<u32> = Vec.new()
+    let bstart: u64 = 0u64
+    for b: u64 in 0u64..nb {
+        let ni = f.blocks[b].insts.len()
+        let j: u64 = 0u64
+        while j + 2u64 < ni {
+            let f0 = bstart + j
+            if ops[f0] is BirOp.BufNew { dst: empty_r, elem_ty }
+                && ops[f0 + 1u64] is BirOp.StorePlace { place: sp, src }
+                && src == empty_r && sp.projections.len() == 0u64 {
+                let slot = sp.root
+                let su = slot.to_u64()
+                if su < ns && !f.slots[su].guarded
+                    && (f.slots[su].kind is BirSlotKind.Local | BirSlotKind.Temp)
+                    && f.blocks[b].insts[j].ownership is Option.None
+                    && nofull_own_bufnew_store_ok_at(f, b, j + 1u64, slot, empty_r) {
+                    let is_u8 = wc_is_u8(m.types, elem_ty)
+                    let cur_j = j + 2u64
+                    let cap_k: u64 = 0u64
+                    let ready = false
+                    while cur_j < ni {
+                        let cflat = bstart + cur_j
+                        let cop = ops[cflat]
+                        if cap_k == 0u64 && cop is BirOp.BufGrowU8 { place: gp, used, new_cap, .. }
+                            && gp.root == slot && gp.projections.len() == 0u64 {
+                            let uu = used.to_u64()
+                            let cu = new_cap.to_u64()
+                            if uu < nr && cu < nr
+                                && has_const.get(uu) && const_u64.get(uu) == 0u64
+                                && has_const.get(cu) && const_u64.get(cu) >= 1u64 && const_u64.get(cu) < CAP_LIMIT
+                                && f.blocks[b].insts[cur_j].ownership is Option.None {
+                                cap_k = const_u64.get(cu)
+                                ready = !is_u8
+                                cur_j += 1u64
+                                continue
+                            }
+                            break
+                        }
+                        if cap_k > 0u64 && !ready && cop is BirOp.BufTruncate { place: tp, len: tr }
+                            && tp.root == slot && tp.projections.len() == 0u64 {
+                            if tr.to_u64() < nr && has_const.get(tr.to_u64()) && const_u64.get(tr.to_u64()) == 0u64
+                                && f.blocks[b].insts[cur_j].ownership is Option.None {
+                                ready = true
+                                cur_j += 1u64
+                                continue
+                            }
+                            break
+                        }
+                        if cap_k > 0u64 && ready && cop is BirOp.BufPush { place: pp, elem }
+                            && pp.root == slot && pp.projections.len() == 0u64 {
+                            if !(f.blocks[b].insts[cur_j].ownership is Option.None)
+                                || elem.to_u64() >= nr || f.reg_types[elem.to_u64()] != elem_ty {
+                                break
+                            }
+                            bitset_set(mut nofull_out, ops.len(), cflat)
+                            cap_k -= 1u64
+                            if cap_k == 0u64 { cur_j += 1u64; break }
+                            cur_j += 1u64
+                            continue
+                        }
+                        // Allow pure non-call instructions that do not reference `slot`.
+                        let pure_intervening = match cop {
+                            BirOp.Const { .. } | BirOp.Copy { .. } | BirOp.Unary { .. }
+                            | BirOp.Binary { .. } | BirOp.Cast { .. } | BirOp.MathUnary { .. }
+                            | BirOp.MakeStruct { .. } | BirOp.MakeTuple { .. } | BirOp.ExtractField { .. }
+                            | BirOp.LoadPlace { .. } | BirOp.StorePlace { .. } => true,
+                            _ => false,
+                        }
+                        if !pure_intervening { break }
+                        sc_d.clear(); sc_r.clear(); sc_s.clear()
+                        home_push_operands(cop, mut sc_d, mut sc_r, mut sc_s)
+                        if sc_s.contains(slot) { break }
+                        if f.blocks[b].insts[cur_j].ownership is Option.Some(own) {
+                            sc_s.clear()
+                            nofull_own_push_writes(own, mut sc_s)
+                            if sc_s.contains(slot) { break }
+                        }
+                        cur_j += 1u64
+                    }
+                }
+            }
+            j += 1u64
+        }
+        bstart += ni
+    }
+}

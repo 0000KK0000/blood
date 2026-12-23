@@ -1,4 +1,4 @@
-# FFV1
+# ffv1
 
 Encode or decode one lossless video frame in memory. Add `Dep { name: "ffv1" }` to
 a workspace package. The container supplies the frame size, configuration record

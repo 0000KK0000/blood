@@ -1,4 +1,4 @@
-# `bench/tui-stack/`
+# tui-stack
 
 Standalone POSIX `sh` + `awk` + `jq` + `perl` (`Time::HiRes`, zero Python, zero `eval`) benchmark
 runner for tracking compile time, incremental check latency, binary size, peak RSS, and runtime

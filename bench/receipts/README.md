@@ -1,4 +1,4 @@
-# Benchmark Receipts & Doc Sync
+# receipts
 
 Tables and lines between `bench:begin` and `bench:end` markers in tracked docs are generated from the JSON receipts in this directory by `blood-dev bench-render-docs`. Other numbers in the docs, including the CLI tool READMEs (`apps/bgrep`, `apps/bfd`, `apps/bjq` and others), are not backed by a receipt here and must state their own version, machine and run conditions.
 

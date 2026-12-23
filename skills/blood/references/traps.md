@@ -108,7 +108,11 @@ A trap can surface through `blood test` as one failed row (`fail 101 blood trap:
   recursive handlers) have no portable constant-stack guarantee and can overflow the stack on
   unbounded dispatch; use a stateful `loop` with `continue(...)` when bounded stack use is required.
 - **`std.sys.Net.send` on a non-blocking socket** can send part of `bytes` and then fail
-  `WouldBlock` without saying how much went out. Use `send_from`, which returns how many bytes went out.
+  `std.sys.IoError` (`IoKind.WouldBlock`) without saying how much went out. Use
+  `send_from(fd, tx: std.bytes.Bytes, from: u64) -> u64`, which returns how many bytes went out
+  (`0` only when `from == tx.len()`; `from > tx.len()` fails `IoKind.Invalid` in `Net.Live`),
+  and still fails `IoKind.WouldBlock` when the send buffer is full — advance `from` by the
+  returned count and retry after readiness.
 - **HashDoS on unseeded maps (`std.Map`, `std.Set`, `std.OrderedMap`):** `std.Map` uses a
   deterministic unseeded hash shared by `std.Set` and `std.OrderedMap`; adversarial keys can degrade
   lookups to O(n). Use `std.SecureMap<K, V>` (keyed SipHash-1-3; `std.SecureMap<T, ()>` for sets)

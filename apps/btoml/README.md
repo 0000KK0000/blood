@@ -5,7 +5,7 @@ Read, query, edit (comment-preserving), and canonically format TOML 1.1 (or stri
 
 ```sh
 # Validate & query
-btoml --check Cargo.toml
+btoml --check Cargo.toml pyproject.toml
 btoml --get package.name Cargo.toml
 btoml --get 'bin[-1].name' Cargo.toml
 printf 'deps."example.org" = [1, 2]\n' | btoml --get 'deps."example.org"[1]'
@@ -29,7 +29,8 @@ printf 'enabled = true\n' | btoml --tagged
 
 ## Usage
 
-- `btoml [--toml 1.0|1.1] [--check | --get PATH] [--tagged] [FILE]`
+- `btoml [--toml 1.0|1.1] --check [FILE ...]`
+- `btoml [--toml 1.0|1.1] [--get PATH] [--tagged] [FILE]`
 - `btoml [--toml 1.0|1.1] [--set PATH=VALUE ...] [--set-str PATH=TEXT ...] [--del PATH ...] [--string|--raw] [--if-exists] [-i|--in-place | -o PATH] [FILE]`
 - `btoml set [--toml 1.0|1.1] [--string|--raw] [-i|--in-place | -o PATH] PATH=VALUE [FILE]` (or `PATH VALUE [FILE]`)
 - `btoml del [--toml 1.0|1.1] [--if-exists] [-i|--in-place | -o PATH] PATH [FILE]`

@@ -1,4 +1,4 @@
-# `materials`
+# materials
 
 Pure-Blood, zero-FFI 20-material SI-metre OpenPBR 1.0 catalog and deterministic seamless
 procedural surface recipes (`namespace materials`, `caps: []`, no `unsafe`). Depends downward

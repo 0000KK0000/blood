@@ -1,8 +1,10 @@
-# pkg/tls: TLS 1.3 and X.509 path validation, sans-I/O
+# tls
 
 > [!WARNING]
 > **Blood TLS is early pre-alpha and unaudited. Do not use it in production.** APIs will change.
 > See [audit onboarding](tls-audit-onboarding.md).
+
+Sans-I/O TLS 1.3 and X.509 path validation in Blood.
 
 Caller supplies incoming bytes, verification time and 32 fresh random bytes per handshake.
 `step` consumes complete records from `rx` and appends outgoing records to `tx`. Pure Blood over

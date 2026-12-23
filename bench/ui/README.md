@@ -1,4 +1,4 @@
-# `bench/ui` — headless UI benchmark suite
+# ui
 
 Headless benchmark driver over `pkg/ui` (links `ui` with `allow_ffi: true` for the package boundary; the headless workloads make no FFI calls). Every workload runs headless through
 `ui.Window.headless` (and `ui.FakeShell` for projection parity) with `ui.OutlineText`, requiring no
