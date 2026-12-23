@@ -611,14 +611,14 @@ fn dag_turn<S: blood_core.Stage<WaveRecorder> + std.Copy>(
             r
         } else { false }
         if packets.len() != 0 {
-            dag_dispatch(mut owner, mut wave, mut sched, mut state, mut packets)?
+            dag_dispatch(mut owner, mut wave, mut sched, mut state, mut cache, mut packets)?
             return .Dispatch(move packets)
         }
         // Thread 0 settled or parked every claim it popped, or released a sink: look again.
         if ready != 0 || released { continue }
         if sched.in_flight != 0 { return .Wait }
         if f.first != f.todo.len() {
-            dag_return(mut owner, mut wave, mut sched, mut state)?
+            dag_return_for_wave(mut owner, mut wave, mut sched, mut state, mut cache, false)?
             frontier_stall(mut f, mut cache, mut owner, mut wave, stage)?
         } else if questions.len() != 0 {
             for p in questions { if wave.scheduled.insert(p) { wave.pending.push(p) } }
@@ -647,18 +647,20 @@ fn dag_admit<S: blood_core.Stage<WaveRecorder> + std.Copy>(
     }
     if sched.dirty && sched.in_flight != 0 { return false }
     if sched.backlog.len() == 0 { return true }
-    if sched.dirty { dag_return(mut owner, mut wave, mut sched, mut state)? }
+    if sched.dirty { dag_return_for_wave(mut owner, mut wave, mut sched, mut state, mut cache, false)? }
     let all = true
     if wave.obs.on { wave.obs.begin_round() }
     let accepted: Option<QueryFault> = try {
         while sched.backlog.len() != 0 {
             let k: u64 = 0
             for j in 1..sched.backlog.len() { if sched.backlog[j].seq < sched.backlog[k].seq { k = j } }
-            if wave.dag_store != 0 && dag_needs_owner(sched.backlog[k], wave, sched.sidecar.is_active()) {
-                if sched.in_flight != 0 { all = false; break }
-                let was_capped = sched.sidecar.is_active() && wave.admitted.len() >= ADMIT_MEMO_LIMIT
-                dag_return(mut owner, mut wave, mut sched, mut state)?
-                if was_capped { dag_admit_wave_image(mut owner, mut wave, mut cache) }
+            if wave.dag_store != 0 {
+                let need = dag_owner_need(sched.backlog[k], wave, sched.sidecar.is_active())
+                if !(need is .None) {
+                    if sched.in_flight != 0 { all = false; break }
+                    let capped = need is .Missing || wave.admitted.len() >= ADMIT_MEMO_LIMIT
+                    dag_return_for_wave(mut owner, mut wave, mut sched, mut state, mut cache, capped)?
+                }
             }
             let d = (try sched.backlog.swap_remove(k)).ok() ?? fail QueryFault.SchedulerFault
             let t0 = std.rt.monotonic_ns()
@@ -758,25 +760,54 @@ fn dag_canonical_issues(mut wave: Wave) {
     }
 }
 
-/// Whether admitting `d` needs the owner's image: a ring only a serial solve settles
-/// (`frontier_solve`), or an input the lent image cannot serve (`frontier_input`). With a
-/// `sidecar`, missing inputs fault via the owner's sidecar without taking the image back while
-/// `wave.admitted` stays below `ADMIT_MEMO_LIMIT`, so only `.Ring` still drains.
-fn dag_needs_owner(d: DagDone, wave: Wave, sidecar: bool) -> bool {
-    if d.groups.len() > d.tasks.len() { return false }
+@derive(Copy)
+enum DagOwnerNeed { None, Ring, Missing }
+
+/// Return the lent image during an active wave, admitting the wave image when a sidecar drain hit
+/// the `ADMIT_MEMO_LIMIT` cap or when `owner.can_sidecar()` became false mid-wave (for example
+/// after a backing-pack fallback), so the next `dag_lend` does not spin on a cold sentinel.
+/// `Session.admit_image` loads indexes and definitions but leaves individual asset blobs cold, so
+/// past the cap each unseen cold asset still drains once while `fetch_input` memoizes it.
+priv fn dag_return_for_wave(mut owner: blood.store_v2.Session, mut wave: Wave, mut sched: DagSched, mut state: DagState, mut cache: Cache, capped: bool) needs { std.sys.Fs } fails { QueryFault } {
+    let was_sidecar = sched.sidecar.is_active()
+    dag_return(mut owner, mut wave, mut sched, mut state)?
+    if was_sidecar && (capped || !owner.can_sidecar()) {
+        dag_admit_wave_image(mut owner, mut wave, mut cache)
+    }
+}
+
+/// Why admitting `d` needs the owner's image: a ring only a serial solve settles
+/// (`frontier_solve`), or an unavailable input the lent image cannot serve (`frontier_input`). With
+/// a `sidecar`, every unseen demand decrements `rem` while below `ADMIT_MEMO_LIMIT` (matching
+/// `frontier_input`, which inserts unseen `.Parameter`/`.Environment`, resident, and paged inputs
+/// while below the cap). Duplicate unseen keys within one packet are charged conservatively
+/// without allocating a per-packet `Set`. `.Missing` takes precedence over `.Ring` regardless of
+/// ticket order so an earlier `.Ring` ticket never hides a mid-packet cap crossing.
+fn dag_owner_need(d: DagDone, wave: Wave, sidecar: bool) -> DagOwnerNeed {
+    if d.groups.len() > d.tasks.len() { return .None }
     let split = d.tasks.len() - d.groups.len()
     let rem: u64 = if sidecar && wave.admitted.len() < ADMIT_MEMO_LIMIT { ADMIT_MEMO_LIMIT - wave.admitted.len() } else { 0u64 }
+    let has_ring = false
     for t in d.replies.tickets.view_of() {
-        if t.answer is .Ring && t.index < split { return true }
+        if t.answer is .Ring && t.index < split { has_ring = true; continue }
         let .NeedInput(demands) = t.answer else { continue }
         for demand in demands.view_of() {
             let .Input(key) = demand else { continue }
-            if key.kind is .Parameter | .Environment || wave.admitted.contains(key) { continue }
+            if wave.admitted.contains(key) { continue }
+            if key.kind is .Parameter | .Environment {
+                if sidecar && rem > 0u64 { rem -= 1u64 }
+                continue
+            }
             if sidecar && rem > 0u64 { rem -= 1u64; continue }
-            if !dag_can_fetch(wave.dag_store, wave.dag_fence, key) { return true }
+            if !dag_can_fetch(wave.dag_store, wave.dag_fence, key) { return .Missing }
         }
     }
-    false
+    if has_ring { .Ring } else { .None }
+}
+
+/// Whether admitting `d` needs the owner's image (`dag_owner_need` is not `.None`).
+fn dag_needs_owner(d: DagDone, wave: Wave, sidecar: bool) -> bool {
+    !(dag_owner_need(d, wave, sidecar) is .None)
 }
 
 /// Admit one packet exactly as `frontier_round` admits a round: verified front rows first, then
@@ -909,9 +940,13 @@ fn dag_pair(mut f: ReadyFrontier, mut sched: DagSched, wave: Wave, free: u64, fe
     released
 }
 
-/// Lend the image if it is home, stage what Thread 0 settled, publish an epoch if anything
-/// changed and stamp `packets` with it.
-fn dag_dispatch(mut owner: blood.store_v2.Session, mut wave: Wave, mut sched: DagSched, mut state: DagState, mut packets: Vec<DagPacket>) fails { QueryFault } {
+/// Lend the image if it is home (admitting the wave image first when `owner.can_sidecar()`
+/// turned false while the owner was home, e.g. during `frontier_stall` or post-drain admission),
+/// stage what Thread 0 settled, publish an epoch if anything changed and stamp `packets` with it.
+fn dag_dispatch(mut owner: blood.store_v2.Session, mut wave: Wave, mut sched: DagSched, mut state: DagState, mut cache: Cache, mut packets: Vec<DagPacket>) needs { std.sys.Fs } fails { QueryFault } {
+    if wave.dag_store == 0 && !owner.can_sidecar() {
+        dag_admit_wave_image(mut owner, mut wave, mut cache)
+    }
     dag_share_check(mut sched, mut wave)
     dag_lend(mut owner, mut wave, mut sched, mut state)
     // Retire stale programs and warm before `dag_sync` moves new rows into the unpublished batch.
