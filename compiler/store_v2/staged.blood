@@ -166,32 +166,13 @@ priv fn staged_check_distinct_dir(store_dir: str, staged_dir: str, allow_missing
     (parent, clean, target)
 }
 
-/// Lock the permanent `staged.lock` inode without following symlinks. Mirrors
-/// `lock_owner`'s regular-file check and normalizes non-regular open errors
+/// Lock the permanent `staged.lock` inode without following symlinks via
+/// [[lock_regular_file]], normalizing non-regular open errors
 /// (such as `IsDir`) to `IoKind.Invalid`. Never unlinked so concurrent callers
 /// synchronize on one inode. Callers must not already hold an aliased lock
 /// pointing at `staged.lock`.
 priv fn lock_staged_fd(staged_dir: str, how: std.sys.OpenHow, mode: std.os.FlockMode) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
-    let path = staged_path(staged_dir, STAGED_LOCK)
-    let fd = try {
-        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, STAGED_FILE_MODE)?
-    } catch {
-        err => {
-            if ((try std.sys.Fs.lstat(path)).ok() is .Some(st)) && !(st.kind is std.sys.FileKind.File) {
-                fail std.sys.io(std.sys.IoKind.Invalid, path)
-            }
-            fail err
-        }
-    }
-    {
-        errdefer std.sys.close_quiet(move fd)
-        let st = std.sys.Fs.stat_fd(fd)?
-        if !(st.kind is std.sys.FileKind.File) {
-            fail std.sys.io(std.sys.IoKind.Invalid, path)
-        }
-        std.sys.Fs.lock(fd, mode)?
-    }
-    move fd
+    lock_regular_file(staged_path(staged_dir, STAGED_LOCK), how, .Some(STAGED_FILE_MODE), mode, .None, .Normalize)?
 }
 
 priv fn lock_staged_exclusive(staged_dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -291,14 +272,6 @@ priv fn staged_frame_fence_matches(head: blood_core.Snapshot, frame: Frame) -> b
     probe.fence() == frame.fence
 }
 
-priv fn staged_parents_ok(parents: blood_core.Parents, base: Map<blood_core.SnapshotId, blood_core.Snapshot>, added: Map<blood_core.SnapshotId, blood_core.Snapshot>) -> bool {
-    match parents {
-        .Genesis => false
-        .One(p) => base.contains(p) || added.contains(p)
-        .Merge { left, right } => left != right && (base.contains(left) || added.contains(left)) && (base.contains(right) || added.contains(right))
-    }
-}
-
 /// A sparse session with `latest == true` has no durable revision descending
 /// from `anchor.fence.head`, and `publish_once` keeps `s.latest = true` on
 /// subsequent commits. Keep `s` sparse only when every added revision builds
@@ -382,48 +355,6 @@ priv fn staged_read_objects(staged_dir: str, slot: u8, frame: Frame, mut reads: 
     (move probe, move keys)
 }
 
-priv fn staged_probe_segment(s: Session, fd: std.os.Fd, n: u64, h: blood_core.ContentDigest, mut probe: Forest, mut blocks: Map<blood_core.ContentDigest, Vec<Locator>>, mut reads: Reads) -> bool needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
-    let dir = s.frames[n].directory
-    let low = 0u64
-    let high = dir.len()
-    while low < high {
-        let i = low + (high - low) / 2u64
-        if dir[i].last < h.a { low = i + 1u64 } else { high = i }
-    }
-    while low < dir.len() {
-        let block = dir[low]
-        if block.first > h.a { break }
-        let start = if low > 0u64 { dir[low - 1u64].index.at + dir[low - 1u64].index.len } else { s.frames[n].start }
-        let found: Option<Locator> = match indexed_row(s.blocks, block.index, h) {
-            .Some(row) => .Some(row)
-            .None => {
-                if !blocks.contains(block.index.address) {
-                    let rows = disk_rows(fd, block, start, mut reads)?
-                    blocks.insert(block.index.address, move rows)
-                }
-                indexed_row(blocks, block.index, h)
-            }
-        }
-        if found is .Some(row) {
-            let data = read_range(fd, row.at, row.len)?
-            reads.pages += 1u64
-            reads.objects += 1u64
-            reads.bytes += data.len()
-            probe.admit(row.address, move data) ?? fail DiskFault.Corrupt
-            return true
-        }
-        low += 1u64
-    }
-    false
-}
-
-priv fn staged_backing_lookup(idx: BackingIndex, st: std.sys.Stat, h: blood_core.ContentDigest) -> Option<(u64, u64)> {
-    if !same_stat_stamp(st, idx.stamp) { return .None }
-    let (at, len) = idx.lookup(h) ?? return .None
-    let end = pack_frame_end(idx.backing_len) ?? return .None
-    if pack_payload_in_bounds(end, at, len) { .Some((at, len)) } else { .None }
-}
-
 /// Read-only isolated lookup into `$dir/backing` without touching `s`'s
 /// caches or writing `$dir/backing.idx`. Honors `s.backing_index_disabled`
 /// (matching `Session.load_backing_page`) by skipping `backing.idx` and
@@ -431,60 +362,19 @@ priv fn staged_backing_lookup(idx: BackingIndex, st: std.sys.Stat, h: blood_core
 priv fn staged_probe_backing(s: Session, h: blood_core.ContentDigest, mut probe: Forest, mut bfd: Option<std.os.Fd>, mut b_idx: Option<BackingIndex>, mut b_full: bool) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
     if s.anchor.fence.generation.value == 0 || s.store.pages.mounted() || b_full { return }
     if !s.backing_index_disabled {
-        let opened_stamp: Option<std.sys.Stat> = match bfd {
-            .None => {
-                let .Some((fd, st)) = open_backing_if_present("${s.dir}/backing")? else {
-                    b_full = true
-                    return
-                }
-                let prev = std.mem.replace<Option<std.os.Fd>>(mut bfd, Option<std.os.Fd>.Some(move fd))
-                close_backing_fd(move prev)
-                .Some(st)
+        match probe_backing_indexed_into(s.dir, s.backing_index, mut b_idx, mut bfd, h, mut probe)? {
+            .Admitted => return
+            .Missing => {
+                b_full = true
+                return
             }
-            .Some(raw_fd) => .Some(std.sys.Fs.stat_fd(raw_fd)?)
-        }
-        let st = opened_stamp ?? fail DiskFault.Corrupt
-        let hit: Option<(u64, u64)> = .None
-        if b_idx is .None {
-            if s.backing_index is .Some(existing) && same_stat_stamp(st, existing.stamp) {
-                hit = staged_backing_lookup(existing, st, h)
-            } else {
-                let meta = match bfd {
-                    .Some(raw_fd) => read_backing_meta(raw_fd, st.len)?
-                    .None => fail DiskFault.Corrupt
-                }
-                if try_load_backing_index(s.dir, meta, st.len, st)? is .Some(loaded_idx) {
-                    b_idx = .Some(move loaded_idx)
-                }
-            }
-        }
-        if hit is .None && b_idx is .Some(idx) {
-            hit = staged_backing_lookup(idx, st, h)
-        }
-        if hit is .Some((payload_at, payload_len)) {
-            let payload_opt: Option<Vec<u8>> = match bfd {
-                .Some(raw_fd) => try {
-                    Option<Vec<u8>>.Some(read_backing_frame(raw_fd, payload_at, payload_len)?)
-                } catch {
-                    DiskFault.Corrupt => Option<Vec<u8>>.None
-                    err => fail err
-                }
-                .None => Option<Vec<u8>>.None
-            }
-            if payload_opt is .Some(payload) {
-                if (try probe.admit(h, move payload)).is_ok() { return }
-            }
+            .Fallback => {}
         }
     }
     // Disabled, missing/stale/corrupt index, or absent entry: verify via full pack scan in `probe`.
     b_full = true
     b_idx = .None
-    let pinned = std.mem.replace<Option<std.os.Fd>>(mut bfd, Option<std.os.Fd>.None)
-    let loaded: Option<(Vec<u8>, Map<blood_core.ContentDigest, (u64, u64)>)> = match pinned {
-        .Some(fd) => .Some(read_backing_pack_fd(move fd, .None)?)
-        .None => read_backing_pack(s.dir)?
-    }
-    if move loaded is .Some((bytes, ranges)) {
+    if read_backing_pack_into(s.dir, mut bfd)? is .Some((bytes, ranges)) {
         probe.attach(move bytes, move ranges)
     }
 }
@@ -508,39 +398,7 @@ priv fn staged_admit_into_probe(s: Session, h: blood_core.ContentDigest, mut pro
         close_backing_fd(move prev)
     }
     let .Some(fd) = obj_fd else { fail DiskFault.Corrupt }
-    let end = s.frames.len()
-    if end > 0u64 {
-        end -= 1u64
-        if staged_probe_segment(s, fd, end, h, mut probe, mut blocks, mut reads)? { return }
-    }
-    if s.base is .Some(b) {
-        if locate_leaf(mut directory, fd, b.objects, h, mut reads)? is .Some(p) {
-            let block = Block { first: p.first.a, last: p.last.a, index: p.index }
-            let found: Option<Locator> = match indexed_row(s.blocks, p.index, h) {
-                .Some(row) => .Some(row)
-                .None => {
-                    if !blocks.contains(p.index.address) {
-                        let rows = disk_rows(fd, block, p.start, mut reads)?
-                        check_bounds(rows.view_of(), p)?
-                        blocks.insert(p.index.address, move rows)
-                    }
-                    indexed_row(blocks, p.index, h)
-                }
-            }
-            if found is .Some(row) {
-                let data = read_range(fd, row.at, row.len)?
-                reads.pages += 1u64
-                reads.objects += 1u64
-                reads.bytes += data.len()
-                probe.admit(row.address, move data) ?? fail DiskFault.Corrupt
-                return
-            }
-        }
-    }
-    while end > 0u64 {
-        end -= 1u64
-        if staged_probe_segment(s, fd, end, h, mut probe, mut blocks, mut reads)? { return }
-    }
+    if load_objects_page_into(s.frames.view_of(), s.base, fd, h, s.blocks, mut blocks, mut directory, mut probe, mut reads)? { return }
     staged_probe_backing(s, h, mut probe, mut bfd, mut b_idx, mut b_full)?
     if !probe.has(h) { fail DiskFault.Corrupt }
 }
@@ -984,7 +842,7 @@ pub fn Session.load_staged(mut s: Session, staged_dir: str) -> bool needs { std.
         for snap in frame.added {
             let id = snap.id()
             if s.store.versions.contains(id) || seen.contains(id) { fail DiskFault.Corrupt }
-            if !staged_parents_ok(snap.parents, s.store.versions, seen) { fail DiskFault.Corrupt }
+            if !has_parents(snap.parents, s.store.versions, seen) { fail DiskFault.Corrupt }
             seen.insert(id, snap)
         }
         let tip = match s.store.version(frame.fence.head) {
