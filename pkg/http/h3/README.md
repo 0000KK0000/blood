@@ -11,16 +11,16 @@ All HTTP/3 framing, QPACK encoding/decoding (99-entry static table, dynamic tabl
    - Strict RFC 9114 §7.2.4 `SETTINGS` validation (rejects duplicate IDs, forbidden HTTP/2 setting IDs `0x02..=0x05`, and invalid boolean values; skips unknown/GREASE IDs).
    - RFC 9297 §2.1 HTTP/3 Datagram quarter-stream-ID framing (`encode_h3_datagram` / `decode_h3_datagram`).
    - RFC 9114 §4.1–§4.3 & RFC 9110 §5.5 request/response/trailer header validation (pseudo-header order and completeness, standard and extended `CONNECT`, lowercase `tchar` names, forbidden connection-specific headers, `101` rejection, `content-length` consistency).
-2. **QPACK & Huffman (`qpack.blood`, `huffman.blood`, no capabilities):**
+2. **QPACK & Huffman (`qpack.blood`, `huffman.blood`, no capabilities with explicit key):**
    - Complete 99-entry RFC 9204 Appendix A static table with O(1)-dispatched lookup for common pseudo-headers and status codes.
-   - Full RFC 9204 dynamic table (ring buffer, FIFO eviction, Required Insert Count wrap encoding/decoding, pre-base and post-base indexing, encoder stream instructions, decoder stream `SectionAck` / `StreamCancel` / `InsertCountIncrement`, and blocked-stream signaling).
+   - Full RFC 9204 dynamic table (ring buffer, FIFO eviction, Required Insert Count wrap encoding/decoding, pre-base and post-base indexing, encoder stream instructions, decoder stream `SectionAck` / `StreamCancel` / `InsertCountIncrement`, and blocked-stream signaling). `QpackEncoder.with_key` is capability-free, while `QpackEncoder.new` draws a 128-bit `SipKey` from `std.sys.Random` for its `std.SecureMap` stream-reference index.
    - Fast 12-bit lookup table RFC 7541 Appendix B Huffman decoder (4-step 64-bit word path + canonical long-code fallback, strict EOS and padding validation) and table-driven Huffman encoder.
 3. **Pure protocol state machine & sans-I/O `Connection` (`state.blood`, `conn.blood`):**
-   - `State` is 100% capability-free and directly unit-testable against raw byte streams, 1-byte fragmentation, and malformed wire inputs.
-   - `Connection` wraps `quic.Connection` (`needs { quic.Native }` only) for deterministic in-memory tests and custom event loops.
-4. **Live UDP `Client` and multi-connection `Server` (`endpoint.blood`, `needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll }`):**
-   - `Client`: ALPN `"h3"` verification, opening critical uni streams + `SETTINGS`, pipelined/multiplexed `send_request` / `send_request_bytes` + `recv_response` (out-of-order safe, automatic buffer recycling), synchronous `request`, streaming `send_headers` / `send_data` / `send_trailers`, `recycle_buf`, `send_goaway`, `cancel_stream`, and RFC 9297 `send_datagram`.
-   - `Server`: multi-connection UDP HTTP/3 server over `quic.Server`, sharing the identical `State` engine per connection, with coalesced `send_response`, zero-copy slice `send_response_bytes`, and bounded per-connection `recycle_buf`.
+   - `State` transitions are capability-free and directly unit-testable against raw byte streams, 1-byte fragmentation, and malformed wire inputs (`State.with_key` is capability-free; `State.new` requires `std.sys.Random`).
+   - `Connection` wraps `quic.Connection` for deterministic in-memory tests and custom event loops. `Connection.client_with_tls_and_key` / `server_with_tls_and_key` take an explicit `SipKey` with `needs { quic.Native }` only, while `client_with_tls` / `server_with_tls` also require `std.sys.Random`.
+4. **Live UDP `Client` and multi-connection `Server` (`endpoint.blood`, `needs { quic.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random }`):**
+   - `Client`: ALPN `"h3"` verification, opening critical uni streams + `SETTINGS`, pipelined/multiplexed `send_request` / `send_request_bytes` + `recv_response` (out-of-order safe, automatic buffer recycling), synchronous `request`, streaming `send_headers` / `send_data` / `send_trailers`, `recycle_buf`, `send_goaway`, `cancel_stream`, and RFC 9297 `send_datagram`. Combined tracked client streams (including streams with queued flow-controlled uploads) are capped at 4,096.
+   - `Server`: multi-connection UDP HTTP/3 server over `quic.Server`, sharing the identical `State` engine per connection, with coalesced `send_response`, zero-copy slice `send_response_bytes`, and bounded per-connection `recycle_buf`. `Server.bind` and `Server.drive_once` require `std.sys.Random` to seed `Server.conns` and each connection's `State` with a fresh `SipKey`.
 
 ## Verification commands
 
