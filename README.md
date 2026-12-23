@@ -8,6 +8,8 @@
 
 </div>
 
+https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
+
 > [!WARNING]
 > **Blood is early pre-alpha and will change a lot, with no backward compatibility before 1.0.**
 > The ownership checker has [known gaps](.github/SECURITY.md#what-blood-does-and-doesnt-protect). The cryptography and TLS are unaudited. **Do not use them in production.**
