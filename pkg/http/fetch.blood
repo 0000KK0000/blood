@@ -894,6 +894,44 @@ priv fn alpn_error() -> FetchError {
 
 priv fn fetch_zero_bytes(mut b: [u8]) { std.mem.volatile_zero(mut b) }
 
+priv fn fetch_client(name: tls.ServerName, roots: tls.TrustStore, protocol: str) -> tls.Client {
+    tls.Client.from_config(tls.ClientConfig {
+        server_name: name.clone(), roots: roots.clone(), alpn: [protocol.clone()],
+    })
+}
+
+priv fn fetch_client_close(move client: Option<tls.Client>) {
+    match move client {
+        .Some(c) => c.close()
+        .None => ()
+    }
+}
+
+priv fn fetch_client_opt(u: Url, name: tls.ServerName, roots: tls.TrustStore, protocol: str) -> Option<tls.Client> {
+    if u.scheme is .Https { Option.Some(fetch_client(name, roots, protocol)) } else { Option.None }
+}
+
+priv fn fetch_client_for_url(u: Url, roots: tls.TrustStore, protocol: str) -> Option<tls.Client> fails { FetchError } {
+    let name = fetch_valid_host(u.host) ?? fail FetchError.BadUrl { url: url_text(u) }
+    fetch_client_opt(u, name, roots, protocol)
+}
+
+priv fn fetch_client_shared_for_url(u: Url, move roots: std.sync.Shared<tls.TrustStore>, protocol: str) -> Option<tls.Client> fails { FetchError } {
+    let name: tls.ServerName = match fetch_valid_host(u.host) {
+        .Some(n) => n
+        .None => {
+            std.sync.Shared.release<tls.TrustStore>(move roots)
+            fail FetchError.BadUrl { url: url_text(u) }
+        }
+    }
+    if u.scheme is .Https {
+        Option.Some(tls.Client.from_shared(name, move roots, [protocol.clone()], []))
+    } else {
+        std.sync.Shared.release<tls.TrustStore>(move roots)
+        Option.None
+    }
+}
+
 /// tlsio owns the descriptor from here on. HTTP waits only on backpressure,
 /// always against the original nanosecond deadline.
 priv fn socket_handshake(move initial: tls.io.Handshake, move poll: std.sys.Poller, deadline: u64) -> (SocketIO, Option<str>)
@@ -904,7 +942,7 @@ priv fn socket_handshake(move initial: tls.io.Handshake, move poll: std.sys.Poll
 }
 
 /// An h2 client requires an explicit match, even if the server omits ALPN.
-priv fn fetch_handshake(move fd: std.os.Fd, move poll: std.sys.Poller, name: tls.ServerName, roots: tls.TrustStore, protocol: str, deadline: u64) -> SocketIO
+priv fn fetch_handshake(move fd: std.os.Fd, move poll: std.sys.Poller, client: tls.Client, protocol: str, deadline: u64) -> SocketIO
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { FetchError } {
     if std.tasks.scope_cancelled() {
         fetch_close_socket(move fd, mut poll)
@@ -922,8 +960,7 @@ priv fn fetch_handshake(move fd: std.os.Fd, move poll: std.sys.Poller, name: tls
         fetch_close_socket(move fd, mut poll)
         fail FetchError.Cancelled {}
     }
-    let cfg = tls.ClientConfig { server_name: name.clone(), roots: roots.clone(), alpn: [protocol.clone()] }
-    let hs = tls.io.Handshake.client_manual(cfg, move fd, seed, std.sys.Clock.wall())
+    let hs = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
     fetch_zero_bytes(mut seed)
     let (io, alpn) = socket_handshake(move hs, move poll, deadline)?
     if std.tasks.scope_cancelled() {
@@ -937,11 +974,16 @@ priv fn fetch_handshake(move fd: std.os.Fd, move poll: std.sys.Poller, name: tls
     io
 }
 
-priv fn socket_dial(addrs: Vec<str>, url: Url, name: tls.ServerName, roots: tls.TrustStore, protocol: str, deadline: u64) -> SocketIO
+priv fn socket_dial(addrs: Vec<str>, url: Url, client: Option<tls.Client>, protocol: str, deadline: u64) -> SocketIO
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { FetchError } {
     let (fd, poll) = fetch_open_socket(addrs, url, deadline)?
-    if url.scheme is .Https { fetch_handshake(move fd, move poll, name, roots, protocol, deadline)? }
-    else { socket_io(move fd, move poll) }
+    if url.scheme is .Https {
+        let .Some(c) = client else {
+            fetch_close_socket(move fd, mut poll)
+            fail FetchError.Tls(tls.Error.Protocol { rule: .InternalError, at: .ClientHello })
+        }
+        fetch_handshake(move fd, move poll, c, protocol, deadline)?
+    } else { socket_io(move fd, move poll) }
 }
 
 /// Resolves `u.host` and verifies every returned literal is canonical and allowed by the request's
@@ -985,8 +1027,33 @@ priv fn http.fetch_dial_one(addr: str, port: u16, deadline: u64) -> std.os.Fd ne
     }
 }
 
-/// Dials the first address that connects under `deadline`, stopping immediately on
-/// cancellation or `Timeout`.
+/// Counts remaining addresses in `addrs[from..]` that `fetch_dial_one` currently supports
+/// dialing (IPv4 literals), so unsupported IPv6 or malformed entries do not shrink the
+/// per-attempt timeout budget.
+priv fn fetch_remaining_dialable(addrs: Vec<str>, from: u64) -> u64 {
+    let count: u64 = 0u64
+    for j: u64 in from..addrs.len() {
+        if http.parse_ip(addrs[j]) is Option.Some { value: http.Ip.V4 { .. } } {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Divides the remaining wall-clock time before `deadline` evenly across `remaining_addrs`
+/// (`>= 1`) so an unresponsive earlier address cannot consume the whole connect budget.
+/// Never returns a deadline past `deadline` or overflows `u64`.
+priv fn fetch_attempt_deadline(deadline: u64, remaining_addrs: u64) -> u64 needs { std.sys.Clock } fails { http.FetchError } {
+    let rem: u64 = fetch_remaining(deadline)?
+    if remaining_addrs <= 1u64 { return deadline }
+    let share: u64 = rem / remaining_addrs
+    let budget: u64 = if share == 0u64 { 1u64 } else { share }
+    deadline - (rem - budget)
+}
+
+/// Dials the first address that connects, splitting the remaining connect time across the
+/// remaining dialable addresses and stopping immediately on cancellation or once the overall
+/// `deadline` expires.
 priv fn http.fetch_dial(addrs: Vec<str>, port: u16, host: str, deadline: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { http.FetchError } {
     loop (i: u64 = 0, last: Option<http.FetchError> = Option.None) {
         fetch_check_cancel()?
@@ -994,11 +1061,23 @@ priv fn http.fetch_dial(addrs: Vec<str>, port: u16, host: str, deadline: u64) ->
             let why: http.FetchError = last ?? http.FetchError.NoAddress { host: host.clone() }
             fail why
         }
-        let dialed: Option<std.os.Fd> = try { Option.Some { value: fetch_dial_one(addrs[i], port, deadline)? } } catch {
+        let is_v4: bool = http.parse_ip(addrs[i]) is Option.Some { value: http.Ip.V4 { .. } }
+        let dialed: Option<std.os.Fd> = try {
+            let attempt_dl: u64 = if is_v4 {
+                fetch_attempt_deadline(deadline, fetch_remaining_dialable(addrs, i))?
+            } else {
+                deadline
+            }
+            Option.Some { value: fetch_dial_one(addrs[i], port, attempt_dl)? }
+        } catch {
             http.FetchError.Cancelled {} => fail http.FetchError.Cancelled {},
             http.FetchError.Timeout {} => {
                 fetch_check_cancel()?
-                fail http.FetchError.Timeout {}
+                if i + 1 >= addrs.len() || std.sys.Clock.now() >= deadline || fetch_remaining_dialable(addrs, i + 1) == 0u64 {
+                    fail http.FetchError.Timeout {}
+                }
+                last = Option.Some(http.FetchError.Timeout {})
+                Option.None
             },
             err => {
                 fetch_check_cancel()?
@@ -1127,13 +1206,13 @@ priv fn prepare_socket(move fd: std.os.Fd) -> (std.os.Fd, std.sys.Poller)
 }
 
 /// One attempt against a fresh socket: dial, `O_NONBLOCK`, poll queue, and cleartext or TLS 1.3 exchange.
-priv fn fetch_attempt(addrs: Vec<str>, u: Url, name: tls.ServerName, request: std.bytes.Bytes, deferred: u64, roots: tls.TrustStore, deadline: u64, mut reader: Reader) -> Reply
+priv fn fetch_attempt(addrs: Vec<str>, u: Url, client: Option<tls.Client>, request: std.bytes.Bytes, deferred: u64, deadline: u64, mut reader: Reader) -> Reply
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random } fails { FetchError } {
     let picked: Option<StreamDeadline> = Option.Some {
         value: StreamDeadline { at_ns: deadline, phase: TimeoutPhase.Total },
     }
     try {
-        fetch_attempt_timed(addrs, u, name, request, deferred, roots, picked, 0u64, 0u64, Option.Some(deadline), mut reader)?
+        fetch_attempt_timed(addrs, u, client, request, deferred, picked, 0u64, 0u64, Option.Some(deadline), mut reader)?
     } catch {
         FetchTimedError { err, .. } => fail err,
     }
@@ -1142,10 +1221,9 @@ priv fn fetch_attempt(addrs: Vec<str>, u: Url, name: tls.ServerName, request: st
 priv fn fetch_attempt_timed(
     addrs: Vec<str>,
     u: Url,
-    name: tls.ServerName,
+    client: Option<tls.Client>,
     request: std.bytes.Bytes,
     deferred: u64,
-    roots: tls.TrustStore,
     connect_dl: Option<StreamDeadline>,
     headers_ms: u64,
     idle_ms: u64,
@@ -1158,7 +1236,7 @@ priv fn fetch_attempt_timed(
     fetch_check_expired(now0, connect_dl)?
     let dial_ns: u64 = fetch_deadline_ns(now0, connect_dl)
     let dial_phase: TimeoutPhase = fetch_deadline_phase(connect_dl, TimeoutPhase.Connect)
-    let io = try { socket_dial(addrs, u, name, roots, "http/1.1", dial_ns)? } catch {
+    let io = try { socket_dial(addrs, u, client, "http/1.1", dial_ns)? } catch {
         err => fail FetchTimedError { err, phase: dial_phase },
     }
     let reply = try {
@@ -1201,7 +1279,7 @@ priv fn http.fetch_once_core(
     total_at: Option<u64>,
     allow_http: bool,
     allow_private_ips: bool,
-    roots: tls.TrustStore,
+    client: Option<tls.Client>,
 ) -> http.Reply
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup }
     fails { FetchTimedError } {
@@ -1209,7 +1287,9 @@ priv fn http.fetch_once_core(
     if u.scheme is http.Scheme.Http && !allow_http {
         fail FetchTimedError { err: http.FetchError.Insecure { url: http.url_text(u) }, phase: TimeoutPhase.Total }
     }
-    let name: tls.ServerName = fetch_valid_host(u.host) ?? fail FetchTimedError { err: http.FetchError.BadUrl { url: http.url_text(u) }, phase: TimeoutPhase.Total }
+    if fetch_valid_host(u.host) is .None {
+        fail FetchTimedError { err: http.FetchError.BadUrl { url: http.url_text(u) }, phase: TimeoutPhase.Total }
+    }
     let request: std.bytes.Bytes = try { fetch_request_bytes(method, u, headers, body)? } catch {
         err => fail FetchTimedError { err, phase: TimeoutPhase.Total },
     }
@@ -1244,10 +1324,9 @@ priv fn http.fetch_once_core(
                 value: fetch_attempt_timed(
                     addrs,
                     u,
-                    name,
+                    client,
                     request,
                     deferred,
-                    roots,
                     attempt_connect_dl,
                     budget.headers_ms,
                     budget.idle_ms,
@@ -1289,8 +1368,12 @@ priv fn http.fetch_once(
     let started: u64 = std.sys.Clock.now()
     let budget: FetchPhaseBudget = FetchPhaseBudget { connect_ms: 0u64, headers_ms: 0u64, idle_ms: 0u64 }
     let total_at: Option<u64> = Option.Some { value: http.read_deadline(started, timeout_ms) }
+    let client: Option<tls.Client> = try { fetch_client_for_url(u, roots, "http/1.1")? } catch {
+        err => fail err,
+    }
+    defer fetch_client_close(move client)
     try {
-        fetch_once_core(u, method, headers, body, max_bytes, started, budget, total_at, allow_http, allow_private_ips, roots)?
+        fetch_once_core(u, method, headers, body, max_bytes, started, budget, total_at, allow_http, allow_private_ips, client)?
     } catch {
         FetchTimedError { err, .. } => fail err,
     }
@@ -1319,5 +1402,34 @@ priv fn http.fetch_once_timed(
         headers_ms: timeout.headers_ms,
         idle_ms: timeout.idle_ms,
     }
-    fetch_once_core(u, method, headers, body, max_bytes, started, budget, total_at, allow_http, allow_private_ips, roots)?
+    let client = try { fetch_client_for_url(u, roots, "http/1.1")? } catch {
+        err => fail FetchTimedError { err, phase: TimeoutPhase.Total },
+    }
+    defer fetch_client_close(move client)
+    fetch_once_core(u, method, headers, body, max_bytes, started, budget, total_at, allow_http, allow_private_ips, client)?
+}
+
+/// Single-hop exchange with a reusable TLS client built by the caller. Cleartext requests pass
+/// no client; HTTPS requests pass a client whose name and ALPN match the URL and this protocol.
+priv fn http.fetch_once_timed_with_client(
+    u: http.Url,
+    method: http.Method,
+    headers: str,
+    body: http.ClientBody,
+    max_bytes: u64,
+    timeout: ClientTimeout,
+    allow_http: bool,
+    allow_private_ips: bool,
+    client: Option<tls.Client>,
+) -> http.Reply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, http.HostLookup }
+    fails { FetchTimedError } {
+    let started: u64 = std.sys.Clock.now()
+    let total_at: Option<u64> = stream_opt_deadline(started, timeout.total_ms)
+    let budget: FetchPhaseBudget = FetchPhaseBudget {
+        connect_ms: timeout.connect_ms,
+        headers_ms: timeout.headers_ms,
+        idle_ms: timeout.idle_ms,
+    }
+    fetch_once_core(u, method, headers, body, max_bytes, started, budget, total_at, allow_http, allow_private_ips, client)?
 }

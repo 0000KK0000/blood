@@ -32,6 +32,7 @@
 #define BLOOD_TEXT_MAX_PIXELS          (4096uLL * 1024uLL)
 #define BLOOD_TEXT_PIXEL_CHUNK         4096
 #define BLOOD_PAINT_ANTI_ALIAS_FLAG    1
+#define BLOOD_PAINT_LINEAR_TEXT_FLAG   64
 #define BLOOD_PAINT_SUBPIXEL_TEXT_FLAG 128
 
 static const jint k_face_weights[BLOOD_TEXT_FACE_SLOTS] = { 400, 500, 600, 700, 400, 300, 400 };
@@ -320,7 +321,10 @@ static bool text_init_objects(BloodAndroidText *t, JNIEnv *env) {
 
     t->paint = jni_take_global(env, (*env)->NewObject(
         env, t->cls_paint, t->paint_init,
-        (jint)(BLOOD_PAINT_ANTI_ALIAS_FLAG | BLOOD_PAINT_SUBPIXEL_TEXT_FLAG)));
+        // Measurement uses logical points while rasterization uses device pixels. Linear
+        // advances keep the measured TextRun wide enough for the rasterized right edge.
+        (jint)(BLOOD_PAINT_ANTI_ALIAS_FLAG | BLOOD_PAINT_LINEAR_TEXT_FLAG
+            | BLOOD_PAINT_SUBPIXEL_TEXT_FLAG)));
     if (t->paint == NULL) goto done;
     (*env)->CallVoidMethod(env, t->paint, t->paint_set_color, (jint)-1);
     if (jni_clear_exc(env)) goto done;

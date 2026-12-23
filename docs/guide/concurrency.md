@@ -1,13 +1,13 @@
 # Concurrency and Parallelism
 
-Task code `needs { std.tasks.Tasks }`; a root or test provides `std.tasks.PoolTasks` (threads) or `std.tasks.Tasks.Deterministic` (fibers; add `std.tasks.SimClock` for virtual time).
+Task code `needs { std.tasks.Tasks }`. `main` or a test provides `std.tasks.PoolTasks` (OS threads; inline single-threaded, `width() == 1`, on `wasm32`) or `std.tasks.Tasks.Deterministic` (fibers; add `std.tasks.SimClock` for virtual time), and `main` omits `Tasks` from `needs`.
 
 ## Scoped tasks
 - `scope { ... }` / `scope(max_concurrency = N) { ... }` bounds children, joins on exit. A `fork` waiting for a slot may run a queued child itself.
 - `fork { expr }` -> linear `Task<T,E>`; `Task.join(move t) -> Result<T,E>`, `Task.join_ok(move t) -> T` (tasks that can't fail), `Task.cancel(move t)` (scope joins).
 - `let (a, b) = all { load(x)?, y + 3u64 }`: a failure cancels and joins the siblings, then raises in the enclosing `fails`. `race { ... }` -> first value or typed failure, cancels siblings, joins all. `race_ok { ... }` -> first success, else first error; failures don't cancel siblings.
 - `with_timeout(std.time.seconds(1)) { ... }` cancels and joins it, then fails `std.tasks.Timeout` (`d <= 0` immediately); needs concurrent `Tasks` to cancel blocked work.
-- `scope_token()->CancelToken` (`is_cancelled`,`cancel`); `CancelSource` (`new`,`token`,`share`,`cancel`,`close`). Cancelling wakes `sleep`, `CancelToken.wait`, `WaitFlag.wait_cancel` and, except on VM fibers, `wait_any`. It doesn't wake `Channel.recv`, `Semaphore.acquire` or `Latch.wait` (use `_timeout`), or `Channel.send` (use `try_send` or close it).
+- `scope_token()->CancelToken` (`is_cancelled`,`cancel`); `CancelSource` (`new`,`token`,`share`,`cancel`,`close`). Cancelling wakes `sleep`, `CancelToken.wait`, `WaitFlag.wait_cancel`, `Channel.recv`/`send` and, except on VM fibers, `wait_any`. It doesn't wake `Semaphore.acquire` or `Latch.wait` (use `_timeout`).
 
 ## Parallel CPU work
 `std.tasks.Tasks.width()` gives `PoolTasks` parallelism.
@@ -23,7 +23,7 @@ Task code `needs { std.tasks.Tasks }`; a root or test provides `std.tasks.PoolTa
 ## Channels
 `std.sync.Channel<T>`: linear MPMC FIFO, `T: ?Discard + std.Portable`. `Channel.new(cap)` (0 = unbounded).
 - `ch.try_send(move item)` gives `.Ok(())`, `.Err(.Full { item })` or `.Err(.Closed { item })`; `ch.try_recv()` gives `.Ok(item)`, `.Err(.Empty)` or `.Err(.Closed)`.
-- `ch.send(move item)` blocks; `ch.recv() -> T fails { ChannelClosed }` blocks until item or closed-empty.
+- `ch.send(move item)` blocks; `ch.recv() -> T fails { ChannelClosed }` blocks until item or closed-empty. In a cancelled scope both answer closed instead of waiting.
 - `Channel.close(ch)` wakes waiters, keeps handle; consume: `Channel.release(move ch)` (discardable `T`) or `close_drain(move ch) { move item => ... }`/`into_vec(move ch)` (linear `T`).
 - Sinks: `ch.sink()`, `Sink.share(s)`, `s.try_send`/`s.send`, `Sink.close(s)` (all producers), `Sink.release(move s)` (last sink closes and wakes).
 - Close inputs before joining; bounded outputs before joining blocked senders.

@@ -48,7 +48,7 @@ Three switches help find memory bugs. The `BLOOD_RT_` prefix is part of the name
 | Set | Effect |
 |---|---|
 | `BLOOD_RT_SCRUB=1` | Fills freed memory with `0xDD` and checks it before reuse |
-| `BLOOD_RT_NOCACHE=1` | Sends every allocation to the system allocator, for ASan, `leaks` and Instruments |
+| `BLOOD_RT_NOCACHE=1` | Sends every allocation to the system allocator, for `leaks` and Instruments; `--asan` implies it on Linux and macOS |
 | `BLOOD_RT_GUARD=1` | Puts allocations next to guard pages |
 
 ## CPU
@@ -114,8 +114,10 @@ A package you fetch gets nothing until you grant it:
 - **C callbacks:** a fetched package may define `@export` or `@c_fn` functions only if you list each
   exact name in `allow_callbacks`.
 
-`package.lock` pins the contents of every fetched package. Copies live read-only in `.blood/pkgs/`, and a
-copy that was edited is refused.
+`package.lock` pins the contents of every fetched package. Blood refuses a copy in `.blood/pkgs/`
+if any pinned file changes or disappears. If the only difference is extra files, such as
+`.DS_Store`, Blood can replace the whole copy from the verified cache on macOS and Linux.
+Keep your own files outside these directories.
 
 ### Using a dependency's C service
 

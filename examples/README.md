@@ -10,8 +10,8 @@ The small single-file starters live with the Blood skill, where
 
 | Example | What it shows |
 |---|---|
-| [`hello.blood`](../skills/blood/examples/hello.blood) | A `main` that writes to stdout, a `try`/`catch` exit code, and a `test` |
-| [`cli/main.blood`](../skills/blood/examples/cli/main.blood) | `@derive(cli.Command)` argv parsing, flags with defaults, and usage reporting |
+| [`hello.blood`](../skills/blood/examples/hello.blood) | A `main` that writes to stdout and passes on an I/O error with `?`, and a `test` |
+| [`cli/main.blood`](../skills/blood/examples/cli/main.blood) | `@derive(cli.Command)` argv parsing, flags with defaults, usage reporting, and an exit code from `try`/`catch` |
 | [`io.blood`](../skills/blood/examples/io.blood) | Reading stdin with `std.sys.Fs` and counting words in a `Map` |
 | [`top3.blood`](../skills/blood/examples/top3.blood) | Parsing `name,score` lines, summing in a `Map`, sorting, and typed failures |
 | [`tour.blood`](../skills/blood/examples/tour.blood) | Derives (generic ones too), structs, generics, failures, `Vec` and `Option` |
@@ -26,6 +26,7 @@ its own build steps.
 
 | Folder | What it shows |
 |---|---|
+| [`c-library/`](c-library/README.md) | Calling a small C library, with a callback from C into Blood |
 | [`easyracer/`](easyracer/README.md) | All 15 [EasyRacer](https://github.com/jamesward/easyracer) structured-concurrency scenarios on `std.tasks.PoolTasks` and `pkg/http` |
 | [`llm-gateway/`](llm-gateway/README.md) | Streaming LLM reverse proxy on `pkg/http` with a 1,024-stream loopback self-test |
 

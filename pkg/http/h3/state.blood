@@ -1,4 +1,4 @@
-/// Pure, capability-free RFC 9114 HTTP/3 + RFC 9204 QPACK protocol state machine.
+/// RFC 9114 HTTP/3 + RFC 9204 QPACK protocol state machine (`State.with_key` is capability-free; `State.new` requires `std.sys.Random`).
 ///
 /// Shared identically by sans-I/O `Connection`, live UDP `Client`, and multi-connection `Server`,
 /// and directly testable against raw byte streams and malformed inputs without QUIC FFI.
@@ -61,8 +61,11 @@ priv struct ReqStream {
     expected_cl: Option<u64> = .None,
     body_received: u64 = 0u64,
     is_head: bool = false,
+    request_headers_seen: bool = false,
+    allows_datagram: bool = false,
     no_body_status: bool = false,
     rx_fin: bool = false,
+    tx_fin: bool = false,
     has_dynamic_ref: bool = false,
     aborted: bool = false,
 }
@@ -121,6 +124,10 @@ priv struct PendingTx {
 }
 
 /// Pure HTTP/3 connection protocol state machine (RFC 9114 + RFC 9204 + RFC 9297).
+///
+/// `State.new` draws a 128-bit `std.crypto.SipKey` from `std.sys.Random` for its
+/// `std.SecureMap` tables and `QpackEncoder`; `State.with_key` is pure and infallible
+/// with an explicit key.
 pub struct State {
     priv role: Role,
     priv config: Config,
@@ -132,7 +139,7 @@ pub struct State {
     priv peer_qpack_enc_stream: Option<u64> = .None,
     priv peer_qpack_dec_stream: Option<u64> = .None,
     priv peer_settings: Option<Settings> = .None,
-    priv peer_unis: Map<u64, PeerUni> = Map.new(),
+    priv peer_unis: std.SecureMap<u64, PeerUni>,
     priv ctrl_mode: FrameMode = .NeedHeader,
     priv ctrl_hdr_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv ctrl_payload_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
@@ -144,12 +151,12 @@ pub struct State {
     priv peer_goaway_id: Option<u64> = .None,
     priv peer_max_push_id: Option<u64> = .None,
     priv max_accepted_bidi_id: Option<u64> = .None,
-    priv streams: Map<u64, ReqStream> = Map.new(),
+    priv streams: std.SecureMap<u64, ReqStream>,
     priv blocked_streams: Vec<u64> = [],
     priv ctrl_tx: CriticalTxBuf = critical_tx_new(),
     priv qpack_enc_tx: CriticalTxBuf = critical_tx_new(),
     priv qpack_dec_tx: CriticalTxBuf = critical_tx_new(),
-    priv pending_tx: Map<u64, PendingTx> = Map.new(),
+    priv pending_tx: std.SecureMap<u64, PendingTx>,
     priv actions: Vec<TransportAction> = [],
     priv action_head: u64 = 0u64,
     priv events: Vec<Event> = [],
@@ -163,12 +170,25 @@ pub struct State {
     priv in_pending_drain: bool = false,
 }
 
-/// Creates a new HTTP/3 protocol `State` for `role` and `config`.
-pub fn State.new(role: Role, config: Config) -> State {
+/// Creates a new HTTP/3 protocol `State` for `role` and `config`, drawing a single 128-bit
+/// `std.crypto.SipKey` from `std.sys.Random` to seed its internal `std.SecureMap` tables and
+/// `QpackEncoder`.
+///
+/// For capability-free deterministic tests or caller-managed keys, use `State.with_key`.
+pub fn State.new(role: Role, config: Config) -> State needs { std.sys.Random } fails { Error } {
+    State.with_key(h3_random_sip_key()?, role, config)
+}
+
+/// Creates a new HTTP/3 protocol `State` for `role` and `config` seeded with an explicit
+/// `std.crypto.SipKey` (pure and infallible).
+pub fn State.with_key(key: std.crypto.SipKey, role: Role, config: Config) -> State {
     State {
         role,
         config: config.clone(),
-        qpack_enc: QpackEncoder.new(0u64, 0u64, config.huffman_encode),
+        peer_unis: std.SecureMap.with_key<u64, PeerUni>(key),
+        streams: std.SecureMap.with_key<u64, ReqStream>(key),
+        pending_tx: std.SecureMap.with_key<u64, PendingTx>(key),
+        qpack_enc: QpackEncoder.with_key(key, 0u64, 0u64, config.huffman_encode),
         qpack_dec: QpackDecoder.new(
             config.settings.qpack_max_table_capacity,
             config.settings.qpack_blocked_streams,
@@ -412,6 +432,7 @@ pub fn State.on_stream_closed(mut s: State, stream_id: quic.StreamId) {
         if s.streams.remove(raw) is .Some(st) {
             let keep_blocked = !st.aborted && st.blocked_headers is .Some(_) && st.rx_fin
             if keep_blocked {
+                st.tx_fin = true
                 s.streams.insert(raw, move st)
                 return
             }
@@ -444,6 +465,9 @@ pub fn State.next_event(mut s: State) -> Option<Event> {
     if s.event_head >= s.events.len() {
         s.events.clear()
         s.event_head = 0u64
+    } else if s.event_head >= 64u64 && s.event_head * 2u64 >= s.events.len() {
+        s.events.drop_front(s.event_head)
+        s.event_head = 0u64
     }
     .Some(ev)
 }
@@ -463,8 +487,31 @@ pub fn State.next_action(mut s: State) -> Option<TransportAction> {
     if s.action_head >= s.actions.len() {
         s.actions.clear()
         s.action_head = 0u64
+    } else if s.action_head >= 64u64 && s.action_head * 2u64 >= s.actions.len() {
+        s.actions.drop_front(s.action_head)
+        s.action_head = 0u64
     }
     .Some(act)
+}
+
+priv fn protocol_allows_datagram(protocol: str) -> bool {
+    std.text.eq_ignore_ascii_case(protocol, "webtransport")
+        || std.text.eq_ignore_ascii_case(protocol, "connect-udp")
+        || std.text.eq_ignore_ascii_case(protocol, "connect-ip")
+        || std.text.eq_ignore_ascii_case(protocol, "connect-ethernet")
+}
+
+priv fn request_allows_datagram(headers: Vec<Header>) -> bool {
+    let is_connect = false
+    let has_protocol = false
+    for h in headers {
+        if h.name == ":method" && h.value == "CONNECT" {
+            is_connect = true
+        } else if h.name == ":protocol" && protocol_allows_datagram(h.value) {
+            has_protocol = true
+        }
+    }
+    is_connect && has_protocol
 }
 
 /// Tracks a locally initiated request stream on a client (e.g. recording whether it is `HEAD`).
@@ -476,11 +523,20 @@ pub fn State.register_client_request(mut s: State, stream_id: quic.StreamId, hea
     } else {
         false
     }
-    s.streams.insert(stream_id.raw(), ReqStream { is_head })
+    s.streams.insert(stream_id.raw(), ReqStream {
+        is_head,
+        request_headers_seen: true,
+        allows_datagram: request_allows_datagram(headers),
+    })
 }
 
 priv fn state_register_client_method(mut s: State, stream_id: quic.StreamId, method: str) {
-    s.streams.insert(stream_id.raw(), ReqStream { is_head: method == "HEAD" })
+    s.streams.insert(stream_id.raw(), ReqStream {
+        is_head: method == "HEAD",
+        request_headers_seen: true,
+        // The Request convenience API cannot create Extended CONNECT with :protocol.
+        allows_datagram: false,
+    })
 }
 
 /// Encodes a `HEADERS` frame for `stream_id` into `out` (appending any QPACK encoder
@@ -612,6 +668,7 @@ pub fn State.on_stop_sending(mut s: State, stream_id: quic.StreamId, error_code:
         return
     }
     if stream_id.is_bidirectional() {
+        state_note_stream_tx_fin(mut s, raw)
         let _ = s.pending_tx.remove(raw)
     }
     let _ = error_code
@@ -627,6 +684,17 @@ pub fn State.on_datagram(mut s: State, raw: [u8]) {
     match dec_res {
         .Err(e) => s.fail_conn(e.wire_code(), "malformed HTTP/3 datagram")
         .Ok(d) => {
+            let raw_sid = d.stream_id.raw()
+            // RFC 9297 §2.1: datagrams for closed or unknown request streams are dropped.
+            if raw_sid % 4u64 != 0u64 { return }
+            let .Some(st) = s.streams.get_view(raw_sid) else { return }
+            if st.aborted || st.rx_fin || !st.request_headers_seen { return }
+            if !st.allows_datagram {
+                let .Some(st) = s.streams.remove(raw_sid) else { return }
+                let fin = st.rx_fin
+                s.abort_active_stream(d.stream_id, mut st, fin, ERR_DATAGRAM_ERROR, true)
+                return
+            }
             let payload = std.bytes.Bytes.with_capacity(raw.len() - d.payload_offset)
             payload.push_bytes(raw[d.payload_offset..raw.len()])
             s.events.push(.Datagram { stream_id: d.stream_id, data: move payload })
@@ -1077,6 +1145,12 @@ priv fn State.on_bidi_data(mut s: State, stream_id: quic.StreamId, chunk: [u8], 
         }
         return
     }
+    if st.rx_fin {
+        if !st.tx_fin {
+            s.streams.insert(raw, move st)
+        }
+        return
+    }
 
     let off: u64 = 0u64
     let n = chunk.len()
@@ -1268,10 +1342,13 @@ priv fn State.on_bidi_data(mut s: State, stream_id: quic.StreamId, chunk: [u8], 
             return
         }
         s.events.push(.Finished { stream_id })
+        if !st.tx_fin {
+            s.streams.insert(raw, move st)
+        }
         return
     }
 
-    if !st.aborted && !st.rx_fin {
+    if !st.aborted && !(st.rx_fin && st.tx_fin) {
         s.streams.insert(raw, move st)
     }
 }
@@ -1347,6 +1424,10 @@ priv fn State.deliver_decoded_headers(
                 return
             }
             .Ok(meta) => {
+                if s.role is .Server {
+                    st.request_headers_seen = true
+                    st.allows_datagram = request_allows_datagram(headers)
+                }
                 if meta.is_informational {
                     // 1xx response headers: stay in AwaitHeaders
                     s.events.push(.InformationalHeaders { stream_id, status: meta.status, headers: move headers })
@@ -1428,11 +1509,12 @@ priv fn State.retry_blocked_streams(mut s: State) {
             }
             continue
         }
-        if !st.rx_fin {
+        let process_trailing = !st.rx_fin && (trailing.len() > 0u64 || had_fin)
+        if !(st.rx_fin && st.tx_fin) || st.blocked_headers is .Some(_) {
             s.streams.insert(raw, move st)
-            if trailing.len() > 0u64 || had_fin {
-                s.on_bidi_data(sid, trailing.view_of(), had_fin)
-            }
+        }
+        if process_trailing {
+            s.on_bidi_data(sid, trailing.view_of(), had_fin)
         }
     }
 }
@@ -1559,7 +1641,7 @@ priv fn state_on_stream_data_owned(
                             }
                         }
                         st.mode = if left == 0u64 { .NeedHeader } else { .InData { rem: left } }
-                        if !st.aborted && !st.rx_fin {
+                        if !st.aborted && !(st.rx_fin && st.tx_fin) {
                             s.streams.insert(raw, move st)
                         }
                         s.events.push(.Data { stream_id, data: move chunk_buf, fin: is_final })
@@ -1567,9 +1649,11 @@ priv fn state_on_stream_data_owned(
                     }
                 }
             }
-            if !st.aborted && !st.rx_fin {
+            let drop_chunk = st.aborted || st.rx_fin
+            if !st.aborted && !(st.rx_fin && st.tx_fin) {
                 s.streams.insert(raw, move st)
-            } else {
+            }
+            if drop_chunk {
                 chunk_buf.clear()
                 return chunk_buf
             }
@@ -1577,6 +1661,23 @@ priv fn state_on_stream_data_owned(
     }
     s.on_stream_data(stream_id, chunk_buf.view_of(), fin)
     chunk_buf
+}
+
+/// Returns whether `stream_id` is an active Extended CONNECT association whose send side is open.
+priv fn state_can_send_datagram(s: State, stream_id: quic.StreamId) -> bool {
+    let raw = stream_id.raw()
+    if raw % 4u64 != 0u64 { return false }
+    let .Some(st) = s.streams.get_view(raw) else { return false }
+    st.request_headers_seen && st.allows_datagram && !st.aborted && !st.tx_fin
+}
+
+priv fn state_note_stream_tx_fin(mut s: State, raw: u64) {
+    if s.streams.remove(raw) is .Some(st) {
+        st.tx_fin = true
+        if !st.rx_fin || st.blocked_headers is .Some(_) {
+            s.streams.insert(raw, move st)
+        }
+    }
 }
 
 priv fn state_has_pending_tx(s: State, raw: u64) -> bool {

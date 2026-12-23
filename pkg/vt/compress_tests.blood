@@ -1142,3 +1142,363 @@ test "incremental search pause on cold page, evict while scrolled back, and resu
     assert hits2[0u64].abs_row == 850u64 - 2u64 * rcap
     assert t.scrollback_stats().decode_failures == 0u64
 }
+
+priv fn cmt_populate_graphemes(mut p: Page, span_count: u64) {
+    let total_scalars: u64 = span_count * MAX_GRAPHEME_SCALARS
+    p.graphemes.scalars.reserve(total_scalars)
+    p.graphemes.spans.reserve(span_count)
+    let si: u64 = 0u64
+    while si < span_count {
+        let off: u32 = (si * MAX_GRAPHEME_SCALARS).to_u32()
+        let base: u32 = if si == 0u64 {
+            0x1F600u32
+        } else if si + 1u64 == span_count {
+            0x1F700u32
+        } else {
+            0x0041u32
+        }
+        let k: u64 = 0u64
+        while k < MAX_GRAPHEME_SCALARS {
+            p.graphemes.scalars.push(base + k.to_u32())
+            k += 1u64
+        }
+        p.graphemes.spans.push(GraphemeSpan { offset: off, len: MAX_GRAPHEME_SCALARS.to_u16(), pad: 0u16 })
+        si += 1u64
+    }
+}
+
+priv fn cmt_make_exact_raw_page(target_bytes: u64, span_count: u64) -> (Terminal, u64, std.bytes.Bytes) {
+    let cols: u64 = 80u64
+    let rcap: u64 = PAGE_CELLS / cols
+    let t: Terminal = Terminal.new(4u64, cols)
+    t.feed_str("exact-boundary\r\n")
+    let pid: u64 = t.primary.pages.ring[t.primary.pages.ring_head & t.primary.pages.ring_mask].to_u64()
+    cmt_populate_graphemes(mut t.primary.pages.pages[pid], span_count)
+    let probe: std.bytes.Bytes = std.bytes.Bytes.new()
+    let .Some(_) = t.primary.pages.pages[pid].links.intern_and_bind(0u32, "", "x") else {
+        assert false
+        return (t, pid, probe)
+    }
+    cm_encode_page_raw(t.primary.pages.pages[pid], cols, rcap, mut probe)
+    let with_one: u64 = probe.len()
+    assert with_one <= target_bytes
+    let uri_len: u64 = target_bytes - with_one + 1u64
+    let uri_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(uri_len)
+    let i: u64 = 0u64
+    while i < uri_len {
+        uri_buf.push_byte(120u8)
+        i += 1u64
+    }
+    let uri: str = uri_buf.to_str() ?? ""
+    assert uri.len() == uri_len
+    t.primary.pages.pages[pid].links = LinkPool.new()
+    let .Some(_) = t.primary.pages.pages[pid].links.intern_and_bind(0u32, "", uri) else {
+        assert false
+        return (t, pid, probe)
+    }
+    let c0: u64 = std.buf.get<u64>(t.primary.pages.pages[pid].cells, 0u64)
+    std.buf.set<u64>(mut t.primary.pages.pages[pid].cells, 0u64, c0 | CELL_HYPERLINK_BIT)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    cm_encode_page_raw(t.primary.pages.pages[pid], cols, rcap, mut raw)
+    assert raw.len() == target_bytes
+    (t, pid, raw)
+}
+
+priv fn cmt_rehead_frame(
+    opts: std.compress.zstd.EncodeOptions,
+    dict_id: u32,
+    compact: bool,
+    body: [u8],
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(body.len() + 18u64)
+    std.compress.zstd.write_frame_header(opts, dict_id, compact, mut out)
+    out.push_bytes(body)
+    out
+}
+
+test "cm_decode_page handles 4 MiB boundary, >4 MiB windowed frames, prior single-segment, and rejects invalid headers" {
+    let cols: u64 = 80u64
+    let rcap: u64 = PAGE_CELLS / cols
+    let win_4m: u64 = CM_ONESHOT_WINDOW_BYTES
+    let cscratch: std.compress.zstd.CompressScratch = std.compress.zstd.CompressScratch.new()
+    let enc_raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let enc_comp: Vec<u8> = Vec.new<u8>()
+    let dscratch: std.compress.zstd.DecompressScratch = std.compress.zstd.DecompressScratch.new()
+    let dec_raw: Vec<u8> = Vec.new<u8>()
+
+    // 1. Small page (baseline for scratch reuse and small-page 4 MiB windowed rejection).
+    let ts: Terminal = Terminal.new(4u64, cols)
+    ts.feed_str("small-page\r\n")
+    let spid: u64 = ts.primary.pages.ring[ts.primary.pages.ring_head & ts.primary.pages.ring_mask].to_u64()
+    let .Some(scold) = cm_encode_page(ts.primary.pages.pages[spid], cols, rcap, mut cscratch, mut enc_raw, mut enc_comp) else {
+        assert false
+        return
+    }
+    let sraw_len: u64 = scold.live_bytes
+    let sinfo: std.compress.zstd.FrameHeaderInfo = std.compress.zstd.inspect_frame_header(scold.data.view_of())?
+    assert sinfo.single_segment && sinfo.window == sraw_len
+    let sbody: [u8] = scold.data.view_of()[sinfo.header_len..scold.data.len()]
+    let swin4m: Vec<u8> = cmt_rehead_frame(
+        std.compress.zstd.EncodeOptions { window_log: 22u64, checksum: true, content_size: .Some(sraw_len) },
+        0u32,
+        false,
+        sbody,
+    )
+    cmt_assert_decode_err(
+        ColdPage { row_count: scold.row_count, cols, rows_cap: rcap, live_bytes: sraw_len, data: std.bytes.Bytes.from_vec(move swin4m) },
+        .DecompressFailed(.WindowTooLarge),
+    )
+
+    // 2. Real >4 MiB serialized page (65,535 max-width grapheme spans -> ~4.72 MiB > 4,718,592 B mantissa-1 window).
+    let tb: Terminal = Terminal.new(4u64, cols)
+    tb.feed_str("big-page\r\n")
+    let bpid: u64 = tb.primary.pages.ring[tb.primary.pages.ring_head & tb.primary.pages.ring_mask].to_u64()
+    cmt_populate_graphemes(mut tb.primary.pages.pages[bpid], MAX_PAGE_GRAPHEMES)
+    let braw: std.bytes.Bytes = std.bytes.Bytes.new()
+    cm_encode_page_raw(tb.primary.pages.pages[bpid], cols, rcap, mut braw)
+    let brc: u64 = tb.primary.pages.pages[bpid].row_count
+    assert braw.len() > 4_718_592u64 && braw.len() <= CM_MAX_RAW_PAGE_BYTES
+
+    let .Some(bcold) = cm_encode_page(tb.primary.pages.pages[bpid], cols, rcap, mut cscratch, mut enc_raw, mut enc_comp) else {
+        assert false
+        return
+    }
+    assert bcold.live_bytes == braw.len() && bcold.data.len() < braw.len()
+    let (binfo, bflen): (std.compress.zstd.FrameHeaderInfo, u64) = std.compress.zstd.scan_frame(bcold.data.view_of())?
+    assert bflen == bcold.data.len() && !binfo.single_segment && binfo.window == win_4m
+    assert binfo.has_checksum && binfo.dict_id == 0u32 && binfo.content_size == .Some(braw.len())
+
+    // Reuse one DecompressScratch + raw_buf across small -> >4 MiB windowed -> >4 MiB single-segment -> error -> small -> >4 MiB.
+    let _ = cm_decode_page(scold, mut dscratch, mut dec_raw)?
+    assert dec_raw.len() == sraw_len
+    let bdec: Page = cm_decode_page(bcold, mut dscratch, mut dec_raw)?
+    assert dec_raw.len() == braw.len()
+    assert bdec.graphemes.spans.len() == MAX_PAGE_GRAPHEMES
+    assert bdec.graphemes.scalars.len() == MAX_PAGE_GRAPHEMES * MAX_GRAPHEME_SCALARS
+    assert bdec.graphemes.scalars[0u64] == 0x1F600u32
+    assert bdec.graphemes.scalars[bdec.graphemes.scalars.len() - 1u64] == 0x1F70Fu32
+    let bcheck: std.bytes.Bytes = std.bytes.Bytes.new()
+    cm_encode_page_raw(bdec, cols, rcap, mut bcheck)
+    assert std.bytes.eq(bcheck.view_of(), braw.view_of())
+
+    // Prior single-segment >4 MiB frame (window == live_bytes) stays accepted and decodes identically.
+    let bbody: [u8] = bcold.data.view_of()[binfo.header_len..bcold.data.len()]
+    let bsingle_wire: Vec<u8> = cmt_rehead_frame(
+        std.compress.zstd.EncodeOptions { window_log: 23u64, checksum: true, content_size: .Some(braw.len()) },
+        0u32,
+        true,
+        bbody,
+    )
+    let bsingle_info: std.compress.zstd.FrameHeaderInfo = std.compress.zstd.inspect_frame_header(bsingle_wire.view_of())?
+    assert bsingle_info.single_segment && bsingle_info.window == braw.len()
+    let bsingle_cold: ColdPage = ColdPage {
+        row_count: brc,
+        cols,
+        rows_cap: rcap,
+        live_bytes: braw.len(),
+        data: std.bytes.Bytes.from_vec(move bsingle_wire),
+    }
+    let bsdec: Page = cm_decode_page(bsingle_cold, mut dscratch, mut dec_raw)?
+    assert dec_raw.len() == braw.len()
+    cm_encode_page_raw(bsdec, cols, rcap, mut bcheck)
+    assert std.bytes.eq(bcheck.view_of(), braw.view_of())
+
+    // Exact historical 13-byte single-segment >4 MiB frame (magic + 0xe4 + 8-byte LE FCS;
+    // write_frame_header emits the compact 9-byte 0xa4 form above).
+    let bhist_wire: Vec<u8> = Vec.with_capacity(13u64 + bbody.len())
+    bhist_wire.push_u32_le(std.compress.zstd.FRAME_MAGIC.to_u32())
+    bhist_wire.push(0xe4u8)
+    bhist_wire.push_u64_le(braw.len())
+    bhist_wire.push_bytes(bbody)
+    let (bhist_info, bhist_len): (std.compress.zstd.FrameHeaderInfo, u64) =
+        std.compress.zstd.scan_frame(bhist_wire.view_of())?
+    assert bhist_len == 13u64 + bbody.len() && bhist_wire[4u64] == 0xe4u8 && bhist_info.header_len == 13u64
+    assert bhist_info.single_segment && bhist_info.has_checksum && bhist_info.dict_id == 0u32
+    assert bhist_info.window == braw.len() && bhist_info.content_size == .Some(braw.len())
+    let bhist_cold: ColdPage = ColdPage {
+        row_count: brc,
+        cols,
+        rows_cap: rcap,
+        live_bytes: braw.len(),
+        data: std.bytes.Bytes.from_vec(move bhist_wire),
+    }
+    let bhdec: Page = cm_decode_page(bhist_cold, mut dscratch, mut dec_raw)?
+    assert dec_raw.len() == braw.len()
+    cm_encode_page_raw(bhdec, cols, rcap, mut bcheck)
+    assert std.bytes.eq(bcheck.view_of(), braw.view_of())
+
+    // Failed decode resets reused scratch and raw_buf before subsequent small and >4 MiB decodes.
+    let bflip: std.bytes.Bytes = cmt_clone_bytes(bcold.data)
+    let blast: u64 = bflip.len() - 1u64
+    bflip.set(blast, bflip.byte(blast) ^ 0x01u8)
+    let flip_err: Option<PageDecodeError> = try {
+        let _ = cm_decode_page(
+            ColdPage { row_count: brc, cols, rows_cap: rcap, live_bytes: braw.len(), data: move bflip },
+            mut dscratch,
+            mut dec_raw,
+        )?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    assert flip_err == .Some(.DecompressFailed(.ChecksumMismatch))
+    assert dec_raw.len() == 0u64
+    let _ = cm_decode_page(scold, mut dscratch, mut dec_raw)?
+    assert dec_raw.len() == sraw_len
+    let _ = cm_decode_page(bcold, mut dscratch, mut dec_raw)?
+    assert dec_raw.len() == braw.len()
+
+    // Header validator rejection cases on >4 MiB windowed frames.
+    // Smaller windows (128 KiB, 2 MiB) -> CorruptHeader.
+    for bad_wl in [17u64, 21u64] {
+        let w: Vec<u8> = cmt_rehead_frame(
+            std.compress.zstd.EncodeOptions { window_log: bad_wl, checksum: true, content_size: .Some(braw.len()) },
+            0u32,
+            false,
+            bbody,
+        )
+        let fi: std.compress.zstd.FrameHeaderInfo = std.compress.zstd.inspect_frame_header(w.view_of())?
+        assert !fi.single_segment && fi.window == (1u64 << bad_wl)
+        cmt_assert_decode_err(
+            ColdPage { row_count: brc, cols, rows_cap: rcap, live_bytes: braw.len(), data: std.bytes.Bytes.from_vec(move w) },
+            .CorruptHeader,
+        )
+    }
+    // Non-power-of-two window just above 4 MiB (log 22 mantissa 1 = 4,718,592 <= live_bytes) -> CorruptHeader.
+    let w_mant: Vec<u8> = cmt_rehead_frame(
+        std.compress.zstd.EncodeOptions { window_log: 22u64, checksum: true, content_size: .Some(braw.len()) },
+        0u32,
+        false,
+        bbody,
+    )
+    w_mant[5u64] = 0x61u8
+    let fm: std.compress.zstd.FrameHeaderInfo = std.compress.zstd.inspect_frame_header(w_mant.view_of())?
+    assert !fm.single_segment && fm.window == 4_718_592u64 && fm.window <= braw.len()
+    cmt_assert_decode_err(
+        ColdPage { row_count: brc, cols, rows_cap: rcap, live_bytes: braw.len(), data: std.bytes.Bytes.from_vec(move w_mant) },
+        .CorruptHeader,
+    )
+    // 8 MiB window when live_bytes is ~4.72 MiB (> max_window) -> WindowTooLarge.
+    let w8_over: Vec<u8> = cmt_rehead_frame(
+        std.compress.zstd.EncodeOptions { window_log: 23u64, checksum: true, content_size: .Some(braw.len()) },
+        0u32,
+        false,
+        bbody,
+    )
+    cmt_assert_decode_err(
+        ColdPage { row_count: brc, cols, rows_cap: rcap, live_bytes: braw.len(), data: std.bytes.Bytes.from_vec(move w8_over) },
+        .DecompressFailed(.WindowTooLarge),
+    )
+    // 8 MiB window when live_bytes is 9 MiB (<= max_window, within 16 MiB cap) -> CorruptHeader.
+    let w8_9m: Vec<u8> = Vec.with_capacity(24u64)
+    std.compress.zstd.write_frame_header(
+        std.compress.zstd.EncodeOptions { window_log: 23u64, checksum: true, content_size: .Some(9_000_000u64) },
+        0u32,
+        false,
+        mut w8_9m,
+    )
+    // Minimal last RLE block (size 1) + 4-byte checksum placeholder so scan_frame reaches the window-shape guard.
+    w8_9m.push_bytes([0x0bu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+    let (f8_9m, l8_9m): (std.compress.zstd.FrameHeaderInfo, u64) = std.compress.zstd.scan_frame(w8_9m.view_of())?
+    assert l8_9m == w8_9m.len() && !f8_9m.single_segment && f8_9m.window == 8_388_608u64
+    cmt_assert_decode_err(
+        ColdPage { row_count: brc, cols, rows_cap: rcap, live_bytes: 9_000_000u64, data: std.bytes.Bytes.from_vec(move w8_9m) },
+        .CorruptHeader,
+    )
+    // Missing checksum, missing content_size, nonzero dict_id, mismatched content_size, trailing byte.
+    let w_nock: Vec<u8> = cmt_rehead_frame(
+        std.compress.zstd.EncodeOptions { window_log: 22u64, checksum: false, content_size: .Some(braw.len()) },
+        0u32,
+        false,
+        bbody[0u64..(bbody.len() - 4u64)],
+    )
+    cmt_assert_decode_err(
+        ColdPage { row_count: brc, cols, rows_cap: rcap, live_bytes: braw.len(), data: std.bytes.Bytes.from_vec(move w_nock) },
+        .CorruptHeader,
+    )
+    let w_nosz: Vec<u8> = cmt_rehead_frame(
+        std.compress.zstd.EncodeOptions { window_log: 22u64, checksum: true, content_size: .None },
+        0u32,
+        false,
+        bbody,
+    )
+    cmt_assert_decode_err(
+        ColdPage { row_count: brc, cols, rows_cap: rcap, live_bytes: braw.len(), data: std.bytes.Bytes.from_vec(move w_nosz) },
+        .CorruptHeader,
+    )
+    let w_dict: Vec<u8> = cmt_rehead_frame(
+        std.compress.zstd.EncodeOptions { window_log: 22u64, checksum: true, content_size: .Some(braw.len()) },
+        1u32,
+        false,
+        bbody,
+    )
+    cmt_assert_decode_err(
+        ColdPage { row_count: brc, cols, rows_cap: rcap, live_bytes: braw.len(), data: std.bytes.Bytes.from_vec(move w_dict) },
+        .CorruptHeader,
+    )
+    let w_badsz: Vec<u8> = cmt_rehead_frame(
+        std.compress.zstd.EncodeOptions { window_log: 22u64, checksum: true, content_size: .Some(braw.len() - 1u64) },
+        0u32,
+        false,
+        bbody,
+    )
+    cmt_assert_decode_err(
+        ColdPage { row_count: brc, cols, rows_cap: rcap, live_bytes: braw.len(), data: std.bytes.Bytes.from_vec(move w_badsz) },
+        .CorruptHeader,
+    )
+    let btrail: std.bytes.Bytes = cmt_clone_bytes(bcold.data)
+    btrail.push_byte(0u8)
+    cmt_assert_decode_err(
+        ColdPage { row_count: brc, cols, rows_cap: rcap, live_bytes: braw.len(), data: move btrail },
+        .TrailingBytes,
+    )
+
+    // Terminal read-only and in-place materialization paths round-trip the >4 MiB windowed ColdPage cleanly.
+    let ref_rows: Vec<RowSnapshot> = tb.snapshot().rows
+    tb.primary.pages.pages[bpid].release_buffers()
+    tb.primary.pages.pages[bpid].storage = .Cold(move bcold)
+    tb.primary.pages.cold_count = 1u64
+    assert tb.row_text(0u64) == "big-page"
+    assert tb.find_all("big-page").len() == 1u64
+    assert tb.snapshot().rows == ref_rows
+    assert tb.scrollback_stats().decode_failures == 0u64
+    tb.decompress_all_scrollback()
+    assert tb.scrollback_stats().decode_failures == 0u64
+    assert tb.primary.pages.pages[bpid].graphemes.spans.len() == MAX_PAGE_GRAPHEMES
+    assert tb.primary.pages.pages[bpid].graphemes.scalars[MAX_PAGE_GRAPHEMES * MAX_GRAPHEME_SCALARS - 1u64] == 0x1F70Fu32
+
+    // 3. Exact 4 MiB (4,194,304 B) vs 4 MiB + 1 (4,194,305 B) valid serialized pages.
+    let (t4, p4, r4): (Terminal, u64, std.bytes.Bytes) = cmt_make_exact_raw_page(win_4m, 58_000u64)
+    let .Some(c4) = cm_encode_page(t4.primary.pages.pages[p4], cols, rcap, mut cscratch, mut enc_raw, mut enc_comp) else {
+        assert false
+        return
+    }
+    let i4: std.compress.zstd.FrameHeaderInfo = std.compress.zstd.inspect_frame_header(c4.data.view_of())?
+    assert i4.single_segment && i4.window == win_4m && c4.live_bytes == win_4m
+    let d4: Page = cm_decode_page(c4, mut dscratch, mut dec_raw)?
+    assert dec_raw.len() == win_4m && d4.graphemes.spans.len() == 58_000u64
+    // Windowed 4 MiB frame at exact live_bytes == 4 MiB is rejected (must be single-segment for <= 4 MiB).
+    let w4_bad: Vec<u8> = cmt_rehead_frame(
+        std.compress.zstd.EncodeOptions { window_log: 22u64, checksum: true, content_size: .Some(win_4m) },
+        0u32,
+        false,
+        c4.data.view_of()[i4.header_len..c4.data.len()],
+    )
+    cmt_assert_decode_err(
+        ColdPage { row_count: c4.row_count, cols, rows_cap: rcap, live_bytes: win_4m, data: std.bytes.Bytes.from_vec(move w4_bad) },
+        .CorruptHeader,
+    )
+    let _ = r4.len()
+
+    let (t41, p41, r41): (Terminal, u64, std.bytes.Bytes) = cmt_make_exact_raw_page(win_4m + 1u64, 58_000u64)
+    let .Some(c41) = cm_encode_page(t41.primary.pages.pages[p41], cols, rcap, mut cscratch, mut enc_raw, mut enc_comp) else {
+        assert false
+        return
+    }
+    let i41: std.compress.zstd.FrameHeaderInfo = std.compress.zstd.inspect_frame_header(c41.data.view_of())?
+    assert !i41.single_segment && i41.window == win_4m && c41.live_bytes == win_4m + 1u64
+    let d41: Page = cm_decode_page(c41, mut dscratch, mut dec_raw)?
+    assert dec_raw.len() == win_4m + 1u64
+    cm_encode_page_raw(d41, cols, rcap, mut bcheck)
+    assert std.bytes.eq(bcheck.view_of(), r41.view_of())
+}

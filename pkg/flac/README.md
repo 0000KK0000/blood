@@ -15,8 +15,11 @@ channel. A count of zero means unknown. The probe skips optional metadata in pla
 it checks the block directory, padding, seek table length and comment lengths
 without decoding tags or audio.
 
-`flac.decode` returns signed, interleaved little-endian PCM. Each sample takes one
-(signed `i8`, `[-128, 127]`), two (`i16`), or three (`i24`) bytes in standard FLAC
+`flac.decode` returns signed, interleaved little-endian PCM. Each sample occupies
+`ceil(bits_per_sample / 8)` bytes — one (`4–8` bits, signed `i8`), two (`9–16` bits,
+`i16`), three (`17–24` bits, `i24`), or four (`25–32` bits, `i32`) — with
+non-byte-multiple depths sign-extended to the next whole byte (matching the
+RFC 9639 §8.2 MD5 input layout), in standard FLAC
 encoded channel order (RFC 9639 §9.1.3; `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` in
 Vorbis comments is not parsed, §8.6.2). `audio.format.frame_bytes()` gives this
 stride. The byte limit applies
@@ -24,16 +27,20 @@ to decoded PCM, including streams with an unknown sample count. The decoder also
 uses up to one block of scratch per channel. `flac.decode_into(file, byte_limit,
 mut pcm)` reuses a `Vec<u8>` and returns the format. The vector is empty on error.
 
-- **Input:** one `fLaC` stream, 8-, 16-, or 24-bit with one to eight channels and a constant format
+- **Input:** one `fLaC` stream, 4–32 bits per sample with one to eight channels and a constant format
   and a nonzero sample rate. Both fixed and variable block sizes work, including
   the earlier sample-number convention in RFC 9639 Appendix B.1. The decoder
   handles constant, verbatim, fixed and LPC subframes, partitioned Rice coding
-  with both parameter widths, escape codes, wasted bits and stereo decorrelation.
+  with both parameter widths, escape codes, wasted bits and stereo decorrelation
+  (including 33-bit side subframes for 32-bit stereo).
   It checks frame numbering, block and frame sizes, header and frame CRCs, and
   the STREAMINFO sample count and MD5 when present.
-- **Output:** supply one or more complete signed 8-, 16-, or 24-bit PCM frames
-  across one to eight channels (in standard FLAC channel order; 8-bit is signed
-  `[-128, 127]`, and stereo uses decorrelation while 3–8 channels code
+- **Output:** supply one or more complete signed 4–32-bit PCM frames across one
+  to eight channels (in standard FLAC channel order, sign-extended to
+  `ceil(bits_per_sample / 8)` little-endian bytes inside
+  `[-2^(bits-1), 2^(bits-1) - 1]`; out-of-range samples fail with
+  `Error.InvalidInput` without modifying encoder state; 4–8-bit PCM is signed,
+  not unsigned, and stereo uses decorrelation while 3–8 channels code
   independently). The encoder writes STREAMINFO
   with the sample count and MD5, then blocks of 4,096 samples per channel with
   a possibly shorter final block. It selects constant, verbatim, fixed (orders
@@ -56,9 +63,12 @@ mut pcm)` reuses a `Vec<u8>` and returns the format. The vector is empty on erro
   that divide the block and leave at least 16 samples per partition. It falls
   back to one partition when none qualifies and may choose a coarser partition
   from that search. The full 20-bit sample rate is available through
-  STREAMINFO. Some rates are outside the FLAC streamable subset. Re-encoding supported 8-, 16-, or 24-bit
-  streams (1–8 channels) preserves the samples; tags and artwork are
-  omitted.
+  STREAMINFO. Depths `{8, 12, 16, 20, 24, 32}` emit explicit RFC 9639 §9.1.4
+  frame-header codes (`0b001`, `0b010`, `0b100`, `0b101`, `0b110`, `0b111`);
+  other 4–31-bit depths emit `0b000` (inherit from STREAMINFO) and, like some
+  sample rates, sit outside the FLAC streamable subset (RFC 9639 §7).
+  Re-encoding any supported 4–32-bit stream (1–8 channels) preserves the
+  samples; tags and artwork are omitted.
 
 For standalone frames extracted from a container, construct a reusable `flac.Decoder`
 with `Decoder.from_streaminfo` (raw 34-byte STREAMINFO body),
@@ -85,8 +95,7 @@ without modifying encoder state. `streaminfo()` (34 bytes), `stream_header()`
 `CodecPrivate`), and `dfla()` (42 bytes, ISO BMFF `dfLa` full-box payload, RFC
 9639 §10.3) return the header reflecting all frames encoded so far (with
 `min_frame`, `max_frame`, `total`, and the MD5 signature zero before the first
-frame) without mutating the encoder. Prepending `stream_header()` to the
+frame) without mutating the encoder. Prepending `stream_header()` (after encoding the final frame) to the
 concatenated frames matches `flac.encode` byte-for-byte.
 
-Container parsing, seeking, sample-rate conversion, and other bit depths (such
-as 12-, 20-, or 32-bit) are outside this API.
+Container parsing, seeking, and sample-rate conversion are outside this API.

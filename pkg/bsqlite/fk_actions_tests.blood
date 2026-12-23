@@ -751,3 +751,116 @@ test "deferred FK DebtRepair maps work past SM_SMALL_MAX with a non-zero SipKey 
         assert statement_run(mut db, "PRAGMA foreign_key_check")? == .Done
     }
 }
+
+test "incoming FK checks and actions on parent DELETE and UPDATE seek WITHOUT ROWID PK prefixes and certified child indexes (#835)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("fk-incoming-idx-835")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // 1. O(log N) page-request proof for parent DELETE with WITHOUT ROWID child PK prefix AND rowid child index vs unindexed child.
+        let db = Database.open_rw("$dir/fk.db")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            PRAGMA page_size = 512;
+            PRAGMA foreign_keys = ON;
+            CREATE TABLE p_wr(id INTEGER PRIMARY KEY) STRICT;
+            CREATE TABLE c_wr(parent_id INTEGER NOT NULL REFERENCES p_wr(id), pos INTEGER NOT NULL, pad TEXT NOT NULL, PRIMARY KEY(parent_id, pos)) STRICT, WITHOUT ROWID;
+            CREATE TABLE p_rw(id INTEGER PRIMARY KEY) STRICT;
+            CREATE TABLE c_rw(id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES p_rw(id), pos INTEGER NOT NULL, pad TEXT NOT NULL) STRICT;
+            CREATE INDEX c_rw_pid ON c_rw(parent_id, pos);
+            CREATE TABLE p_un(id INTEGER PRIMARY KEY) STRICT;
+            CREATE TABLE c_un(id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL REFERENCES p_un(id), pad TEXT NOT NULL) STRICT;
+            BEGIN;
+        """)?
+        let pad64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        for i in 1i64..801i64 {
+            let _ = db.exec_params("INSERT INTO p_wr VALUES (?)", [.Int(i)])?
+            if i < 799 {
+                let _ = db.exec_params("INSERT INTO c_wr VALUES (?, 0, ?)", [.Int(i), .Text(std.bytes.of_str(pad64))])?
+            }
+            let _ = db.exec_params("INSERT INTO p_rw VALUES (?)", [.Int(i)])?
+            if i < 798 {
+                let _ = db.exec_params("INSERT INTO c_rw VALUES (?, ?, 0, ?)", [.Int(i), .Int(i), .Text(std.bytes.of_str(pad64))])?
+            }
+            let _ = db.exec_params("INSERT INTO p_un VALUES (?)", [.Int(i)])?
+            if i < 799 {
+                let _ = db.exec_params("INSERT INTO c_un VALUES (?, ?, ?)", [.Int(i), .Int(i), .Text(std.bytes.of_str(pad64))])?
+            }
+        }
+        let _ = db.exec("COMMIT")?
+
+        // Existing child blocks parent DELETE (NO ACTION); absent child succeeds in O(log N) requests.
+        assert (try db.exec_params("DELETE FROM p_wr WHERE id = ?", [.Int(10)])) is .Err(.Constraint)
+        let q0 = db.session.pager.requests
+        let _ = db.exec_params("DELETE FROM p_wr WHERE id = ?", [.Int(800)])?
+        let wr_fk_reqs = db.session.pager.requests - q0
+
+        // Rowid child: first parent DELETE certifies c_rw_pid once; second parent DELETE runs in O(log N) requests.
+        assert (try db.exec_params("DELETE FROM p_rw WHERE id = ?", [.Int(10)])) is .Err(.Constraint)
+        let _ = db.exec_params("DELETE FROM p_rw WHERE id = ?", [.Int(799)])?
+        let q1 = db.session.pager.requests
+        let _ = db.exec_params("DELETE FROM p_rw WHERE id = ?", [.Int(800)])?
+        let rw_fk_reqs = db.session.pager.requests - q1
+
+        let q2 = db.session.pager.requests
+        let _ = db.exec_params("DELETE FROM p_un WHERE id = ?", [.Int(800)])?
+        let un_fk_reqs = db.session.pager.requests - q2
+
+        assert wr_fk_reqs * 4 < un_fk_reqs
+        assert rw_fk_reqs * 4 < un_fk_reqs
+
+        // 2. FK actions (RESTRICT, CASCADE, SET NULL, SET DEFAULT), multi-column composite FK, NULL exemption,
+        //    self-referencing WITHOUT ROWID FK, partial child index safety control, and mismatched collation safety control.
+        let _ = db.exec("""
+            CREATE TABLE par_act(a INT NOT NULL, b TEXT NOT NULL, PRIMARY KEY(a, b));
+            CREATE TABLE ch_casc(a INT NOT NULL, b TEXT NOT NULL, seq INT NOT NULL, PRIMARY KEY(a, b, seq), FOREIGN KEY(a, b) REFERENCES par_act(a, b) ON DELETE CASCADE ON UPDATE CASCADE) WITHOUT ROWID;
+            CREATE TABLE ch_null(id INTEGER PRIMARY KEY, a INT, b TEXT, FOREIGN KEY(a, b) REFERENCES par_act(a, b) ON DELETE SET NULL ON UPDATE CASCADE);
+            CREATE INDEX ch_null_ab ON ch_null(a, b);
+            CREATE TABLE ch_dflt(id INTEGER PRIMARY KEY, a INT DEFAULT 0, b TEXT DEFAULT 'root', FOREIGN KEY(a, b) REFERENCES par_act(a, b) ON DELETE SET DEFAULT);
+            CREATE INDEX ch_dflt_ab ON ch_dflt(a, b);
+            INSERT INTO par_act VALUES(0, 'root'), (1, 'x'), (2, 'y');
+            INSERT INTO ch_casc VALUES(1, 'x', 1), (1, 'x', 2), (2, 'y', 1);
+            INSERT INTO ch_null VALUES(10, 1, 'x'), (11, NULL, 'x'), (12, 2, 'y');
+            INSERT INTO ch_dflt VALUES(20, 2, 'y');
+        """)?
+        let _ = db.exec("UPDATE par_act SET a = 9 WHERE a = 1 AND b = 'x'")?
+        assert connection_int(mut db, "SELECT count(*) FROM ch_casc WHERE a = 9 AND b = 'x'")? == 2
+        assert connection_int(mut db, "SELECT count(*) FROM ch_null WHERE a = 9 AND b = 'x'")? == 1
+        let _ = db.exec("DELETE FROM par_act WHERE a = 9 AND b = 'x'")?
+        assert connection_int(mut db, "SELECT count(*) FROM ch_casc")? == 1
+        assert connection_int(mut db, "SELECT count(*) FROM ch_null WHERE a IS NULL")? == 2
+        let _ = db.exec("DELETE FROM par_act WHERE a = 2 AND b = 'y'")?
+        assert connection_int(mut db, "SELECT count(*) FROM ch_casc")? == 0
+        assert connection_int(mut db, "SELECT a FROM ch_dflt WHERE id = 20")? == 0
+
+        let _ = db.exec("""
+            CREATE TABLE self_wr(pid INT NOT NULL, id INT NOT NULL UNIQUE, PRIMARY KEY(pid, id), FOREIGN KEY(pid) REFERENCES self_wr(id) ON DELETE CASCADE) WITHOUT ROWID;
+            INSERT INTO self_wr VALUES(1, 1), (1, 2), (2, 3), (4, 4);
+            DELETE FROM self_wr WHERE id = 1;
+        """)?
+        assert connection_int(mut db, "SELECT count(*) FROM self_wr")? == 1
+        assert connection_int(mut db, "SELECT id FROM self_wr")? == 4
+
+        let _ = db.exec("""
+            CREATE TABLE p_part(id INTEGER PRIMARY KEY);
+            CREATE TABLE c_part(id INTEGER PRIMARY KEY, pid INT REFERENCES p_part(id) ON DELETE RESTRICT, active INT);
+            CREATE INDEX ic_part ON c_part(pid) WHERE active = 1;
+            INSERT INTO p_part VALUES(10), (20);
+            INSERT INTO c_part VALUES(1, 10, 0);
+        """)?
+        assert (try db.exec("DELETE FROM p_part WHERE id = 10")) is .Err(.Constraint)
+        let _ = db.exec("DELETE FROM p_part WHERE id = 20")?
+        assert connection_int(mut db, "SELECT count(*) FROM p_part")? == 1
+
+        let _ = db.exec("""
+            CREATE TABLE p_nc(k TEXT COLLATE NOCASE, PRIMARY KEY(k));
+            CREATE TABLE c_nc(id INTEGER PRIMARY KEY, k TEXT REFERENCES p_nc(k) ON DELETE RESTRICT);
+            CREATE INDEX ic_bin ON c_nc(k COLLATE BINARY);
+            INSERT INTO p_nc VALUES('Alpha');
+            INSERT INTO c_nc VALUES(1, 'ALPHA');
+        """)?
+        assert (try db.exec("DELETE FROM p_nc WHERE k = 'Alpha'")) is .Err(.Constraint)
+        assert statement_run(mut db, "PRAGMA foreign_key_check")? == .Done
+    }
+}

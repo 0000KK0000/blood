@@ -590,22 +590,130 @@ static int blood_android_pending_keyboard_action(const BloodAndroidHost *host) {
         host->stopped);
 }
 
+static bool blood_android_jni_clear_exception(JNIEnv *env) {
+    if (!(*env)->ExceptionCheck(env)) return false;
+    (*env)->ExceptionClear(env);
+    return true;
+}
+
+static void blood_android_jni_delete_local(JNIEnv *env, jobject object) {
+    if (object != NULL) (*env)->DeleteLocalRef(env, object);
+}
+
+static jmethodID blood_android_jni_method(
+    JNIEnv *env, jobject object, const char *name, const char *signature) {
+    jclass clazz = (*env)->GetObjectClass(env, object);
+    if (blood_android_jni_clear_exception(env) || clazz == NULL) {
+        blood_android_jni_delete_local(env, clazz);
+        return NULL;
+    }
+    jmethodID method = (*env)->GetMethodID(env, clazz, name, signature);
+    bool failed = blood_android_jni_clear_exception(env) || method == NULL;
+    blood_android_jni_delete_local(env, clazz);
+    return failed ? NULL : method;
+}
+
+static JNIEnv *blood_android_jni_env(ANativeActivity *activity, bool *attached) {
+    *attached = false;
+    if (activity->env != NULL) return activity->env;
+    JavaVM *vm = activity->vm;
+    if (vm == NULL) return NULL;
+    void *raw = NULL;
+    jint rc = (*vm)->GetEnv(vm, &raw, JNI_VERSION_1_6);
+    if (rc == JNI_OK) return (JNIEnv *)raw;
+    if (rc != JNI_EDETACHED) return NULL;
+    JNIEnv *env = NULL;
+    if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return NULL;
+    if (env == NULL) {
+        (void)(*vm)->DetachCurrentThread(vm);
+        return NULL;
+    }
+    *attached = true;
+    return env;
+}
+
+// NativeActivity's content view is not the input method's served view. Request the IME
+// on the window DecorView instead, and use its window token when hiding.
+static bool blood_android_jni_keyboard(ANativeActivity *activity, JNIEnv *env, bool show) {
+    bool ok = false;
+    jobject imm = NULL;
+    jobject window = NULL;
+    jobject decor = NULL;
+    jobject token = NULL;
+    jstring service = NULL;
+    jmethodID method = blood_android_jni_method(
+        env, activity->clazz, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+    if (method == NULL) goto done;
+    service = (*env)->NewStringUTF(env, "input_method");
+    if (blood_android_jni_clear_exception(env) || service == NULL) goto done;
+    imm = (*env)->CallObjectMethod(env, activity->clazz, method, service);
+    if (blood_android_jni_clear_exception(env) || imm == NULL) goto done;
+
+    method = blood_android_jni_method(
+        env, activity->clazz, "getWindow", "()Landroid/view/Window;");
+    if (method == NULL) goto done;
+    window = (*env)->CallObjectMethod(env, activity->clazz, method);
+    if (blood_android_jni_clear_exception(env) || window == NULL) goto done;
+    method = blood_android_jni_method(env, window, "getDecorView", "()Landroid/view/View;");
+    if (method == NULL) goto done;
+    decor = (*env)->CallObjectMethod(env, window, method);
+    if (blood_android_jni_clear_exception(env) || decor == NULL) goto done;
+
+    if (show) {
+        method = blood_android_jni_method(
+            env, imm, "showSoftInput", "(Landroid/view/View;I)Z");
+        if (method == NULL) goto done;
+        jboolean shown = (*env)->CallBooleanMethod(env, imm, method, decor, (jint)0);
+        if (blood_android_jni_clear_exception(env)) goto done;
+        ok = shown == JNI_TRUE;
+    } else {
+        method = blood_android_jni_method(
+            env, decor, "getWindowToken", "()Landroid/os/IBinder;");
+        if (method == NULL) goto done;
+        token = (*env)->CallObjectMethod(env, decor, method);
+        if (blood_android_jni_clear_exception(env) || token == NULL) goto done;
+        method = blood_android_jni_method(
+            env, imm, "hideSoftInputFromWindow", "(Landroid/os/IBinder;I)Z");
+        if (method == NULL) goto done;
+        jboolean hidden = (*env)->CallBooleanMethod(env, imm, method, token, (jint)0);
+        if (blood_android_jni_clear_exception(env)) goto done;
+        ok = hidden == JNI_TRUE;
+    }
+
+done:
+    blood_android_jni_delete_local(env, token);
+    blood_android_jni_delete_local(env, decor);
+    blood_android_jni_delete_local(env, window);
+    blood_android_jni_delete_local(env, imm);
+    blood_android_jni_delete_local(env, service);
+    return ok;
+}
+
 // Caller must hold a pin on `host`. Returns true if showSoftInput or hideSoftInput ran.
 static bool blood_android_sync_keyboard(BloodAndroidHost *host) {
     int act = blood_android_pending_keyboard_action(host);
     if (act == 0) return false;
-    host->keyboard_open = (act > 0);
     host->keyboard_retry_show = false;
     if (act > 0) {
         host->keyboard_shown_in_tap = true;
     }
     ANativeActivity *activity = host->activity;
     host->keyboard_sync_in_flight = true;
-    if (act > 0) {
+    bool attached = false;
+    JNIEnv *env = activity->clazz != NULL ? blood_android_jni_env(activity, &attached) : NULL;
+    bool shown = true;
+    if (env != NULL) {
+        shown = blood_android_jni_keyboard(activity, env, act > 0);
+        if (attached) (void)(*activity->vm)->DetachCurrentThread(activity->vm);
+    } else if (act > 0) {
         ANativeActivity_showSoftInput(activity, ANATIVEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT);
     } else {
         ANativeActivity_hideSoftInput(activity, ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY);
     }
+    host->keyboard_open = act > 0 ? shown : false;
+    // A rejected request stays retryable through wants_keyboard on the next focus
+    // callback instead of leaving keyboard_open latched to a keyboard never shown.
+    host->keyboard_retry_show = act > 0 && !shown;
     host->keyboard_sync_in_flight = false;
     return true;
 }
@@ -1460,6 +1568,90 @@ static int blood_android_handle_motion(
     }
 }
 
+static uint32_t blood_android_map_mods(int32_t meta);
+
+// Android character key codes name the unshifted key. Keep this mapping ahead of the named-key
+// switch so ordinary text, shortcut chords, and releases all share one lowercase base key.
+static int32_t blood_android_base_character(int32_t key_code) {
+    if (key_code >= AKEYCODE_A && key_code <= AKEYCODE_Z) {
+        return 'a' + (key_code - AKEYCODE_A);
+    }
+    if (key_code >= AKEYCODE_0 && key_code <= AKEYCODE_9) {
+        return '0' + (key_code - AKEYCODE_0);
+    }
+    switch (key_code) {
+        case AKEYCODE_SPACE:         return UI_KEY_SPACE;
+        case AKEYCODE_GRAVE:         return '`';
+        case AKEYCODE_MINUS:         return '-';
+        case AKEYCODE_EQUALS:        return '=';
+        case AKEYCODE_LEFT_BRACKET:  return '[';
+        case AKEYCODE_RIGHT_BRACKET: return ']';
+        case AKEYCODE_BACKSLASH:     return '\\';
+        case AKEYCODE_SEMICOLON:     return ';';
+        case AKEYCODE_APOSTROPHE:    return '\'';
+        case AKEYCODE_SLASH:         return '/';
+        case AKEYCODE_COMMA:         return ',';
+        case AKEYCODE_PERIOD:        return '.';
+        case AKEYCODE_AT:            return '@';
+        case AKEYCODE_PLUS:          return '+';
+        case AKEYCODE_STAR:          return '*';
+        case AKEYCODE_POUND:         return '#';
+        default:                     return 0;
+    }
+}
+
+static int32_t blood_android_text_character(int32_t key_code, int32_t meta, int32_t base) {
+    bool shifted = (meta & AMETA_SHIFT_ON) != 0;
+    if (key_code >= AKEYCODE_A && key_code <= AKEYCODE_Z) {
+        bool caps = (meta & AMETA_CAPS_LOCK_ON) != 0;
+        return shifted != caps ? base - ('a' - 'A') : base;
+    }
+    if (!shifted) return base;
+    if (key_code >= AKEYCODE_0 && key_code <= AKEYCODE_9) {
+        static const char shifted_digits[] = ")!@#$%^&*(";
+        return shifted_digits[key_code - AKEYCODE_0];
+    }
+    switch (base) {
+        case '`':  return '~';
+        case '-':   return '_';
+        case '=':   return '+';
+        case '[':   return '{';
+        case ']':   return '}';
+        case '\\': return '|';
+        case ';':   return ':';
+        case '\'': return '"';
+        case '/':   return '?';
+        case ',':   return '<';
+        case '.':   return '>';
+        default:    return base;
+    }
+}
+
+static int blood_android_handle_character_key(
+    BloodAndroidHost *host, const AInputEvent *ev, uint32_t kind, int32_t base) {
+    int32_t key_code = AKeyEvent_getKeyCode(ev);
+    int32_t meta = AKeyEvent_getMetaState(ev);
+    uint32_t mods = blood_android_map_mods(meta);
+    if (kind == BLOOD_ANDROID_EV_KEY && AKeyEvent_getRepeatCount(ev) > 0) {
+        mods |= UI_MOD_REPEAT;
+    }
+    int32_t scan_code = AKeyEvent_getScanCode(ev);
+    uint64_t now_ns = blood_android_event_ns(AKeyEvent_getEventTime(ev));
+
+    // Space is a named key on every host. Other Ctrl/Meta/Alt chords are shortcuts, never text;
+    // their key is the lowercase unshifted character even when Shift is held.
+    bool shortcut = (mods & (UI_MOD_CMD | UI_MOD_CTRL | UI_MOD_OPT)) != 0u;
+    if (kind == BLOOD_ANDROID_EV_KEY_UP || base == UI_KEY_SPACE || shortcut) {
+        (void)blood_android_dispatch_pinned(
+            host, kind, mods, base, scan_code, now_ns, NULL, 0, false);
+    } else {
+        int32_t ch = blood_android_text_character(key_code, meta, base);
+        (void)blood_android_dispatch_pinned(
+            host, BLOOD_ANDROID_EV_TEXT, mods, 0, ch, now_ns, NULL, 0, false);
+    }
+    return 1;
+}
+
 static uint32_t blood_android_map_mods(int32_t meta) {
     uint32_t mods = 0u;
     // Match pkg/ui/window/core.blood (Ctrl -> UI_MOD_CMD, Meta -> UI_MOD_CTRL on non-Apple hosts).
@@ -1481,8 +1673,14 @@ static int blood_android_handle_key(BloodAndroidHost *host, const AInputEvent *e
         return 0;
     }
 
+    int32_t key_code = AKeyEvent_getKeyCode(ev);
+    int32_t base = blood_android_base_character(key_code);
+    if (base != 0) {
+        return blood_android_handle_character_key(host, ev, kind, base);
+    }
+
     int32_t wire_key = 0;
-    switch (AKeyEvent_getKeyCode(ev)) {
+    switch (key_code) {
         case AKEYCODE_ENTER:
         case AKEYCODE_NUMPAD_ENTER: wire_key = UI_KEY_ENTER; break;
         case AKEYCODE_TAB:          wire_key = UI_KEY_TAB; break;

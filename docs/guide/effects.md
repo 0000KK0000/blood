@@ -10,7 +10,7 @@
 
 ## Services and provide
 
-Roots (`main`, tests) wire `provide { L } { .. }`; helpers need authority for host services (`service_wiring`).
+Roots (`main`, tests) wire `provide { L } { .. }`, and `main` leaves what it provides itself out of its `needs`. Helpers need authority for host services (`service_wiring`).
 
 ```blood
 test "clock" {
@@ -18,14 +18,14 @@ test "clock" {
 }
 ```
 
-- One `provide` sorts deps and drops stateful layers LIFO. Wrapping layers (`layer S.Wrap: S needs { S }`) stack left to right when called with arguments (`W(2), W(3)`); bare names stack in a fixed order that ignores yours.
+- One `provide` sorts deps and drops stateful layers LIFO. Wrapping layers (`layer S.Wrap: S needs { S }`) stack left to right above the base regardless of base position (`provide { S.Live, S.Auth, S.Log }` puts `S.Log` closest to the body).
 - Single-service layers are bare (`S = L` disambiguates); `bundle B = { A, C }` groups layers; `provide { std.sys.Host }` is roots-only, lazy.
 - Layers take `view`/`move` state (`mut`: `layer_captures_borrow`), may declare `fails`, bind `let` steps, and register `defer`/`errdefer` calls (one direct non-generic call, no nested args; `errdefer` cannot fail); ops narrow/omit the op's `fails`.
 
 ## Failures, `?`, `??`, try/catch
 
 ```blood
-@derive(Copy) struct TooBig { n: u64 }
+@derive(Copy, Show) struct TooBig { n: u64 }
 
 fn checked(n: u64) -> u64 fails { TooBig } {
     if n > 100 { fail TooBig { n } } else { n }
@@ -35,13 +35,18 @@ fn use(x: u64) -> u64 {
     let a = try { checked(x)? } catch { TooBig { .. } => 100 }
     a + (checked(x) ?? 100)
 }
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    try { let _ = checked(200)?; 0 } catch { e => { std.sys.Stdio.eprintln("app: $e"); 1 } }
+}
 ```
 
 - `fail .NotFound`, `fail .Bad { code: 42 }`, `fail .Bad(42)` infer the type from the unique `fails` variant.
-- `?` propagates; on Option/Result values it early-returns `.None`/`.Err(e)` when the fn returns that enum. `??` defaults a failure or `.None` (right-associative).
+- `?` propagates; on Option/Result values it early-returns `.None`/`.Err(e)` when the fn returns that enum. `??` defaults a failure or `.None` (right-associative). `try f()`, or `try { .. }` with no `catch`, turns one error type into a `Result<T, E>`.
 - `try { .. } catch { .. }`: name an enum error's variant; `|` joins patterns, even across error types; cover every failure or end `_ => ?` / `_ => v`. `SilentCatch`/`EmptyCatchSwallow` warn on dropping catch-alls or `()`/`""` arms.
 - `catch` guards must be pure read-only: no assignment, mutation, move, `defer`, `fail`, or `needs` calls (`invalid_pattern_guard`).
 - `main` returns `()` or its `u8` exit status. Uncaught failures print `blood failure:` and exit 1; catch them to say more.
+- A last arm `e => ..` catches what the earlier arms leave. If that's one error type, `"$e"` prints it (with `Show`). If it's several, `e` can only be raised again (`fail e`), so give each type its own arm: `std.sys.IoError { path, kind } => ..`.
 
 ## defer and errdefer
 

@@ -341,9 +341,9 @@ pub fn std.rt.parent_binding_intact(parent: CancelToken) -> bool needs { Tasks }
 }
 
 /// One bounded round: whether child 2 saw child 3 start while it still held its own slot. Child 1
-/// is on a carrier before child 2 is queued, and the pause lets idle carriers park, so today the
-/// owner reaches child 2 first while it waits for a slot. Child 1 then ends, but its slot stays
-/// idle until child 2 gives up. Every wait is bounded, so a broken round ends too.
+/// is on a carrier before child 2 is queued, and the pause lets idle carriers park, so an owner
+/// that ran queued children while it waits for a slot would reach child 2 first, and the slot child
+/// 1 frees would stay idle until child 2 gives up. Every wait is bounded, so a broken round ends too.
 priv fn freed_slot_starts_third_child() -> bool needs { Tasks } {
     let c1_started = std.sync.WaitFlag.new()
     defer c1_started.close()
@@ -370,14 +370,278 @@ priv fn freed_slot_starts_third_child() -> bool needs { Tasks } {
     }
 }
 
-@skip("known concurrency gap: a bounded scope's owner runs a child inline while a freed slot sits idle")
-@tag("known-bug", "concurrency-repro")
 @timeout(ms: 2000)
-test "repro: scope(max_concurrency = 2) starts child 3 as soon as child 1 finishes without waiting on child 2" {
-    if std.rt.fibers_active() || std.rt.pool_width() < 2u64 { return }
+test "scope(max_concurrency = 2) starts child 3 as soon as child 1 finishes without waiting on child 2" {
+    if std.rt.fibers_active() { return }
     // A carrier can win the race for child 2 in one round, so a few rounds must all pass.
     let saw_c3: bool = provide { PoolTasks } {
+        // The owner and two children at once, and a thread left to start.
+        if Tasks.carrier_limit() < 4u64 { return }
         for _ in 0u64..8u64 { if !freed_slot_starts_third_child() { break false } } else { true }
     }
     assert saw_c3
+}
+
+/// `ask` a task and answer it from here, all inside a `defer`, as parallel cleanup does.
+priv fn shield_ask_in_defer(ask: std.sync.Channel<u64>) -> u64 needs { Tasks } {
+    let got: u64 = 0
+    {
+        defer {
+            scope {
+                let asker = fork { ask.recv() ?? 0 }
+                let _ = try sleep(std.time.millis(20))
+                let _ = ask.send(7)
+                got = asker.join_ok()
+            }
+        }
+    }
+    got
+}
+
+/// Whether a cancel made inside a `defer` ends the waits below it: a task's in a nested scope and the
+/// owner's. After that scope the `defer` again hears nothing from outside.
+priv fn shield_cancel_in_defer(idle: std.sync.Channel<u64>) -> bool needs { Tasks } {
+    let ended = false
+    {
+        defer {
+            scope {
+                let outer = scope_token()
+                scope {
+                    let waiter = fork { idle.recv() ?? 7 }
+                    let _ = try sleep(std.time.millis(20))
+                    outer.cancel()
+                    ended = waiter.join_ok() == 7 && scope_cancelled() && (idle.recv() ?? 7) == 7
+                }
+            }
+            ended = ended && !scope_cancelled()
+        }
+    }
+    ended
+}
+
+/// Whether a `with_timeout` inside a `defer` ends on its own deadline.
+priv fn shield_timeout_in_defer(idle: std.sync.Channel<u64>) -> bool needs { Tasks } {
+    let timed_out = false
+    {
+        defer {
+            timed_out = try {
+                let _ = with_timeout(std.time.millis(20)) { idle.recv() ?? 0 }
+                false
+            } catch { Timeout {} => true }
+        }
+    }
+    timed_out
+}
+
+@timeout(ms: 5000)
+test "a scope opened in a defer ignores a cancel from outside and hears its own" {
+    if std.rt.fibers_active() || !std.rt.rt_tls_has_ext512() { return }
+    let ask = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release<u64>(move ask)
+    let idle = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release<u64>(move idle)
+    provide { PoolTasks } {
+        scope {
+            scope_token().cancel()
+            assert shield_ask_in_defer(ask) == 7
+            assert shield_timeout_in_defer(idle) && shield_cancel_in_defer(idle)
+            // Outside the `defer` the cancel counts as before.
+            assert scope_cancelled() && (ask.recv() ?? 0) == 0
+        }
+    }
+}
+
+/// Child `i` of [[bounded_chain]]: whether the next one started while it ran.
+priv fn bounded_link(started: Vec<std.sync.WaitFlag>, i: u64) -> bool {
+    started[i].notify_all()
+    i + 1 == started.len() || started[i + 1].wait_timeout(5_000_000_000)
+}
+
+/// `n` children with two places. Each ends only once the next has started, so the owner has to fork
+/// one for every one that waits. Whether none waited in vain.
+priv fn bounded_chain(n: u64) -> bool needs { Tasks } {
+    let started: Vec<std.sync.WaitFlag> = Vec.with_capacity(n)
+    for _ in 0..n { started.push_linear(std.sync.WaitFlag.new()) }
+    let met = scope(max_concurrency = 2) {
+        let links: Vec<Task<bool, NoError>> = Vec.with_capacity(n)
+        for i in 0..n {
+            let link: Task<bool, NoError> = fork { bounded_link(started, i) }
+            links.push_linear(move link)
+        }
+        let met = true
+        for link in move links { met = link.join_ok() && met }
+        met
+    }
+    for flag in move started { flag.close() }
+    met
+}
+
+test "PoolTasks: children that wait for each other across max_concurrency = 2 all end" {
+    provide { PoolTasks } {
+        // Once no thread is left to start, an owner that waits for a place runs children itself.
+        if Tasks.carrier_limit() < 8 { return }
+        for _ in 0u64..20 {
+            assert bounded_chain(3)
+            assert bounded_chain(8)
+        }
+        let inside = scope {
+            let a = fork { bounded_chain(3) }
+            let b = fork { bounded_chain(8) }
+            let met_a = a.join_ok()
+            b.join_ok() && met_a
+        }
+        assert inside
+    }
+}
+
+priv fn bounded_branch(depth: u64) -> u64 needs { Tasks } { bounded_tree(depth) }
+
+/// Leaves of a tree of bounded scopes `depth` deep, three children each.
+priv fn bounded_tree(depth: u64) -> u64 needs { Tasks } {
+    if depth == 0 { return 1 }
+    scope(max_concurrency = 2) {
+        let a = fork { bounded_branch(depth - 1) }
+        let b = fork { bounded_branch(depth - 1) }
+        let c = fork { bounded_branch(depth - 1) }
+        let ab = a.join_ok() + b.join_ok()
+        ab + c.join_ok()
+    }
+}
+
+test "PoolTasks: bounded scopes nested six deep reach every leaf" {
+    provide { PoolTasks } { assert bounded_tree(6) == 729 }
+}
+
+test "PoolTasks: children of a bounded scope that block in a channel free their places as messages come" {
+    let asks = std.sync.Channel.new<u64>(0)
+    let ch = std.sync.Channel.new<u64>(1)
+    let sum = provide { PoolTasks } {
+        scope {
+            let feeder = fork {
+                for _ in 0u64..12 {
+                    if asks.recv_timeout(5_000_000_000) is .Ok(n) { let _ = ch.send(n) }
+                }
+            }
+            let sum = scope(max_concurrency = 3) {
+                let takers: Vec<Task<u64, NoError>> = Vec.with_capacity(12)
+                for i in 0u64..12 {
+                    let taker: Task<u64, NoError> = fork {
+                        let _ = asks.send(i + 1)
+                        match ch.recv_timeout(5_000_000_000) { .Ok(got) => got, .Err(_) => 0 }
+                    }
+                    takers.push_linear(move taker)
+                }
+                let sum = 0u64
+                for taker in move takers { sum = sum + taker.join_ok() }
+                sum
+            }
+            // Ends a feeder whose takers gave up.
+            std.sync.Channel.close(ch)
+            let _ = Task.join(move feeder)
+            sum
+        }
+    }
+    std.sync.Channel.release<u64>(move ch)
+    std.sync.Channel.release<u64>(move asks)
+    assert sum == 78
+}
+
+/// Cancels `token` a little after `started`, so an owner about to wait for a place does.
+priv fn cancel_after(started: std.sync.WaitFlag, token: CancelToken) needs { Tasks } {
+    let _ = started.wait_timeout(5_000_000_000)
+    let _ = try sleep(std.time.millis(2))
+    token.cancel()
+}
+
+/// The two children that hold both places end only when the scope is cancelled, by a task outside
+/// it, once the owner waits to fork the third.
+test "PoolTasks: cancelling a bounded scope whose owner waits for a place ends it" {
+    let started = std.sync.WaitFlag.new()
+    defer started.close()
+    let cancelled = std.sync.Atomic.new(0u64)
+    provide { PoolTasks } {
+        if Tasks.carrier_limit() < 4 { return }
+        scope {
+            let outer = scope_token()
+            let canceller = fork { cancel_after(started, outer) }
+            scope(max_concurrency = 2) {
+                let waits: Vec<Task<(), NoError>> = Vec.with_capacity(4)
+                for i in 0u64..4 {
+                    let wait: Task<(), NoError> = fork {
+                        if i == 1 { started.notify_all() }
+                        if std.rt.exchange_scope(.None).wait_timeout(5_000_000_000) { let _ = cancelled.fetch_add(1, std.sync.Ordering.AcqRel) }
+                    }
+                    waits.push_linear(move wait)
+                }
+                for wait in move waits { let _ = Task.join(move wait) }
+            }
+            let _ = Task.join(move canceller)
+        }
+    }
+    assert std.sync.Atomic.into_inner(move cancelled) == 4
+}
+
+/// Spins until `go` is set, a few seconds at most, then `more` rounds.
+priv fn spin_from(go: std.sync.Atomic<u32>, more: u64) {
+    for _ in 0u64..2_000_000_000 { if go.load(std.sync.Ordering.Acquire) != 0 { break } }
+    for i in 0..more { let _ = std.u64.black_box(i) }
+}
+
+/// Two children hold both places. As one ends the other forks a fourth onto the same scope, which
+/// may take the free place while the owner is already leaving its wait for it, and which ends only
+/// once the third has started. Whether it did: an owner that ran it could not fork the third.
+priv fn refilled_place_round(lag: u64) -> bool {
+    let go = std.sync.Atomic.new(0u32)
+    let third = std.sync.WaitFlag.new()
+    let met = std.sync.Atomic.new(0u32)
+    let frame = det_scope_enter(make_cancel_token(0, 0), .Some(2), 0x9e3779b97f4a7c15u64)
+    let _ = pool_fork_id(frame, || -> () { spin_from(go, 0) })
+    let _ = pool_fork_id(frame, || -> () {
+        spin_from(go, lag)
+        let _ = pool_fork_id(frame, || -> () {
+            if third.wait_timeout(200_000_000) { met.store(1, std.sync.Ordering.Release) }
+        })
+    })
+    go.store(1, std.sync.Ordering.Release)
+    let _ = pool_fork_id(frame, || -> () { third.notify_all() })
+    pool_scope_exit(frame)
+    third.close()
+    let _ = std.sync.Atomic.into_inner(move go)
+    std.sync.Atomic.into_inner(move met) == 1
+}
+
+test "PoolTasks: an owner whose freed place a child takes back does not run that child" {
+    if std.rt.fibers_active() { return }
+    let met = provide { PoolTasks } {
+        // Both spinning children and the owner run at once, and a thread is left to start.
+        if Tasks.carrier_limit() < 5 || Tasks.width() < 3 { return }
+        for i in 0u64..3_000 { if !refilled_place_round(i % 150) { break false } } else { true }
+    }
+    assert met
+}
+
+/// A short scope's frame goes while a child may still be waking its owner for a place it freed.
+test "PoolTasks: 100,000 tiny children with eight places and 5,000 short bounded scopes run each child once" {
+    let hits = std.sync.Atomic.new(0u64)
+    provide { PoolTasks } {
+        scope(max_concurrency = 8) {
+            let bumps: Vec<Task<(), NoError>> = Vec.with_capacity(100_000)
+            for _ in 0u64..100_000 {
+                let bump: Task<(), NoError> = fork { let _ = hits.fetch_add(1, std.sync.Ordering.AcqRel) }
+                bumps.push_linear(move bump)
+            }
+            for bump in move bumps { let _ = Task.join(move bump) }
+        }
+        for _ in 0u64..5_000 {
+            scope(max_concurrency = 2) {
+                let a = fork { let _ = hits.fetch_add(1, std.sync.Ordering.AcqRel) }
+                let b = fork { let _ = hits.fetch_add(1, std.sync.Ordering.AcqRel) }
+                let c = fork { let _ = hits.fetch_add(1, std.sync.Ordering.AcqRel) }
+                let _ = Task.join(move a)
+                let _ = Task.join(move b)
+                let _ = Task.join(move c)
+            }
+        }
+    }
+    assert std.sync.Atomic.into_inner(move hits) == 115_000
 }

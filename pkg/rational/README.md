@@ -41,8 +41,10 @@ and arbitrary-precision `std.bigint.BigInt` spill. `caps: []`, zero dependencies
 - **Text codecs:**
   - `parse(str)` / `parse_bytes([u8])` (`fails { std.Malformed, std.DivByZero }`): integers
     (`[+-]?digits`), fractions (`[+-]?digits/digits`, unsigned denominator), decimals (`0.25`, `.5`,
-    `5.`), and scientific notation (`1.25e-3`). Whitespace is rejected; exponents are capped at
-    `MAX_PARSE_EXP` (`1_000_000`) to prevent unbounded allocation.
+    `5.`), and scientific notation (`1.25e-3`). Whitespace is rejected; both the written
+    exponent and, for non-zero decimals, the shifted effective exponent `|exp - eff_frac_len|` (after
+    trimming trailing fractional zeros) are capped at `MAX_PARSE_EXP` (`1_000_000`) to prevent
+    unbounded allocation.
   - `to_str` (canonical `"num"` or `"num/den"`), `to_ratio_str` (always `"num/den"`),
     `to_decimal_str(scale)` (fixed-point rounded half-away-from-zero), `to_exact_decimal_str`
     (`.Some(str)` iff reduced `den = 2^a * 5^b`), `format_into`, `format_ratio_into`.
