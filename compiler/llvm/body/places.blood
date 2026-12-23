@@ -5,7 +5,7 @@ pub fn pos_origin(fe: FnEmitter) -> Option<u32> {
 }
 
 /// A staging slot that is one copy of a baked fixed array: filled once, whole, from register
-/// `reg`, which only a `LoadConstDef` of `def` defines and only that fill reads.
+/// `reg`, which only a `LoadConstDef` of `def` defines and only staged fills read.
 @derive(Copy)
 pub struct StagedConst { slot: u32, reg: u32, def: u32 }
 
@@ -19,17 +19,21 @@ priv fn has_baked_array(cd: BirConstDef, memo: EmitMemo) -> bool {
 }
 
 /// Every temp or local slot of `f` that copies a baked fixed array nothing writes again, moves out
-/// of or reads whole: one whole fill from a register bound only by a `LoadConstDef` and read only
-/// by that fill, every other mention an index read, a read-only `BufSlice`, or the slot's own
-/// drop. Such a copy earns nothing, so an index read or read-only slice reads the immutable
-/// `.rodata` global itself (one GEP, no `llvm.memcpy`) and the load, fill, drop and stack slot
-/// emit nothing. Baked buffers are static (`cap == 0`) and baked recursive cells are headerless
-/// read-only globals deep-copied when loaded as owned: a row copied out retains via its glue, and
-/// an owned buffer write copies it to the heap (pain #71, #95).
+/// of or reads whole: one whole fill from a register bound only by a `LoadConstDef` whose every
+/// read fills such a slot (for example both the reservation read and call argument slot of
+/// `TABLE[i].0 == group`), every other mention of each slot being an index read, a read-only
+/// `BufSlice`, a read-only indexed call place, or the slot's own drop. Such copies earn nothing,
+/// so every index read or read-only slice reads the immutable `.rodata` global itself (one GEP, no
+/// `llvm.memcpy`) and the load, fills, drops and stack slots emit nothing. Baked buffers are static
+/// (`cap == 0`) and baked recursive cells are headerless read-only globals deep-copied when loaded
+/// as owned: a row copied out retains via its glue, and an owned buffer write copies it to the heap
+/// (pain #71, #95).
 ///
 /// A `const` array assigned to a `mut` local is untouched: its slot is written again, so the local
-/// keeps its own stack copy. An interior-mutable array (atomics, cells) is never staged: `.rodata` is
-/// read-only, and a `Read` parameter of one takes a mutable pointer that skips the staged base.
+/// keeps its own stack copy (and if a `LoadConstDef` register feeds any non-staged slot or use,
+/// none of its fills are staged). An interior-mutable array (atomics, cells) is never staged:
+/// `.rodata` is read-only, and a `Read` parameter of one takes a mutable pointer that skips the
+/// staged base.
 pub fn staged_consts(f: BirFunction, m: BirModule, memo: EmitMemo) -> Vec<StagedConst> fails { BodyGap } {
     if m.consts.len() == 0 || f.slots.len() == 0 { return [] }
     let is_mod = memo.mode is LlvmEmitMode.Module
@@ -46,20 +50,32 @@ pub fn staged_consts(f: BirFunction, m: BirModule, memo: EmitMemo) -> Vec<Staged
     }
     if !has_arr_const { return [] }
     if !is_mod && const_trap(m) is Option.Some { return [] }
-    let fills: Vec<u64> = Vec.filled(f.slots.len(), 0u64)
-    let srcs: Vec<u32> = Vec.filled(f.slots.len(), 0u32)
-    let ok: Vec<bool> = Vec.filled(f.slots.len(), true)
-    let indexed: Vec<bool> = Vec.filled(f.slots.len(), false)
-    let defs: Vec<u64> = Vec.filled(f.reg_types.len(), 0u64)
-    let reads: Vec<u64> = Vec.filled(f.reg_types.len(), 0u64)
-    let consts: Vec<Option<u32>> = Vec.filled(f.reg_types.len(), Option<u32>.None)
+    let nslots = f.slots.len()
+    let nregs = f.reg_types.len()
+    let fills: Vec<u64> = Vec.filled(nslots, 0u64)
+    let srcs: Vec<u32> = Vec.filled(nslots, 0u32)
+    let ok: Vec<bool> = Vec.filled(nslots, true)
+    let indexed: Vec<bool> = Vec.filled(nslots, false)
+    let defs: Vec<u64> = Vec.filled(nregs, 0u64)
+    let reads: Vec<u64> = Vec.filled(nregs, 0u64)
+    let consts: Vec<Option<u32>> = Vec.filled(nregs, Option<u32>.None)
+    let reg_saw_acquire: Vec<bool> = Vec.filled(nregs, false)
+    let reg_saw_consume: Vec<bool> = Vec.filled(nregs, false)
     let sc_defs: Vec<u32> = Vec.new()
     let sc_reads: Vec<u32> = Vec.new()
     let sc_slots: Vec<u32> = Vec.new()
+    let sc_own_slots: Vec<u32> = Vec.new()
     for b in f.blocks {
         for inst in b.insts {
-            sc_defs.clear(); sc_reads.clear(); sc_slots.clear()
+            sc_defs.clear(); sc_reads.clear(); sc_slots.clear(); sc_own_slots.clear()
             home_push_operands(inst.op, mut sc_defs, mut sc_reads, mut sc_slots)
+            if own_read_reg(inst.ownership) is Option.Some(or) && !sc_reads.contains(or) {
+                sc_reads.push(or)
+            }
+            own_slots(inst.ownership, mut sc_own_slots)
+            for os in sc_own_slots {
+                if !sc_slots.contains(os) { sc_slots.push(os) }
+            }
             for d in sc_defs {
                 defs[d.to_u64()] = defs[d.to_u64()] + 1
                 if inst.op is BirOp.LoadConstDef { def_hash, .. } { consts[d.to_u64()] = Option<u32>.Some(def_hash) }
@@ -67,7 +83,14 @@ pub fn staged_consts(f: BirFunction, m: BirModule, memo: EmitMemo) -> Vec<Staged
             for r in sc_reads { reads[r.to_u64()] = reads[r.to_u64()] + 1 }
             for s in sc_slots {
                 match staged_const_slot_use(f, m, inst, s) {
-                    SlotUse.Fill { src } => { fills[s.to_u64()] = fills[s.to_u64()] + 1; srcs[s.to_u64()] = src; () }
+                    SlotUse.Fill { src, mode } => {
+                        fills[s.to_u64()] = fills[s.to_u64()] + 1
+                        srcs[s.to_u64()] = src
+                        match mode {
+                            FillUse.Acquire => reg_saw_acquire[src.to_u64()] = true
+                            FillUse.Consume => reg_saw_consume[src.to_u64()] = true
+                        }
+                    }
                     SlotUse.Indexed => { indexed[s.to_u64()] = true; () }
                     SlotUse.Drop => ()
                     SlotUse.Other => { ok[s.to_u64()] = false; () }
@@ -76,11 +99,23 @@ pub fn staged_consts(f: BirFunction, m: BirModule, memo: EmitMemo) -> Vec<Staged
         }
         if term_read(b.term) is Option.Some(r) { reads[r.to_u64()] = reads[r.to_u64()] + 1 }
     }
+    let reg_staged_fills: Vec<u64> = Vec.filled(nregs, 0u64)
+    let seen_slots: Vec<bool> = Vec.filled(nslots, false)
+    for s in f.slots {
+        let i = s.id.to_u64()
+        if i >= nslots || seen_slots[i] { continue }
+        seen_slots[i] = true
+        let r = srcs[i].to_u64()
+        if staged_const_slot_eligible(s) && ok[i] && indexed[i] && fills[i] == 1 && r < nregs && defs[r] == 1 && consts[r] is Option.Some && f.reg_types[r] == s.ty && m.types[s.ty.to_u64()] is BirTypeNode.Array {
+            reg_staged_fills[r] = reg_staged_fills[r] + 1
+        }
+    }
     let staged: Vec<StagedConst> = []
     for s in f.slots {
         let i = s.id.to_u64()
+        if i >= nslots { continue }
         let r = srcs[i].to_u64()
-        if staged_const_slot_eligible(s) && ok[i] && indexed[i] && fills[i] == 1 && defs[r] == 1 && reads[r] == 1 && consts[r] is Option.Some(def) && f.reg_types[r] == s.ty && m.types[s.ty.to_u64()] is BirTypeNode.Array && !has_interior_mut(m, memo.abi, s.ty) {
+        if staged_const_slot_eligible(s) && ok[i] && indexed[i] && fills[i] == 1 && r < nregs && defs[r] == 1 && reads[r] >= 1 && reg_staged_fills[r] == reads[r] && (!reg_saw_acquire[r] || reg_saw_consume[r]) && consts[r] is Option.Some(def) && f.reg_types[r] == s.ty && m.types[s.ty.to_u64()] is BirTypeNode.Array && !has_interior_mut(m, memo.abi, s.ty) {
             let crow = memo_const_row_or_gap(m, memo, def)?
             let cd = m.consts[crow]
             if s.ty == cd.ty && has_baked_array(cd, memo) { staged.push(StagedConst { slot: s.id, reg: srcs[i], def }) }
