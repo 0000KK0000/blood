@@ -22,11 +22,11 @@
 ///   `[` stay plain literals rather than calling/indexing the keyword as a name.
 /// - `NO_DETACHED_DOT`: never emitted; valid immediately after `assert` and
 ///   `fail` so same-line whitespace-separated `.Variant` / `.{` stays a plain
-///   `.` while attached `fail.member` and indented multiline chains like
-///   `fail\n  .foo()` stay member accesses (`fail_is_name` in
-///   `parse/expr.blood`; `assert_operand_start` excludes bare `.` in
-///   standalone `assert`, while `grammar.js` keeps this sentinel on
-///   `assert_expr` without changing the grammar rules).
+///   `.` while attached `assert.member` / `fail.member` and indented
+///   multiline chains like `assert\n  .foo()` / `fail\n  .foo()` stay member
+///   accesses (`fail_is_name` and `assert_takes_operand` in
+///   `parse/expr.blood`; `grammar.js:1036-1037` keeps this sentinel on
+///   `assert_expr` / `fail_expr` without changing the grammar rules).
 /// - `NO_MEMBER_DOT`: never emitted; valid immediately after `try` so `.Variant`
 ///   and `.{` always start the `try` operand (`parse_try_kind` in
 ///   `parse/control.blood`).
