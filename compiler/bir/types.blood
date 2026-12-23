@@ -521,6 +521,7 @@ pub struct FnEffect { memory: FnMemory = FnMemory.Impure, willreturn: bool = fal
 
 @derive(bind.Pack)
 pub struct BirFunction {
+    /// Keep field 0: `peek_counted_ownership_slots` reads `counted` ahead of decoding.
     counted: Option<FnOwnership> = Option<FnOwnership>.None,
     def: u32, always_inline: bool, inline_hint: bool = false, cold: bool = false, inline_never: bool = false, budget: Option<BirBudget>, overflow: Option<Overflow>,
     params: Vec<BirParam>, return_type: u32, slots: Vec<BirSlot>, reg_types: Vec<u32>,
@@ -544,6 +545,7 @@ pub struct BirConstTrap { kind: BirTrapKind, def: u32, expr_id: Option<u32> }
 @derive(bind.Pack)
 pub enum BirConstValue { Value { value: u32 }, Trap { trap: BirConstTrap }, Failed { message: str } }
 @derive(bind.Pack)
+/// Keep `def`, `ty`, `init_fn` leading: `unpack_wire_envelope_with_cap` peeks `init_fn.counted` before decoding.
 pub struct BirConstDef { def: u32, ty: u32, init_fn: BirFunction, value: Option<u32>, blob: Option<DefHash>, baked: Option<BirConstValue> }
 
 @derive(bind.Pack)
@@ -605,10 +607,146 @@ pub struct RcFlags { borrowed: bool, needs_zero: bool }
 pub struct SlotChange { slot: u32, state: SlotState }
 @derive(bind.Pack)
 pub struct InstOwnership { dead_uses: Vec<u32>, single_use_dead: Vec<u32>, unused_def: Option<u32>, changes: Vec<SlotChange> }
-@derive(bind.Pack)
 pub struct BlockOwnership { dead_on_entry: Vec<u32>, entry: Vec<SlotState>, insts: Vec<InstOwnership> }
-@derive(bind.Pack)
 pub struct FnOwnership { regs: Vec<RcFlags>, slots: Vec<RcFlags>, blocks: Vec<BlockOwnership> }
+
+@inline
+priv fn slot_state_tag(s: SlotState) -> u64 {
+    match s { SlotState.Uninit => 0u64, SlotState.Init => 1u64, SlotState.Maybe => 2u64 }
+}
+
+/// Canonical RLE for `BlockOwnership.entry`: `run_count` followed by `((run_len - 1) << 2) | tag`
+/// (`0 = Uninit`, `1 = Init`, `2 = Maybe`), with strictly distinct adjacent tags.
+@overflow(wrap)
+priv fn pack_slot_states_rle(entry: Vec<SlotState>, mut out: buf<u8>) {
+    let n = entry.len()
+    if n == 0u64 {
+        bind.Pack.pack(0u64, mut out)
+        return
+    }
+    let runs: u64 = 1u64
+    let prev = slot_state_tag(entry[0])
+    for i in 1u64..n {
+        let tag = slot_state_tag(entry[i])
+        if tag != prev {
+            runs += 1u64
+            prev = tag
+        }
+    }
+    bind.Pack.pack(runs, mut out)
+    let run_tag = slot_state_tag(entry[0])
+    let run_start: u64 = 0u64
+    for i in 1u64..n {
+        let tag = slot_state_tag(entry[i])
+        if tag != run_tag {
+            bind.Pack.pack(((i - run_start - 1u64) << 2u64) | run_tag, mut out)
+            run_tag = tag
+            run_start = i
+        }
+    }
+    bind.Pack.pack(((n - run_start - 1u64) << 2u64) | run_tag, mut out)
+}
+
+/// Decodes canonical RLE `BlockOwnership.entry`, rejecting unknown tags, adjacent equal tags,
+/// `run_count` past remaining bytes, per-block length past `max_slots`, aggregate length past
+/// `remaining_slots`, and runs past `r`'s budget. Charges one budget unit per 8-byte word
+/// `(run_len + 7) / 8` (matching `bind`'s word-scaled item charge, i.e. up to 2,048 expanded
+/// slots per wire byte on `bind.reader`, with an 8 MiB floor for tiny inputs; larger synthetic
+/// standalone `BlockOwnership`/`FnOwnership` values need an explicit `bind.reader_with_budget`).
+@overflow(wrap)
+priv fn unpack_slot_states_rle(bytes: [u8], mut r: bind.Reader, max_slots: u64, mut remaining_slots: u64) -> Vec<SlotState> fails { std.Malformed } {
+    bind.enter(mut r)?
+    defer bind.leave(mut r)
+    let count_at = r.at
+    let run_count: u64 = bind.Pack.unpack(bytes, mut r)?
+    let rem = if r.at <= bytes.len { bytes.len - r.at } else { 0u64 }
+    if run_count > rem { fail std.Malformed { at: count_at } }
+    if run_count == 0u64 {
+        bind.charge(mut r, 1u64)?
+        return []
+    }
+    let entry: Vec<SlotState> = []
+    let prev_tag: u64 = 3u64
+    for _ in 0u64..run_count {
+        let code_at = r.at
+        let code: u64 = bind.Pack.unpack(bytes, mut r)?
+        let tag = code & 3u64
+        let state = match tag {
+            0u64 => SlotState.Uninit
+            1u64 => SlotState.Init
+            2u64 => SlotState.Maybe
+            _ => fail std.Malformed { at: code_at }
+        }
+        if tag == prev_tag { fail std.Malformed { at: code_at } }
+        prev_tag = tag
+        let run_len = (code >> 2u64) + 1u64
+        if run_len > max_slots - entry.len() { fail std.Malformed { at: code_at } }
+        if run_len > remaining_slots { fail std.Malformed { at: code_at } }
+        bind.charge(mut r, (run_len + 7u64) / 8u64)?
+        remaining_slots -= run_len
+        entry.reserve(run_len)
+        for _ in 0u64..run_len { entry.push(state) }
+    }
+    entry
+}
+
+priv fn unpack_block_ownership(bytes: [u8], mut r: bind.Reader, max_slots: u64, mut remaining_slots: u64) -> BlockOwnership fails { std.Malformed } {
+    bind.enter_record(mut r, 16u64)?
+    defer bind.leave(mut r)
+    let dead_on_entry: Vec<u32> = bind.Pack.unpack(bytes, mut r)?
+    let entry = unpack_slot_states_rle(bytes, mut r, max_slots, mut remaining_slots)?
+    let insts: Vec<InstOwnership> = bind.Pack.unpack(bytes, mut r)?
+    BlockOwnership { dead_on_entry, entry, insts }
+}
+
+@inline
+priv fn ownership_slots_within_cap(slots: u64, blocks: u64, limit: u64) -> bool {
+    blocks == 0u64 || slots <= limit / blocks
+}
+
+/// Decodes `FnOwnership` while capping each block's `entry` at `slots.len()` and total expanded
+/// slot-state entries across all blocks at `max_total_slots` (defaulting to `MAX_WIRE_BYTES`,
+/// matching the dense v29 per-frame ceiling) before allocating block entries.
+priv fn unpack_fn_ownership(bytes: [u8], mut r: bind.Reader, max_total_slots: u64) -> FnOwnership fails { std.Malformed } {
+    bind.enter_record(mut r, 16u64)?
+    defer bind.leave(mut r)
+    let regs: Vec<RcFlags> = bind.Pack.unpack(bytes, mut r)?
+    let slots: Vec<RcFlags> = bind.Pack.unpack(bytes, mut r)?
+    let max_slots = slots.len()
+    let blocks_at = r.at
+    let count: u64 = 0u64
+    let blocks = bind.open_vec_buf<BlockOwnership>(bytes, mut r, mut count)?
+    defer bind.leave(mut r)
+    if !ownership_slots_within_cap(max_slots, count, max_total_slots) { fail std.Malformed { at: blocks_at } }
+    let remaining_slots = max_total_slots
+    for _ in 0u64..count {
+        blocks.push(unpack_block_ownership(bytes, mut r, max_slots, mut remaining_slots)?)
+    }
+    FnOwnership { regs, slots, blocks: Vec { items: move blocks } }
+}
+
+impl bind.Pack for BlockOwnership {
+    fn pack(x: Self, mut out: buf<u8>) {
+        bind.Pack.pack(x.dead_on_entry, mut out)
+        pack_slot_states_rle(x.entry, mut out)
+        bind.Pack.pack(x.insts, mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Self fails { std.Malformed } {
+        let remaining_slots = MAX_WIRE_BYTES
+        unpack_block_ownership(bytes, mut r, MAX_WIRE_BYTES, mut remaining_slots)?
+    }
+}
+
+impl bind.Pack for FnOwnership {
+    fn pack(x: Self, mut out: buf<u8>) {
+        bind.Pack.pack(x.regs, mut out)
+        bind.Pack.pack(x.slots, mut out)
+        bind.Pack.pack(x.blocks, mut out)
+    }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> Self fails { std.Malformed } {
+        unpack_fn_ownership(bytes, mut r, MAX_WIRE_BYTES)?
+    }
+}
 
 @inline
 pub fn can_move_reg(f: FnOwnership, inst: InstOwnership, reg: u32) -> bool {

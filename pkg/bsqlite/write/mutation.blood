@@ -707,13 +707,44 @@ priv fn mu_find_index_prefix(cat: Catalog, table: TableId, q: Query, expr: ExprI
     .Some((best_tree, move best_vals))
 }
 
-priv fn mu_find_trusted_index(cat: Catalog, table: TableId, q: Query, expr: ExprId) -> Option<(TreeId, OwnedVal)> {
-    let .Some((tree, vals)) = mu_find_index_prefix(cat, table, q, expr) else { return .None }
-    if vals.len() == 0 { return .None }
-    .Some((tree, vals[0].clone()))
+priv fn mu_expr_only_prefix_ints(q: Query, tref: TableRef, ix: TreeSpec, vals: [OwnedVal], expr: ExprId) -> bool {
+    if q.exprs[expr.raw].kind is .And(a, b) {
+        return mu_expr_only_prefix_ints(q, tref, ix, vals, a) && mu_expr_only_prefix_ints(q, tref, ix, vals, b)
+    }
+    let .CmpCol(cmp) = q.exprs[expr.raw].kind else { return false }
+    if cmp.op != CMP_EQ || !(cmp.aff is .Integer) || !(cmp.coll is .Binary) || is_rowid_col(tref, cmp.col) {
+        return false
+    }
+    let .Int(cx) = cmp.lit else { return false }
+    for idx in 0..vals.len {
+        let .Column(col) = ix.slots[idx] else { return false }
+        if col.raw == cmp.col {
+            return vals[idx] is .Int(vx) && vx == cx
+        }
+    }
+    false
 }
 
-priv enum MuScanMode { Exact(i64, Option<u64>), Range(MuRange), Prefix(Vec<OwnedVal>, bool) }
+/// Tight upper bound from `class_bound` across all `vals.len` leading integer
+/// `BINARY` equality columns of `ix` when `expr` has no residual predicates and
+/// every leading column's `ClassCounts` is `.Ready` (no non-integer serial types).
+priv fn mu_exact_prefix_bound(tref: TableRef, q: Query, expr: ExprId, ix: TreeSpec, vals: [OwnedVal], facts: Evidence, table: TableId) -> Option<u64> {
+    if vals.len == 0 || vals.len > ix.order.len() || vals.len > ix.slots.len() { return .None }
+    let min_b = std.u64.MAX
+    for idx in 0..vals.len {
+        let term = ix.order[idx]
+        if term.field.to_u64() != idx || !(term.coll is .Binary) { return .None }
+        let .Column(col) = ix.slots[idx] else { return .None }
+        if is_rowid_col(tref, col.raw) || !(column_affinity(tref, col.raw) is .Integer) { return .None }
+        let .Int(x) = vals[idx] else { return .None }
+        let .Some(b) = class_bound(facts, table, col, x) else { return .None }
+        if b < min_b { min_b = b }
+    }
+    if !mu_expr_only_prefix_ints(q, tref, ix, vals, expr) { return .None }
+    .Some(min_b)
+}
+
+priv enum MuScanMode { Exact(Vec<OwnedVal>, Option<u64>), Range(MuRange), Prefix(Vec<OwnedVal>, bool) }
 
 priv struct MuScanSpec { priv table: TableId, priv tree: TreeId, priv mode: MuScanMode }
 
@@ -735,10 +766,10 @@ priv fn mu_scan_index(mut p: Pager, cat: Catalog, q: Query, move spec: MuScanSpe
     let bound: Option<u64> = .None
     let nterms = 1u32
     match move sp.mode {
-        .Exact(x, b) => {
-            let vals: Vec<OwnedVal> = [.Int(x)]
+        .Exact(vals, b) => {
+            nterms = vals.len().to_u32()
             put_record(vals.view_of(), 0, [], mut lo_key)?
-            ordered = primary.kind is .Rowids && ix.order.len() == 2
+            ordered = vals.len() == 1 && primary.kind is .Rowids && ix.order.len() == 2
             require_match = true
             bound = b
         }
@@ -857,7 +888,7 @@ priv fn mu_select(mut p: Pager, cat: Catalog, table: TableId, q: Query, facts: E
             let ix = cat.trees[tree.raw]
             if ix.partial is .Some { continue }
             if ix.slots.len() == 0 || ix.slots[0] != .Column(column) || !(ix.order[0].coll is .Binary) { continue }
-            if mu_scan_index(mut p, cat, q, MuScanSpec { table, tree, mode: .Exact(x, bound) }, mut e, mut work)? is .Some(n) {
+            if mu_scan_index(mut p, cat, q, MuScanSpec { table, tree, mode: .Exact([.Int(x)], bound) }, mut e, mut work)? is .Some(n) {
                 return .Bounded(tree, n)
             }
             // Only a valid but inconclusive range gets here. Every match in
@@ -913,7 +944,7 @@ priv fn mu_select_for_modify(mut p: Pager, cat: Catalog, table: TableId, q: Quer
                 if ix.partial is .Some { continue }
                 if ix.slots.len() == 0 || ix.slots[0] != .Column(column) || !(ix.order[0].coll is .Binary) { continue }
                 if !mu_coverage_exact(cat, p, facts, ix) {
-                    if mu_scan_index(mut p, cat, q, MuScanSpec { table, tree, mode: .Exact(x, bound) }, mut e, mut work)? is .Some(n) {
+                    if mu_scan_index(mut p, cat, q, MuScanSpec { table, tree, mode: .Exact([.Int(x)], bound) }, mut e, mut work)? is .Some(n) {
                         return .Bounded(tree, n)
                     }
                     reset_work_to(mut p.work, mut work, floor)
@@ -931,7 +962,15 @@ priv fn mu_select_for_modify(mut p: Pager, cat: Catalog, table: TableId, q: Quer
             let (ptree, pvals) = move found
             if pvals.len() > 1 || !(pvals[0] is .Int(_)) || !(cat.trees[ptree.raw].order[0].coll is .Binary) {
                 let pix = cat.trees[ptree.raw]
-                mu_certify_index(mut p, cat, table, pix, mut facts, mut tmp)?
+                if !mu_coverage_exact(cat, p, facts, pix) {
+                    if pvals.len() > 1 && mu_exact_prefix_bound(tref, q, expr, pix, pvals.view_of(), facts, table) is .Some(pb) {
+                        if mu_scan_index(mut p, cat, q, MuScanSpec { table, tree: ptree, mode: .Exact(pvals.clone(), .Some(pb)) }, mut e, mut work)? is .Some(n) {
+                            return .Bounded(ptree, n)
+                        }
+                        reset_work_to(mut p.work, mut work, floor)
+                    }
+                    mu_certify_index(mut p, cat, table, pix, mut facts, mut tmp)?
+                }
                 if mu_scan_index(mut p, cat, q, MuScanSpec { table, tree: ptree, mode: .Prefix(move pvals, true) }, mut e, mut work)? is .Some(_) {
                     return .Complete(ptree)
                 }

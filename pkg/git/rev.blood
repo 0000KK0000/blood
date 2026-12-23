@@ -5,6 +5,9 @@ namespace git.rev
 /// Maximum commits visited in a single traversal or merge-base search by default.
 pub const DEFAULT_MAX_VISITED: u64 = 1_000_000u64
 
+/// Maximum tag-peel hops per peel step, matching `pkg/git/object.blood`'s private `MAX_PEEL_DEPTH = 16u64`.
+priv const MAX_REV_PEEL_DEPTH: u64 = 16u64
+
 /// Ordering of commits returned by [[Walk.walk]].
 @derive(Eq, Show, Copy)
 pub enum SortOrder {
@@ -47,6 +50,17 @@ pub struct Entry {
 /// - Chained ancestry & peel suffixes: `~`, `~N`, `^`, `^N`, `^{commit}`, `^{tree}`, `^{tag}`,
 ///   `^{blob}`, `^{}`
 /// - Tree path lookups: `<rev>:<path>`
+///
+/// Each `~N` / `^N` integer is bounded to `DEFAULT_MAX_VISITED` (1_000_000), and total parent
+/// hops across chained `~N` and `^N` (`N > 0`) suffixes are bounded by `DEFAULT_MAX_VISITED`
+/// (failing `git.Error.BadRevSpec`). Budget checks run before object peeling so over-budget
+/// suffixes fail without an extra read. Parent traversal stops at shallow boundaries
+/// (`store.is_shallow`, failing `git.Error.BadRevSpec`, while `~0` / `^0` still resolve to the
+/// commit itself), and every non-identity OID edge (tag dereference including intermediate tags,
+/// parent hop, and commit-to-tree peel such as `^{tree}` and `:<path>`) is checked against the
+/// visited ordered `BTreeSet`, failing `git.Error.BadRevSpec` when any previously seen OID is
+/// revisited. The set stays unpopulated until the first tag dereference, parent hop, or
+/// commit-to-tree peel and provides `O(log n)` worst-case lookup.
 pub fn rev_parse(
     repo: git.Repo, mut store: git.object.Store, spec: str,
 ) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
@@ -57,12 +71,12 @@ pub fn rev_parse(
         let rev_part: str = spec[0u64..ci].clone()
         let path_part: str = spec[ci + 1u64..spec.len()].clone()
         if rev_part.len() == 0u64 || path_part.len() == 0u64 { fail git.Error.BadRevSpec }
-        let base_oid: git.Oid = rev_parse_expr(repo, mut store, rev_part)?
-        let tree_oid: git.Oid = store.peel_to_tree(base_oid)?
+        let (base_oid, seen): (git.Oid, std.BTreeSet<SeenOid>) = rev_parse_expr_inner(repo, mut store, rev_part, DEFAULT_MAX_VISITED)?
+        let tree_oid: git.Oid = rev_peel_to_tree(mut store, mut seen, base_oid)?
         let ent: git.object.TreeEntry = store.read_tree_path(tree_oid, path_part)?
         return ent.oid
     }
-    rev_parse_expr(repo, mut store, spec)?
+    rev_parse_expr_with_budget(repo, mut store, spec, DEFAULT_MAX_VISITED)?
 }
 
 /// Finds the first `:` in `spec` outside `{...}` braces.
@@ -77,10 +91,98 @@ priv fn find_path_colon(spec: str) -> Option<u64> {
     .None
 }
 
-/// Resolves a revision expression without `:<path>`.
-priv fn rev_parse_expr(
-    repo: git.Repo, mut store: git.object.Store, spec: str,
+/// Ordered wrapper around a Git OID for deterministic `O(log n)` visited tracking.
+@derive(Eq, Copy)
+priv struct SeenOid {
+    priv oid: git.Oid
+}
+
+impl std.Ord for SeenOid {
+    fn cmp(a: SeenOid, b: SeenOid) -> std.Ordering {
+        git.Oid.cmp(a.oid, b.oid)
+    }
+
+    fn unordered(_v: SeenOid) -> bool { false }
+}
+
+/// Rejects cyclic or repeated edges across every OID transition (tag dereference, parent hop, and
+/// commit-to-tree peel), inserting `from` on the first edge and failing `git.Error.BadRevSpec`
+/// when `to` was already visited.
+priv fn rev_check_acyclic(mut seen: std.BTreeSet<SeenOid>, from: git.Oid, to: git.Oid) fails { git.Error } {
+    if from == to { fail git.Error.BadRevSpec }
+    if seen.len() == 0u64 {
+        let _ = seen.insert(SeenOid { oid: from })
+    }
+    if !seen.insert(SeenOid { oid: to }) { fail git.Error.BadRevSpec }
+}
+
+/// Peels annotated tags until reaching a non-tag object, recording every tag-to-target edge in
+/// `seen` via `rev_check_acyclic` (so intermediate tags cannot be revisited) and returning the
+/// final `(oid, object)` without re-reading it. Non-tag inputs leave `seen` untouched.
+priv fn rev_peel_non_tag(
+    mut store: git.object.Store, mut seen: std.BTreeSet<SeenOid>, oid: git.Oid,
+) -> (git.Oid, git.object.Object) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let cur: git.Oid = oid
+    for _ in 0u64..MAX_REV_PEEL_DEPTH {
+        let obj: git.object.Object = store.read(cur)?
+        if obj.kind is git.ObjectKind.Tag {
+            let tag: git.object.Tag = git.object.parse_tag(store.format, obj.data.view_of())?
+            rev_check_acyclic(mut seen, cur, tag.target)?
+            cur = tag.target
+        } else {
+            return (cur, obj)
+        }
+    }
+    fail git.Error.BadRevSpec
+}
+
+/// Peels annotated tags to a commit via `rev_peel_non_tag`, failing `git.Error.BadRevSpec` if
+/// the peeled object is not a commit.
+priv fn rev_peel_to_commit(
+    mut store: git.object.Store, mut seen: std.BTreeSet<SeenOid>, oid: git.Oid,
+) -> (git.Oid, git.object.Commit) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let (cid, obj): (git.Oid, git.object.Object) = rev_peel_non_tag(mut store, mut seen, oid)?
+    if !(obj.kind is git.ObjectKind.Commit) { fail git.Error.BadRevSpec }
+    (cid, git.object.parse_commit(store.format, obj.data.view_of())?)
+}
+
+/// Peels `cur` to a tree OID via `rev_peel_non_tag` (reading each object once), preserving
+/// identity peels of actual `Tree` objects and validating each `Commit` -> `tree` edge with
+/// `rev_check_acyclic` without reading the returned `tree` OID's target (matching `^N` on
+/// dangling targets and rejecting any revisit of an earlier commit, tag, or tree OID).
+priv fn rev_peel_to_tree(
+    mut store: git.object.Store, mut seen: std.BTreeSet<SeenOid>, cur: git.Oid,
 ) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let (peeled, obj): (git.Oid, git.object.Object) = rev_peel_non_tag(mut store, mut seen, cur)?
+    match obj.kind {
+        git.ObjectKind.Tree => peeled,
+        git.ObjectKind.Commit => {
+            let tree: git.Oid = git.object.parse_commit(store.format, obj.data.view_of())?.tree
+            rev_check_acyclic(mut seen, peeled, tree)?
+            tree
+        },
+        _ => fail git.Error.BadRevSpec,
+    }
+}
+
+/// Resolves a revision expression without `:<path>`, bounding total parent hops across chained
+/// `~N` and `^N` (`N > 0`) suffixes by `max_hops`, stopping at shallow boundaries, and rejecting
+/// revisited OIDs across tag dereferences (including intermediate tags), parent hops, and
+/// commit-to-tree peels with `git.Error.BadRevSpec`. Budget checks run before peeling; every
+/// non-identity OID edge is checked against an ordered `BTreeSet` unpopulated until the first tag
+/// dereference, parent hop, or commit-to-tree peel.
+priv fn rev_parse_expr_with_budget(
+    repo: git.Repo, mut store: git.object.Store, spec: str, max_hops: u64,
+) -> git.Oid needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let (oid, _seen): (git.Oid, std.BTreeSet<SeenOid>) = rev_parse_expr_inner(repo, mut store, spec, max_hops)?
+    oid
+}
+
+/// Resolves a revision expression without `:<path>` and returns the resolved OID with the visited
+/// ordered set so callers can validate post-expression peels.
+priv fn rev_parse_expr_inner(
+    repo: git.Repo, mut store: git.object.Store, spec: str, max_hops: u64,
+) -> (git.Oid, std.BTreeSet<SeenOid>) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let n: u64 = spec.len()
     let split: u64 = 0u64
     while split < n && spec.byte(split) != '^' && spec.byte(split) != '~' {
@@ -89,6 +191,8 @@ priv fn rev_parse_expr(
     if split == 0u64 { fail git.Error.BadRevSpec }
     let base_name: str = spec[0u64..split].clone()
     let cur: git.Oid = resolve_base(repo, store, base_name)?
+    let remaining_hops: u64 = max_hops
+    let seen: std.BTreeSet<SeenOid> = std.BTreeSet.new()
     let i: u64 = split
     while i < n {
         let c: u8 = spec.byte(i)
@@ -98,13 +202,21 @@ priv fn rev_parse_expr(
             if i < n && spec.byte(i) >= '0' && spec.byte(i) <= '9' {
                 steps = parse_rev_num(spec, mut i)?
             }
-            let (cid, commit0): (git.Oid, git.object.Commit) = store.peel_to_commit(cur)?
+            if steps > 0u64 && steps > remaining_hops { fail git.Error.BadRevSpec }
+            let (cid, commit0): (git.Oid, git.object.Commit) = rev_peel_to_commit(mut store, mut seen, cur)?
             cur = cid
-            let commit: git.object.Commit = commit0
-            for _ in 0u64..steps {
-                if commit.parents.len() == 0u64 { fail git.Error.BadRevSpec }
-                cur = commit.parents[0u64]
-                commit = store.read_commit(cur)?
+            if steps > 0u64 {
+                remaining_hops -= steps
+                let commit: git.object.Commit = commit0
+                for _ in 0u64..steps {
+                    if store.is_shallow(cur) || commit.parents.len() == 0u64 {
+                        fail git.Error.BadRevSpec
+                    }
+                    let next: git.Oid = commit.parents[0u64]
+                    rev_check_acyclic(mut seen, cur, next)?
+                    cur = next
+                    commit = store.read_commit(cur)?
+                }
             }
         } else if c == '^' {
             i += 1u64
@@ -114,19 +226,19 @@ priv fn rev_parse_expr(
                 let kind_str: str = spec[i + 1u64..close].clone()
                 i = close + 1u64
                 if kind_str == "" {
-                    let (peeled, _): (git.Oid, git.ObjectKind) = store.peel_non_tag(cur)?
+                    let (peeled, _): (git.Oid, git.object.Object) = rev_peel_non_tag(mut store, mut seen, cur)?
                     cur = peeled
                 } else if kind_str == "commit" {
-                    let (cid, _): (git.Oid, git.object.Commit) = store.peel_to_commit(cur)?
+                    let (cid, _): (git.Oid, git.object.Commit) = rev_peel_to_commit(mut store, mut seen, cur)?
                     cur = cid
                 } else if kind_str == "tree" {
-                    cur = store.peel_to_tree(cur)?
+                    cur = rev_peel_to_tree(mut store, mut seen, cur)?
                 } else if kind_str == "tag" {
                     let hdr: git.object.Header = store.read_header(cur)?
                     if !(hdr.kind is git.ObjectKind.Tag) { fail git.Error.BadRevSpec }
                 } else if kind_str == "blob" {
-                    let (peeled, k): (git.Oid, git.ObjectKind) = store.peel_non_tag(cur)?
-                    if !(k is git.ObjectKind.Blob) { fail git.Error.BadRevSpec }
+                    let (peeled, obj): (git.Oid, git.object.Object) = rev_peel_non_tag(mut store, mut seen, cur)?
+                    if !(obj.kind is git.ObjectKind.Blob) { fail git.Error.BadRevSpec }
                     cur = peeled
                 } else {
                     fail git.Error.BadRevSpec
@@ -136,29 +248,34 @@ priv fn rev_parse_expr(
                 if i < n && spec.byte(i) >= '0' && spec.byte(i) <= '9' {
                     parent_idx = parse_rev_num(spec, mut i)?
                 }
-                let (cid, commit): (git.Oid, git.object.Commit) = store.peel_to_commit(cur)?
+                if parent_idx > 0u64 && remaining_hops == 0u64 { fail git.Error.BadRevSpec }
+                let (cid, commit): (git.Oid, git.object.Commit) = rev_peel_to_commit(mut store, mut seen, cur)?
                 if parent_idx == 0u64 {
                     cur = cid
-                } else if parent_idx <= commit.parents.len() {
-                    cur = commit.parents[parent_idx - 1u64]
-                } else {
+                } else if store.is_shallow(cid) || parent_idx > commit.parents.len() {
                     fail git.Error.BadRevSpec
+                } else {
+                    remaining_hops -= 1u64
+                    let next: git.Oid = commit.parents[parent_idx - 1u64]
+                    rev_check_acyclic(mut seen, cid, next)?
+                    cur = next
                 }
             }
         } else {
             fail git.Error.BadRevSpec
         }
     }
-    cur
+    (cur, seen)
 }
 
-/// Parses an ASCII non-negative integer for `~N` / `^N` (bounded to 1_000_000).
+/// Parses an ASCII non-negative integer for `~N` / `^N`, strictly bounded to
+/// `DEFAULT_MAX_VISITED` (1_000_000) without overflow.
 priv fn parse_rev_num(spec: str, mut i: u64) -> u64 fails { git.Error } {
     let val: u64 = 0u64
     let n: u64 = spec.len()
     while i < n && spec.byte(i) >= '0' && spec.byte(i) <= '9' {
         let d: u64 = (spec.byte(i) - '0').to_u64()
-        if val > 1_000_000u64 { fail git.Error.BadRevSpec }
+        if val > (DEFAULT_MAX_VISITED - d) / 10u64 { fail git.Error.BadRevSpec }
         val = val * 10u64 + d
         i += 1u64
     }

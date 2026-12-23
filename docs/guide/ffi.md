@@ -1,8 +1,8 @@
 # FFI, C ABI and WebAssembly
 
-Declare FFI in the manifest: `extern service`, `@export`/`@c_fn` and `std.os.Libc` need `ffi: Ffi { symbols: [...] }` (exact names, or a trailing `*`). `symbols` also lists Objective-C selectors and classes (`"count"`, `"NSString"`), `"_Block_copy"` for `@objc_block`, and `"@indirect"`, which no `*` covers. With no C symbols of your own, `Ffi {}` is enough for `std.os.Libc`. An external package that uses FFI, or wraps one that does (`ui.app`), needs `Dep { allow_ffi: true }` or a root `Grant { via, allow_ffi: true }`; its callbacks go in `allow_callbacks`. With that flag on a direct dependency, `main` or a test can `provide` its service (`ui.WindowHost`) without an `ffi` field.
+`extern service`, `@export`/`@c_fn` and `std.os.Libc` need `ffi: Ffi { symbols: [...] }` (exact or trailing `*`). Include Objective-C selectors and classes, `"_Block_copy"` for `@objc_block`, and `"@indirect"`, which no `*` covers. `std.os.Libc` alone: `Ffi {}`. External deps using FFI directly or indirectly need `Dep { allow_ffi: true }` or a root `Grant { via, allow_ffi: true }`; list callbacks in `allow_callbacks`. With `allow_ffi`, `main` or tests can `provide` a direct dep's service without `ffi`.
 
-C code to build and link goes in the `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link { ... }` with `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks` or `ld_flags`.
+C build: `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link` with `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks` or `ld_flags`.
 
 ## Imports: `extern service`
 
@@ -21,7 +21,8 @@ C code to build and link goes in the `Ffi` fields `common`, `macos`, `linux` and
 `@export("f") pub fn f(s: [u8], mut e: [u8]) -> i32`: non-generic, no `fails`, `needs` only non-`@indirect` `extern service`s. Wire `provide { L }` in a needs-free local-FFI export (nest `std.Unsafe` if needed).
 
 - `[T]`/`mut [T]`: `(ptr, size_t)`; `(NULL, 0)` empty, `(NULL, n>0)` traps; `mut` disjoint. No slice returns: `Ptr<u8>` + `mut u32`, or pack `u64`.
-- `@c_fn`: C callbacks; only `signal_safe: true` handles signals (never plain `@export`/`@c_fn`).
+- Only `@c_fn` callbacks marked `signal_safe: true` can be signal handlers.
+- `NULL` for `CStr` traps on entry, even on wasm32. Use `Option<CStr>` if nullable. Native `staticlib`/`cdylib` entries (except `signal_safe`) return zero on trap. Check `blood_last_trap_code()` immediately on the same thread (0 = success).
 
 ## `abi.C`, `bind.Pack`
 

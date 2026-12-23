@@ -806,6 +806,77 @@ fn k2_has_group_reported_issue(issues: [blood.query.QueryIssue]) -> bool {
     false
 }
 
+/// Record refusals directly from `cs` for picked test roots when every reported issue is an
+/// unblocked `Check` or `Access` member diagnostic on a test root in `root_info` (never a group
+/// refusal, a helper/type/const definition, a signature/contract/expand fault, or a later
+/// lowering/solve fault). The checker rejects calls to `SigNode.Test` with `Construct.DefKind` at
+/// `Check` (and `let _ = test_name` as a closure), so no test root can enter another test root's
+/// `Access` ring or `.Calls` closure; each `Check`/`Access` issue belongs solely to its member.
+/// Skipped when `h.fail_fast` is set so refusals on later picks are never published ahead of an
+/// earlier failing test (preserving `stopped` and `refused` counts). Returns the recorded choice
+/// indices from `picks`; an empty set leaves callers on the existing split/singleton path with
+/// identical diagnostics.
+priv fn k2_record_direct_refusals(
+    mut disk: blood.drive_core.Disk,
+    owner: blood.store_v2.Session,
+    pin: blood_core.PublishFence,
+    selection: K2Selection,
+    root_info: Map<blood_core.DefId, K2CohortRoot>,
+    picks: [u64],
+    mut cs: blood.query.QuerySession,
+    mut h: K2TestHost,
+    mut r: K2Receipt,
+) -> Set<u64> needs { std.os.Libc, std.sys.Fs } {
+    if h.fail_fast || picks.len() == 0 { return Set.new<u64>() }
+    let reported = blood.query.reported_issues(cs.result.issues.view_of())
+    if reported.len() == 0 { return Set.new<u64>() }
+    let picked_ids = Set.with_capacity<blood_core.DefId>(picks.len())
+    for idx in picks { let _ = picked_ids.insert(selection.plan.picks[idx].id) }
+    let by_member = Map.new<blood_core.DefId, Vec<blood.query.QueryIssue>>()
+    let picked_issues: Vec<blood.query.QueryIssue> = []
+    for issue in move reported {
+        if issue.blocked { return Set.new<u64>() }
+        let .Some(id) = issue.member_id() else { return Set.new<u64>() }
+        if !root_info.contains(id) { return Set.new<u64>() }
+        let fault = blood_core.unpacked<blood.drive_core.Fault>(issue.fault.view_of()) ?? return Set.new<u64>()
+        if !(fault.stage is blood.drive_core.Stage.Check | blood.drive_core.Stage.Access) {
+            return Set.new<u64>()
+        }
+        if picked_ids.contains(id) {
+            picked_issues.push(issue.clone())
+            by_member.push_entry<blood_core.DefId, blood.query.QueryIssue>(id, move issue)
+        }
+    }
+    if by_member.len() == 0 { return Set.new<u64>() }
+    // Restrict lazy site loading and context extraction to the picked bad test roots so widened
+    // cohorts do not restore source spans for unselected broken siblings.
+    let saved_issues = std.mem.replace<Vec<blood.query.QueryIssue>>(mut cs.result.issues, move picked_issues)
+    k2_ensure_issue_sites(mut disk, owner, pin, mut cs, mut h)
+    let contexts = query_issue_contexts(mut cs, h.sites)
+    cs.result.issues = move saved_issues
+    let rendered = Map.with_capacity<blood_core.DefId, str>(by_member.len())
+    let recorded = Set.with_capacity<u64>(picks.len())
+    for idx in picks {
+        let id = selection.plan.picks[idx].id
+        if !by_member.contains(id) { continue }
+        let why = match rendered.get_cloned(id) {
+            .Some(cached) => cached
+            .None => {
+                let .Some(member_issues) = by_member.get_view(id) else { continue }
+                let text = match qv2_messages(member_issues.view_of(), contexts) {
+                    .Some(messages) => std.text.join(messages, "\n")
+                    .None => "invalid test diagnostic"
+                }
+                rendered.insert(id, text.clone())
+                text
+            }
+        }
+        r.choices[idx].refusal = .Some(why)
+        let _ = recorded.insert(idx)
+    }
+    recorded
+}
+
 /// Read-only inputs of dirty-cohort isolation; mutable receipt, cache and profile cursors stay explicit.
 priv struct K2DirtyCohortEnv {
     pin: blood_core.PublishFence
@@ -906,6 +977,20 @@ fn k2_resolve_dirty_cohort(
                     let bad = k2_non_blocked_members(probed.result.issues.view_of())
                     let kept: Vec<K2CohortRoot> = [item.clone() for item in slice if !bad.contains(item.id)]
                     if kept.len() < slice.len() {
+                        let bad_picks: Vec<u64> = []
+                        for item in slice {
+                            if bad.contains(item.id) {
+                                if picks_by_id.get_view(item.id) is .Some(idxs) {
+                                    for k in 0..idxs.len() { bad_picks.push(idxs[k]) }
+                                }
+                            }
+                        }
+                        if bad_picks.len() > 0 {
+                            let rec = k2_record_direct_refusals(mut disk, owner, env.pin, env.selection, env.root_info, bad_picks.view_of(), mut probed, mut h, mut r)
+                            for idx in bad_picks {
+                                if rec.contains(idx) { let _ = handled.insert(idx) }
+                            }
+                        }
                         if kept.len() > 0 { work.push(kept) }
                     } else {
                         let mid = slice.len() / 2
@@ -1232,8 +1317,21 @@ fn k2_execute_cohort(
             k2_run_cohort_session(mut disk, owner, env.selection, mut cs, groups, products, cold, mut h, mut r, mut native_memo, env.root_info, mut cohorts, mut singleton_picks, mut prof, mut phase)
             break
         }
-        // Fast-drop any broken test root in one retry before falling back to binary split.
+        // Fast-drop any broken test root in one retry before falling back to binary split, and
+        // record picked directly-broken test roots in place instead of re-splitting them.
         let bad = k2_non_blocked_members(cs.result.issues.view_of())
+        let recorded = Set.new<u64>()
+        if bad.len() > 0 {
+            let bad_picks: Vec<u64> = []
+            for g in groups {
+                for i in g.picks {
+                    if bad.contains(env.selection.plan.picks[i].id) { bad_picks.push(i) }
+                }
+            }
+            if bad_picks.len() > 0 {
+                recorded = k2_record_direct_refusals(mut disk, owner, env.pin, env.selection, env.root_info, bad_picks.view_of(), mut cs, mut h, mut r)
+            }
+        }
         let dropped_any = false
         let next_groups: Vec<K2LinkCohort> = Vec.with_capacity(groups.len())
         for g in groups {
@@ -1241,8 +1339,11 @@ fn k2_execute_cohort(
             if kept_roots.len() < g.roots.len() { dropped_any = true }
             let kept_picks: Vec<u64> = Vec.with_capacity(g.picks.len())
             for i in g.picks {
-                if bad.contains(env.selection.plan.picks[i].id) { singleton_picks.push(i) }
-                else { kept_picks.push(i) }
+                if bad.contains(env.selection.plan.picks[i].id) {
+                    if !recorded.contains(i) { singleton_picks.push(i) }
+                } else {
+                    kept_picks.push(i)
+                }
             }
             if kept_picks.len() > 0 {
                 if kept_roots.len() == 0 {
@@ -1277,21 +1378,21 @@ fn k2_execute_cohort(
     singleton_picks
 }
 
-fn k2_execute_singleton(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pin: blood_core.PublishFence, selection: K2Selection, move q: blood.query.QueryRequest, borrow_ws: bool, mut h: K2TestHost, mut r: K2Receipt, mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>, root_info: Map<blood_core.DefId, K2CohortRoot>, files_len: u64, pick_indices: Vec<u64>, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
+fn k2_execute_singleton(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pin: blood_core.PublishFence, selection: K2Selection, move q: blood.query.QueryRequest, borrow_ws: bool, mut h: K2TestHost, mut r: K2Receipt, mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>, root_info: Map<blood_core.DefId, K2CohortRoot>, files_len: u64, move pick_indices: Vec<u64>, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
     if pick_indices.len() == 0 { return }
     if !(q.mode is .Cold) && !borrow_ws { std.sys.Fs.make_dir_all(q.cache_dir) ?? () }
-    let pending: Vec<(u64, u64)> = [(0, pick_indices.len())]
+    let pending: Vec<Vec<u64>> = [pick_indices]
     while pending.len() > 0 {
         if r.stopped { break }
-        let (first, end) = pending.pop() ?? break
-        if first == end { continue }
+        let batch = pending.pop() ?? break
+        if batch.len() == 0 { continue }
         if !k2_live(owner, pin) { break }
-        q.scope = .Roots([blood.query.member_product(selection.plan.picks[pick_indices[k]].id, .Test) for k in first..end])
+        q.scope = .Roots([blood.query.member_product(selection.plan.picks[idx].id, .Test) for idx in batch])
         let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
         let cs = try { if borrow_ws { k2_inspect_group(owner, pin, q)? } else { k2_check_group(owner, pin, q)? } } catch {
             f => {
                 let why = qv2_query_fault_text(f)
-                for k in first..end { r.choices[pick_indices[k]].refusal = .Some(why.clone()) }
+                for idx in batch { r.choices[idx].refusal = .Some(why.clone()) }
                 continue
             }
         }
@@ -1306,30 +1407,36 @@ fn k2_execute_singleton(mut disk: blood.drive_core.Disk, owner: blood.store_v2.S
         r.exec_checks += s.checks
         r.exec_producers += s.producers
         if !cs.is_clean() {
-            if end == first + 1 {
-                r.choices[pick_indices[first]].refusal = .Some(k2_dirty_choice_refusal(mut disk, owner, pin, mut cs, mut h))
+            if batch.len() == 1 {
+                r.choices[batch[0]].refusal = .Some(k2_dirty_choice_refusal(mut disk, owner, pin, mut cs, mut h))
             } else {
-                let mid = first + (end - first) / 2
-                pending.push((mid, end))
-                pending.push((first, mid))
+                let recorded = k2_record_direct_refusals(mut disk, owner, pin, selection, root_info, batch.view_of(), mut cs, mut h, mut r)
+                if recorded.len() > 0 {
+                    let kept: Vec<u64> = [idx for idx in batch if !recorded.contains(idx)]
+                    if kept.len() > 0 { pending.push(kept) }
+                } else {
+                    let mid = batch.len() / 2
+                    pending.push([batch[k] for k in mid..batch.len()])
+                    pending.push([batch[k] for k in 0..mid])
+                }
             }
             continue
         }
-        let ctx = try { k2_close_inputs(mut cs, q, blood.query.member_product(selection.plan.picks[pick_indices[first]].id, .Test))? } catch {
+        let ctx = try { k2_close_inputs(mut cs, q, blood.query.member_product(selection.plan.picks[batch[0]].id, .Test))? } catch {
             HostRefusal { text, .. } => {
-                for k in first..end { r.choices[pick_indices[k]].refusal = .Some(text.clone()) }
+                for idx in batch { r.choices[idx].refusal = .Some(text.clone()) }
                 continue
             }
         }
         let before_close_passes = cs.ledger().work.close_passes
         let before_close_reads = cs.ledger().work.close_reads
-        for k in first..end {
+        for k in 0..batch.len() {
             if r.stopped { break }
-            let i = pick_indices[k]
+            let i = batch[k]
             let hit = selection.plan.picks[i]
             let .Some(info) = root_info.get_view(hit.id) else { r.choices[i].refusal = .Some("missing selected root"); continue }
             let _ = blood.drive_core.advance_span(mut prof, mut phase, .Dispatch)
-            let session_lifetime: K2SessionLifetime = if k + 1u64 == end && !r.listing { .ReleaseBeforeEmit } else { .Keep }
+            let session_lifetime: K2SessionLifetime = if k + 1u64 == batch.len() && !r.listing { .ReleaseBeforeEmit } else { .Keep }
             try { k2_prepare_choice(mut disk, owner, mut cs, mut ctx, mut h, mut native_memo, info.path, hit, r.listing, session_lifetime, mut r.choices[i], mut prof, mut phase)? } catch {
                 HostRefusal { text, .. } => r.choices[i].refusal = .Some(text)
             }
@@ -1391,7 +1498,7 @@ fn k2_execute(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, se
     let cohort_enabled = k2_test_cohort_enabled()
     if !cohort_enabled {
         let all_picks: Vec<u64> = [i for i in 0..r.choices.len() if !r.choices[i].cached]
-        k2_execute_singleton(mut disk, owner, pin, selection, move q, borrow_ws, mut h, mut r, mut native_memo, root_info, files_len, all_picks, mut prof, mut phase)
+        k2_execute_singleton(mut disk, owner, pin, selection, move q, borrow_ws, mut h, mut r, mut native_memo, root_info, files_len, move all_picks, mut prof, mut phase)
         if !k2_live(owner, pin) { k2_notice(mut r, "selection", "superseded K2 test run") }
         return
     }
@@ -1430,7 +1537,7 @@ fn k2_execute(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, se
     let singleton_picks = k2_execute_cohort(mut disk, owner, q, cohort_cache, cohort_borrow, cohort_env, mut h, mut r, mut native_memo, mut cohorts, mut prof, mut phase)
     if !r.stopped && singleton_picks.len() > 0 {
         singleton_picks.sort()
-        k2_execute_singleton(mut disk, owner, pin, selection, move q, borrow_ws, mut h, mut r, mut native_memo, root_info, files_len, singleton_picks, mut prof, mut phase)
+        k2_execute_singleton(mut disk, owner, pin, selection, move q, borrow_ws, mut h, mut r, mut native_memo, root_info, files_len, move singleton_picks, mut prof, mut phase)
     }
     for d in cohorts.scratch_dirs { std.os.remove_all(d) ?? () }
     if !k2_live(owner, pin) { k2_notice(mut r, "selection", "superseded K2 test run") }

@@ -83,9 +83,13 @@ The decoder accepts compatible later version 3 micro-versions using any of the
 three RFC 9043 §4.2.3 entropy coders at 8 bits—Golomb-Rice (`coder_type = 0`,
 including zero-context run mode), the default range coder (`coder_type = 1`),
 and custom state-transition range coding (`coder_type = 2`, declared transitions
-in `0..=255` with all states reachable from `128` in `1..=255`); streams above
-8 bits accept range coding (`coder_type = 1` or `2`) only—with default
-initial states, any slice raster up to 256 cells (including multi-cell slices),
+in `0..=255`); streams above 8 bits accept range coding (`coder_type = 1` or `2`)
+only. It accepts both default and custom initial states (`states_coded = 0` or
+`1`, RFC 9043 §§4.2.14–4.2.15, as written by two-pass encoders; for range coders,
+all initial states and states reachable from them and `128` must remain in
+`1..=255` with nonzero transitions—`8..=248` for `coder_type = 1`—while
+`coder_type = 0` parses and ignores coded initial states), any slice raster up
+to 256 cells (including multi-cell slices),
 both CRC-protected (`ec = 1`, 8-byte footer) and unchecked (`ec = 0`, 3-byte
 footer) slice footers, and keyframes from either intra-only (`intra = 1`) or
 multi-frame (`intra = 0`, returning `Error.Unsupported` for non-keyframes)
@@ -118,8 +122,7 @@ high-bit-depth residuals outside `[-2^(bits-1), 2^(bits-1) - 1]` are rejected as
 = 0`) apply the RFC 9043 §3.3.1 signed 16-bit median predictor exception. For
 `Rgb*` and `Rgba*`, planes are line-interleaved and coded at `bits + 1` bits (9,
 11, 13, or 17 bits, using the standard unsigned median predictor, with the
-RFC 9043 §3.7.2.1 green/blue swap on opaque `Rgb10le` and `Rgb12le`);
-range-coded
+RFC 9043 §3.7.2.1 green/blue swap on opaque `Rgb10le` and `Rgb12le`); range-coded
 residuals outside `[-2^bits, 2^bits - 1]` and reconstructed components outside
 `0..(1 << bits)` are rejected as `Error.Malformed` (stricter than FFmpeg, which
 masks out-of-range RCT outputs).
@@ -130,11 +133,11 @@ For a compatible reference stream, run FFmpeg with `-c:v ffv1 -level:v 3`,
 formats (`gray{10,12,16}le`, `yuv{420,422,444}p{10,12,16}le`,
 `yuva{420,422,444}p{10,16}le`, `yuva{422,444}p12le`, `gbrp{10,12,16}le`,
 `gbrap{10,12,16}le`, `rgb48le`, `rgba64le`), `-coder` set to `range_def` or
-`range_tab` (plus `rice` at 8 bits), `-g:v 1` for intra-only streams, any FFmpeg
+`range_tab` (plus `rice` at 8 bits), `-g:v 1` for intra-only streams, any supported
 `-slices:v` count up to 256, and `-slicecrc:v 0` or `1` (an empty configuration
 record returns `Truncated`, and versions other than 3 return `Unsupported`).
 
-Other profiles, including custom initial states, inter-frame prediction, and bit
+Other profiles, including inter-frame prediction and bit
 depths outside `{8, 10, 12, 16}` (such as 9- or 14-bit), need a different
 decoder. The package applies only the reversible RGB color transform for `Rgb*`
 and `Rgba*`, leaving YCbCr matrix conversion and display metadata to the caller.

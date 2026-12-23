@@ -1021,3 +1021,190 @@ test "index scan exhausted probe_budget: aggregate fast-path fallback and safety
         assert isp_is_corrupt(mut rd, "SELECT COUNT(*), SUM(score) FROM td WHERE score BETWEEN 5 AND 15")
     }
 }
+
+priv fn isp_params_tsv(mut db: Database, sql: str, params: [OwnedVal]) -> (str, Plan) needs { std.sys.Fs } fails { Error } {
+    let rs = db.query_params(sql, params)?
+    let text = std.bytes.Bytes.new()
+    for r in 0..rs.rows.len() {
+        for c in 0..rs.rows[r].vals.len() {
+            if c > 0 { text.push_byte('\t') }
+            fs_cell(rs.rows[r].vals[c], mut text)
+        }
+        text.push_byte('\n')
+    }
+    (text.to_str() ?? "<bad>", rs.outcome.plan)
+}
+
+test "WITHOUT ROWID ORDER BY LIMIT: prefix equality, unfiltered, OFFSET, multi-column, overflow, secondary index, and O(log N) page requests (#902)" {
+    provide { std.sys.MemFs } {
+        // 1. Multi-column WITHOUT ROWID PK with mixed ASC/DESC + NOCASE collation, OFFSET, ranges, and fallback controls.
+        {
+            let db = Database.open_writer("/isp_wr902.db", "")?
+            defer Database.close(move db)
+            let _ = db.exec("""
+                PRAGMA page_size = 512;
+                CREATE TABLE wr_empty(f INT NOT NULL, m INT NOT NULL, PRIMARY KEY(f, m)) WITHOUT ROWID;
+                CREATE TABLE wr3(
+                    a INT NOT NULL,
+                    b TEXT COLLATE NOCASE NOT NULL,
+                    c INT NOT NULL,
+                    v INT,
+                    PRIMARY KEY(a ASC, b DESC, c ASC)
+                ) WITHOUT ROWID;
+                INSERT INTO wr3 VALUES
+                    (1, 'alpha', 10, 100),
+                    (1, 'Beta',  20, 200),
+                    (1, 'BETA',  30, 300),
+                    (1, 'gamma', 40, 400),
+                    (2, 'alpha', 10, 500),
+                    (2, 'delta', 20, 600);
+            """)?
+
+            assert isp_query_tsv(mut db, "SELECT m FROM wr_empty WHERE f = 1 ORDER BY m DESC LIMIT 5")?.0 == ""
+            assert isp_query_tsv(mut db, "SELECT f, m FROM wr_empty ORDER BY f DESC, m DESC LIMIT 5")?.0 == ""
+            assert isp_query_tsv(mut db, "SELECT b, c FROM wr3 WHERE a = -5 ORDER BY b DESC, c ASC LIMIT 3")?.0 == ""
+            assert isp_query_tsv(mut db, "SELECT b, c FROM wr3 WHERE a = 999 ORDER BY b DESC, c ASC LIMIT 3")?.0 == ""
+            assert isp_query_tsv(mut db, "SELECT b, c FROM wr3 WHERE a = 1 ORDER BY b DESC, c ASC LIMIT 0")?.0 == ""
+            assert isp_query_tsv(mut db, "SELECT b, c FROM wr3 WHERE a = 1 ORDER BY b DESC, c ASC LIMIT 2 OFFSET 99")?.0 == ""
+
+            // Verified directly against SQLite 3.46.1 oracle.
+            let (q1, p1) = isp_query_tsv(mut db, "SELECT b, c FROM wr3 WHERE a = 1 ORDER BY b DESC, c ASC LIMIT 2 OFFSET 1")?
+            assert q1 == "Beta\t20\nBETA\t30\n" && p1 is .IndexEq
+            let (q2, p2) = isp_query_tsv(mut db, "SELECT b, c FROM wr3 WHERE a = 1 ORDER BY b ASC, c DESC LIMIT 2 OFFSET 1")?
+            assert q2 == "BETA\t30\nBeta\t20\n" && p2 is .IndexEq
+            let (q3, p3) = isp_query_tsv(mut db, "SELECT a, b, c FROM wr3 ORDER BY a DESC, b ASC, c DESC LIMIT 3 OFFSET 1")?
+            assert q3 == "2\tdelta\t20\n1\talpha\t10\n1\tBETA\t30\n" && p3 is .PrimaryIndex
+            let (q4, p4) = isp_query_tsv(mut db, "SELECT a, b, c FROM wr3 ORDER BY a ASC, b DESC, c ASC LIMIT 3 OFFSET 2")?
+            assert q4 == "1\tBETA\t30\n1\talpha\t10\n2\tdelta\t20\n" && p4 is .PrimaryIndex
+
+            // Parameterized query_params and prepare + bind + step parity.
+            let (qp1, pp1) = isp_params_tsv(mut db, "SELECT b, c FROM wr3 WHERE a = ? ORDER BY b ASC, c DESC LIMIT 2 OFFSET 1", [.Int(1)])?
+            assert qp1 == "BETA\t30\nBeta\t20\n" && pp1 is .IndexEq
+            let st = db.prepare("SELECT b, c FROM wr3 WHERE a = ?1 ORDER BY b ASC, c DESC LIMIT 2 OFFSET 1")?
+            let sr = try {
+                st.bind(1, .Int(1))?
+                assert st.step(mut db)? == .Row && text_is(st.column(0)?, b"BETA") && st.column(1)? is .Int(30)
+                assert st.step(mut db)? == .Row && text_is(st.column(0)?, b"Beta") && st.column(1)? is .Int(20)
+                assert st.step(mut db)? == .Done
+            }
+            checked_finish(move st, mut db)?
+            if sr is .Err(e) { fail e }
+
+            // Fallback controls: non-PK ORDER BY, mixed-direction mismatch, skipped PK column, collation mismatch, residual WHERE.
+            let fallbacks = [
+                ("SELECT b, v FROM wr3 WHERE a = 1 ORDER BY v DESC LIMIT 2",
+                 "SELECT b, v FROM wr3 NOT INDEXED WHERE a = 1 ORDER BY v DESC LIMIT 2"),
+                ("SELECT a, v FROM wr3 ORDER BY v DESC LIMIT 3",
+                 "SELECT a, v FROM wr3 NOT INDEXED ORDER BY v DESC LIMIT 3"),
+                ("SELECT a, c FROM wr3 ORDER BY a ASC, b ASC, c ASC LIMIT 3",
+                 "SELECT a, c FROM wr3 NOT INDEXED ORDER BY a ASC, b ASC, c ASC LIMIT 3"),
+                ("SELECT b, c FROM wr3 WHERE a = 1 ORDER BY c DESC LIMIT 2",
+                 "SELECT b, c FROM wr3 NOT INDEXED WHERE a = 1 ORDER BY c DESC LIMIT 2"),
+                ("SELECT b, c FROM wr3 WHERE a = 1 ORDER BY b COLLATE BINARY ASC, c ASC LIMIT 3",
+                 "SELECT b, c FROM wr3 NOT INDEXED WHERE a = 1 ORDER BY b COLLATE BINARY ASC, c ASC LIMIT 3"),
+                ("SELECT b, c FROM wr3 WHERE a = 1 AND v >= 200 ORDER BY b ASC, c DESC LIMIT 2",
+                 "SELECT b, c FROM wr3 NOT INDEXED WHERE a = 1 AND v >= 200 ORDER BY b ASC, c DESC LIMIT 2"),
+            ]
+            for pair in fallbacks {
+                assert isp_query_tsv(mut db, pair.0)?.0 == isp_query_tsv(mut db, pair.1)?.0
+            }
+
+            // Fallible projection on an evicted row must NOT be skipped by trim.
+            let _ = db.exec("CREATE TABLE wr_ove(k INT PRIMARY KEY, v INT) WITHOUT ROWID; INSERT INTO wr_ove VALUES (1, 7), (2, -9223372036854775808), (3, 9);")?
+            assert try { let _ = db.query("SELECT abs(v) FROM wr_ove WHERE k > 0 ORDER BY k DESC LIMIT 1")?; false } catch { e => e is .IntegerOverflow }
+            assert try { let _ = db.query("SELECT abs(v) FROM wr_ove ORDER BY k DESC LIMIT 1")?; false } catch { e => e is .IntegerOverflow }
+
+            // Overflowing 600-byte keys & values on 512-byte pages under a 4-frame pool in scan_clustered_rev.
+            let _ = db.exec("CREATE TABLE wr_ov(f INT NOT NULL, k TEXT NOT NULL, pad TEXT NOT NULL, PRIMARY KEY(f, k)) WITHOUT ROWID; BEGIN;")?
+            for i in 0u64..20u64 {
+                let key: Vec<u8> = Vec.filled(600, 0x6du8)
+                key[0] = 0x61u8 + i.to_u8()
+                let pay: Vec<u8> = Vec.filled(600, 0x70u8)
+                pay[0] = 0x41u8 + i.to_u8()
+                ix_exec_param(mut db, "INSERT INTO wr_ov VALUES(1, ?1, ?2)", [.Text(move key), .Text(move pay)])?
+            }
+            let _ = db.exec("COMMIT; PRAGMA cache_size = 4;")?
+            let (ov_got, _) = isp_query_tsv(mut db, "SELECT substr(k, 1, 1), substr(pad, 1, 1) FROM wr_ov WHERE f = 1 AND k > 'c' ORDER BY k DESC LIMIT 3 OFFSET 1")?
+            let (ov_want, _) = isp_query_tsv(mut db, "SELECT substr(k, 1, 1), substr(pad, 1, 1) FROM wr_ov NOT INDEXED WHERE f = 1 AND k > 'c' ORDER BY k DESC LIMIT 3 OFFSET 1")?
+            assert ov_got == ov_want && ov_got == "s\tS\nr\tR\nq\tQ\n"
+        }
+
+        // 2. 10x table scaling O(log N + LIMIT) page-request proof (400 rows vs 4,000 rows on page_size = 512),
+        //    covering clustered PK prefix equality (ASC/DESC + OFFSET), unfiltered PK ORDER BY, and secondary index on WITHOUT ROWID.
+        for scale in [0u64, 1u64] {
+            let path = if scale == 0 { "/isp_wr_400.db" } else { "/isp_wr_4000.db" }
+            let n: i64 = if scale == 0 { 400 } else { 4000 }
+            let w = Database.open_writer(path, "")?
+            defer Database.close(move w)
+            let _ = w.exec("""
+                PRAGMA page_size = 512;
+                CREATE TABLE a(
+                    f INTEGER NOT NULL,
+                    m INTEGER NOT NULL,
+                    extra INTEGER NOT NULL,
+                    pad TEXT NOT NULL,
+                    PRIMARY KEY(f, m)
+                ) WITHOUT ROWID;
+                CREATE INDEX a_fe ON a(f, extra);
+                BEGIN;
+            """)?
+            let pad = "0123456789abcdef0123456789abcdef0123456789abcdef"
+            for i in 0i64..n {
+                ix_exec_param(mut w, "INSERT INTO a VALUES(1, ?1, ?2, ?3)", [.Int(i), .Int(n - i), .Text(std.bytes.of_str(pad))])?
+            }
+            let _ = w.exec("COMMIT")?
+        }
+
+        let ro_s = Database.open("/isp_wr_400.db")?
+        defer Database.close(move ro_s)
+        let rs0 = ro_s.session.pager.requests
+        let (s_eq, _) = isp_query_tsv(mut ro_s, "SELECT m FROM a WHERE f = 1 ORDER BY m DESC LIMIT 5")?
+        let req_400_eq = ro_s.session.pager.requests - rs0
+        assert s_eq == "399\n398\n397\n396\n395\n"
+
+        let rs1 = ro_s.session.pager.requests
+        let (s_po, _) = isp_params_tsv(mut ro_s, "SELECT m FROM a WHERE f = ? ORDER BY m ASC LIMIT 5 OFFSET 3", [.Int(1)])?
+        let req_400_po = ro_s.session.pager.requests - rs1
+        assert s_po == "3\n4\n5\n6\n7\n"
+
+        let rs2 = ro_s.session.pager.requests
+        let (s_uf, _) = isp_query_tsv(mut ro_s, "SELECT f, m FROM a ORDER BY f DESC, m DESC LIMIT 5")?
+        let req_400_uf = ro_s.session.pager.requests - rs2
+        assert s_uf == "1\t399\n1\t398\n1\t397\n1\t396\n1\t395\n"
+
+        let ro_l = Database.open("/isp_wr_4000.db")?
+        defer Database.close(move ro_l)
+        let rl0 = ro_l.session.pager.requests
+        let (l_eq, lp_eq) = isp_query_tsv(mut ro_l, "SELECT m FROM a WHERE f = 1 ORDER BY m DESC LIMIT 5")?
+        let req_4000_eq = ro_l.session.pager.requests - rl0
+        assert l_eq == "3999\n3998\n3997\n3996\n3995\n" && lp_eq is .IndexEq
+
+        let rl1 = ro_l.session.pager.requests
+        let (l_po, lp_po) = isp_params_tsv(mut ro_l, "SELECT m FROM a WHERE f = ? ORDER BY m ASC LIMIT 5 OFFSET 3", [.Int(1)])?
+        let req_4000_po = ro_l.session.pager.requests - rl1
+        assert l_po == "3\n4\n5\n6\n7\n" && lp_po is .IndexEq
+
+        let rl2 = ro_l.session.pager.requests
+        let (l_uf, lp_uf) = isp_query_tsv(mut ro_l, "SELECT f, m FROM a ORDER BY f DESC, m DESC LIMIT 5")?
+        let req_4000_uf = ro_l.session.pager.requests - rl2
+        assert l_uf == "1\t3999\n1\t3998\n1\t3997\n1\t3996\n1\t3995\n" && lp_uf is .PrimaryIndex
+
+        let rl3 = ro_l.session.pager.requests
+        let (l_sec, lp_sec) = isp_query_tsv(mut ro_l, "SELECT m, extra FROM a WHERE f = 1 ORDER BY extra DESC LIMIT 4 OFFSET 1")?
+        let req_4000_sec = ro_l.session.pager.requests - rl3
+        assert l_sec == "1\t3999\n2\t3998\n3\t3997\n4\t3996\n" && lp_sec is .IndexEq
+
+        let ro_ref = Database.open("/isp_wr_4000.db")?
+        defer Database.close(move ro_ref)
+        let rref0 = ro_ref.session.pager.requests
+        let (ref_eq, _) = isp_query_tsv(mut ro_ref, "SELECT m FROM a NOT INDEXED WHERE f = 1 ORDER BY m DESC LIMIT 5")?
+        let scan_4000_reqs = ro_ref.session.pager.requests - rref0
+        assert ref_eq == l_eq
+
+        // 10x table growth adds at most O(log 10) B-tree depth requests, and reads < 1/10th of NOT INDEXED pages.
+        assert req_4000_eq <= req_400_eq + 8 && req_4000_eq * 10 < scan_4000_reqs
+        assert req_4000_po <= req_400_po + 8 && req_4000_po * 10 < scan_4000_reqs
+        assert req_4000_uf <= req_400_uf + 8 && req_4000_uf * 10 < scan_4000_reqs
+        assert req_4000_sec * 8 < scan_4000_reqs
+    }
+}

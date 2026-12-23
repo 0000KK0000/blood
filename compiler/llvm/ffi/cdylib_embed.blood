@@ -7,9 +7,9 @@
 /// `std.rt` block on its first allocation (`arena_slow` -> `arena_adopt`), and the wrapper then
 /// rewinds the watermark and frees only the overflow chain (`@__blood_arena_scratch_reset`) instead
 /// of giving the block back, so every later call is zero allocator calls. A `pthread_key_create`
-/// destructor (`FlsAlloc` on Windows), bound at that non-null `STATE_ARENA_BASE` store and on
-/// first buffer-cache initialization (`tls_set_buf_ext` / `tls_set_flags_attach` /
-/// `tls_set_buf_head_attach`), runs `@__blood_arena_foreign_exit` when the foreign thread exits —
+/// destructor (`_tlv_atexit` on Darwin, `FlsAlloc` on Windows), bound at that non-null
+/// `STATE_ARENA_BASE` store and on first buffer-cache initialization (`tls_set_buf_ext` /
+/// `tls_set_flags_attach` / `tls_set_buf_head_attach`), runs `@__blood_arena_foreign_exit` when the foreign thread exits —
 /// even if the call later traps through a host jump buffer, never enters an arena, or exits its
 /// thread inside a C callback. A call that never allocates never touches the key.
 ///
@@ -62,9 +62,10 @@ priv fn embed_dll(target: LlvmTarget) -> str {
     if target_is_windows(target) { "dllexport " } else { "" }
 }
 
-/// Process-wide thread-exit registration for foreign-thread arenas: the `pthread_key_t` (`i64` on
-/// Darwin, `i32` on Linux) or the Windows `FlsAlloc` index, plus the 0/1/2 create latch that keeps
-/// exactly one thread creating it (`@__blood_altstack_key_ok` reads the same way).
+/// Thread-exit registration for foreign-thread arenas. Linux keeps a process-wide `pthread_key_t` and
+/// Windows an `FlsAlloc` index, each with the 0/1/2 create latch that keeps exactly one thread
+/// creating it (`@__blood_altstack_key_ok` reads the same way). Darwin has no key to share, only a
+/// thread-local mark that this thread already registered.
 pub fn write_embed_globals(mut out: str, link: str, target: LlvmTarget) {
     if target_is_windows(target) {
         out.push("@__blood_arena_fls = ${link}global i32 -1, align 4\n@__blood_arena_fls_ok = ${link}global i8 0, align 1\n")
@@ -72,21 +73,36 @@ pub fn write_embed_globals(mut out: str, link: str, target: LlvmTarget) {
         ensure_rt_decl(mut out, "@FlsSetValue", "declare i32 @FlsSetValue(i32, ptr) nounwind")
         return
     }
-    let is_darwin = target_is_darwin(target)
-    let key_ty: str = if is_darwin { "i64" } else { "i32" }
-    let key_al: u64 = if is_darwin { 8 } else { 4 }
-    out.push("@__blood_arena_key = ${link}global $key_ty 0, align $key_al\n@__blood_arena_key_ok = ${link}global i8 0, align 1\n")
+    if target_is_darwin(target) {
+        out.push("@__blood_arena_attached = internal thread_local global i8 0, align 1\n")
+        ensure_rt_decl(mut out, "@_tlv_atexit", "declare void @_tlv_atexit(ptr, ptr) nounwind")
+        ensure_rt_decl(mut out, "@pthread_main_np", "declare i32 @pthread_main_np() nounwind")
+        return
+    }
+    out.push("@__blood_arena_key = ${link}global i32 0, align 4\n@__blood_arena_key_ok = ${link}global i8 0, align 1\n")
     ensure_rt_decl(mut out, "@pthread_key_create", "declare i32 @pthread_key_create(ptr, ptr) nounwind")
-    ensure_rt_decl(mut out, "@pthread_setspecific", "declare i32 @pthread_setspecific($key_ty, ptr) nounwind")
+    ensure_rt_decl(mut out, "@pthread_setspecific", "declare i32 @pthread_setspecific(i32, ptr) nounwind")
 }
 
-/// `@__blood_arena_thread_attach`: bind this thread to the process's key, so the thread's exit frees
+/// `@__blood_arena_thread_attach`: register this thread's exit hook, so the thread's exit frees
 /// its arena and flushes its buffer cache. Its callers decide when: a non-null `STATE_ARENA_BASE`
 /// store (`state_cell_set` and `@__blood_rt_state_set`), a direct non-zero buffer-cache `RtTls`
 /// store (`maybe_attach_buf_tls_store`), and `blood_thread_enter`. Binding again is
 /// harmless (the same token), and a refused key leaves the arena in place and only the exit hook
 /// missing.
+///
+/// Darwin frees an image's thread-locals from a `pthread` key of its own, created before ours, so a
+/// key destructor here would find a fresh zeroed block. `_tlv_atexit`, which C++ `thread_local`
+/// destructors use, runs first. It appends on every call, so `@__blood_arena_attached` keeps it to
+/// one registration. It also runs inside `exit()`, before `atexit` handlers that may still call in,
+/// so the main thread, whose memory the process gives back anyway, is marked but never registered.
 pub fn write_thread_arena_attach(mut out: str, link: str, target: LlvmTarget) {
+    if target_is_darwin(target) {
+        out.push("define ${link}void @__blood_arena_thread_attach() noinline #0 {\nentry:\n  %ap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_attached)\n  %a = load i8, ptr %ap, align 1\n  %has = icmp ne i8 %a, 0\n  br i1 %has, label %done, label %mark\n")
+        out.push("mark:\n  store i8 1, ptr %ap, align 1\n  %mn = call i32 @pthread_main_np()\n  %main = icmp ne i32 %mn, 0\n  br i1 %main, label %done, label %bind\n")
+        out.push("bind:\n  call void @_tlv_atexit(ptr @__blood_arena_thread_dtor, ptr null)\n  br label %done\ndone:\n  ret void\n}\n\n")
+        return
+    }
     let pal = ptr_bytes(target_ptr_width(target))
     // A non-null `pthread_setspecific`/`FlsSetValue` registration token, NOT an export-frame word-4
     // sentinel: the pthread/FLS TLS runtime only needs a non-null value to fire the exit dtor.
@@ -101,22 +117,23 @@ pub fn write_thread_arena_attach(mut out: str, link: str, target: LlvmTarget) {
         out.push("create:\n  %fl = call i32 @FlsAlloc(ptr @__blood_arena_thread_dtor)\n  %ok = icmp ne i32 %fl, -1\n  br i1 %ok, label %got, label %fail\ngot:\n  store i32 %fl, ptr @__blood_arena_fls, align 4\n  store atomic i8 2, ptr @__blood_arena_fls_ok release, align 1\n  br label %bind\nfail:\n  store atomic i8 0, ptr @__blood_arena_fls_ok release, align 1\n  br label %done\n")
         out.push("bind:\n  %key = load i32, ptr @__blood_arena_fls, align 4\n  %sr = call i32 @FlsSetValue(i32 %key, ptr $tok)\n  br label %done\n")
     } else {
-        let is_darwin = target_is_darwin(target)
-        let key_ty: str = if is_darwin { "i64" } else { "i32" }
-        let key_al: u64 = if is_darwin { 8 } else { 4 }
         out.push("retry:\n  %st = load atomic i8, ptr @__blood_arena_key_ok acquire, align 1\n  %ready = icmp eq i8 %st, 2\n  br i1 %ready, label %bind, label %claim\n")
         out.push("claim:\n  %kx = cmpxchg ptr @__blood_arena_key_ok, i8 0, i8 1 acq_rel acquire\n  %won = extractvalue { i8, i1 } %kx, 1\n  br i1 %won, label %create, label %retry\n")
         out.push("create:\n  %rc = call i32 @pthread_key_create(ptr @__blood_arena_key, ptr @__blood_arena_thread_dtor)\n  %ok = icmp eq i32 %rc, 0\n  br i1 %ok, label %created, label %fail\ncreated:\n  store atomic i8 2, ptr @__blood_arena_key_ok release, align 1\n  br label %bind\nfail:\n  store atomic i8 0, ptr @__blood_arena_key_ok release, align 1\n  br label %done\n")
-        out.push("bind:\n  %key = load $key_ty, ptr @__blood_arena_key, align $key_al\n  %sr = call i32 @pthread_setspecific($key_ty %key, ptr $tok)\n  br label %done\n")
+        out.push("bind:\n  %key = load i32, ptr @__blood_arena_key, align 4\n  %sr = call i32 @pthread_setspecific(i32 %key, ptr $tok)\n  br label %done\n")
     }
     out.push("done:\n  ret void\n}\n\n")
 }
 
 /// `@__blood_arena_thread_dtor`: the thread-exit hook the key calls. The exiting thread still owns
 /// its TLS, so this is `@__blood_arena_foreign_exit` — the one teardown that frees the overflow
-/// chain, the parked spares and the block.
-pub fn write_thread_arena_dtor(mut out: str, link: str) {
-    out.push("define ${link}void @__blood_arena_thread_dtor(ptr %v) cold noinline #0 {\nentry:\n  call void @__blood_arena_foreign_exit()\n  ret void\n}\n\n")
+/// chain, the parked spares and the block. Darwin clears the registration mark once that is done, so
+/// a later exit hook that calls back into Blood registers again.
+pub fn write_thread_arena_dtor(mut out: str, link: str, target: LlvmTarget) {
+    let unmark: str = if target_is_darwin(target) {
+        "  %ap = call ptr @llvm.threadlocal.address.p0(ptr @__blood_arena_attached)\n  store i8 0, ptr %ap, align 1\n"
+    } else { "" }
+    out.push("define ${link}void @__blood_arena_thread_dtor(ptr %v) cold noinline #0 {\nentry:\n  call void @__blood_arena_foreign_exit()\n${unmark}  ret void\n}\n\n")
 }
 
 /// `@__blood_trap_guard_reset`: clear the thread's last trap record before a guarded call, so a
@@ -152,7 +169,7 @@ pub fn write_embed_api(mut out: str, target: LlvmTarget) {
 pub fn write_cdylib_embed_runtime(mut out: str, link: str, target: LlvmTarget) {
     write_embed_globals(mut out, link, target)
     write_thread_arena_attach(mut out, link, target)
-    write_thread_arena_dtor(mut out, link)
+    write_thread_arena_dtor(mut out, link, target)
     write_trap_guard_reset(mut out, link)
     write_embed_api(mut out, target)
 }

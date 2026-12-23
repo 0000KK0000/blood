@@ -163,6 +163,19 @@ priv struct StatmBuf {
     bytes: [u8; 128],
 }
 
+/// Stack chunk buffer for `/proc/self/status` so `peak_rss_bytes` allocates zero heap memory.
+@repr(C)
+priv struct ProcStatusBuf {
+    bytes: [u8; 1024],
+}
+
+/// Streaming line state for scanning `/proc/self/status` across 1 KiB chunks without allocating.
+priv struct ProcStatusScan {
+    line: [u8; 128],
+    len: u64,
+    overflow: bool,
+}
+
 /// `struct rusage` (`144` bytes on LP64 Linux and macOS); words 0..3 hold `ru_utime`/`ru_stime`, word 4 is `ru_maxrss`.
 @derive(Copy)
 @repr(C)
@@ -234,6 +247,7 @@ priv extern service PerfSys {
     priv fn read_group(fd: i32, mut out: PerfGroup, len: u64) -> i64 fails { std.os.Errno } = "read";
     priv fn open_path(path: str, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
     priv fn read_statm(fd: i32, mut buf: StatmBuf, len: u64) -> i64 fails { std.os.Errno } = "read";
+    priv fn read_proc_status(fd: i32, mut buf: ProcStatusBuf, len: u64) -> i64 fails { std.os.Errno } = "read";
     priv fn close_fd(fd: i32) -> i32 = "close";
     priv fn getrusage(who: i32, mut out: CRusage) -> i32 = "getrusage";
     priv fn wait4(pid: i32, mut status: std.sys.SpawnStatus, options: i32, mut out: CRusage) -> i32 fails { std.os.Errno } = "wait4";
@@ -267,6 +281,10 @@ priv fn mul_checked_u64(a: u64, b: u64) -> Option<u64> {
 
 priv fn is_ascii_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_ascii_hspace(b: u8) -> bool {
+    b == ' ' || b == '\t'
 }
 
 /// Parses an unsigned decimal integer starting at `at`, advancing `at` past its digits.
@@ -600,8 +618,121 @@ pub fn std.perf.host_loadavg_1m() -> Option<f64> needs { std.os.Libc } {
     .Some(v)
 }
 
-/// Peak resident set size of this process in bytes via `getrusage(RUSAGE_SELF)` on Linux/macOS or
-/// `K32GetProcessMemoryInfo` (`PeakWorkingSetSize`) on Windows, or `None` when unavailable.
+/// Parses a single `/proc/self/status` `VmHWM:` line (in KiB) into bytes.
+/// Rejects other keys, zero, non-`kB` units, trailing junk, and `u64` overflow.
+@overflow(trap)
+priv fn parse_proc_status_vmhwm_line(bytes: [u8; 128], len: u64) -> Option<u64> {
+    let limit: u64 = if len > 128u64 { 128u64 } else { len }
+    if limit < 6u64 || !buf_has(bytes, 0u64, limit, "VmHWM:") {
+        return .None
+    }
+    let at: u64 = 6u64
+    while at < limit && is_ascii_hspace(bytes[at]) {
+        at = at + 1u64
+    }
+    let kib: u64 = match parse_statm_uint(bytes, limit, mut at) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if kib == 0u64 {
+        return .None
+    }
+    let ws_start: u64 = at
+    while at < limit && is_ascii_hspace(bytes[at]) {
+        at = at + 1u64
+    }
+    if at == ws_start || !buf_has(bytes, at, limit, "kB") {
+        return .None
+    }
+    at = at + 2u64
+    while at < limit && (is_ascii_hspace(bytes[at]) || bytes[at] == '\r') {
+        at = at + 1u64
+    }
+    if at != limit {
+        return .None
+    }
+    mul_checked_u64(kib, 1024u64)
+}
+
+priv fn proc_status_scan_new() -> ProcStatusScan {
+    ProcStatusScan { line: [0u8; 128], len: 0u64, overflow: false }
+}
+
+/// Feeds `n` bytes from `chunk` into the line scanner and returns `Some(bytes)` as soon as a
+/// valid `VmHWM:` line completes. Lines longer than 128 bytes (such as wide `Groups:` lists)
+/// are skipped until the next newline without allocating.
+@overflow(trap)
+priv fn scan_proc_status_chunk(mut st: ProcStatusScan, chunk: ProcStatusBuf, n: u64) -> Option<u64> {
+    let limit: u64 = if n > 1024u64 { 1024u64 } else { n }
+    for i: u64 in 0u64..limit {
+        let b: u8 = chunk.bytes[i]
+        if b == '\n' {
+            if !st.overflow && st.len >= 6u64 {
+                if parse_proc_status_vmhwm_line(st.line, st.len) is .Some(bytes) {
+                    return Option.Some(bytes)
+                }
+            }
+            st.len = 0u64
+            st.overflow = false
+        } else if !st.overflow {
+            if st.len < 128u64 {
+                st.line[st.len] = b
+                st.len = st.len + 1u64
+            } else {
+                st.overflow = true
+            }
+        }
+    }
+    Option.None
+}
+
+@overflow(trap)
+priv fn finish_proc_status_scan(st: ProcStatusScan) -> Option<u64> {
+    if !st.overflow && st.len >= 6u64 {
+        parse_proc_status_vmhwm_line(st.line, st.len)
+    } else {
+        Option.None
+    }
+}
+
+/// Reads `/proc/self/status` `VmHWM:` on Linux in zero-allocation 1 KiB chunks, returning bytes.
+/// Unlike `getrusage(RUSAGE_SELF)`, `VmHWM` reads only the current `mm_struct`'s high-water
+/// RSS after `execve`, so it is not floored by a larger parent process's `mm->hiwater_rss`
+/// folded into `signal->maxrss` across `fork`/`posix_spawnp` + `execve`.
+@overflow(trap)
+priv fn linux_proc_vmhwm_bytes() -> Option<u64> {
+    if !std.os.linux() { return .None }
+    let fd: i32 = provide { PerfSys } { retry_eintr_8(-1i32, || try PerfSys.open_path("/proc/self/status", std.os.O_RDONLY | std.os.O_CLOEXEC, 0u32)) }
+    if fd < 0i32 { return .None }
+    let buf: ProcStatusBuf = ProcStatusBuf { bytes: [0u8; 1024] }
+    let scan: ProcStatusScan = proc_status_scan_new()
+    let found: Option<u64> = Option.None
+    for _chunk: u64 in 0u64..256u64 {
+        let n: i64 = provide { PerfSys } { retry_eintr_8(-1i64, || try PerfSys.read_proc_status(fd, mut buf, 1024u64)) }
+        if n < 0i64 {
+            found = Option.None
+            break
+        }
+        if n == 0i64 {
+            found = finish_proc_status_scan(scan)
+            break
+        }
+        if scan_proc_status_chunk(mut scan, buf, n.to_u64()) is .Some(bytes) {
+            found = Option.Some(bytes)
+            break
+        }
+    }
+    perf_close_raw(fd)
+    found
+}
+
+/// Peak resident set size of this process in bytes, or `None` when unavailable.
+/// On Linux, reads `/proc/self/status` `VmHWM` with zero heap allocations so child processes
+/// spawned from a larger parent via `fork`/`posix_spawnp` + `execve` report their own
+/// post-`execve` high-water RSS rather than inheriting the parent's `mm->hiwater_rss` through
+/// `signal->maxrss`; falls back to `getrusage(RUSAGE_SELF)` when `/proc/self/status` is
+/// unavailable. Uses `getrusage(RUSAGE_SELF)` on macOS and `K32GetProcessMemoryInfo`
+/// (`PeakWorkingSetSize`) on Windows.
 @overflow(trap)
 pub fn std.perf.peak_rss_bytes() -> Option<u64> {
     if std.os.target() is .Windows {
@@ -612,6 +743,11 @@ pub fn std.perf.peak_rss_bytes() -> Option<u64> {
     }
     if std.os.target() is .Wasm {
         return .None
+    }
+    if std.os.linux() {
+        if linux_proc_vmhwm_bytes() is .Some(bytes) {
+            return Option.Some(bytes)
+        }
     }
     let ru: CRusage = CRusage { words: [0i64; 18] }
     if provide { PerfSys } { PerfSys.getrusage(RUSAGE_SELF, mut ru) } != 0i32 { return .None }
