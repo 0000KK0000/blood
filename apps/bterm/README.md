@@ -3,7 +3,7 @@
 Standalone interactive terminal application (`bterm.main`, `namespace bterm`) hosting
 [`pkg/ui/terminal`](../../pkg/ui/terminal/) in native `pkg/ui` windows with multi-window,
 multi-tab, and resizable split-pane layouts, TOML configuration with live hot-reload and
-Ghostty import, 15 built-in themes, custom monospace font family and metric tuning, native
+Ghostty import, 42 built-in themes, custom monospace font family and metric tuning, native
 glass/opacity support, command palette, tabbed settings modal, close confirmations, optional
 drop-down Quick Terminal with global hotkey, real monospace font measurement, clipboard
 copy/paste (with configurable terminal-initiated clipboard write policy), IME preedit/cursor updates, accessibility
@@ -54,7 +54,7 @@ blood build --dev bterm.main -o /tmp/bterm
 |---|---|---|
 | `args.blood` | `dm_` | Pure CLI parser, `VERSION`, `--auth-env` validator/resolver, and local-reveal/shell helpers |
 | `notif.blood` | `dm_` | Pure chunked `OSC 99` notification reassembly buffer |
-| `themes.blood` | `bt_` | Pure 15-theme catalog, `#RRGGBB` parser, and `light:`/`dark:` resolver |
+| `themes.blood` | `bt_` | Pure 42-theme catalog, `#RRGGBB` parser, and `light:`/`dark:` resolver |
 | `layout.blood` | `ly_` | Pure arena-backed split-tree and tab workspace state machine keyed by stable IDs |
 | `config.blood` | `cfg_` | Pure TOML config parser, comment-preserving editor, renderer, and Ghostty importer |
 | `config_io.blood` | `cio_` | Filesystem persistence, atomic writes, change-polling reload, and Ghostty config discovery |
