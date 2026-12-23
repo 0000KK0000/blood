@@ -584,9 +584,13 @@ priv layer WtRejectingPipes: PipeLane needs { PipeLane } {
     ..
 }
 
+priv fn wt_take_state_jobs(inn: WorkerPoolInner) -> Vec<WorkerWork> from {} {
+    std.sync.Mutex.with(inn.state, |mut st: WorkerPoolState| -> Vec<WorkerWork> { worker_take_unstarted(mut st) })
+}
+
 priv fn wt_take_jobs(pool: WorkerPool) -> Vec<WorkerWork> from {} {
     std.sync.Shared.with<WorkerPoolInner, Vec<WorkerWork>>(pool.inner, |inn: WorkerPoolInner| -> Vec<WorkerWork> {
-        worker_take_unstarted(inn.work_ch)
+        wt_take_state_jobs(inn)
     })
 }
 
@@ -1258,6 +1262,8 @@ test "worker Outcome.Pipe finished after its client disconnected never reaches P
         wt_submit(mut r, mut t, router, session, "GET /pipe HTTP/1.1\r\nHost: x\r\n\r\n")?
         assert WorkerLane.in_flight() == 1u64
 
+        let running = wt_take_jobs(pool)
+        defer worker_cancel_all(move running)
         // The client leaves before the worker returns its `Authorization`-bearing upstream request.
         t.peers[0].gone = true
         wt_turn(mut r, mut t, router, session, 100i32, std.sys.ReadySet.of(.Readable), 2u64)?
@@ -1270,7 +1276,7 @@ test "worker Outcome.Pipe finished after its client disconnected never reaches P
         wt_turn(mut r, mut t, router, session, RS_LISTENER, std.sys.ReadySet.of(.Readable), 3u64)?
         assert r.slots.len() == 1u64 && r.gens[0] == 2u32
 
-        assert wt_run_jobs(pool) == 1u64
+        assert wt_finish_jobs(pool, std.mem.replace(mut running, Vec.new())) == 1u64
         assert SseHub.subscriber_count("room") == 1u64
         wt_idle_turn(mut r, mut t, router, session, 4u64)?
         assert WorkerLane.in_flight() == 0u64 && wt_session_idle(session)
@@ -1425,6 +1431,147 @@ priv fn wt_serve_keep(raw: str, config: Config, max_response_bytes: u64) -> WtSe
             closed: t.peers[0].closed,
             idle: wt_session_idle(session),
             log: WtLog.counts(),
+        }
+    }
+}
+
+// Set the oldest job's deadline to a time already reached. This exercises both sides of
+// the race without depending on how long the test process is descheduled between turns.
+priv fn wt_due_now(inn: WorkerPoolInner) {
+    std.sync.Mutex.with(inn.state, |mut st: WorkerPoolState| {
+        worker_fill_front(mut st)
+        let last = st.outgoing.len() - 1
+        st.outgoing[last].deadline_ns = .Some(std.sync.wait_clock_ns())
+    })
+}
+
+priv fn wt_worker_loses_race(pool: WorkerPool) {
+    std.sync.Shared.with(pool.inner, |inn: WorkerPoolInner| {
+        wt_due_now(inn)
+        assert inn.ready.try_recv() is .Ok(_)
+        if worker_try_take(inn) is .Some(work) {
+            worker_cancel_work(move work)
+            assert false
+        }
+    })
+}
+
+test "worker queue deadline wakes an idle reactor and frees admission while the only worker is busy" {
+    let pool = provide { std.tasks.Tasks.Deterministic } {
+        WorkerPool.new(WorkerConfig {
+            workers: 1, max_response_bytes: 1,
+            offload: OffloadOptions { max_in_flight: 2, max_queue_ms: .Some(60_000), retry_after_secs: .Some(7) },
+        })?
+    }
+    defer pool.release()
+    provide { std.sys.Poll.Test, WtLogMem, SseHub.None, PipeLane.None, WtKeepEx, WtKeepHandler, http.WorkerLane.FromPool(pool) } {
+        let router = compile_exchange()?
+        let session = ExchangeSession.new()
+        defer session.close()
+        let t = rs_net(2, 1u64 << 20)
+        let r = Reactor.open(Config {}, RS_LISTENER, 4)?
+        defer r.close(mut t)
+        defer wt_release_lanes(mut r)
+        wt_submit(mut r, mut t, router, session, "GET /a HTTP/1.1\r\nHost: x\r\n\r\n")?
+        // Hold the first job past the second job's deadline. Neither handler runs during the wait.
+        let running = wt_take_jobs(pool)
+        defer worker_cancel_all(move running)
+        t.peers[1].inbox.push_str("GET /b HTTP/1.1\r\nHost: x\r\n\r\n")
+        wt_turn(mut r, mut t, router, session, 101, std.sys.ReadySet.of(.Readable), 2)?
+        assert pool.in_flight() == 2 && t.peers[1].got.len() == 0
+        r.wait(2)?
+        let wait = std.sys.test_poll_last_timeout(r.poll) ?? std.u64.MAX
+        assert wait > 0 && wait <= 60_000_000_000
+        wt_worker_loses_race(pool)
+        r.dispatch_exchange(mut t, router, session, rs_now(102))?
+        let wire = rs_text(t.peers[1].got)
+        assert wire.starts_with("HTTP/1.1 503 Service Unavailable") && wire.contains("Retry-After: 7\r\n")
+        assert WtLog.counts() == WtCounts { closes: 1, last_close: .Overflow }
+        assert pool.in_flight() == 1 && t.peers[0].got.len() == 0
+        assert wt_run_jobs(pool) == 0 && r.worker_deadline_ns is .None
+        // The gate permit is reusable before the busy worker finishes.
+        assert wt_submit_pipe(r.id(), ConnId { slot: 9, gen: 1 })
+        WorkerLane.cancel(r.id(), ConnId { slot: 9, gen: 1 })
+        assert wt_finish_jobs(pool, std.mem.replace(mut running, Vec.new())) == 1
+        wt_idle_turn(mut r, mut t, router, session, 103)?
+        assert pool.in_flight() == 0 && wt_session_idle(session)
+    }
+}
+
+test "worker queue expiry preserves an earlier pipelined reply and wakes the next waiter" {
+    let pool = provide { std.tasks.Tasks.Deterministic } {
+        WorkerPool.new(WorkerConfig { workers: 1, offload: OffloadOptions { max_queue_ms: .Some(60_000) } })?
+    }
+    defer pool.release()
+    provide { std.sys.Poll.Test, WtLogMem, SseHub.None, PipeLane.None, WtOutcomeEx, WtOutcomeHandler(0u16), http.WorkerLane.FromPool(pool) } {
+        let router = compile_exchange()?
+        let session = ExchangeSession.new()
+        defer session.close()
+        let t = rs_net(2, 0)
+        let r = Reactor.open(Config {}, RS_LISTENER, 4)?
+        defer r.close(mut t)
+        defer wt_release_lanes(mut r)
+        wt_submit(mut r, mut t, router, session, "GET /inline HTTP/1.1\r\nHost: x\r\n\r\nGET /pipe HTTP/1.1\r\nHost: x\r\n\r\n")?
+        t.peers[1].inbox.push_str("GET /upgrade HTTP/1.1\r\nHost: x\r\n\r\n")
+        wt_turn(mut r, mut t, router, session, 101, std.sys.ReadySet.of(.Readable), 2)?
+        assert pool.in_flight() == 2
+        wt_worker_loses_race(pool)
+        wt_idle_turn(mut r, mut t, router, session, 3)?
+        assert !t.peers[0].closed && pool.in_flight() == 1
+        let .Some(next) = worker_recv_one(pool) else { assert false; return }
+        worker_run_job(pool, move next)
+        t.peers[0].room = 1u64 << 20
+        wt_turn(mut r, mut t, router, session, 100, std.sys.ReadySet.of(.Writable), 4)?
+        let wire = rs_text(t.peers[0].got)
+        assert wire.starts_with("HTTP/1.1 200 ") && wire.contains("xxxHTTP/1.1 503 ")
+        assert wire.ends_with("Service Unavailable") && pool.in_flight() == 0
+    }
+}
+
+test "worker queue admits before the deadline, defaults to unlimited, and cancels disconnected waiters" {
+    provide { std.sys.Poll.Test, WtLogMem, SseHub.None, PipeLane.None, WtKeepEx, WtKeepHandler, std.tasks.Tasks.Deterministic } {
+        let router = compile_exchange()?
+        let options: [OffloadOptions; 3] = [
+            OffloadOptions {}, OffloadOptions { max_queue_ms: .Some(60_000) }, OffloadOptions { max_queue_ms: .Some(std.u64.MAX) },
+        ]
+        for opts in options {
+            let pool = WorkerPool.new(WorkerConfig { workers: 1, offload: opts })?
+            defer pool.release()
+            provide { http.WorkerLane.FromPool(pool) } {
+                let session = ExchangeSession.new()
+                defer session.close()
+                let t = rs_net(3, 1u64 << 20)
+                let r = Reactor.open(Config {}, RS_LISTENER, 4)?
+                defer r.close(mut t)
+                defer wt_release_lanes(mut r)
+                wt_submit(mut r, mut t, router, session, "GET /a HTTP/1.1\r\nHost: x\r\n\r\n")?
+                let running = wt_take_jobs(pool)
+                defer worker_cancel_all(move running)
+                for i in 1u64..3u64 {
+                    t.peers[i].inbox.push_str("GET /b HTTP/1.1\r\nHost: x\r\n\r\n")
+                    wt_turn(mut r, mut t, router, session, 100 + i.to_i32(), std.sys.ReadySet.of(.Readable), 2)?
+                }
+                assert pool.in_flight() == 3
+                assert (r.worker_deadline_ns is .None) == (opts.max_queue_ms is .None)
+                if opts.max_queue_ms == Option.Some(std.u64.MAX) { assert r.worker_deadline_ns == Option.Some(std.u64.MAX) }
+                t.peers[1].gone = true
+                wt_turn(mut r, mut t, router, session, 101, std.sys.ReadySet.of(.Readable), 3)?
+                assert t.peers[1].closed && pool.in_flight() == 2
+                assert wt_finish_jobs(pool, std.mem.replace(mut running, Vec.new())) == 1
+                let .Some(next) = worker_recv_one(pool) else { assert false; return }
+                worker_run_job(pool, move next)
+                wt_idle_turn(mut r, mut t, router, session, 4)?
+                assert wt_bodies(rs_text(t.peers[0].got)) == "w1 "
+                assert wt_bodies(rs_text(t.peers[2].got)) == "w2 "
+                assert t.peers[1].got.len() == 0 && pool.in_flight() == 0 && wt_session_idle(session)
+            }
+        }
+        let zero = WorkerPool.new(WorkerConfig { offload: OffloadOptions { max_queue_ms: .Some(0) } })?
+        defer zero.release()
+        provide { http.WorkerLane.FromPool(zero) } {
+            assert WorkerLane.claim_reactor(1, OffloadWake.none())
+            assert !wt_submit_pipe(1, ConnId { slot: 1, gen: 1 }) && zero.in_flight() == 0
+            WorkerLane.release_reactor(1)
         }
     }
 }
@@ -1592,13 +1739,15 @@ test "a drain or an early client disconnect ends a connection whose worker still
         t.peers[1].inbox.push_str("GET /b HTTP/1.1\r\nHost: x\r\n\r\n")
         wt_turn(mut r, mut t, router, session, 101i32, std.sys.ReadySet.of(.Readable), 2u64)?
 
+        let running = wt_take_jobs(pool)
+        defer worker_cancel_all(move running)
         // Peer 0 pipelined nothing, so its slot still reads and sees it leave.
         t.peers[0].gone = true
         wt_turn(mut r, mut t, router, session, 100i32, std.sys.ReadySet.of(.Readable), 3u64)?
         assert t.peers[0].closed && WtLog.counts() == WtCounts { closes: 1u64, last_close: StreamCloseReason.PeerClosed }
 
         r.begin_drain(mut t, 4u64, 1_000u64)
-        assert !t.peers[1].closed && wt_run_jobs(pool) == 2u64
+        assert !t.peers[1].closed && wt_finish_jobs(pool, std.mem.replace(mut running, Vec.new())) == 2u64
         r.wait(5u64)?
         r.dispatch_exchange(mut t, router, session, rs_now(5u64))?
         assert t.peers[0].got.len() == 0u64

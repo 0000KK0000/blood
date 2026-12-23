@@ -5,7 +5,8 @@
 /// routed to [[WorkerHandler]] when an active [[WorkerLane]] (such as
 /// [[http.WorkerLane.FromPool]]) is provided around [[BoundServer.run]] / [[serve_exchange]].
 /// Excess concurrent requests shed immediately with `503 Service Unavailable` and optional
-/// `Retry-After` (via [[Overloaded]]).
+/// `Retry-After` (via [[Overloaded]]). Set [[OffloadOptions.max_queue_ms]] to shed queued
+/// requests the same way when the pool cannot start them in time.
 ///
 /// **Outcomes:** a worker returns the same [[Outcome]] as [[Exchange.handle]]. The reactor thread
 /// harvests it, runs [[Exchange.on_send]], and then writes the reply or drives the SSE, pull or
@@ -79,6 +80,9 @@ pub struct WorkerLimitExceeded {
 pub shareable service WorkerHandler default WorkerHandler.None {
     /// Handles one offloaded [[BodyPlan.Worker]] request and returns its [[Outcome]].
     ///
+    /// For an end-to-end timeout, subtract elapsed time since `meta.start_ns` (including
+    /// the wait for a worker) before giving the remaining budget to an upstream call.
+    ///
     /// `Outcome.Reply` keeps the connection alive unless the client asked to close, it reached
     /// `Config.max_requests`, the reactor is draining, or [[Exchange.on_send]] adds
     /// `Connection: close`. Reads pause while the worker runs, so requests pipelined behind this one
@@ -120,6 +124,10 @@ pub service WorkerLane default WorkerLane.None {
     /// Admits and enqueues one worker request for `conn` owned by `reactor_id`. On wrong owner,
     /// saturation, or shutdown, returns [[Overloaded]] alongside the untouched `req`.
     fn try_submit(reactor_id: u64, conn: ConnId, meta: RequestMeta, move req: Request, move body: CompletedBody) -> Result<(), (Overloaded, Request)>;
+    /// Cancels a queued request whose connection has closed. Running jobs are unaffected.
+    fn cancel(_reactor_id: u64, _conn: ConnId) {}
+    /// Removes expired jobs and returns the next queue deadline on [[std.sync.wait_clock_ns]].
+    fn expire(_reactor_id: u64, mut _expired: Vec<OffloadResult<Overloaded>>) -> Option<u64> { .None }
     /// Drains all completed worker outcomes for `reactor_id` into `out` and returns the count appended.
     fn drain_into(reactor_id: u64, mut out: Vec<OffloadResult<Outcome>>) -> u64;
     /// Number of worker jobs currently admitted (queued, running, or awaiting reactor drain), plus
@@ -148,6 +156,7 @@ pub layer http.WorkerLane.None: WorkerLane {
 
 priv linear struct WorkerWork {
     priv job: OffloadJob<Outcome>,
+    priv deadline_ns: Option<u64>,
     // The reactor that submitted `job`. Its `ConnId`s may name live clients of another reactor.
     priv reactor_id: u64,
     priv meta: RequestMeta,
@@ -157,6 +166,10 @@ priv linear struct WorkerWork {
 
 priv struct WorkerPoolState {
     priv options: OffloadOptions,
+    // Two stacks form a FIFO. Only the pool mutex can transfer a queued job to a worker,
+    // to the reactor for expiry, or to teardown. All three discharge the same linear permit.
+    priv incoming: Vec<WorkerWork>,
+    priv outgoing: Vec<WorkerWork>,
     priv started: bool,
     priv closed: bool,
     priv reactor_id: Option<u64>,
@@ -177,7 +190,7 @@ priv struct WorkerPoolState {
 priv struct WorkerPoolInner {
     priv max_resp: u64,
     priv n_workers: u64,
-    priv work_ch: std.sync.Channel<WorkerWork>,
+    priv ready: std.sync.Channel<u8>,
     priv state: std.sync.Mutex<WorkerPoolState>,
 }
 
@@ -214,18 +227,38 @@ priv fn worker_zeroize_outcome(move out: Outcome) {
 }
 
 priv fn worker_cancel_work(move work: WorkerWork) {
-    let WorkerWork { job, reactor_id: _, meta: _, req, body: _ } = move work
+    let WorkerWork { job, req, .. } = move work
     if req.rx.cap() > 0u64 { req.rx.zeroize() }
     job.cancel()
 }
 
-priv fn worker_take_unstarted(work_ch: std.sync.Channel<WorkerWork>) -> Vec<WorkerWork> from {} {
-    let out: Vec<WorkerWork> = Vec.new_linear<WorkerWork>()
-    loop {
-        match work_ch.try_recv() {
-            .Ok(work) => out.push_linear(move work),
-            .Err(_) => break,
-        }
+priv fn worker_fill_front(mut st: WorkerPoolState) {
+    if st.outgoing.is_empty() && !st.incoming.is_empty() {
+        std.mem.swap(mut st.incoming, mut st.outgoing)
+        st.outgoing.reverse()
+    }
+}
+
+priv fn worker_front_deadline(mut st: WorkerPoolState) -> Option<u64> {
+    worker_fill_front(mut st)
+    if st.outgoing.is_empty() { return .None }
+    st.outgoing.view_linear()[st.outgoing.len() - 1].deadline_ns
+}
+
+// A coalescing wake, never ownership of a job. A woken worker passes it on if work remains.
+// A stale wake after cancellation is harmless: every receiver checks the FIFO under the lock.
+priv fn worker_notify(st: WorkerPoolState, ready: std.sync.Channel<u8>) {
+    if !st.outgoing.is_empty() || !st.incoming.is_empty() {
+        let _ = ready.try_send(1u8)
+    }
+}
+
+priv fn worker_take_unstarted(mut st: WorkerPoolState) -> Vec<WorkerWork> from {} {
+    let out: Vec<WorkerWork> = std.mem.replace(mut st.outgoing, Vec.new())
+    out.reverse()
+    let incoming: Vec<WorkerWork> = std.mem.replace(mut st.incoming, Vec.new())
+    for work in move incoming {
+        out.push(move work)
     }
     move out
 }
@@ -341,7 +374,7 @@ priv fn worker_state_stop_queue(mut st: WorkerPoolState, mut items: Vec<OffloadR
 
 priv fn worker_state_begin_stop(
     state: std.sync.Mutex<WorkerPoolState>,
-    work_ch: std.sync.Channel<WorkerWork>,
+    ready: std.sync.Channel<u8>,
 ) -> (Option<OffloadQueue<Outcome>>, Option<OffloadWake>, Vec<WorkerWork>, Vec<OffloadResult<Outcome>>) from {} {
     std.sync.Mutex.with<WorkerPoolState, (Option<OffloadQueue<Outcome>>, Option<OffloadWake>, Vec<WorkerWork>, Vec<OffloadResult<Outcome>>)>(
         state,
@@ -361,8 +394,8 @@ priv fn worker_state_begin_stop(
             st.reactor_id = Option.None
             let q: Option<OffloadQueue<Outcome>> = std.mem.replace<Option<OffloadQueue<Outcome>>>(mut st.queue, Option.None)
             let w: Option<OffloadWake> = std.mem.replace<Option<OffloadWake>>(mut st.wake, Option.None)
-            work_ch.close()
-            let drained: Vec<WorkerWork> = worker_take_unstarted(work_ch)
+            ready.close()
+            let drained: Vec<WorkerWork> = worker_take_unstarted(mut st)
             worker_state_sub_active(mut st, drained.len_linear())
             (move q, move w, move drained, move items)
         },
@@ -434,7 +467,6 @@ priv fn worker_state_claim_reactor(
 
 priv fn worker_state_release_reactor(
     state: std.sync.Mutex<WorkerPoolState>,
-    work_ch: std.sync.Channel<WorkerWork>,
     reactor_id: u64,
 ) -> (Option<OffloadQueue<Outcome>>, Option<OffloadWake>, Vec<WorkerWork>, Vec<OffloadResult<Outcome>>, Vec<ConnId>) from {} {
     std.sync.Mutex.with<WorkerPoolState, (Option<OffloadQueue<Outcome>>, Option<OffloadWake>, Vec<WorkerWork>, Vec<OffloadResult<Outcome>>, Vec<ConnId>)>(
@@ -449,7 +481,7 @@ priv fn worker_state_release_reactor(
             // Drain queued unstarted jobs before clearing reactor_id so a newly-attached reactor
             // cannot lose fresh submissions between unlock and drain; callers cancel the drained
             // vec, wipe the outcomes, and drop the queue/wake strictly outside the mutex.
-            let drained: Vec<WorkerWork> = worker_take_unstarted(work_ch)
+            let drained: Vec<WorkerWork> = worker_take_unstarted(mut st)
             worker_state_sub_active(mut st, drained.len_linear())
             let items: Vec<OffloadResult<Outcome>> = Vec.new()
             worker_state_stop_queue(mut st, mut items, mut conns)
@@ -464,7 +496,7 @@ priv fn worker_state_release_reactor(
 
 priv fn worker_state_try_submit(
     state: std.sync.Mutex<WorkerPoolState>,
-    work_ch: std.sync.Channel<WorkerWork>,
+    ready: std.sync.Channel<u8>,
     reactor_id: u64,
     conn: ConnId,
     meta: RequestMeta,
@@ -474,7 +506,7 @@ priv fn worker_state_try_submit(
     std.sync.Mutex.with<WorkerPoolState, (Option<Overloaded>, Option<OffloadJob<Outcome>>)>(
         state,
         |mut st: WorkerPoolState| -> (Option<Overloaded>, Option<OffloadJob<Outcome>>) {
-            if st.closed || st.reactor_id != Option.Some(reactor_id) {
+            if st.closed || st.reactor_id != Option.Some(reactor_id) || st.options.max_queue_ms == Option.Some(0u64) {
                 return (Option.Some(Overloaded { in_flight: 0u64, max_in_flight: st.options.max_in_flight, retry_after_secs: st.options.retry_after_secs }), Option.None)
             }
             let opts: OffloadOptions = st.options
@@ -496,23 +528,14 @@ priv fn worker_state_try_submit(
                         pending_req = Option.Some(move req)
                         return (Option.Some(Overloaded { in_flight: opts.max_in_flight, max_in_flight: opts.max_in_flight, retry_after_secs: opts.retry_after_secs }), Option.Some(move job))
                     }
-                    let work: WorkerWork = WorkerWork { job, reactor_id, meta, req, body }
-                    match work_ch.try_send(move work) {
-                        .Ok(_) => {
-                            st.active_workers += 1u64
-                            (Option.None, Option.None)
-                        },
-                        .Err(send_err) => {
-                            let back: WorkerWork = match move send_err {
-                                .Full { item } => move item,
-                                .Closed { item } => move item,
-                            }
-                            let WorkerWork { job: j, reactor_id: _, meta: _, req: back_req, body: back_body } = move back
-                            pending_req = Option.Some(move back_req)
-                            pending_body = Option.Some(move back_body)
-                            (Option.Some(Overloaded { in_flight: opts.max_in_flight, max_in_flight: opts.max_in_flight, retry_after_secs: opts.retry_after_secs }), Option.Some(move j))
-                        },
+                    let deadline_ns: Option<u64> = match opts.max_queue_ms {
+                        .None => .None,
+                        .Some(ms) => .Some(read_deadline(std.sync.wait_clock_ns(), ms)),
                     }
+                    st.incoming.push(WorkerWork { job, deadline_ns, reactor_id, meta, req, body })
+                    st.active_workers += 1
+                    worker_notify(st, ready)
+                    (Option.None, Option.None)
                 },
             }
         },
@@ -561,12 +584,25 @@ priv fn worker_state_finish_work(state: std.sync.Mutex<WorkerPoolState>) {
     std.sync.Mutex.with<WorkerPoolState, ()>(state, |mut st: WorkerPoolState| { worker_state_sub_active(mut st, 1u64) })
 }
 
+priv fn worker_try_take(inn: WorkerPoolInner) -> Option<WorkerWork> from {} {
+    std.sync.Mutex.with(inn.state, |mut st: WorkerPoolState| -> Option<WorkerWork> {
+        // If the deadline won, leave the head to the reactor. It re-arms the wake
+        // after removing the expired prefix, even when no worker has finished.
+        if worker_front_deadline(mut st) is .Some(at) && std.sync.wait_clock_ns() >= at {
+            return .None
+        }
+        let work = st.outgoing.try_pop()
+        worker_notify(st, inn.ready)
+        move work
+    })
+}
+
 priv fn worker_recv_one(pool: WorkerPool) -> Option<WorkerWork> from {} {
-    std.sync.Shared.with<WorkerPoolInner, Option<WorkerWork>>(pool.inner, |inn: WorkerPoolInner| -> Option<WorkerWork> {
-        try {
-            Option.Some(inn.work_ch.recv()?)
-        } catch {
-            std.sync.ChannelClosed { .. } => Option.None,
+    std.sync.Shared.with(pool.inner, |inn: WorkerPoolInner| -> Option<WorkerWork> {
+        loop {
+            let _ = inn.ready.recv() catch { std.sync.ChannelClosed { .. } => return .None }
+            let next: Option<WorkerWork> = worker_try_take(inn)
+            if move next is .Some(work) { return .Some(move work) }
         }
     })
 }
@@ -583,7 +619,7 @@ priv fn worker_run_job(pool: WorkerPool, move work: WorkerWork) needs { WorkerHa
     defer {
         if owns_active { worker_pool_finish_work(pool) }
     }
-    let WorkerWork { job, reactor_id, meta, req, body } = move work
+    let WorkerWork { job, reactor_id, meta, req, body, .. } = move work
     let outcome: Outcome = WorkerHandler.handle(meta, mut req, body)
     if req.rx.cap() > 0u64 { req.rx.zeroize() }
     if job.complete(move outcome) is .Err(dropped) {
@@ -628,10 +664,6 @@ priv fn worker_effective_max_resp(config: WorkerConfig) -> u64 {
     if config.max_response_bytes == 0u64 { DEFAULT_WORKER_MAX_RESPONSE_BYTES } else { config.max_response_bytes }
 }
 
-priv fn worker_effective_cap(config: WorkerConfig) -> u64 {
-    if config.offload.max_in_flight == 0u64 { 1u64 } else { config.offload.max_in_flight }
-}
-
 /// The most workers [[WorkerPool.new]] accepts for one pool: three quarters of
 /// [[std.tasks.Tasks.carrier_limit]], rounded down, and at least one. The rest stays free for the
 /// reactor and other tasks, but `0` carriers remain free when `carrier_limit() <= 1`. Under
@@ -652,9 +684,11 @@ pub fn WorkerPool.new(config: WorkerConfig) -> WorkerPool needs { std.tasks.Task
     let inner: WorkerPoolInner = WorkerPoolInner {
         max_resp: worker_effective_max_resp(config),
         n_workers,
-        work_ch: std.sync.Channel.new<WorkerWork>(worker_effective_cap(config)),
+        ready: std.sync.Channel.new<u8>(1),
         state: std.sync.Mutex.new<WorkerPoolState>(WorkerPoolState {
             options: config.offload,
+            incoming: Vec.new(),
+            outgoing: Vec.new(),
             started: false,
             closed: false,
             reactor_id: Option.None,
@@ -686,7 +720,7 @@ pub fn WorkerPool.close(pool: WorkerPool) {
         std.sync.Shared.with<WorkerPoolInner, (Option<OffloadQueue<Outcome>>, Option<OffloadWake>, Vec<WorkerWork>, Vec<OffloadResult<Outcome>>)>(
             pool.inner,
             |inn: WorkerPoolInner| -> (Option<OffloadQueue<Outcome>>, Option<OffloadWake>, Vec<WorkerWork>, Vec<OffloadResult<Outcome>>) {
-                worker_state_begin_stop(inn.state, inn.work_ch)
+                worker_state_begin_stop(inn.state, inn.ready)
             },
         )
     // Cancel jobs, wipe outcomes, drop the queue, and signal/release the attached wake strictly
@@ -702,14 +736,14 @@ pub fn WorkerPool.close(pool: WorkerPool) {
 pub fn WorkerPool.release(move pool: WorkerPool) {
     let WorkerPool { inner } = move pool
     std.sync.Shared.release_with<WorkerPoolInner>(move inner, |move inn: WorkerPoolInner| {
-        let WorkerPoolInner { max_resp: _, n_workers: _, work_ch, state } = move inn
+        let WorkerPoolInner { max_resp: _, n_workers: _, ready, state } = move inn
         let st: WorkerPoolState = std.sync.Mutex.into_inner<WorkerPoolState>(move state)
-        let WorkerPoolState { wake, queue, .. } = move st
+        let WorkerPoolState { wake, queue, incoming, outgoing, .. } = move st
         let _ = worker_drop_opt_queue(move queue)
         worker_release_opt_wake(move wake, false)
-        work_ch.close_drain(|move w: WorkerWork| {
-            worker_cancel_work(move w)
-        })
+        ready.release()
+        worker_cancel_all(move incoming)
+        worker_cancel_all(move outgoing)
     })
 }
 
@@ -793,7 +827,7 @@ priv fn worker_pool_release_reactor(pool: WorkerPool, reactor_id: u64) needs { S
         std.sync.Shared.with<WorkerPoolInner, (Option<OffloadQueue<Outcome>>, Option<OffloadWake>, Vec<WorkerWork>, Vec<OffloadResult<Outcome>>, Vec<ConnId>)>(
             pool.inner,
             |inn: WorkerPoolInner| -> (Option<OffloadQueue<Outcome>>, Option<OffloadWake>, Vec<WorkerWork>, Vec<OffloadResult<Outcome>>, Vec<ConnId>) {
-                worker_state_release_reactor(inn.state, inn.work_ch, reactor_id)
+                worker_state_release_reactor(inn.state, reactor_id)
             },
         )
     worker_finish_teardown(move old_q, move drained, move items)
@@ -816,7 +850,7 @@ priv fn worker_pool_try_submit(
         std.sync.Shared.with<WorkerPoolInner, (Option<Overloaded>, Option<OffloadJob<Outcome>>)>(
             pool.inner,
             |inn: WorkerPoolInner| -> (Option<Overloaded>, Option<OffloadJob<Outcome>>) {
-                worker_state_try_submit(inn.state, inn.work_ch, reactor_id, conn, meta, mut pending_req, mut pending_body)
+                worker_state_try_submit(inn.state, inn.ready, reactor_id, conn, meta, mut pending_req, mut pending_body)
             },
         )
     match move cancel_job {
@@ -843,6 +877,62 @@ priv fn worker_pool_drain_into(pool: WorkerPool, reactor_id: u64, mut out: Vec<O
     count
 }
 
+priv fn worker_remove_conn(mut jobs: Vec<WorkerWork>, conn: ConnId) -> Option<WorkerWork> from {} {
+    for i in 0..jobs.len() {
+        if jobs.view_linear()[i].job.conn() == conn { return jobs.try_remove(i) }
+    }
+    .None
+}
+
+priv fn worker_state_cancel(inn: WorkerPoolInner, reactor_id: u64, conn: ConnId) -> Option<WorkerWork> from {} {
+    std.sync.Mutex.with(inn.state, |mut st: WorkerPoolState| -> Option<WorkerWork> {
+        if st.reactor_id != Option.Some(reactor_id) { return .None }
+        let job = match worker_remove_conn(mut st.outgoing, conn) {
+            .Some(work) => Option.Some(move work),
+            .None => worker_remove_conn(mut st.incoming, conn),
+        }
+        if job is .Some(_) {
+            worker_state_sub_active(mut st, 1)
+            worker_notify(st, inn.ready)
+        }
+        move job
+    })
+}
+
+priv fn worker_pool_cancel(pool: WorkerPool, reactor_id: u64, conn: ConnId) {
+    let removed: Option<WorkerWork> = std.sync.Shared.with(pool.inner, |inn: WorkerPoolInner| -> Option<WorkerWork> {
+        worker_state_cancel(inn, reactor_id, conn)
+    })
+    if move removed is .Some(work) { worker_cancel_work(move work) }
+}
+
+priv fn worker_state_expire(inn: WorkerPoolInner, reactor_id: u64, mut expired: Vec<OffloadResult<Overloaded>>, mut removed: Vec<WorkerWork>) -> Option<u64> {
+    std.sync.Mutex.with(inn.state, |mut st: WorkerPoolState| -> Option<u64> {
+        if st.reactor_id != Option.Some(reactor_id) || st.options.max_queue_ms is .None { return .None }
+        // One duration for the whole pool means deadlines follow FIFO order.
+        let deadline = worker_front_deadline(mut st)
+        while deadline is .Some(at) && std.sync.wait_clock_ns() >= at {
+            let .Some(work) = st.outgoing.try_pop() else { break }
+            let value = Overloaded { in_flight: st.active_workers, max_in_flight: st.options.max_in_flight, retry_after_secs: st.options.retry_after_secs }
+            expired.push(OffloadResult<Overloaded> { conn: work.job.conn(), value })
+            removed.push(move work)
+            worker_state_sub_active(mut st, 1)
+            deadline = worker_front_deadline(mut st)
+        }
+        if !removed.is_empty() { worker_notify(st, inn.ready) }
+        deadline
+    })
+}
+
+priv fn worker_pool_expire(pool: WorkerPool, reactor_id: u64, mut expired: Vec<OffloadResult<Overloaded>>) -> Option<u64> {
+    let removed: Vec<WorkerWork> = Vec.new()
+    let next: Option<u64> = std.sync.Shared.with(pool.inner, |inn: WorkerPoolInner| -> Option<u64> {
+        worker_state_expire(inn, reactor_id, mut expired, mut removed)
+    })
+    worker_cancel_all(move removed)
+    next
+}
+
 /// [[WorkerLane]] layer backed by an externally-managed [[WorkerPool]]. Provide it inside the
 /// [[SseHub]] its reactor flushes, so connections whose outcomes were dropped leave that hub.
 pub layer http.WorkerLane.FromPool(pool: WorkerPool): WorkerLane needs { SseHub } {
@@ -853,6 +943,10 @@ pub layer http.WorkerLane.FromPool(pool: WorkerPool): WorkerLane needs { SseHub 
     fn release_reactor(reactor_id: u64) { worker_pool_release_reactor(pool, reactor_id) }
     fn try_submit(reactor_id: u64, conn: ConnId, meta: RequestMeta, move req: Request, move body: CompletedBody) -> Result<(), (Overloaded, Request)> {
         worker_pool_try_submit(pool, reactor_id, conn, meta, move req, move body)
+    }
+    fn cancel(reactor_id: u64, conn: ConnId) { worker_pool_cancel(pool, reactor_id, conn) }
+    fn expire(reactor_id: u64, mut expired: Vec<OffloadResult<Overloaded>>) -> Option<u64> {
+        worker_pool_expire(pool, reactor_id, mut expired)
     }
     fn drain_into(reactor_id: u64, mut out: Vec<OffloadResult<Outcome>>) -> u64 { worker_pool_drain_into(pool, reactor_id, mut out) }
     fn in_flight() -> u64 { pool.in_flight() }

@@ -804,13 +804,14 @@ priv layer ExchangeDispatchOps(session: ExchangeSession, reactor_id: u64): Servi
             let closed: Vec<ClosedStream> = r.take_closed_streams()
             for ev in closed {
                 SseHub.unsubscribe_all(ev.id)
-                let (entry, was_pipe): (Option<ActiveExchange>, bool) = std.sync.Mutex.with<ExchangeState, (Option<ActiveExchange>, bool)>(session.state, |mut st: ExchangeState| -> (Option<ActiveExchange>, bool) {
+                let (entry, was_pipe, was_worker) = std.sync.Mutex.with(session.state, |mut st: ExchangeState| -> (Option<ActiveExchange>, bool, bool) {
                     let raw_id: u64 = ev.id.raw()
                     let _ = st.pulls.remove(raw_id)
-                    let _ = st.workers.remove(raw_id)
+                    let had_worker = st.workers.remove(raw_id) is .Some(_)
                     let had_pipe: bool = st.pipes.remove(raw_id) is .Some(_)
-                    (st.streams.remove(raw_id), had_pipe)
+                    (st.streams.remove(raw_id), had_pipe, had_worker)
                 })
+                if was_worker { WorkerLane.cancel(reactor_id, ev.id) }
                 if was_pipe {
                     PipeLane.cancel(reactor_id, ev.id)
                 }
@@ -1089,12 +1090,15 @@ priv fn exchange_push_worker_rejection<T: Transport>(
     mut t: T,
     session: ExchangeSession,
     act: ActiveWorker,
-    status: u16,
+    move response: Response,
     now: Now,
     mut buf: std.bytes.Bytes,
 ) needs { Exchange, SseHub, std.sys.Poll, SocketTransportOps } {
-    if reactor_update_stream_config(mut r, mut t, act.id, exchange_pull_stream_config(), true, now.ms) {
-        exchange_push_worker_reply(mut r, mut t, session, act, false, Response.status(status), now, mut buf)
+    // The rejection gets its own allowance after any earlier pipelined reply.
+    let config = exchange_pull_stream_config()
+    config.max_queue_bytes = std.u64.saturating_add(config.max_queue_bytes, r.stream_queued(act.id) ?? 0)
+    if reactor_update_stream_config(mut r, mut t, act.id, config, true, now.ms) {
+        exchange_push_worker_reply(mut r, mut t, session, act, false, move response, now, mut buf)
     }
 }
 
@@ -1146,7 +1150,7 @@ priv fn exchange_apply_worker_outcome<T: Transport>(
         Outcome.Pipe { upstream, flight } => {
             if !PipeLane.is_active() {
                 client_request_zeroize(mut upstream)
-                exchange_push_worker_rejection(mut r, mut t, session, act, 501u16, now, mut buf)
+                exchange_push_worker_rejection(mut r, mut t, session, act, Response.status(501u16), now, mut buf)
                 return
             }
             if !PipeLane.enqueue(r.id, conn, meta, move upstream, flight, act.head_only, act.minor) {
@@ -1155,7 +1159,7 @@ priv fn exchange_apply_worker_outcome<T: Transport>(
                 std.sync.Mutex.with<ExchangeState, ()>(session.state, |mut st: ExchangeState| {
                     let _ = st.streams.remove(raw_id)
                 })
-                exchange_push_worker_rejection(mut r, mut t, session, act, 503u16, now, mut buf)
+                exchange_push_worker_rejection(mut r, mut t, session, act, Response.status(503u16), now, mut buf)
                 Exchange.on_close(meta, StreamCloseReason.Overflow)
                 return
             }
@@ -1170,7 +1174,7 @@ priv fn exchange_apply_worker_outcome<T: Transport>(
         },
         Outcome.Upgrade { head, flight: _ } => {
             client_headers_zeroize(mut head.headers)
-            exchange_push_worker_rejection(mut r, mut t, session, act, 501u16, now, mut buf)
+            exchange_push_worker_rejection(mut r, mut t, session, act, Response.status(501u16), now, mut buf)
         },
         Outcome.Abort => {
             let _ = close_stream_reason_core(mut r, mut t, conn, StreamCloseReason.Closed)
@@ -1187,14 +1191,31 @@ priv fn pump_exchange_workers_core<T: Transport>(
     session: ExchangeSession,
     now: Now,
 ) needs { Exchange, SseHub, WorkerLane, PipeLane, ServiceDispatchOps, std.sys.Poll, SocketTransportOps } {
+    let expired: Vec<OffloadResult<Overloaded>> = Vec.new()
+    r.worker_deadline_ns = WorkerLane.expire(r.id, mut expired)
     let was_closed: bool = WorkerLane.is_closed()
     let done: Vec<OffloadResult<Outcome>> = Vec.new()
     let count: u64 = WorkerLane.drain_into(r.id, mut done)
-    if count == 0u64 && !was_closed && !WorkerLane.is_closed() {
+    if count == 0u64 && expired.is_empty() && !was_closed && !WorkerLane.is_closed() {
         return
     }
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     defer { if buf.cap() > 0u64 { buf.zeroize() } }
+    for item in expired {
+        let raw_id = item.conn.raw()
+        let entry = std.sync.Mutex.with(session.state, |mut st: ExchangeState| -> Option<ActiveWorker> {
+            st.workers.remove(raw_id)
+        })
+        let .Some(act) = entry else { continue }
+        if !r.is_stream_alive(act.id) { continue }
+        // Report overload once, as for a refusal at admission. Delivering the closed
+        // stream later must not report a second close for the same request.
+        std.sync.Mutex.with(session.state, |mut st: ExchangeState| {
+            let _ = st.streams.remove(raw_id)
+        })
+        exchange_push_worker_rejection(mut r, mut t, session, act, item.value.to_response(), now, mut buf)
+        Exchange.on_close(act.meta, StreamCloseReason.Overflow)
+    }
     let drained_closed: bool = was_closed
     loop {
         for item in move done {
