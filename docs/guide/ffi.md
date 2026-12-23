@@ -2,13 +2,14 @@
 
 Declare FFI in the manifest: `extern service`, `@export`/`@c_fn` and `std.os.Libc` need `ffi: Ffi { symbols: [...] }` (exact names, or a trailing `*`). `symbols` also lists Objective-C selectors and classes (`"count"`, `"NSString"`), `"_Block_copy"` for `@objc_block`, and `"@indirect"`, which no `*` covers. With no C symbols of your own, `Ffi {}` is enough for `std.os.Libc`. An external package that uses FFI, or wraps one that does (`ui.app`), needs `Dep { allow_ffi: true }` or a root `Grant { via, allow_ffi: true }`; its callbacks go in `allow_callbacks`. With that flag on a direct dependency, `main` or a test can `provide` its service (`ui.WindowHost`) without an `ffi` field.
 
-C code to build and link goes in the `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link { ... }` with `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks` or `ld_flags`.
+Build and link C in `Ffi.common`, `macos`, `linux` and `windows`, each a `Link { ... }` with `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks` or `ld_flags`.
 
 ## Imports: `extern service`
 
 `extern service Name { fn op(p: T) -> R = "c_symbol"; }`
 
 - `[T]`/`mut [T]` pass `(ptr, size_t)`; `@ptr` is one pointer slot (flat `T`; `NULL` for `Option<[T]>`).
+- For nullable C pointers, return `Option<Handle>`: `@repr(transparent) struct Handle { priv raw: u64 }`.
 - `std.ffi.CStr`: NUL-terminated `const char *`; `c"..."` is static; `from_str`/`from_bytes` need `std.mem.Arena` and fail `std.Malformed` on NUL.
 - `fails { std.os.Errno }`: negative result fails with the thread errno.
 - `std.ffi.{Ptr, MutPtr}`: `from_raw`, `read`, `write` and arithmetic need `std.Unsafe`, which only a local `ffi` package can provide; `raw`, `null` and `is_null` don't. `CSize.from_u64`/`to_u64`.
