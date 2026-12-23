@@ -338,6 +338,109 @@ priv fn OpReach.is_reachable(r: OpReach) -> bool {
     r is .Reachable || r is .Shared
 }
 
+/// Intrinsic temp arguments are recorded as Consume in the CFG touch table
+/// even for a borrowing parameter. Only a move discharges a linear operand.
+priv fn check_temp_consume(g: blood.cfg.Cfg, d: BodyDomains, oi: u64, index: u64) -> Option<blood.cfg.TempId> {
+    let touch = d.op_touches[index]
+    let blood.cfg.Operand.Temp { temp } = touch.operand else { return .None }
+    if !(touch.access is blood.cfg.Access.Consume) { return .None }
+    if g.ops.rows[oi] is blood.cfg.Op.Intrinsic { row, args } {
+        let ai = index - d.op_touch_off[oi].to_u64()
+        if blood.intrinsics.binder_at(row, args.len(), ai) != blood.Binder.Move { return .None }
+    }
+    .Some(temp)
+}
+
+/// Track pending whole-value consumes backwards to the definition or join
+/// fill. Ordinary liveness also counts reads: a borrow on the failure path
+/// cannot discharge an operand consumed only on success. Pattern payloads
+/// have their own reaching-bind checks below.
+priv fn check_linear_operand_edges(g: blood.cfg.Cfg, d: BodyDomains, mode: ModeResult, mut out: CheckResult) {
+    let n = g.blocks.rows.len()
+    // The solver needs a complete reachability table. The op checks below
+    // still check producers when only partial reachability is available.
+    if mode.rpo.reached.len() < n || !mode.rpo.succs.any(|s| s.len() > 1) { return }
+    let bits = Vec.filled(g.temps.rows.len(), std.u32.MAX)
+    let count: u64 = 0
+    for ti in 0..bits.len() {
+        if mode.temp_mode[ti] != ValMode.Own || !d.type_own[blood.Ordinal.index(g.temps.rows[ti])].linear { continue }
+        bits[ti] = count.to_u32()
+        count += 1
+    }
+    if count == 0 { return }
+    let stride = (count + 63) / 64
+    let gk = ModeSlabGenKill { kill: Vec.filled(n * stride, 0u64), gen: Vec.filled(n * stride, 0u64), off: 0 }
+    let nl = g.locals.rows.len()
+    for bid in mode.rpo.order {
+        let bi = blood.Ordinal.index(bid)
+        gk.off = bi * stride
+        let block = g.blocks.rows[bi]
+        match block.term {
+            blood.cfg.Term.Return { value } | blood.cfg.Term.Raise { value } => {
+                let bit = bits[blood.Ordinal.index(value)]
+                if bit != std.u32.MAX { LiveSink.gen(mut gk, bit.to_u64()) }
+            }
+            _ => ()
+        }
+        for rev in 0..block.ops.len() {
+            let id = block.ops[block.ops.len() - 1 - rev]
+            let oi = blood.Ordinal.index(id)
+            if oi + 1 >= d.op_touch_off.len() { continue }
+            let lo = d.op_touch_off[oi].to_u64()
+            let hi = d.op_touch_off[oi + 1].to_u64()
+            if hi > d.op_touches.len() { continue }
+            for k in lo..hi {
+                let touch = d.op_touches[k]
+                if mode_root_kill_bit(g, touch) is .Some(root) && root >= nl {
+                    let bit = bits[root - nl]
+                    if bit != std.u32.MAX { LiveSink.kill(mut gk, bit.to_u64()) }
+                }
+                let temp = if touch.operand is blood.cfg.Operand.Site { site } {
+                    let ui = blood.Ordinal.index(site)
+                    if mode.releases[ui] != blood.Release.Take || ui >= mode.rpo.use_consumer.len() || mode.rpo.use_consumer[ui] != id { continue }
+                    let place = g.place_view(g.use_site(site).place)
+                    let blood.cfg.Root.Temp { temp: t } = place.root else { continue }
+                    if place.steps.len() != 0 { continue }
+                    t
+                } else { check_temp_consume(g, d, oi, k) ?? continue }
+                let bit = bits[blood.Ordinal.index(temp)]
+                if bit != std.u32.MAX { LiveSink.gen(mut gk, bit.to_u64()) }
+            }
+        }
+        for param in block.params {
+            let bit = bits[blood.Ordinal.index(param.temp)]
+            if bit != std.u32.MAX { LiveSink.kill(mut gk, bit.to_u64()) }
+        }
+    }
+    let (entry, exit) = mode_solve_backward(mode.rpo, n, stride, gk.kill, gk.gen)
+    let traps = live_unreachable_blocks(g, mode)
+    for bid in mode.rpo.order {
+        let bi = blood.Ordinal.index(bid)
+        let succs = mode.rpo.succs[bi]
+        if succs.len() < 2 { continue }
+        let block = g.blocks.rows[bi]
+        // The final call's result exists only on the success edge.
+        if block.term is blood.cfg.Term.Fallible && block.ops.len() > 0
+            && g.op_view(block.ops[block.ops.len() - 1]).defined_temp() is .Some(dst) {
+            let bit = bits[blood.Ordinal.index(dst)]
+            if bit != std.u32.MAX { own_clear(mut exit, bi * stride, bit.to_u64()) }
+        }
+        for w in 0..stride {
+            let pending = exit[bi * stride + w]
+            if pending == 0 { continue }
+            let skipped = for succ in succs {
+                let si = blood.Ordinal.index(succ)
+                if traps.len() > 0 && traps[si] { continue }
+                if (pending & ~entry[si * stride + w]) != 0 { break true }
+            } else { false }
+            if skipped {
+                check_note_at(mut out, own_point_site(g, blood.cfg.Point.BeforeTerm { block: bid }), blood.Code.LinearNotConsumed, Option<OwnPathId>.None, d)
+                break
+            }
+        }
+    }
+}
+
 /// Every linear value is consumed: a temp an op defines, and a join slot (a temp filled as a
 /// place) that some use must take out whole.
 priv fn check_linear_temps(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mode: ModeResult, mut out: CheckResult) {
@@ -369,11 +472,11 @@ priv fn check_linear_temps(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mo
         let hi = d.op_touch_off[oi + 1].to_u64()
         if lo < hi && hi <= d.op_touches.len() {
             for ti in lo..hi {
-                let touch = d.op_touches[ti]
-                if touch.operand is blood.cfg.Operand.Temp { temp } && touch.access is blood.cfg.Access.Consume { consumed[blood.Ordinal.index(temp)] = true }
+                if check_temp_consume(g, d, oi, ti) is .Some(temp) { consumed[blood.Ordinal.index(temp)] = true }
             }
         }
     }
+    check_linear_operand_edges(g, d, mode, mut out)
     // A binder bound into a temp's payload aliases it: taking the binder whole moves the payload
     // out, which uses the temp up (`match made { Option.Some { value: fd } => into_raw(move fd) }`,
     // W2's `pattern_root_consume`). Every local bound from a temp resolves its reachable
