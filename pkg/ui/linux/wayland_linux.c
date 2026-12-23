@@ -1005,7 +1005,7 @@ fail:
 }
 
 // Waits for compositor input; false when the connection is gone and will never answer again.
-UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, int timeout) {
+UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, uint64_t host, int timeout) {
     // Read through prepare_read so no other reader of this display can lose an event.
     int spins = 0;
     while (wl_display_prepare_read(s->wl_dpy) != 0) {
@@ -1020,21 +1020,16 @@ UI_LINUX_INTERNAL bool wayland_wait(LinuxShell *s, int timeout) {
         }
         wl_events |= POLLOUT;
     }
-    struct pollfd pfds[2] = {
-        { .fd = wl_display_get_fd(s->wl_dpy), .events = wl_events },
-        { .fd = s->wake_fds[0], .events = POLLIN },
-    };
-    nfds_t nfds = s->wake_fds[0] >= 0 ? 2u : 1u;
-    int n = poll(pfds, nfds, timeout);
+    struct pollfd display = { .fd = wl_display_get_fd(s->wl_dpy), .events = wl_events };
+    int n = ui_linux_poll_fds(s, host, &display, timeout);
     if (n < 0) {
         wl_display_cancel_read(s->wl_dpy);
         return errno == EINTR;
     }
-    if (nfds == 2u && (pfds[1].revents & POLLIN)) drain_wake(s);
-    if (n > 0 && (pfds[0].revents & POLLIN)) return wl_display_read_events(s->wl_dpy) >= 0;
+    if (n > 0 && (display.revents & POLLIN)) return wl_display_read_events(s->wl_dpy) >= 0;
     wl_display_cancel_read(s->wl_dpy);
     // A hung-up display reports readable forever: the caller quits instead of polling it again.
-    return n == 0 || !(pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL));
+    return n == 0 || !(display.revents & (POLLHUP | POLLERR | POLLNVAL));
 }
 
 UI_LINUX_INTERNAL void wayland_dispatch_pending(LinuxShell *s) {
@@ -1076,7 +1071,7 @@ UI_LINUX_INTERNAL bool wayland_frame_ready(LinuxShell *s) {
         uint64_t now = mono_ns();
         if (now >= deadline) {
             s->frame_skipped = true;
-        } else if (!wayland_wait(s, (int)((deadline - now) / 1000000uLL) + 1)) {
+        } else if (!wayland_wait(s, 0, (int)((deadline - now) / 1000000uLL) + 1)) {
             shell_die(s);
             return false;
         } else if (atomic_load_explicit(&s->dead, memory_order_acquire) || ui_shell_core_is_closing(&s->core)) {
@@ -1232,7 +1227,7 @@ UI_LINUX_INTERNAL uint64_t wayland_clipboard_read(LinuxShell *s, uint8_t *out, u
     if (wl_display_get_error(s->wl_dpy) != 0) { shell_die(s); return 0uLL; }
     WlClipState *cs = wl_clip_find(s);
     if (!cs) return 0uLL;
-    if (wl_display_dispatch_pending(s->wl_dpy) < 0 || !wayland_wait(s, 0) || wl_display_dispatch_pending(s->wl_dpy) < 0) {
+    if (wl_display_dispatch_pending(s->wl_dpy) < 0 || !wayland_wait(s, 0, 0) || wl_display_dispatch_pending(s->wl_dpy) < 0) {
         shell_die(s);
         return 0uLL;
     }

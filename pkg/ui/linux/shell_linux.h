@@ -224,6 +224,9 @@ typedef struct LinuxShell {
     pthread_mutex_t mu;
     bool            mu_init;
     int             wake_fds[2];
+    bool            fd_waiting; // guarded by g_fd_mu
+    bool            fd_first;
+    uint32_t        fd_next;
     UiShellCore     core;
     HostEvent inbox[INBOX_CAP];
     uint32_t  head, tail;
@@ -269,6 +272,7 @@ UI_LINUX_INTERNAL bool     ui_linux_push_locked(LinuxShell *s, HostEvent ev);
 #endif
 UI_LINUX_INTERNAL void     ui_linux_push(LinuxShell *s, HostEvent ev);
 UI_LINUX_INTERNAL void     ui_linux_request_repaint(LinuxShell *s);
+UI_LINUX_INTERNAL int      ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout);
 UI_LINUX_INTERNAL void     drain_wake(LinuxShell *s);
 UI_LINUX_INTERNAL void     set_focus(LinuxShell *s, bool on);
 UI_LINUX_INTERNAL int32_t  clamp_fp16(double v);
@@ -291,7 +295,7 @@ UI_LINUX_INTERNAL void     ui_linux_ime_queue_commit_locked(LinuxShell *s, const
 UI_LINUX_INTERNAL void     sync_wayland_min_size(LinuxShell *s);
 UI_LINUX_INTERNAL void     teardown_wayland(LinuxShell *s);
 UI_LINUX_INTERNAL bool     open_wayland(LinuxShell *s);
-UI_LINUX_INTERNAL bool     wayland_wait(LinuxShell *s, int timeout);
+UI_LINUX_INTERNAL bool     wayland_wait(LinuxShell *s, uint64_t host, int timeout);
 UI_LINUX_INTERNAL void     wayland_dispatch_pending(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_request_frame(LinuxShell *s);
 UI_LINUX_INTERNAL void     wayland_drop_frame(LinuxShell *s);
@@ -313,7 +317,7 @@ UI_LINUX_INTERNAL void     sync_x11_min_size(LinuxShell *s);
 UI_LINUX_INTERNAL bool     open_x11(LinuxShell *s);
 UI_LINUX_INTERNAL void     teardown_x11(LinuxShell *s);
 UI_LINUX_INTERNAL void     pump_x11(LinuxShell *s);
-UI_LINUX_INTERNAL void     x11_wait(LinuxShell *s, int timeout);
+UI_LINUX_INTERNAL void     x11_wait(LinuxShell *s, uint64_t host, int timeout);
 UI_LINUX_INTERNAL void     x11_set_visible(LinuxShell *s);
 UI_LINUX_INTERNAL uint64_t x11_set_window_level(LinuxShell *s, uint64_t level);
 UI_LINUX_INTERNAL uint64_t x11_toggle_fullscreen(LinuxShell *s);

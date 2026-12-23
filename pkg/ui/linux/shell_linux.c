@@ -744,13 +744,167 @@ static int ms_until(uint64_t when, uint64_t now) {
     return ms > 2000u ? 2000 : (int)ms;
 }
 
-static void sleep_or_wake(LinuxShell *s, int timeout) {
-    if (s->wake_fds[0] >= 0) {
-        struct pollfd pfd = { .fd = s->wake_fds[0], .events = POLLIN };
-        if (poll(&pfd, 1, timeout) > 0 && (pfd.revents & POLLIN)) drain_wake(s);
-    } else {
-        (void)poll(NULL, 0, timeout);
+// Watches own a CLOEXEC duplicate, never the caller's fd or a shell pointer. A window
+// can close before its watches; the full host handle isolates a reused window slot.
+#define UI_FD_WATCH_CAP 256u
+typedef struct {
+    uint64_t host, handle;
+    int fd, original;
+    uint32_t kind;
+    bool armed;
+    uint64_t pending_ns;
+} LinuxFdWatch;
+
+static pthread_mutex_t g_fd_mu = PTHREAD_MUTEX_INITIALIZER;
+static LinuxFdWatch g_fd_watches[UI_FD_WATCH_CAP];
+
+// Caller holds g_fd_mu. A poll snapshot can outlive both the slot and its fd number.
+static LinuxFdWatch *fd_watch_locked(uint64_t handle) {
+    uint32_t slot = handle & 0xffffu;
+    if (!slot || slot > UI_FD_WATCH_CAP) return NULL;
+    LinuxFdWatch *w = &g_fd_watches[slot - 1u];
+    return w->host && w->handle == handle ? w : NULL;
+}
+
+// Only interrupt a wait that already took its snapshot. Signalling unconditionally
+// would make the first poll after watch/rearm return before the fd is readable.
+static void notify_fd_change(uint64_t host) {
+    BORROW_SHELL(s, host);
+    if (!s) return;
+    pthread_mutex_lock(&g_fd_mu);
+    if (s->fd_waiting) signal_wake(s);
+    pthread_mutex_unlock(&g_fd_mu);
+}
+
+uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {
+    BORROW_SHELL(s, host);
+    if (!s || fd < 0) return 0;
+    if (s->kind == UI_SURFACE_HEADLESS) {
+        pthread_mutex_lock(&s->mu);
+        bool scripted = !s->custom_headless;
+        pthread_mutex_unlock(&s->mu);
+        if (scripted) return 0;
     }
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) return 0;
+    uint64_t handle = 0;
+    pthread_mutex_lock(&g_fd_mu);
+    for (uint32_t i = 0; i < UI_FD_WATCH_CAP; i++) {
+        LinuxFdWatch *w = &g_fd_watches[i];
+        if (w->host) continue;
+        uint32_t gen = (uint32_t)(w->handle >> 16) + 1u;
+        if (!gen) gen = 1u;
+        handle = ((uint64_t)gen << 16) | (i + 1u);
+        *w = (LinuxFdWatch){ .host = host, .handle = handle, .fd = copy,
+                             .original = fd, .kind = event_kind, .armed = true };
+        if (s->fd_waiting) signal_wake(s);
+        break;
+    }
+    pthread_mutex_unlock(&g_fd_mu);
+    if (!handle) close(copy);
+    return handle;
+}
+
+uint64_t blood_ui_rearm_fd(uint64_t watch) {
+    uint64_t changed = 0;
+    pthread_mutex_lock(&g_fd_mu);
+    LinuxFdWatch *w = fd_watch_locked(watch);
+    if (w && !w->armed) {
+        w->armed = true;
+        w->pending_ns = 0;
+        changed = w->host;
+    }
+    pthread_mutex_unlock(&g_fd_mu);
+    if (changed) notify_fd_change(changed);
+    return w != NULL;
+}
+
+uint64_t blood_ui_unwatch_fd(uint64_t watch) {
+    pthread_mutex_lock(&g_fd_mu);
+    LinuxFdWatch *w = fd_watch_locked(watch);
+    uint64_t host = w ? w->host : 0;
+    int fd = w ? w->fd : -1;
+    if (w) w->host = 0;
+    pthread_mutex_unlock(&g_fd_mu);
+    if (host) {
+        notify_fd_change(host);
+        close(fd);
+    }
+    return host != 0;
+}
+
+// Adoption starts a new owner on the same host handle. Unlike normal close,
+// it must retire the previous owner's registrations, including undelivered wakes.
+static void reset_fd_watches(uint64_t host) {
+    int fds[UI_FD_WATCH_CAP];
+    uint32_t count = 0;
+    pthread_mutex_lock(&g_fd_mu);
+    for (uint32_t i = 0; i < UI_FD_WATCH_CAP; i++) {
+        LinuxFdWatch *w = &g_fd_watches[i];
+        if (w->host != host) continue;
+        fds[count++] = w->fd;
+        w->host = 0;
+    }
+    pthread_mutex_unlock(&g_fd_mu);
+    for (uint32_t i = 0; i < count; i++) close(fds[i]);
+}
+
+// Wait on the display, wake pipe and this window's armed watches together. A zero
+// host is a Wayland protocol-only wait: it must not consume a wake-only watch.
+UI_LINUX_INTERNAL int ui_linux_poll_fds(LinuxShell *s, uint64_t host, struct pollfd *display, int timeout) {
+    struct pollfd fds[2 + UI_FD_WATCH_CAP];
+    uint64_t handles[UI_FD_WATCH_CAP];
+    fds[0] = display ? *display : (struct pollfd){ .fd = -1 };
+    fds[1] = (struct pollfd){ .fd = s->wake_fds[0], .events = POLLIN };
+    nfds_t n = 2;
+    if (host) {
+        pthread_mutex_lock(&g_fd_mu);
+        for (uint32_t i = 0; i < UI_FD_WATCH_CAP; i++) {
+            LinuxFdWatch *w = &g_fd_watches[i];
+            if (w->host != host) continue;
+            if (w->pending_ns) timeout = 0;
+            if (!w->armed) continue;
+            handles[n - 2] = w->handle;
+            fds[n++] = (struct pollfd){ .fd = w->fd, .events = POLLIN };
+        }
+        s->fd_waiting = timeout > 0;
+        pthread_mutex_unlock(&g_fd_mu);
+    }
+
+    int ready = poll(fds, n, timeout);
+    if (host) {
+        pthread_mutex_lock(&g_fd_mu);
+        s->fd_waiting = false;
+        for (nfds_t i = 2; ready > 0 && i < n; i++) {
+            if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) continue;
+            LinuxFdWatch *w = fd_watch_locked(handles[i - 2]);
+            if (!w || !w->armed) continue;
+            w->armed = false;
+            if (w->kind) w->pending_ns = mono_ns();
+        }
+        pthread_mutex_unlock(&g_fd_mu);
+    }
+    if (ready > 0 && (fds[1].revents & POLLIN)) drain_wake(s);
+    if (display && ready >= 0) display->revents = fds[0].revents;
+    return ready;
+}
+
+// Keep readiness on the registration until delivery so cancellation also removes
+// overflow. Round-robin prevents a repeatedly rearmed low slot starving later fds.
+static uint64_t drain_fd_events(LinuxShell *s, uint64_t host, HostEvent *out, uint64_t cap) {
+    uint64_t written = 0;
+    pthread_mutex_lock(&g_fd_mu);
+    uint32_t start = s->fd_next;
+    for (uint32_t i = 0; i < UI_FD_WATCH_CAP && written < cap; i++) {
+        uint32_t idx = (start + i) % UI_FD_WATCH_CAP;
+        LinuxFdWatch *w = &g_fd_watches[idx];
+        if (w->host != host || !w->pending_ns) continue;
+        out[written++] = (HostEvent){ .kind = w->kind, .a = w->original, .t_ns = w->pending_ns };
+        w->pending_ns = 0;
+        s->fd_next = idx + 1u;
+    }
+    pthread_mutex_unlock(&g_fd_mu);
+    return written;
 }
 
 static inline uint64_t linux_finish_drain_repaint(
@@ -816,6 +970,17 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     return written;
 }
 
+// A full inbox and ready fds must both progress even with a one-event buffer.
+// A turn filled by ordinary input gives the next ready watch first chance.
+static uint64_t drain_events(LinuxShell *s, uint64_t host, HostEvent *out, uint64_t cap) {
+    uint64_t first = s->fd_first ? drain_fd_events(s, host, out, 1) : 0;
+    uint64_t n = first;
+    if (n < cap) n += drain_inbox(s, out + n, cap - n);
+    s->fd_first = !first && n == cap;
+    if (n < cap) n += drain_fd_events(s, host, out + n, cap - n);
+    return n;
+}
+
 uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
     BORROW_SHELL(s, host);
     if (!s) return 0;
@@ -838,12 +1003,9 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         pthread_mutex_unlock(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
         if (ui_shell_core_is_closing(&s->core)) return 0;
-        if (empty && wait_ms > 0) {
-            sleep_or_wake(s, wait_ms > 2000u ? 2000 : (int)wait_ms);
-        } else if (!empty) {
-            drain_wake(s);
-        }
-        return drain_inbox(s, ev_buf, ev_cap);
+        int timeout = wait_ms > 2000u ? 2000 : (int)wait_ms;
+        (void)ui_linux_poll_fds(s, host, NULL, empty ? timeout : 0);
+        return drain_events(s, host, ev_buf, ev_cap);
     }
     if (ui_shell_core_is_closing(&s->core)) return 0;
     if (!s->dead && s->kind == UI_SURFACE_XCB) {
@@ -856,11 +1018,14 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     bool is_dead = atomic_load_explicit(&s->dead, memory_order_acquire);
     bool repaint_ready = s->repaint_pending && !is_dead && ui_shell_core_is_visible(&s->core) && s->w_pt > 0u && s->h_pt > 0u;
     bool empty = s->head == s->tail && !s->quit_pending && !repaint_ready;
+    // With mixed FD and posted events the queue may never empty. Read the
+    // compositor without waiting whenever the inbox has room for input.
+    bool read_wayland = s->kind == UI_SURFACE_WAYLAND && (s->tail + 1u) % INBOX_CAP != s->head;
     bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead);
     pthread_mutex_unlock(&s->mu);
     if (drive_ticks && s->next_tick_ns == 0uLL) s->next_tick_ns = now;
-    if (empty && !ui_shell_core_is_closing(&s->core)) {
-        int timeout = wait_ms > 2000u ? 2000 : (int)wait_ms;
+    if ((empty || read_wayland) && !ui_shell_core_is_closing(&s->core)) {
+        int timeout = !empty ? 0 : (wait_ms > 2000u ? 2000 : (int)wait_ms);
         if (drive_ticks) {
             int t = ms_until(s->next_tick_ns, now);
             if (t < timeout) timeout = t;
@@ -871,14 +1036,14 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         }
         if (s->dead) {
             // Its fd would report hangup at once on every read: sleep out the wait, never spin.
-            sleep_or_wake(s, timeout);
+            (void)ui_linux_poll_fds(s, host, NULL, timeout);
         } else if (s->kind == UI_SURFACE_WAYLAND) {
-            if (!wayland_wait(s, timeout)) shell_die(s);
+            if (!wayland_wait(s, host, timeout)) shell_die(s);
         } else {
-            x11_wait(s, timeout);
+            x11_wait(s, host, timeout);
         }
     } else {
-        drain_wake(s);
+        (void)ui_linux_poll_fds(s, host, NULL, 0);
     }
     if (!s->dead) {
         if (s->kind == UI_SURFACE_WAYLAND) {
@@ -901,7 +1066,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         push(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
         s->next_tick_ns = now + TICK_NS;
     }
-    return drain_inbox(s, ev_buf, ev_cap);
+    return drain_events(s, host, ev_buf, ev_cap);
 }
 
 // Lower `IconRun` entries into centered `TextRun`s (face 0) reusing per-shell scratch buffers.
@@ -1706,6 +1871,8 @@ uint64_t blood_ui_adopt(uint64_t host) {
         return 0uLL;
     }
     bool focused = s->kind == UI_SURFACE_HEADLESS ? true : s->focused;
+    s->fd_next = 0;
+    s->fd_first = false;
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     old_a11y = s->a11y;
     s->a11y = NULL;
@@ -1763,6 +1930,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
 #if UI_LINUX_HAS_TEXT_INPUT
     if (s->kind == UI_SURFACE_WAYLAND) (void)wayland_sync_ime_cursor(s, (UiImeCursor){ 0 });
 #endif
+    reset_fd_watches(host);
     signal_wake(s);
     return host;
 }
@@ -2153,11 +2321,6 @@ uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *out, uint64_t out_cap) {
     return 0u;
 #endif
 }
-uint64_t blood_ui_watch_fd(uint64_t host, int32_t fd, uint32_t event_kind) {
-    (void)host; (void)fd; (void)event_kind; return 0u;
-}
-uint64_t blood_ui_rearm_fd(uint64_t watch) { (void)watch; return 0u; }
-uint64_t blood_ui_unwatch_fd(uint64_t watch) { (void)watch; return 0u; }
 uint64_t blood_ui_font_features(uint64_t host, uint64_t face, const uint8_t *features, uint64_t features_len) {
     (void)host; (void)face; (void)features; (void)features_len; return 0uLL;
 }
