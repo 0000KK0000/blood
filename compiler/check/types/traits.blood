@@ -146,13 +146,173 @@ priv fn impl_match_bucket(env: Env, core_types: blood.Types, table: ImplTable, r
     found
 }
 
-/// hand: access refuses moving the owned param `trait_` into an `ImplLookup` field ("unwritten
-pub fn select_impl(env: Env, mut s: State, trait_: blood.SlotPath, ty: blood.TyId, at: blood.Site) -> Option<ImplMatch> fails { blood.Unsupported } { select_impl_depth(env, mut s, trait_, ty, at, 0)? }
+priv const IMPL_DEPTH_MAX: u32 = 256
+priv const IMPL_QUERY_DEPTH_MAX: u32 = 256
 
-pub fn select_impl_depth(env: Env, mut s: State, trait_: blood.SlotPath, ty: blood.TyId, at: blood.Site, depth: u32) -> Option<ImplMatch> fails { blood.Unsupported } {
-    if depth > 32 { fail missing(at, blood.Construct.ImplDepth) }
+/// One canonical base-type constructor in an impl query. Nominals use all sixteen origin bytes,
+/// so two paths or rows naming one declaration cannot make distinct termination keys.
+@derive(Copy, Eq)
+priv struct ImplCtor { tag: u64, a: u64 = 0, b: u64 = 0, word: u64 = 0 }
+
+@derive(Copy, Eq)
+priv struct ImplCtorCount { key: ImplCtor, count: u32 }
+
+/// An active impl declaration and the pieces needed to build its query multiset lazily. Most
+/// selections never recurse, so their query stays None and no type multiset is allocated.
+/// `trait_origin` is captured at entry so `trait_ == []` (self-trait inside a trait body) cannot
+/// read an invalid row index, and `trait_row` is not retained.
+priv struct ImplActive { row: u64, trait_origin: blood.NominalOrigin, ty: blood.TyId, trait_args: Vec<blood.TyId>, query: Option<Vec<ImplCtorCount>> = .None }
+
+priv fn impl_ctor_cmp(a: ImplCtor, b: ImplCtor) -> Ordering {
+    if a.tag < b.tag { return Ordering.Less }
+    if a.tag > b.tag { return Ordering.Greater }
+    if a.a < b.a { return Ordering.Less }
+    if a.a > b.a { return Ordering.Greater }
+    if a.b < b.b { return Ordering.Less }
+    if a.b > b.b { return Ordering.Greater }
+    if a.word < b.word { return Ordering.Less }
+    if a.word > b.word { return Ordering.Greater }
+    Ordering.Equal
+}
+
+priv fn impl_nominal_origin(node: blood.SigNode) -> Option<blood.NominalOrigin> {
+    match node {
+        blood.SigNode.Struct { origin, .. } | blood.SigNode.Enum { origin, .. } | blood.SigNode.Refined { origin, .. }
+        | blood.SigNode.Trait { origin, .. } | blood.SigNode.Service { origin, .. } => .Some(origin)
+        _ => .None
+    }
+}
+
+/// Add every base constructor in one resolved type tree. Child ids come from `blood.ty_child_at`,
+/// including function parameters and results; the depth guard also closes hostile cyclic tables.
+priv fn impl_query_walk(env: Env, mut inf: InferTable, types: blood.Types, t: blood.TyId, at: blood.Site, depth: u32, mut out: Vec<ImplCtorCount>) fails { blood.Unsupported } {
+    if depth > IMPL_QUERY_DEPTH_MAX { fail missing(at, blood.Construct.Malformed) }
+    let resolved = InferTable.resolve(mut inf, types, t)
+    let index = blood.Ordinal.index(resolved)
+    if index >= types.nodes.len() { fail missing(at, blood.Construct.Malformed) }
+    let key = match types.nodes[index] {
+        blood.TyNode.Unit => ImplCtor { tag: 2 }
+        blood.TyNode.Never => ImplCtor { tag: 3 }
+        blood.TyNode.Bool => ImplCtor { tag: 4 }
+        blood.TyNode.Int { signed, bits } => ImplCtor { tag: 5, word: (if signed { 256u64 } else { 0u64 }) | bits.to_u64() }
+        blood.TyNode.Float { bits } => ImplCtor { tag: 6, word: bits.to_u64() }
+        blood.TyNode.Str => ImplCtor { tag: 7 }
+        blood.TyNode.Named { slot, .. } => {
+            let origin = impl_nominal_origin(nominal_sig_view(env, slot, at)?.node) ?? fail missing(at, blood.Construct.Malformed)
+            ImplCtor { tag: 8, a: origin.a, b: origin.b }
+        }
+        blood.TyNode.Param { index } => ImplCtor { tag: 9, word: index.to_u64() }
+        blood.TyNode.Slice { .. } => ImplCtor { tag: 10 }
+        blood.TyNode.Array { len, .. } => ImplCtor { tag: 11, word: len.to_u64() }
+        blood.TyNode.Tuple { .. } => ImplCtor { tag: 12 }
+        blood.TyNode.Simd { width, .. } => ImplCtor { tag: 13, word: width.to_u64() }
+        blood.TyNode.Buf { .. } => ImplCtor { tag: 14 }
+        blood.TyNode.Fn { .. } => ImplCtor { tag: 15 }
+        blood.TyNode.Closure { forwards_fails, .. } => ImplCtor { tag: 16, word: if forwards_fails { 1u64 } else { 0u64 } }
+        blood.TyNode.View { .. } => ImplCtor { tag: 17 }
+        blood.TyNode.Mut { .. } => ImplCtor { tag: 18 }
+        blood.TyNode.Variant { slot, variant } => {
+            let origin = impl_nominal_origin(nominal_sig_view(env, slot, at)?.node) ?? fail missing(at, blood.Construct.Malformed)
+            ImplCtor { tag: 19, a: origin.a, b: origin.b, word: variant.to_u64() }
+        }
+        blood.TyNode.Infer { var } => ImplCtor { tag: 20, word: blood.Ordinal.index(InferTable.find(mut inf, var)) }
+    }
+    out.push(ImplCtorCount { key, count: 1 })
+    let child: u64 = 0
+    while blood.ty_child_at(types.nodes[index], child) is .Some(kid) {
+        impl_query_walk(env, mut inf, types, kid, at, depth + 1, mut out)?
+        child += 1
+    }
+}
+
+/// The sorted constructor counts for `(trait, self type, trait arguments)` (Dickson-lemma multiset
+/// termination). Runs only when an active impl declaration is re-entered.
+priv fn impl_query_multiset(env: Env, mut s: State, trait_origin: blood.NominalOrigin, ty: blood.TyId, trait_args: [blood.TyId], at: blood.Site) -> Vec<ImplCtorCount> fails { blood.Unsupported } {
+    let out: Vec<ImplCtorCount> = [ImplCtorCount { key: ImplCtor { tag: 1, a: trait_origin.a, b: trait_origin.b }, count: 1 }]
+    impl_query_walk(env, mut s.elab.inf, s.b.g.types, ty, at, 0, mut out)?
+    for arg in trait_args { impl_query_walk(env, mut s.elab.inf, s.b.g.types, arg, at, 0, mut out)? }
+    out.sort_by(|a: ImplCtorCount, b: ImplCtorCount| -> Ordering { impl_ctor_cmp(a.key, b.key) })
+    let write: u64 = 0
+    for read in 0..out.len() {
+        let current = out[read]
+        if write != 0 && out[write - 1].key == current.key { out[write - 1].count += 1 }
+        else {
+            out[write] = current
+            write += 1
+        }
+    }
+    out.truncate(write)
+    out
+}
+
+/// Whether every count in `before` is retained in `after` (exact repeat or strict superset).
+/// Subsets and incomparable multisets may proceed.
+priv fn impl_multiset_non_decreasing(before: [ImplCtorCount], after: [ImplCtorCount]) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < before.len && j < after.len {
+        match impl_ctor_cmp(before[i].key, after[j].key) {
+            Ordering.Less => return false
+            Ordering.Greater => j += 1
+            Ordering.Equal => {
+                if before[i].count > after[j].count { return false }
+                i += 1
+                j += 1
+            }
+        }
+    }
+    i == before.len
+}
+
+priv fn impl_trait_origin(env: Env, trait_: blood.SlotPath, at: blood.Site) -> blood.NominalOrigin fails { blood.Unsupported } {
+    impl_nominal_origin(nominal_sig_view(env, trait_, at)?.node) ?? fail missing(at, blood.Construct.Malformed)
+}
+
+priv fn impl_active_enter(env: Env, mut s: State, row: u64, trait_origin: blood.NominalOrigin, ty: blood.TyId, trait_args: [blood.TyId], at: blood.Site) fails { blood.Unsupported } {
+    let repeated = false
+    for frame in s.impl_active { if same_sig_row(env.sigs, frame.row.to_u32(), row.to_u32()) { repeated = true; break } }
+    if repeated {
+        let after = impl_query_multiset(env, mut s, trait_origin, ty, trait_args, at)?
+        for i in 0..s.impl_active.len() {
+            if !same_sig_row(env.sigs, s.impl_active[i].row.to_u32(), row.to_u32()) { continue }
+            if s.impl_active[i].query is .None {
+                let old_origin = s.impl_active[i].trait_origin
+                let old_ty = s.impl_active[i].ty
+                let old_args = s.impl_active[i].trait_args.clone()
+                let before = impl_query_multiset(env, mut s, old_origin, old_ty, old_args.view_of(), at)?
+                s.impl_active[i].query = .Some(before)
+            }
+            if s.impl_active[i].query is .Some(before) && impl_multiset_non_decreasing(before.view_of(), after.view_of()) {
+                fail missing(at, blood.Construct.ImplDepth)
+            }
+        }
+    }
+    s.impl_active.push(ImplActive { row, trait_origin, ty, trait_args: trait_args.to_vec(), query: .None })
+}
+
+/// hand: access refuses moving the owned param `trait_` into an `ImplLookup` field ("unwritten
+pub fn select_impl(env: Env, mut s: State, trait_: blood.SlotPath, ty: blood.TyId, at: blood.Site) -> Option<ImplMatch> fails { blood.Unsupported } { select_impl_query(env, mut s, trait_, [], ty, at, 0, false)? }
+
+pub fn select_impl_depth(env: Env, mut s: State, trait_: blood.SlotPath, ty: blood.TyId, at: blood.Site, depth: u32) -> Option<ImplMatch> fails { blood.Unsupported } { select_impl_query(env, mut s, trait_, [], ty, at, depth, false)? }
+
+/// Select with the full trait query. Evidence keeps the successful frame active until all of the
+/// impl's bounds have evidence; ordinary selection pops it after generic-argument solving.
+priv fn select_impl_query(env: Env, mut s: State, trait_: blood.SlotPath, want: [blood.TyId], ty: blood.TyId, at: blood.Site, depth: u32, persist: bool) -> Option<ImplMatch> fails { blood.Unsupported } {
+    if depth > IMPL_DEPTH_MAX { fail missing(at, blood.Construct.ImplDepth) }
     let found = match impl_match(env, mut s, trait_, ty, at)? {
-        .Some(value) => impl_solve(env, mut s, move value, at, depth)?
+        .Some(value) => {
+            let row = row_of(env, value.slot, at)?
+            let trait_origin = impl_trait_origin(env, trait_, at)?
+            let mark = s.impl_active.len()
+            let solved = try {
+                impl_active_enter(env, mut s, row, trait_origin, ty, want, at)?
+                impl_solve(env, mut s, move value, at, depth)?
+            } catch {
+                blood.Unsupported { feature, site: blame } => { s.impl_active.truncate(mark); fail gap(blame, feature) }
+            }
+            if !persist || solved is .None { s.impl_active.truncate(mark) }
+            solved
+        }
         .None => Option<ImplMatch>.None
     }
     if found is .Some(value) {
