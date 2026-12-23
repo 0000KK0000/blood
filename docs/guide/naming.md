@@ -1,7 +1,7 @@
 # Naming (The Blood Lexicon)
 
-Each word in a name means the same thing everywhere in Blood, so the name tells you
-what a call does.
+Use the same word for the same thing as the standard library does, so that a name
+tells people what a call does.
 
 Start with `["Ada", "Bo", "Cam", "Dee"]` and remove Bo at `i = 1`. This keeps the
 rest in order:
@@ -22,10 +22,11 @@ name tells a reviewer you gave up ordering to avoid the shift.
 
 ## What goes in a name
 
-You always write a name with its package in front, like `csv.parse_row`, `sql.Error` or
-`noise.Basis`, so don't repeat the package in the name itself (`csv.parse_csv_row`).
-The verb says who owns the value afterwards, as the next section explains. Leave out how
-a function can fail and what it uses, because its `fails` and `needs` say so already.
+Someone who uses your package writes `csv.parse_row`. The `csv.` already says what it's
+about, so call the function `parse_row`, not `parse_csv_row`. The verb says whether a
+call reads, copies, changes or takes the value before the dot, as the next sections
+explain. Don't add `_exn`, `io_` or `_async` for errors and effects, because `fails` and
+`needs` already show them.
 
 Use snake_case for files, functions, and fields, UpperCamel for types and
 variants, kebab-case for app folders and app package names, and `*_tests.blood`

@@ -162,7 +162,7 @@ Every linear handle has a named acquisition and a consuming terminal operation.
 
 | Kind | Acquire or construct | Use or advance | Complete or release |
 |---|---|---|---|
-| Pure value | `new`, `empty`, `default`, `from_*` | Ordinary methods | Scope drop |
+| Pure value | `new`, `empty`, `default`, `from_*` | Ordinary methods | Freed after last use |
 | Builder | `builder`, `new` | `set_*`, `with_*` | `finish` |
 | Incremental codec or hasher | `new` | `feed`, `step` | `finish` |
 | File or store | `open` | `read`, `write`, `flush` | `close`, `abort` |
@@ -172,12 +172,12 @@ Every linear handle has a named acquisition and a consuming terminal operation.
 | Lease or lock | `acquire` | Borrowed use | `release` |
 | Secret | `generate`, `from_*` | Restricted access | `wipe` |
 | Transaction | `begin` | `query`, `exec` | `commit`, `rollback` |
-| Iterator | `iter`, `iter_mut`, `into_iter` | `next` | Scope drop |
+| Iterator | `iter`, `iter_mut`, `into_iter` | `next` | Freed after last use |
 | `std.sync.Channel` | `new`, `unbounded` | `send`, `recv`, `try_send`, `try_recv`; `close` (shared borrow) | `release`, `close_drain`, `into_vec` (each consumes `move ch`) |
 | `std.tasks.CancelSource` | `new`, `share` | `cancel` (shared borrow), `token` (borrowed) | `close(move s)` |
 | `std.tasks.Task` | `fork { .. }` | `id` | `join`, `join_ok`, or `cancel` (all consume; `cancel` needs a discardable result and is not `abort`) |
 | Process (`std.sys.IoChild`) | `std.sys.spawn_io` | `read_*`, `write_*`, `try_wait`, `wait_within` | `wait`, `close`, `close_exit`, `abort`, `detach` (each consumes) |
-| Cache | `new` | `get`, `insert`, `evict` | `clear` or scope drop |
+| Cache | `new` | `get`, `insert`, `evict` | `clear`, or freed after last use |
 
 ### Lifecycle promises
 
