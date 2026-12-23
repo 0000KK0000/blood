@@ -128,9 +128,9 @@ test "a new note can be read back" {
 
 - **Errors:** `std.NotFound` answers 404, and a body that isn't the expected JSON answers 422. For your own error type, write an `impl http.Status`.
 - **Tests:** `http.Call.Loopback` hands the client's requests straight to the app, without a socket. `http.call(.Get, "/notes")` does the same for a raw request.
-- **Address:** `http.serve` listens on `127.0.0.1` only. To listen on every IPv4 address of the machine, call `http.serve_with(8080, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?`. The last argument is called regularly while the server runs, and the server stops once it returns `.Stop`.
+- **Address:** `http.serve` listens on `127.0.0.1` only. To listen on every IPv4 address of the machine, call `http.serve_with(8080, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?`. The last argument runs whenever the server wakes up, and also every 100 ms if the options set `tick_ms: .Some(100)`. When it returns `.Stop`, the server finishes open requests and stops.
 
-To stop cleanly on Ctrl-C or when a container is stopped, let `main` watch for the signals. Open requests then get up to 5 seconds to finish (`drain_ms` in `ServeOptions`):
+To stop cleanly on Ctrl-C or when a container is stopped, let `main` watch for the signals. Open requests then get up to 5 seconds to finish (`drain_ms` in `ServeOptions`). `http.listen` takes connections from this machine only, so in a container write `http.listen_on(http.ANY_ADDR, 8080)?`:
 
 ```blood
 pub fn main() fails { std.sys.IoError, http.RouteConflict } {
