@@ -1,0 +1,125 @@
+/// Per-connection LRU prepared-statement cache policy delegating to `mysql.Conn`'s built-in cache.
+///
+/// `pkg/mysql.Conn` maintains a bounded per-connection LRU prepared-statement cache keyed by
+/// `stmt_id: u64` paired with exact translated SQL text:
+/// - Cache hits require identical translated SQL; hash collisions execute uncached without
+///   modifying or evicting the cached entry, so the wrong statement never runs.
+/// - When full, eviction queues a `COM_STMT_CLOSE` packet for the LRU entry, flushed before the
+///   next outbound command.
+/// - Cached hits failing with `ER_NEED_REPREPARE` (`1615`, SQLSTATE `HY000`) are re-prepared and
+///   retried once when no resultset metadata has started and the statement is not `CALL`/executable
+///   comment; parameterless statements failing with `ER_UNSUPPORTED_PS` (`1295`) fall back to
+///   `COM_QUERY` without caching.
+/// - Setting `PoolConfig.stmt_cache = .Off` (or passing a `mysql.Config` with `prepare = .None`
+///   or `max_cached_stmts = 0`) disables prepared-statement caching pool-wide (every parameterized
+///   call runs `COM_STMT_PREPARE` -> `COM_STMT_EXECUTE` -> deferred `COM_STMT_CLOSE`), which is
+///   recommended behind transaction-pooling proxies such as ProxySQL or Vitess.
+///
+/// Both `TxScope.Auto` and `TxScope.In(tx_id)` (including `sql.InTx`, `Tx.*`, and
+/// `Batch.run_in`) honor `stmt_id` through the same cache while respecting the pool's resolved
+/// `StmtCache` policy (`StmtCache.Off` / `stmt_id == 0` always run uncached).
+namespace sql.mysql
+
+/// Default maximum number of cached prepared statements retained per MySQL connection
+/// (matching `sql.pg.DEFAULT_STMT_CACHE_CAP` and `sql.sqlite.DEFAULT_STMT_CACHE_CAP`).
+/// Pass `sql.StmtCache.Off` behind transaction-pooling proxies such as ProxySQL or Vitess.
+pub const DEFAULT_STMT_CACHE_CAP: u64 = 64u64
+
+/// Resolve `mysql.PrepareMode` for `stmt_id`, honoring the pool's resolved `mysql.Config.prepare`.
+/// `stmt_id == 0` or a pool-wide `None` override always forces uncached execution.
+priv fn effective_prepare(stmt_id: u64, pool_mode: mysql.PrepareMode) -> mysql.PrepareMode {
+    if stmt_id == 0u64 || pool_mode is .None {
+        return .None
+    }
+    .Auto
+}
+
+/// Return `true` when `config` itself disables prepared-statement caching (`prepare: .None` or
+/// `max_cached_stmts: 0`), shared by `PoolConfig.from_mysql` and `apply_stmt_cache_config` so both
+/// fail closed identically behind transaction-pooling proxies.
+priv fn mysql_stmt_cache_disabled(config: mysql.Config) -> bool {
+    config.prepare is .None || config.max_cached_stmts == 0u64
+}
+
+/// Return a clone of `config` with `max_cached_stmts` and `prepare` configured from `pool_cache`.
+/// Fails closed to uncached statements when `config` itself disabled caching (`prepare: .None` or
+/// `max_cached_stmts: 0`) so constructing `PoolConfig { mysql: config }` directly never silently
+/// re-enables cached prepared statements behind ProxySQL or Vitess. Fails `sql.Error.Usage` on
+/// `Lru { cap: 0 }`.
+priv fn apply_stmt_cache_config(config: mysql.Config, pool_cache: sql.StmtCache) -> mysql.Config fails { sql.Error } {
+    let cap: u64 = pool_cache.cap()?
+    let out: mysql.Config = config.clone()
+    if cap == 0u64 || mysql_stmt_cache_disabled(config) {
+        out.max_cached_stmts = 0u64
+        out.prepare = .None
+    } else {
+        out.max_cached_stmts = cap
+        out.prepare = .Auto
+    }
+    out
+}
+
+/// Validate and convert `params` to `mysql.Param` values and rewrite numbered `?N` placeholders
+/// before acquiring a connection.
+priv fn prepare_stmt_inputs(query: str, params: [sql.Val]) -> (str, Vec<mysql.Param>) fails { sql.Error } {
+    let my_params: Vec<mysql.Param> = vals_to_mysql_params(params)?
+    prepare_sql_for_mysql(query, move my_params)?
+}
+
+/// Run an execution statement with already-validated SQL and parameters on `conn`, participating
+/// in `conn`'s collision-checked LRU cache when permitted by `stmt_id` and `prepare`.
+priv fn run_exec_prepared(
+    mut conn: mysql.Conn,
+    mysql_sql: str,
+    mysql_params: [mysql.Param],
+    stmt_id: u64,
+    prepare: mysql.PrepareMode,
+) -> Result<mysql.ExecResult, mysql.Error> needs { std.sys.Net, std.sys.Poll } {
+    try {
+        .Ok(conn.exec(mysql_sql, mysql_params, stmt_id, prepare)?)
+    } catch {
+        err => .Err(move err)
+    }
+}
+
+/// Run a query statement with already-validated SQL and parameters on `conn`, participating in
+/// `conn`'s collision-checked LRU cache when permitted by `stmt_id` and `prepare`.
+priv fn run_query_prepared(
+    mut conn: mysql.Conn,
+    mysql_sql: str,
+    mysql_params: [mysql.Param],
+    stmt_id: u64,
+    prepare: mysql.PrepareMode,
+) -> Result<mysql.QueryResult, mysql.Error> needs { std.sys.Net, std.sys.Poll } {
+    try {
+        .Ok(conn.query(mysql_sql, mysql_params, stmt_id, prepare)?)
+    } catch {
+        err => .Err(move err)
+    }
+}
+
+/// Translate placeholders, bind parameters, and run an execution statement on `conn`
+/// participating in `conn`'s collision-checked LRU cache when permitted by `stmt_id` and `prepare`.
+priv fn run_exec_on(
+    mut conn: mysql.Conn,
+    query: str,
+    params: [sql.Val],
+    stmt_id: u64,
+    prepare: mysql.PrepareMode,
+) -> Result<mysql.ExecResult, mysql.Error> needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    let (mysql_sql, mysql_params): (str, Vec<mysql.Param>) = prepare_stmt_inputs(query, params)?
+    run_exec_prepared(mut conn, mysql_sql, mysql_params.view_of(), stmt_id, prepare)
+}
+
+/// Translate placeholders, bind parameters, and run a query statement on `conn` participating in
+/// `conn`'s collision-checked LRU cache when permitted by `stmt_id` and `prepare`.
+priv fn run_query_on(
+    mut conn: mysql.Conn,
+    query: str,
+    params: [sql.Val],
+    stmt_id: u64,
+    prepare: mysql.PrepareMode,
+) -> Result<mysql.QueryResult, mysql.Error> needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    let (mysql_sql, mysql_params): (str, Vec<mysql.Param>) = prepare_stmt_inputs(query, params)?
+    run_query_prepared(mut conn, mysql_sql, mysql_params.view_of(), stmt_id, prepare)
+}

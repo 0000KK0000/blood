@@ -1,0 +1,1296 @@
+/// Bounded MySQL / MariaDB connection pool reusing `pkg/pool.Pool<T>`, paired with a semaphore for
+/// bounded acquire waits, active transaction tracking (with whole-transaction abort latching for
+/// server errors like deadlock `1213` / lock timeout `1205`), zero-RTT `check_idle` probing on
+/// reuse, optional `reset_on_release`, and automatic discard of unhealthy (closed or non-`Idle`)
+/// connections on release.
+namespace sql.mysql
+
+/// Default maximum number of live connections in a `Pool`.
+pub const DEFAULT_MAX_SIZE: u64 = 10u64
+
+/// Default acquire wait timeout (in milliseconds) when a `Pool` is at capacity
+/// (matching `sql.pg.DEFAULT_ACQUIRE_TIMEOUT_MS` and `sql.sqlite.DEFAULT_BUSY_TIMEOUT_MS`).
+pub const DEFAULT_ACQUIRE_TIMEOUT_MS: u64 = 5_000u64
+
+/// Configuration governing a bounded `Pool`.
+/// `std.Show` delegates `mysql` to `mysql.Config`'s `Show` impl, keeping `password` redacted.
+pub struct PoolConfig {
+    /// Underlying `pkg/mysql` connection configuration.
+    /// `max_cached_stmts` and `prepare` are derived from `stmt_cache` below (failing closed if
+    /// `mysql` itself disables prepared statements via `prepare: .None` or
+    /// `max_cached_stmts: 0`).
+    pub mysql: mysql.Config,
+    /// Maximum number of live connections (`idle + in_use`). Must be at least `1`.
+    pub max_size: u64 = DEFAULT_MAX_SIZE,
+    /// Minimum number of idle connections preserved against `idle_ttl_ns` eviction (never against
+    /// `max_lifetime_ns`). Must be `<= max_size`.
+    pub min_idle: u64 = 0u64,
+    /// Maximum idle duration in nanoseconds before an idle connection expires (`0` disables).
+    pub idle_ttl_ns: u64 = 0u64,
+    /// Maximum total age in nanoseconds since creation before a connection expires (`0` disables).
+    pub max_lifetime_ns: u64 = 0u64,
+    /// Maximum wait time in milliseconds when acquiring from a full pool.
+    /// `0` performs an immediate non-blocking acquire (failing `sql.Error.Busy` when full).
+    /// Non-zero values wait up to this duration and fail `sql.Error.Timeout` on expiry.
+    pub acquire_timeout_ms: u64 = DEFAULT_ACQUIRE_TIMEOUT_MS,
+    /// Per-connection prepared-statement cache policy (defaults to LRU capacity
+    /// `DEFAULT_STMT_CACHE_CAP`). Set to `sql.StmtCache.Off` when connecting through
+    /// transaction-pooling proxies such as ProxySQL or Vitess. Passing `Lru { cap: 0 }` fails
+    /// with `sql.Error.Usage`.
+    pub stmt_cache: sql.StmtCache = .Lru { cap: DEFAULT_STMT_CACHE_CAP },
+    /// When `true`, probes each reused idle connection with `COM_PING` (`conn.ping()`) after the
+    /// always-on zero-RTT `conn.check_idle()` check, discarding connections that fail. Defaults
+    /// to `false`.
+    pub test_on_checkout: bool = false,
+    /// When `true`, calls `COM_RESET_CONNECTION` (`conn.reset()`) on each healthy `Idle`
+    /// connection before returning it to the idle stack, discarding it on error or if it is no
+    /// longer `Idle`. Defaults to `false` because `COM_RESET_CONNECTION` drops server-side
+    /// prepared statements, defeating the per-connection LRU cache.
+    pub reset_on_release: bool = false,
+}
+
+/// Construct a default `PoolConfig` around `config`, preserving explicit `prepare: .None` and
+/// `max_cached_stmts` (capped at `DEFAULT_STMT_CACHE_CAP`) opt-outs for proxy safety.
+pub fn PoolConfig.from_mysql(config: mysql.Config) -> PoolConfig {
+    let stmt_cache: sql.StmtCache = if mysql_stmt_cache_disabled(config) {
+        .Off
+    } else {
+        .Lru { cap: std.num.min<u64>(config.max_cached_stmts, DEFAULT_STMT_CACHE_CAP) }
+    }
+    PoolConfig {
+        mysql: config.clone(),
+        stmt_cache,
+    }
+}
+
+/// Project `config`'s sizing and expiration fields into a `pool.Config`.
+pub fn PoolConfig.to_pool_config(config: PoolConfig) -> pool.Config {
+    pool.Config {
+        max_size: config.max_size,
+        min_idle: config.min_idle,
+        idle_ttl_ns: config.idle_ttl_ns,
+        max_lifetime_ns: config.max_lifetime_ns,
+    }
+}
+
+impl std.Show for PoolConfig {
+    fn show(x: Self, mut s: str) {
+        s.push("PoolConfig { mysql: ")
+        std.Show.show(x.mysql, mut s)
+        s.push(", max_size: ")
+        s.push_u64(x.max_size)
+        s.push(", min_idle: ")
+        s.push_u64(x.min_idle)
+        s.push(", idle_ttl_ns: ")
+        s.push_u64(x.idle_ttl_ns)
+        s.push(", max_lifetime_ns: ")
+        s.push_u64(x.max_lifetime_ns)
+        s.push(", acquire_timeout_ms: ")
+        s.push_u64(x.acquire_timeout_ms)
+        s.push(", stmt_cache: ")
+        std.Show.show(x.stmt_cache, mut s)
+        s.push(", test_on_checkout: ")
+        std.text.push_bool(mut s, x.test_on_checkout)
+        s.push(", reset_on_release: ")
+        std.text.push_bool(mut s, x.reset_on_release)
+        s.push(" }")
+    }
+}
+
+/// One checked-out MySQL connection paired with its linear `pool.LeaseTicket`.
+/// Must be consumed via `Pool.release` or `Pool.discard`.
+pub linear struct Lease {
+    pub conn: mysql.Conn,
+    priv ticket: pool.LeaseTicket,
+    priv cache_epoch: u64,
+}
+
+priv fn lease_new(move conn: mysql.Conn, move ticket: pool.LeaseTicket, cache_epoch: u64) -> Lease {
+    Lease { conn: move conn, ticket: move ticket, cache_epoch }
+}
+
+priv fn lease_unpack(move lease: Lease) -> (mysql.Conn, pool.LeaseTicket, u64) {
+    let Lease { conn, ticket, cache_epoch } = move lease
+    (move conn, move ticket, cache_epoch)
+}
+
+priv linear struct PooledConn {
+    priv conn: mysql.Conn,
+    priv cache_epoch: u64,
+}
+
+priv fn pooled_conn_new(move conn: mysql.Conn, cache_epoch: u64) -> PooledConn {
+    PooledConn { conn: move conn, cache_epoch }
+}
+
+priv fn pooled_conn_unpack(move pc: PooledConn) -> (mysql.Conn, u64) {
+    let PooledConn { conn, cache_epoch } = move pc
+    (move conn, cache_epoch)
+}
+
+priv linear struct ActiveTx {
+    priv lease: Lease,
+    /// Latched when a whole-transaction abort error (e.g. deadlock `1213`, lock timeout `1205`)
+    /// or a failing boundary-changing statement (`CALL`, `EXECUTE`, executable comment, DDL, etc.)
+    /// occurs inside this transaction. Because MySQL `ERR_Packet` carries no `status_flags`,
+    /// further statements and `commit` are refused with `sql.Error.Transaction` until `rollback`
+    /// issues an explicit `ROLLBACK AND NO CHAIN NO RELEASE` (or discards the connection on failure).
+    priv aborted: bool,
+    /// Latched when a statement inside this transaction may have mutated session-level state
+    /// (`SET`, `USE`, `CREATE TEMPORARY`, `LOCK`, `CALL`, etc.) so the connection is discarded
+    /// upon commit/rollback/retirement instead of leaking session state to the next borrower.
+    priv session_dirty: bool,
+}
+
+priv fn active_tx_new(move lease: Lease, aborted: bool, session_dirty: bool) -> ActiveTx {
+    ActiveTx { lease: move lease, aborted, session_dirty }
+}
+
+priv fn active_tx_unpack(move tx: ActiveTx) -> (Lease, bool, bool) {
+    let ActiveTx { lease, aborted, session_dirty } = move tx
+    (move lease, aborted, session_dirty)
+}
+
+priv struct ActiveTxSlot {
+    priv id: u64,
+    priv in_flight: bool,
+    priv entry: Option<ActiveTx>,
+}
+
+priv struct PoolState {
+    priv pool: pool.Pool<PooledConn>,
+    priv cache_epoch: u64,
+    priv active_txs: Vec<ActiveTxSlot>,
+    priv tx_index: std.Map<u64, u64>,
+    priv tx_free: Vec<u64>,
+    priv last_err: Option<mysql.ServerError>,
+}
+
+/// Bounded, thread-safe MySQL / MariaDB connection pool backed by `pkg/pool.Pool`.
+/// Backed by `std.sync.Shared` so a local `Pool` can be borrowed directly into `provide { Pooled(p) }`
+/// and shared across forked tasks (linear by its `Shared` fields; left without `linear` so
+/// structural `Shareable` holds, matching `sql.pg.Pool` and `sql.sqlite.Pool`).
+/// Must be closed with `Pool.close` once all external `Lease` handles have been returned.
+pub struct Pool {
+    priv config: mysql.Config,
+    priv roots: Option<tls.TrustStore>,
+    priv max_size: u64,
+    priv min_idle: u64,
+    priv acquire_timeout_ms: u64,
+    priv test_on_checkout: bool,
+    priv reset_on_release: bool,
+    priv permits: std.sync.Shared<std.sync.Semaphore>,
+    priv inner: std.sync.Shared<std.sync.Mutex<PoolState>>,
+}
+
+/// Fail-closed `TlsRoots` layer used solely when `Pool.roots` is verified `Some`, allowing
+/// `OpenWithRoots`, `PooledWithRoots`, `Pool.acquire_with_roots`, and `Pool.warmup_with_roots`
+/// to omit `std.sys.TlsRoots` from their `needs`.
+priv layer UnusedTlsRoots: std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Denied, "explicit TrustStore configured")
+    }
+}
+
+priv fn trap_unreachable_shared(bad: bool) requires !bad {}
+
+priv fn unwrap_sole_state(move sh: std.sync.Shared<std.sync.Mutex<PoolState>>) -> PoolState {
+    loop (cur: std.sync.Shared<std.sync.Mutex<PoolState>> = move sh) {
+        match move std.sync.Shared.try_unwrap_mutex<PoolState>(move cur) {
+            .Ok(st) => break move st,
+            .Err(still) => {
+                // Unreachable: `Pool.inner` is private and never cloned.
+                trap_unreachable_shared(true)
+                continue(move still)
+            }
+        }
+    }
+}
+
+priv const NS_PER_MS: u64 = 1_000_000u64
+
+priv fn map_pool_error(e: pool.Error) -> sql.Error {
+    match e {
+        .Full => .Busy,
+        .Closed => .Connection,
+        .InvalidConfig => .Usage,
+        .KeyLimitReached => .Usage,
+    }
+}
+
+priv fn is_conn_idle(c: mysql.Conn) -> bool {
+    !c.is_closed() && (c.tx_status() is .Idle)
+}
+
+priv fn close_pooled_vec(move conns: Vec<PooledConn>) needs { std.sys.Net, std.sys.Poll } {
+    for pc in move conns {
+        let (conn, _): (mysql.Conn, u64) = pooled_conn_unpack(move pc)
+        conn.close()
+    }
+}
+
+priv fn rollback_and_close_conn(move conn: mysql.Conn, aborted: bool) needs { std.sys.Net, std.sys.Poll } {
+    if !conn.is_closed() && (aborted || !(conn.tx_status() is .Idle)) {
+        let res: Result<mysql.QueryResult, mysql.Error> = try conn.simple_query("ROLLBACK AND NO CHAIN NO RELEASE")
+        match res {
+            .Ok(_) => conn.close(),
+            .Err(_) => conn.close(),
+        }
+        return
+    }
+    conn.close()
+}
+
+priv fn sem_release(permits: std.sync.Shared<std.sync.Semaphore>, n: u64) {
+    if n == 0u64 { return }
+    std.sync.Shared.with<std.sync.Semaphore, ()>(permits, |s: std.sync.Semaphore| {
+        s.release(n)
+    })
+}
+
+priv fn sem_try_acquire_one(permits: std.sync.Shared<std.sync.Semaphore>) -> bool {
+    std.sync.Shared.with<std.sync.Semaphore, bool>(permits, |s: std.sync.Semaphore| -> bool {
+        s.try_acquire_one()
+    })
+}
+
+priv fn sem_acquire_timeout_ns(permits: std.sync.Shared<std.sync.Semaphore>, wait_ns: u64) -> bool {
+    let dur: std.time.Duration = std.time.nanos(wait_ns)
+    std.sync.Shared.with<std.sync.Semaphore, bool>(permits, |s: std.sync.Semaphore| -> bool {
+        s.acquire_timeout(1u64, dur)
+    })
+}
+
+priv fn record_server_error(p: Pool, srv: mysql.ServerError) {
+    std.sync.Shared.with_mutex<PoolState, ()>(p.inner, |mut st: PoolState| {
+        st.last_err = .Some(clone_server_error(srv))
+    })
+}
+
+priv fn record_and_map_mysql_error(p: Pool, e: mysql.Error) -> sql.Error {
+    if e is .Server(srv) {
+        record_server_error(p, srv)
+    }
+    map_mysql_error(e)
+}
+
+@derive(Copy)
+priv enum ErrRecord { Record, Preserve }
+
+priv fn record_err_with(p: Pool, e: mysql.Error, policy: ErrRecord) -> sql.Error {
+    match policy {
+        .Record => record_and_map_mysql_error(p, e),
+        .Preserve => map_mysql_error(e),
+    }
+}
+
+priv fn should_abort_tx_on_err(e: mysql.Error, affects_tx: bool) -> bool {
+    if affects_tx {
+        return true
+    }
+    if e is .Server(srv) {
+        is_whole_tx_abort_code(srv.code)
+    } else {
+        false
+    }
+}
+
+priv fn open_pool_inner(config: PoolConfig, move roots: Option<tls.TrustStore>) -> Pool fails { sql.Error } {
+    let my_cfg: mysql.Config = apply_stmt_cache_config(config.mysql, config.stmt_cache)?
+    try { mysql.validate_config(my_cfg)? } catch { e => fail map_mysql_error(e) }
+    let pcfg: pool.Config = config.to_pool_config()
+    let raw_pool: pool.Pool<PooledConn> = try {
+        pool.Pool.new<PooledConn>(pcfg)?
+    } catch {
+        e => fail map_pool_error(e)
+    }
+    let state: PoolState = PoolState {
+        pool: move raw_pool,
+        cache_epoch: 0u64,
+        active_txs: [],
+        tx_index: std.Map.new<u64, u64>(),
+        tx_free: [],
+        last_err: .None,
+    }
+    Pool {
+        config: move my_cfg,
+        roots: move roots,
+        max_size: config.max_size,
+        min_idle: config.min_idle,
+        acquire_timeout_ms: config.acquire_timeout_ms,
+        test_on_checkout: config.test_on_checkout,
+        reset_on_release: config.reset_on_release,
+        permits: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(config.max_size)),
+        inner: std.sync.Shared.new_mutex<PoolState>(move state),
+    }
+}
+
+/// Validate `config` and create a new lazy `Pool` using system TLS trust roots when TLS is
+/// negotiated. Connections are opened on demand during `acquire` (or via `warmup`).
+pub fn Pool.open(config: PoolConfig) -> Pool fails { sql.Error } {
+    open_pool_inner(config, .None)?
+}
+
+/// Parse `url` via `mysql.Config.from_url` and open a default-sized lazy `Pool`.
+pub fn Pool.open_url(url: str) -> Pool fails { sql.Error } {
+    let my_cfg: mysql.Config = try { mysql.Config.from_url(url)? } catch { e => fail map_mysql_error(e) }
+    open_pool_inner(PoolConfig.from_mysql(my_cfg), .None)?
+}
+
+/// Validate `config` and create a new lazy `Pool` backed by an explicit `tls.TrustStore`.
+pub fn Pool.open_with_roots(config: PoolConfig, move roots: tls.TrustStore) -> Pool fails { sql.Error } {
+    open_pool_inner(config, .Some(move roots))?
+}
+
+/// Returns a point-in-time snapshot of the underlying `pkg/pool` occupancy and counters.
+pub fn Pool.stats(p: Pool) -> pool.Stats {
+    std.sync.Shared.with_mutex<PoolState, pool.Stats>(p.inner, |mut st: PoolState| -> pool.Stats {
+        st.pool.stats()
+    })
+}
+
+/// Returns the most recent `mysql.ServerError` (including native `code: u16`, 5-character SQLSTATE
+/// when present, and raw server message) observed on a user/dial operation of `p`, if any
+/// (background `ping`/`reset` maintenance errors do not overwrite it). Shared across callers of
+/// the pool; concurrent errors overwrite the stored snapshot. Raw server messages are untrusted,
+/// may contain SQL fragments or values echoed by the server, and are NOT scrubbed (only
+/// `PoolConfig.Show` / `mysql.Config.Show` redact `password`). A failed `Db.rollback` or failed
+/// savepoint rollback while the transaction is already marked aborted preserves the snapshot.
+pub fn Pool.last_server_error(p: Pool) -> Option<mysql.ServerError> {
+    std.sync.Shared.with_mutex<PoolState, Option<mysql.ServerError>>(p.inner, |mut st: PoolState| -> Option<mysql.ServerError> {
+        match st.last_err {
+            .Some(srv) => .Some(clone_server_error(srv)),
+            .None => .None,
+        }
+    })
+}
+
+/// Schedule prepared-statement cache clearing across all pooled connections on their next checkout.
+pub fn Pool.clear_stmt_caches(p: Pool) {
+    std.sync.Shared.with_mutex<PoolState, ()>(p.inner, |mut st: PoolState| {
+        st.cache_epoch = st.cache_epoch.wrapping_add(1u64)
+    })
+}
+
+/// Evict and close all idle connections expired as of `std.sys.Clock.now()` (respecting
+/// `min_idle` for `idle_ttl_ns`, never for `max_lifetime_ns`), returning the number closed.
+pub fn Pool.evict_expired(p: Pool) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    let evicted: Vec<PooledConn> = std.sync.Shared.with_mutex<PoolState, Vec<PooledConn>>(p.inner, |mut st: PoolState| -> Vec<PooledConn> {
+        st.pool.evict_expired(now_ns)
+    })
+    let count: u64 = evicted.len()
+    close_pooled_vec(move evicted)
+    count
+}
+
+priv fn close_pool_impl(move p: Pool) needs { std.sys.Net, std.sys.Poll } {
+    let Pool { permits, inner, .. } = move p
+    std.sync.Shared.release<std.sync.Semaphore>(move permits)
+    let state: PoolState = unwrap_sole_state(move inner)
+    let PoolState { pool: my_pool, active_txs, .. } = move state
+    let idle: Vec<PooledConn> = my_pool.close()
+    for slot in move active_txs {
+        let ActiveTxSlot { entry, .. } = move slot
+        match move entry {
+            .Some(tx) => {
+                let (lease, aborted, _): (Lease, bool, bool) = active_tx_unpack(move tx)
+                let (conn, ticket, _): (mysql.Conn, pool.LeaseTicket, u64) = lease_unpack(move lease)
+                my_pool.discard(move ticket)
+                rollback_and_close_conn(move conn, aborted)
+            }
+            .None => (),
+        }
+    }
+    let rest: Vec<PooledConn> = my_pool.into_idle()
+    close_pooled_vec(move idle)
+    close_pooled_vec(move rest)
+}
+
+/// Close `p`, best-effort rolling back and closing any uncommitted active transactions, draining
+/// and closing all idle and retired connections, and consuming the pool.
+/// Traps if any external `Lease` (outside active transactions) is still checked out.
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll } {
+    close_pool_impl(move p)
+}
+
+priv fn dial_fresh_conn(p: Pool) -> Result<mysql.Conn, mysql.Error> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let config: mysql.Config = p.config.clone()
+    match p.roots {
+        .Some(r) => {
+            let roots_copy: tls.TrustStore = r.clone()
+            try { .Ok(mysql.connect_with_roots(config, move roots_copy)?) } catch { e => .Err(move e) }
+        }
+        .None => {
+            try { .Ok(mysql.connect(config)?) } catch { e => .Err(move e) }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum AcquireWait {
+    Immediate,
+    Until(u64),
+}
+
+priv fn compute_acquire_wait(timeout_ms: u64) -> AcquireWait needs { std.sys.Clock } {
+    if timeout_ms == 0u64 {
+        .Immediate
+    } else {
+        .Until(std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(timeout_ms, NS_PER_MS)))
+    }
+}
+
+/// Distinguishes local pool/permit exhaustion (`Full`) from driver/server errors so `warmup`
+/// stops cleanly at `max_size` without swallowing server `sql.Error.Busy` (e.g. `1040`).
+priv linear enum AcquireStep {
+    Acquired { lease: Lease, is_new: bool },
+    Full,
+}
+
+priv fn take_permit(permits: std.sync.Shared<std.sync.Semaphore>, wait: AcquireWait) -> bool needs { std.sys.Clock } fails { sql.Error } {
+    match wait {
+        .Immediate => sem_try_acquire_one(permits),
+        .Until(deadline_ns) => {
+            let now: u64 = std.sys.Clock.now()
+            if now >= deadline_ns {
+                fail sql.Error.Timeout
+            }
+            let rem_ns: u64 = deadline_ns - now
+            if !sem_acquire_timeout_ns(permits, rem_ns) {
+                fail sql.Error.Timeout
+            }
+            true
+        }
+    }
+}
+
+priv fn discard_ticket_only(p: Pool, move ticket: pool.LeaseTicket) {
+    std.sync.Shared.with_mutex<PoolState, ()>(p.inner, |mut st: PoolState| {
+        st.pool.discard(move ticket)
+    })
+    sem_release(p.permits, 1u64)
+}
+
+priv fn probe_conn(mut conn: mysql.Conn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if !is_conn_idle(conn) { return false }
+    let res: Result<(), mysql.Error> = try { conn.ping()?; .Ok(()) } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => is_conn_idle(conn),
+        .Err(_) => false,
+    }
+}
+
+priv fn pop_or_reserve(mut st: PoolState, now_ns: u64) -> (Result<pool.AcquireOutcome<PooledConn>, pool.Error>, Vec<PooledConn>, u64) {
+    let outcome: Result<pool.AcquireOutcome<PooledConn>, pool.Error> = try {
+        .Ok(st.pool.acquire(now_ns)?)
+    } catch {
+        e => .Err(e)
+    }
+    let retired: Vec<PooledConn> = st.pool.drain_retired()
+    (move outcome, move retired, st.cache_epoch)
+}
+
+priv fn acquire_inner(p: Pool, wait: AcquireWait) -> AcquireStep needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let max_attempts: u64 = if p.max_size < std.u64.MAX { p.max_size + 1u64 } else { std.u64.MAX }
+    let attempt: u64 = 0u64
+    while attempt < max_attempts {
+        attempt += 1u64
+        if !take_permit(p.permits, wait)? {
+            return .Full
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        let (outcome, retired, cur_epoch): (Result<pool.AcquireOutcome<PooledConn>, pool.Error>, Vec<PooledConn>, u64) =
+            std.sync.Shared.with_mutex<PoolState, (Result<pool.AcquireOutcome<PooledConn>, pool.Error>, Vec<PooledConn>, u64)>(
+                p.inner,
+                |mut st: PoolState| -> (Result<pool.AcquireOutcome<PooledConn>, pool.Error>, Vec<PooledConn>, u64) {
+                    pop_or_reserve(mut st, now_ns)
+                },
+            )
+        close_pooled_vec(move retired)
+        match move outcome {
+            .Err(pe) => {
+                sem_release(p.permits, 1u64)
+                if pe is .Full {
+                    return .Full
+                }
+                fail map_pool_error(pe)
+            }
+            .Ok(.Reused { value: pc, ticket }) => {
+                let (conn, cache_epoch): (mysql.Conn, u64) = pooled_conn_unpack(move pc)
+                let ok: bool = is_conn_idle(conn)
+                    && conn.check_idle()
+                    && (!p.test_on_checkout || probe_conn(mut conn))
+                if !ok {
+                    conn.close()
+                    discard_ticket_only(p, move ticket)
+                    continue
+                }
+                let next_epoch: u64 = cache_epoch
+                if next_epoch != cur_epoch {
+                    conn.clear_stmt_cache()
+                    next_epoch = cur_epoch
+                }
+                return .Acquired { lease: lease_new(move conn, move ticket, next_epoch), is_new: false }
+            }
+            .Ok(.Create { ticket }) => {
+                match move dial_fresh_conn(p) {
+                    .Err(my_err) => {
+                        discard_ticket_only(p, move ticket)
+                        fail record_and_map_mysql_error(p, my_err)
+                    }
+                    .Ok(conn) => {
+                        if !is_conn_idle(conn) {
+                            conn.close()
+                            discard_ticket_only(p, move ticket)
+                            fail sql.Error.Connection
+                        }
+                        return .Acquired { lease: lease_new(move conn, move ticket, cur_epoch), is_new: true }
+                    }
+                }
+            }
+        }
+    }
+    fail sql.Error.Connection
+}
+
+/// Check out a healthy, idle `Lease` from `p`, waiting up to a single `acquire_timeout_ms`
+/// deadline across any probe-failure retries. Expired idle entries are closed outside the pool
+/// lock. Every reused idle connection runs the zero-RTT `conn.check_idle()` probe (and
+/// `conn.ping()` when `test_on_checkout` is `true`); unhealthy connections are discarded and
+/// replaced automatically.
+pub fn Pool.acquire(p: Pool) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let wait: AcquireWait = compute_acquire_wait(p.acquire_timeout_ms)
+    let step: AcquireStep = acquire_inner(p, wait)?
+    match move step {
+        .Acquired { lease, .. } => move lease,
+        .Full => fail sql.Error.Busy,
+    }
+}
+
+priv fn require_pool_roots(p: Pool) fails { sql.Error } {
+    if p.roots is .None {
+        fail sql.Error.Usage
+    }
+}
+
+/// Like `Pool.acquire`, requiring that `p` was opened with an explicit `tls.TrustStore` via
+/// `Pool.open_with_roots` so callers do not need `std.sys.TlsRoots`.
+/// Fails with `sql.Error.Usage` if `p` has no explicit `TrustStore`.
+pub fn Pool.acquire_with_roots(p: Pool) -> Lease needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    require_pool_roots(p)?
+    provide { UnusedTlsRoots } {
+        p.acquire()?
+    }
+}
+
+priv fn return_or_discard(
+    mut st: PoolState,
+    move ticket: pool.LeaseTicket,
+    move pc: PooledConn,
+    healthy: bool,
+    now_ns: u64,
+) -> (Option<PooledConn>, Vec<PooledConn>) {
+    let leftover: Option<PooledConn> = st.pool.release_if_healthy(move ticket, move pc, healthy, now_ns)
+    let retired: Vec<PooledConn> = st.pool.drain_retired()
+    (move leftover, move retired)
+}
+
+priv fn release_lease_inner(p: Pool, move lease: Lease, force_discard: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (conn, ticket, cache_epoch): (mysql.Conn, pool.LeaseTicket, u64) = lease_unpack(move lease)
+    let healthy: bool = !force_discard && is_conn_idle(conn)
+    if healthy && p.reset_on_release {
+        let reset_res: Result<(), mysql.Error> = try { conn.reset()?; .Ok(()) } catch { e => .Err(e) }
+        healthy = (reset_res is .Ok(())) && is_conn_idle(conn)
+    }
+    let now_ns: u64 = if healthy { std.sys.Clock.now() } else { 0u64 }
+    let pc: PooledConn = pooled_conn_new(move conn, cache_epoch)
+    let (leftover, retired): (Option<PooledConn>, Vec<PooledConn>) =
+        std.sync.Shared.with_mutex<PoolState, (Option<PooledConn>, Vec<PooledConn>)>(
+            p.inner,
+            |mut st: PoolState| -> (Option<PooledConn>, Vec<PooledConn>) {
+                return_or_discard(mut st, move ticket, move pc, healthy, now_ns)
+            },
+        )
+    match move leftover {
+        .Some(dropped) => {
+            let (dc, _): (mysql.Conn, u64) = pooled_conn_unpack(move dropped)
+            dc.close()
+        }
+        .None => (),
+    }
+    close_pooled_vec(move retired)
+    sem_release(p.permits, 1u64)
+}
+
+/// Return `lease` to `p`. If the connection is closed, non-`Idle` (`InTx`), fails
+/// `conn.reset()` when `reset_on_release` is `true`, or has exceeded `max_lifetime_ns`, it is
+/// closed and its slot is discarded rather than returned to the idle stack.
+pub fn Pool.release(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    release_lease_inner(p, move lease, false)
+}
+
+/// Close `lease`'s connection and release its pool slot unconditionally (never returning it to
+/// the idle stack). Use after modifying session-scoped state (such as `SET`, temp tables, or
+/// user variables) when `reset_on_release` is `false`.
+pub fn Pool.discard(p: Pool, move lease: Lease) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    release_lease_inner(p, move lease, true)
+}
+
+/// Pre-open connections up to `min_idle` (capped by `max_size`), returning the number of newly
+/// opened connections. Holds existing idle leases while dialing new ones so already-idle
+/// connections are not re-counted as newly opened, stops without blocking on local `max_size`
+/// exhaustion, and releases all held leases before propagating driver/server dial errors
+/// (including `sql.Error.Busy` such as MySQL `1040`).
+pub fn Pool.warmup(p: Pool) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let deficit: u64 = std.sync.Shared.with_mutex<PoolState, u64>(p.inner, |mut st: PoolState| -> u64 {
+        st.pool.idle_deficit()
+    })
+    if deficit == 0u64 || p.min_idle == 0u64 { return 0u64 }
+    let held: Vec<Lease> = Vec.with_capacity<Lease>(p.min_idle)
+    let created: u64 = 0u64
+    let first_err: Option<sql.Error> = .None
+    while held.len() < p.min_idle {
+        match move (try acquire_inner(p, .Immediate)) {
+            .Ok(.Acquired { lease, is_new }) => {
+                if is_new { created += 1u64 }
+                held.push(move lease)
+            }
+            .Ok(.Full) => break,
+            .Err(e) => {
+                first_err = .Some(e)
+                break
+            }
+        }
+    }
+    for lease in move held {
+        p.release(move lease)
+    }
+    if first_err is .Some(e) { fail e }
+    created
+}
+
+/// Like `Pool.warmup`, requiring that `p` was opened with an explicit `tls.TrustStore` via
+/// `Pool.open_with_roots` so callers do not need `std.sys.TlsRoots`.
+/// Fails with `sql.Error.Usage` if `p` has no explicit `TrustStore`.
+pub fn Pool.warmup_with_roots(p: Pool) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { sql.Error } {
+    require_pool_roots(p)?
+    provide { UnusedTlsRoots } {
+        p.warmup()?
+    }
+}
+
+// --- Active transaction registry & runtime-unique non-zero transaction IDs ---
+
+@inline
+priv fn next_tx_id() -> u64 {
+    let id: u64 = std.sync.next_unique_id()
+    if id == 0u64 { std.sync.next_unique_id() } else { id }
+}
+
+priv linear enum TxInsert {
+    Inserted(u64),
+    Exhausted(ActiveTx),
+}
+
+priv fn has_active_tx_in_state(st: PoolState, id: u64) -> bool {
+    id != 0u64 && st.tx_index.contains(id)
+}
+
+priv fn alloc_and_insert_tx_in_state(mut st: PoolState, move tx: ActiveTx) -> TxInsert {
+    let id: u64 = next_tx_id()
+    if id == 0u64 || has_active_tx_in_state(st, id) {
+        return .Exhausted(move tx)
+    }
+    let prev: Option<ActiveTx> = insert_tx_in_state(mut st, id, move tx)
+    match move prev {
+        .Some(dup) => .Exhausted(move dup),
+        .None => .Inserted(id),
+    }
+}
+
+priv linear enum TxTake {
+    Found(ActiveTx),
+    Missing,
+    Busy,
+}
+
+priv fn insert_tx_in_state(mut st: PoolState, id: u64, move tx: ActiveTx) -> Option<ActiveTx> {
+    if id == 0u64 || st.tx_index.contains(id) {
+        return .Some(move tx)
+    }
+    if st.tx_free.len() > 0u64 {
+        let i: u64 = st.tx_free.pop() ?? st.active_txs.len()
+        if i < st.active_txs.len() {
+            st.active_txs[i].id = id
+            st.active_txs[i].in_flight = false
+            st.tx_index.insert(id, i)
+            return std.mem.replace<Option<ActiveTx>>(mut st.active_txs[i].entry, .Some(move tx))
+        }
+    }
+    let i: u64 = st.active_txs.len()
+    st.active_txs.push(ActiveTxSlot { id, in_flight: false, entry: .Some(move tx) })
+    st.tx_index.insert(id, i)
+    .None
+}
+
+priv fn take_tx_in_state(mut st: PoolState, tx_id: u64) -> TxTake {
+    if tx_id == 0u64 { return .Missing }
+    let .Some(i) = st.tx_index.get_cloned(tx_id) else { return .Missing }
+    if st.active_txs[i].in_flight {
+        return .Busy
+    }
+    let got: Option<ActiveTx> = std.mem.replace<Option<ActiveTx>>(mut st.active_txs[i].entry, .None)
+    match move got {
+        .Some(tx) => {
+            st.active_txs[i].in_flight = true
+            .Found(move tx)
+        }
+        .None => .Missing,
+    }
+}
+
+priv fn put_tx_back_in_state(mut st: PoolState, tx_id: u64, move tx: ActiveTx) -> Option<ActiveTx> {
+    if tx_id == 0u64 { return .Some(move tx) }
+    let .Some(i) = st.tx_index.get_cloned(tx_id) else { return .Some(move tx) }
+    if !st.active_txs[i].in_flight { return .Some(move tx) }
+    st.active_txs[i].in_flight = false
+    std.mem.replace<Option<ActiveTx>>(mut st.active_txs[i].entry, .Some(move tx))
+}
+
+priv fn retire_tx_in_state(mut st: PoolState, tx_id: u64) {
+    if tx_id == 0u64 { return }
+    let .Some(i) = st.tx_index.get_cloned(tx_id) else { return }
+    if !st.active_txs[i].in_flight { return }
+    st.active_txs[i].id = 0u64
+    st.active_txs[i].in_flight = false
+    let _ = st.tx_index.remove(tx_id)
+    st.tx_free.push(i)
+}
+
+priv fn discard_opt_tx(p: Pool, move opt: Option<ActiveTx>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    match move opt {
+        .Some(tx) => {
+            let (lease, _, _): (Lease, bool, bool) = active_tx_unpack(move tx)
+            release_lease_inner(p, move lease, true)
+        }
+        .None => (),
+    }
+}
+
+priv fn take_active_tx(p: Pool, tx_id: u64) -> (Lease, bool, bool) fails { sql.Error } {
+    let got: TxTake = std.sync.Shared.with_mutex<PoolState, TxTake>(p.inner, |mut st: PoolState| -> TxTake {
+        take_tx_in_state(mut st, tx_id)
+    })
+    match move got {
+        .Found(tx) => active_tx_unpack(move tx),
+        .Missing => fail sql.Error.Transaction,
+        .Busy => fail sql.Error.Busy,
+    }
+}
+
+priv fn restore_active_tx(p: Pool, tx_id: u64, move lease: Lease, aborted: bool, session_dirty: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx: ActiveTx = active_tx_new(move lease, aborted, session_dirty)
+    let leftover: Option<ActiveTx> = std.sync.Shared.with_mutex<PoolState, Option<ActiveTx>>(p.inner, |mut st: PoolState| -> Option<ActiveTx> {
+        put_tx_back_in_state(mut st, tx_id, move tx)
+    })
+    discard_opt_tx(p, move leftover)
+}
+
+priv fn retire_active_tx(p: Pool, tx_id: u64) {
+    std.sync.Shared.with_mutex<PoolState, ()>(p.inner, |mut st: PoolState| {
+        retire_tx_in_state(mut st, tx_id)
+    })
+}
+
+/// After a `TxScope.In` statement, retain `lease` while the connection is open and either still
+/// `InTx` or marked `aborted` (so `Db.rollback` can issue `ROLLBACK AND NO CHAIN NO RELEASE`). If
+/// the connection closed or cleanly returned to `Idle` (e.g. an explicit `COMMIT`/`ROLLBACK` or
+/// implicit-commit DDL), retire `tx_id` immediately and release or discard the lease once
+/// (discarding if closed or `session_dirty`).
+priv fn finish_tx_step(p: Pool, tx_id: u64, move lease: Lease, aborted: bool, session_dirty: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let closed: bool = lease.conn.is_closed()
+    let idle: bool = !closed && !aborted && (lease.conn.tx_status() is .Idle)
+    if closed || idle {
+        retire_active_tx(p, tx_id)
+        release_lease_inner(p, move lease, closed || session_dirty)
+    } else {
+        restore_active_tx(p, tx_id, move lease, aborted, session_dirty)
+    }
+}
+
+// --- Layer helpers (called by `layer.blood`) ---
+
+priv fn open_pool(config: PoolConfig) -> Pool fails { sql.Error } {
+    Pool.open(config)?
+}
+
+priv fn open_pool_with_roots(config: PoolConfig, move roots: tls.TrustStore) -> Pool fails { sql.Error } {
+    Pool.open_with_roots(config, move roots)?
+}
+
+priv fn close_pool(move p: Pool) needs { std.sys.Net, std.sys.Poll } {
+    Pool.close(move p)
+}
+
+priv fn finish_non_tx_lease(p: Pool, move lease: Lease, force_discard: bool) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let dangling: bool = !lease.conn.is_closed() && !(lease.conn.tx_status() is .Idle)
+    let discard: bool = force_discard || dangling || lease.conn.is_closed()
+    release_lease_inner(p, move lease, discard)
+    dangling
+}
+
+/// Complete a non-transactional (`TxScope.Auto` or `exec_script`) operation. Because MySQL
+/// `ERR_Packet` carries no `STATUS_IN_TRANS` flag, any driver or server failure discards the
+/// connection unconditionally rather than trusting cached `tx_status() == .Idle`; successful
+/// operations also discard when `dirty` or when `tx_status()` is no longer `Idle`.
+priv fn finish_non_tx_mysql<T>(
+    p: Pool,
+    move lease: Lease,
+    move ran: Result<T, mysql.Error>,
+    dirty: bool,
+) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let failed: bool = ran is .Err(_)
+    let dangling: bool = finish_non_tx_lease(p, move lease, dirty || failed)
+    match move ran {
+        .Err(me) => fail record_and_map_mysql_error(p, me),
+        .Ok(val) => {
+            if dangling { fail sql.Error.Transaction }
+            move val
+        }
+    }
+}
+
+priv fn finish_tx_stmt_with<T>(
+    p: Pool,
+    tx_id: u64,
+    move lease: Lease,
+    aborted: bool,
+    session_dirty: bool,
+    affects_tx: bool,
+    mutates_session: bool,
+    move pre: Result<Result<T, mysql.Error>, sql.Error>,
+    policy: ErrRecord,
+) -> T needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let next_aborted: bool = aborted
+    match pre {
+        .Ok(.Err(me)) => {
+            if should_abort_tx_on_err(me, affects_tx) {
+                next_aborted = true
+            }
+        }
+        _ => (),
+    }
+    let dispatched: bool = pre is .Ok(_)
+    let next_dirty: bool = session_dirty || (dispatched && mutates_session)
+    if dispatched && mutates_session && !lease.conn.is_closed() {
+        lease.conn.clear_stmt_cache()
+    }
+    finish_tx_step(p, tx_id, move lease, next_aborted, next_dirty)
+    match move pre {
+        .Err(e) => fail e,
+        .Ok(.Err(me)) => fail record_err_with(p, me, policy),
+        .Ok(.Ok(val)) => move val,
+    }
+}
+
+priv fn take_open_tx(p: Pool, tx_id: u64) -> (Lease, bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let (lease, aborted, session_dirty): (Lease, bool, bool) = take_active_tx(p, tx_id)?
+    if lease.conn.is_closed() {
+        retire_active_tx(p, tx_id)
+        release_lease_inner(p, move lease, true)
+        fail sql.Error.Connection
+    }
+    (move lease, aborted, session_dirty)
+}
+
+priv fn release_idle_or_fail(p: Pool, move lease: Lease, ok: bool, force_discard: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let idle: bool = is_conn_idle(lease.conn)
+    release_lease_inner(p, move lease, force_discard || !idle)
+    if !idle || !ok { fail sql.Error.Transaction }
+}
+
+priv fn pool_run_tx_exec(
+    p: Pool,
+    tx_id: u64,
+    query: str,
+    params: [sql.Val],
+    stmt_id: u64,
+    my_prep: mysql.PrepareMode,
+) -> i64 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let norm_sql: str = normalize_tx_sql(query, params.len())?
+    let (lease, aborted, session_dirty): (Lease, bool, bool) = take_open_tx(p, tx_id)?
+    if aborted {
+        restore_active_tx(p, tx_id, move lease, true, session_dirty)
+        fail sql.Error.Transaction
+    }
+    let affects_tx: bool = may_affect_tx_on_error(query)
+    let mutates_session: bool = may_mutate_session_state(query)
+    let eff_prep: mysql.PrepareMode = if session_dirty || mutates_session { .None } else { my_prep }
+    let pre: Result<Result<mysql.ExecResult, mysql.Error>, sql.Error> = try {
+        .Ok(run_exec_on(mut lease.conn, norm_sql, params, stmt_id, eff_prep)?)
+    } catch { e => .Err(e) }
+    let exec_res: mysql.ExecResult = finish_tx_stmt_with(p, tx_id, move lease, aborted, session_dirty, affects_tx, mutates_session, move pre, .Record)?
+    rows_affected_to_i64(exec_res.rows_affected)?
+}
+
+priv fn pool_run_savepoint(p: Pool, tx_id: u64, op: sql.SavepointOp, seq: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    if seq == 0u64 { fail sql.Error.Usage }
+    let (lease, aborted, session_dirty): (Lease, bool, bool) = take_open_tx(p, tx_id)?
+    if aborted {
+        // Preserve the primary server error while the transaction is already aborted.
+        // Keep the transaction registered so `Db.rollback` can unwind with explicit ROLLBACK.
+        restore_active_tx(p, tx_id, move lease, true, session_dirty)
+        fail sql.Error.Transaction
+    }
+    let sql_text: str = sql.internal.savepoint_op_sql(op, seq)
+    let pre: Result<mysql.QueryResult, mysql.Error> = try {
+        .Ok(lease.conn.simple_query(sql_text)?)
+    } catch { e => .Err(move e) }
+    let next_aborted: bool = match pre {
+        .Err(me) => should_abort_tx_on_err(me, false),
+        .Ok(_) => false,
+    }
+    finish_tx_step(p, tx_id, move lease, next_aborted, session_dirty)
+    match move pre {
+        .Ok(_) => (),
+        .Err(me) => {
+            let is_missing_sp: bool = if me is .Server(srv) { srv.code == 1_305u16 } else { false }
+            let mapped: sql.Error = record_and_map_mysql_error(p, me)
+            if is_missing_sp { fail sql.Error.Transaction }
+            fail mapped
+        }
+    }
+}
+
+priv fn pool_run(
+    p: Pool,
+    tx: sql.TxScope,
+    kind: sql.BatchKind,
+    query: str,
+    params: [sql.Val],
+    stmt_id: u64,
+) -> sql.BatchOut needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    if kind is .Returning {
+        fail sql.Error.Usage
+    }
+    let my_prep: mysql.PrepareMode = effective_prepare(stmt_id, p.config.prepare)
+    match tx {
+        .Auto => {
+            let (mysql_sql, mysql_params): (str, Vec<mysql.Param>) = prepare_stmt_inputs(query, params)?
+            let dirty: bool = may_mutate_session_state(query)
+            let lease: Lease = p.acquire()?
+            match kind {
+                .Exec => {
+                    let ran: Result<mysql.ExecResult, mysql.Error> = run_exec_prepared(mut lease.conn, mysql_sql, mysql_params.view_of(), stmt_id, my_prep)
+                    let exec_res: mysql.ExecResult = finish_non_tx_mysql(p, move lease, move ran, dirty)?
+                    .Exec { changes: rows_affected_to_i64(exec_res.rows_affected)? }
+                }
+                .Query => {
+                    let ran: Result<mysql.QueryResult, mysql.Error> = run_query_prepared(mut lease.conn, mysql_sql, mysql_params.view_of(), stmt_id, my_prep)
+                    .Rows { rows: mysql_result_to_rows(finish_non_tx_mysql(p, move lease, move ran, dirty)?)? }
+                }
+                .Returning => {
+                    release_lease_inner(p, move lease, false)
+                    fail sql.Error.Usage
+                }
+            }
+        }
+        .In(tx_id) => {
+            match kind {
+                .Exec => {
+                    .Exec { changes: pool_run_tx_exec(p, tx_id, query, params, stmt_id, my_prep)? }
+                }
+                .Query => {
+                    let norm_sql: str = normalize_tx_sql(query, params.len())?
+                    let (lease, aborted, session_dirty): (Lease, bool, bool) = take_open_tx(p, tx_id)?
+                    if aborted {
+                        restore_active_tx(p, tx_id, move lease, true, session_dirty)
+                        fail sql.Error.Transaction
+                    }
+                    let affects_tx: bool = may_affect_tx_on_error(query)
+                    let mutates_session: bool = may_mutate_session_state(query)
+                    let eff_prep: mysql.PrepareMode = if session_dirty || mutates_session { .None } else { my_prep }
+                    let pre: Result<Result<mysql.QueryResult, mysql.Error>, sql.Error> = try {
+                        .Ok(run_query_on(mut lease.conn, norm_sql, params, stmt_id, eff_prep)?)
+                    } catch { e => .Err(e) }
+                    .Rows { rows: mysql_result_to_rows(finish_tx_stmt_with(p, tx_id, move lease, aborted, session_dirty, affects_tx, mutates_session, move pre, .Record)?)? }
+                }
+                .Returning => fail sql.Error.Usage,
+            }
+        }
+    }
+}
+
+priv fn pool_exec_script(p: Pool, script: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let stmts: Vec<str> = split_mysql_script(script)?
+    if stmts.len() == 0u64 { return }
+    let dirty: bool = false
+    let lease: Lease = p.acquire()?
+    let ran: Result<(), mysql.Error> = .Ok(())
+    for i in 0u64..stmts.len() {
+        if may_mutate_session_state(stmts[i]) {
+            dirty = true
+        }
+        let step: Result<mysql.QueryResult, mysql.Error> = try {
+            .Ok(lease.conn.simple_query(stmts[i])?)
+        } catch {
+            e => .Err(move e)
+        }
+        if move step is .Err(me) {
+            ran = .Err(move me)
+            break
+        }
+    }
+    let _ = finish_non_tx_mysql(p, move lease, move ran, dirty)?
+}
+
+priv struct PreparedBatchOp {
+    priv kind: sql.BatchKind,
+    priv sql: str,
+    priv params: Vec<mysql.Param>,
+    priv stmt_id: u64,
+    priv prepare: mysql.PrepareMode,
+    priv affects_tx: bool,
+    priv mutates_session: bool,
+}
+
+priv fn prepare_batch_ops(ops: [sql.BatchOp], pool_mode: mysql.PrepareMode, in_tx: bool) -> Vec<PreparedBatchOp> fails { sql.Error } {
+    let out: Vec<PreparedBatchOp> = Vec.with_capacity<PreparedBatchOp>(ops.len())
+    for i in 0u64..ops.len() {
+        if ops[i].kind is .Returning {
+            fail sql.Error.Usage
+        }
+        let src_sql: str = if in_tx { normalize_tx_sql(ops[i].sql, ops[i].params.len())? } else { ops[i].sql.clone() }
+        let (mysql_sql, mysql_params): (str, Vec<mysql.Param>) = prepare_stmt_inputs(src_sql, ops[i].params.view_of())?
+        let my_prep: mysql.PrepareMode = effective_prepare(ops[i].stmt_id, pool_mode)
+        out.push(PreparedBatchOp {
+            kind: ops[i].kind,
+            sql: move mysql_sql,
+            params: move mysql_params,
+            stmt_id: ops[i].stmt_id,
+            prepare: my_prep,
+            affects_tx: may_affect_tx_on_error(ops[i].sql),
+            mutates_session: may_mutate_session_state(ops[i].sql),
+        })
+    }
+    out
+}
+
+priv fn run_prepared_batch_on(
+    mut conn: mysql.Conn,
+    ops: [PreparedBatchOp],
+    require_active_tx: bool,
+    mut aborted: bool,
+    mut dirty: bool,
+    p: Pool,
+) -> Vec<sql.BatchOut> needs { std.sys.Net, std.sys.Poll } fails { sql.Error } {
+    let out: Vec<sql.BatchOut> = Vec.with_capacity<sql.BatchOut>(ops.len())
+    for i in 0u64..ops.len() {
+        if require_active_tx && i > 0u64 {
+            if conn.is_closed() { fail sql.Error.Connection }
+            if aborted || !(conn.tx_status() is .InTx) { fail sql.Error.Transaction }
+        }
+        if ops[i].mutates_session {
+            dirty = true
+        }
+        let eff_prep: mysql.PrepareMode = if dirty { .None } else { ops[i].prepare }
+        match ops[i].kind {
+            .Exec => {
+                match move run_exec_prepared(mut conn, ops[i].sql, ops[i].params.view_of(), ops[i].stmt_id, eff_prep) {
+                    .Ok(exec_res) => {
+                        if ops[i].mutates_session && !conn.is_closed() { conn.clear_stmt_cache() }
+                        out.push(.Exec { changes: rows_affected_to_i64(exec_res.rows_affected)? })
+                    }
+                    .Err(me) => {
+                        if ops[i].mutates_session && !conn.is_closed() { conn.clear_stmt_cache() }
+                        if require_active_tx && should_abort_tx_on_err(me, ops[i].affects_tx) {
+                            aborted = true
+                        }
+                        fail record_and_map_mysql_error(p, me)
+                    }
+                }
+            }
+            .Query => {
+                match move run_query_prepared(mut conn, ops[i].sql, ops[i].params.view_of(), ops[i].stmt_id, eff_prep) {
+                    .Ok(qr) => {
+                        if ops[i].mutates_session && !conn.is_closed() { conn.clear_stmt_cache() }
+                        out.push(.Rows { rows: mysql_result_to_rows(move qr)? })
+                    }
+                    .Err(me) => {
+                        if ops[i].mutates_session && !conn.is_closed() { conn.clear_stmt_cache() }
+                        if require_active_tx && should_abort_tx_on_err(me, ops[i].affects_tx) {
+                            aborted = true
+                        }
+                        fail record_and_map_mysql_error(p, me)
+                    }
+                }
+            }
+            .Returning => fail sql.Error.Usage,
+        }
+    }
+    out
+}
+
+priv fn pool_run_batch(p: Pool, tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    match tx {
+        .Auto => {
+            if ops.len() == 0u64 { return [] }
+            let prepared: Vec<PreparedBatchOp> = prepare_batch_ops(ops, p.config.prepare, false)?
+            let lease: Lease = p.acquire()?
+            let dummy_aborted: bool = false
+            let dirty: bool = false
+            let res: Result<Vec<sql.BatchOut>, sql.Error> = try {
+                .Ok(run_prepared_batch_on(mut lease.conn, prepared.view_of(), false, mut dummy_aborted, mut dirty, p)?)
+            } catch {
+                e => .Err(e)
+            }
+            let failed: bool = res is .Err(_)
+            let dangling: bool = finish_non_tx_lease(p, move lease, dirty || failed)
+            match move res {
+                .Err(e) => fail e,
+                .Ok(out) => {
+                    if dangling { fail sql.Error.Transaction }
+                    move out
+                }
+            }
+        }
+        .In(tx_id) => {
+            let (lease, aborted, session_dirty): (Lease, bool, bool) = take_open_tx(p, tx_id)?
+            if aborted {
+                restore_active_tx(p, tx_id, move lease, true, session_dirty)
+                fail sql.Error.Transaction
+            }
+            if ops.len() == 0u64 {
+                finish_tx_step(p, tx_id, move lease, false, session_dirty)
+                return []
+            }
+            let prepared: Vec<PreparedBatchOp> = match move (try prepare_batch_ops(ops, p.config.prepare, true)) {
+                .Ok(ps) => move ps,
+                .Err(e) => {
+                    restore_active_tx(p, tx_id, move lease, false, session_dirty)
+                    fail e
+                }
+            }
+            let cur_aborted: bool = false
+            let cur_dirty: bool = session_dirty
+            let res: Result<Vec<sql.BatchOut>, sql.Error> = try {
+                .Ok(run_prepared_batch_on(mut lease.conn, prepared.view_of(), true, mut cur_aborted, mut cur_dirty, p)?)
+            } catch {
+                e => .Err(e)
+            }
+            finish_tx_step(p, tx_id, move lease, cur_aborted, cur_dirty)
+            match move res {
+                .Err(e) => fail e,
+                .Ok(out) => move out,
+            }
+        }
+    }
+}
+
+priv fn pool_begin_options(p: Pool, options: mysql.TxOptions, access: TxAccess) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let lease: Lease = p.acquire()?
+    if format_set_transaction_sql(options, access) is .Some(set_sql) {
+        let set_res: Result<mysql.QueryResult, mysql.Error> = try {
+            .Ok(lease.conn.simple_query(set_sql)?)
+        } catch {
+            e => .Err(move e)
+        }
+        if move set_res is .Err(me) {
+            release_lease_inner(p, move lease, true)
+            fail record_and_map_mysql_error(p, me)
+        }
+    }
+    let start_sql: str = format_start_transaction_sql(options)
+    let started: Result<mysql.QueryResult, mysql.Error> = try {
+        .Ok(lease.conn.simple_query(start_sql)?)
+    } catch {
+        e => .Err(move e)
+    }
+    if move started is .Err(me) {
+        // Discard unconditionally on START TRANSACTION failure (including after one-shot
+        // SET TRANSACTION, whose armed characteristics must never leak onto pooled reuse).
+        release_lease_inner(p, move lease, true)
+        fail record_and_map_mysql_error(p, me)
+    }
+    if lease.conn.is_closed() || !(lease.conn.tx_status() is .InTx) {
+        release_lease_inner(p, move lease, true)
+        fail sql.Error.Transaction
+    }
+    let tx: ActiveTx = active_tx_new(move lease, false, false)
+    let ins: TxInsert = std.sync.Shared.with_mutex<PoolState, TxInsert>(p.inner, |mut st: PoolState| -> TxInsert {
+        alloc_and_insert_tx_in_state(mut st, move tx)
+    })
+    match move ins {
+        .Inserted(id) => id,
+        .Exhausted(rej) => {
+            discard_opt_tx(p, .Some(move rej))
+            fail sql.Error.Transaction
+        }
+    }
+}
+
+priv fn pool_begin(p: Pool, mode: sql.TxMode) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let (options, access): (mysql.TxOptions, TxAccess) = tx_mode_to_options(mode)
+    pool_begin_options(p, options, access)?
+}
+
+priv fn pool_begin_with(p: Pool, options: mysql.TxOptions) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { sql.Error } {
+    let access: TxAccess = if options.read_only { .ReadOnly } else { .Default }
+    pool_begin_options(p, options, access)?
+}
+
+priv fn pool_commit(p: Pool, tx_id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let (lease, aborted, session_dirty): (Lease, bool, bool) = take_open_tx(p, tx_id)?
+    if aborted {
+        restore_active_tx(p, tx_id, move lease, true, session_dirty)
+        fail sql.Error.Transaction
+    }
+    if !(lease.conn.tx_status() is .InTx) {
+        retire_active_tx(p, tx_id)
+        release_lease_inner(p, move lease, session_dirty)
+        fail sql.Error.Transaction
+    }
+    let ran: Result<mysql.QueryResult, mysql.Error> = try {
+        .Ok(lease.conn.simple_query("COMMIT AND NO CHAIN NO RELEASE")?)
+    } catch {
+        e => .Err(move e)
+    }
+    match move ran {
+        .Ok(_) => {
+            retire_active_tx(p, tx_id)
+            release_idle_or_fail(p, move lease, true, session_dirty)?
+        }
+        .Err(me) => {
+            let next_aborted: bool = should_abort_tx_on_err(me, true)
+            let mapped: sql.Error = record_and_map_mysql_error(p, me)
+            finish_tx_step(p, tx_id, move lease, next_aborted, session_dirty)
+            fail mapped
+        }
+    }
+}
+
+priv fn pool_rollback(p: Pool, tx_id: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { sql.Error } {
+    let (lease, aborted, session_dirty): (Lease, bool, bool) = take_open_tx(p, tx_id)?
+    if !aborted && (lease.conn.tx_status() is .Idle) {
+        retire_active_tx(p, tx_id)
+        release_lease_inner(p, move lease, session_dirty)
+        return
+    }
+    let ran: Result<mysql.QueryResult, mysql.Error> = try {
+        .Ok(lease.conn.simple_query("ROLLBACK AND NO CHAIN NO RELEASE")?)
+    } catch {
+        e => .Err(move e)
+    }
+    match move ran {
+        .Ok(_) => {
+            retire_active_tx(p, tx_id)
+            release_idle_or_fail(p, move lease, true, session_dirty)?
+        }
+        .Err(me) => {
+            retire_active_tx(p, tx_id)
+            release_lease_inner(p, move lease, true)
+            fail record_err_with(p, me, if aborted { .Preserve } else { .Record })
+        }
+    }
+}

@@ -1,0 +1,860 @@
+/// Value, MySQL error-code / SQLSTATE, transaction mode, script splitting, and placeholder
+/// conversions between `pkg/sql` and `pkg/mysql`.
+namespace sql.mysql
+
+/// Maximum parameter count accepted by `pkg/mysql`'s `COM_STMT_EXECUTE` wire encoder (`65_535`).
+/// Matches `sql.Dialect.Mysql.caps().max_bind_params`.
+priv const MAX_PARAMS: u64 = sql.Dialect.Mysql.caps().max_bind_params
+
+/// Maximum value representable in `sql.Val.Int` (`i64.MAX`) before spilling `BIGINT UNSIGNED`
+/// into `sql.Val.Ext`.
+priv const I64_MAX_U64: u64 = std.i64.MAX.to_u64()
+
+priv const MYSQL_TAG_BIGINT_UNSIGNED: u32 = mysql.TYPE_LONGLONG.to_u32() | mysql.TAG_UNSIGNED
+
+/// Clone a `mysql.ServerError` so diagnostic fields can be retained outside `mysql.Error`.
+priv fn clone_server_error(e: mysql.ServerError) -> mysql.ServerError {
+    e.clone()
+}
+
+/// True for MySQL / MariaDB server error codes that can silently roll back the entire enclosing
+/// transaction on InnoDB / replication / commit-hook failure (`ERR_Packet` carries no status flags).
+priv fn is_whole_tx_abort_code(code: u16) -> bool {
+    code == 1_180u16     // ER_ERROR_DURING_COMMIT
+        || code == 1_181u16 // ER_ERROR_DURING_ROLLBACK
+        || code == 1_205u16 // ER_LOCK_WAIT_TIMEOUT (may abort whole tx under innodb_rollback_on_timeout)
+        || code == 1_206u16 // ER_LOCK_TABLE_FULL
+        || code == 1_213u16 // ER_LOCK_DEADLOCK
+        || code == 3_100u16 // ER_ERROR_ON_SOURCE
+        || code == 3_101u16 // ER_RUN_HOOK_ERROR
+}
+
+/// Map a 5-character SQLSTATE code onto `sql.Error` as a fallback when no specific MySQL native
+/// `u16` error code matched.
+priv fn map_sqlstate(code: str) -> sql.Error {
+    let cb: [u8] = code
+    if cb.len < 2u64 { return .Internal }
+    if code == "70100" { return .Timeout }
+    let pfx: u16 = std.bytes.load_u16_le(cb, 0u64)
+    match pfx {
+        0x3332u16 => .Constraint, // 23*
+        0x3034u16 => if code == "40001" { .Busy } else { .Transaction }, // 40*
+        0x3830u16 | 0x3832u16 => .Connection, // 08*, 28*
+        0x3532u16 => .Transaction, // 25*
+        0x3232u16 => .Decode, // 22*
+        0x3234u16 => .Usage, // 42*
+        0x4130u16 => .Usage, // 0A*
+        _ => .Internal,
+    }
+}
+
+/// Map a `mysql.ServerError` onto the uniform `sql.Error` taxonomy.
+///
+/// Inspects MySQL's native `code: u16` first because MySQL maps duplicate key (`1062`), foreign key
+/// (`1216`/`1217`/`1451`/`1452`), `NOT NULL` (`1048`/`1364`), and `CHECK` (`3819`/`4025`) all to
+/// SQLSTATE `23000`. Note: `1305` (`ER_SP_DOES_NOT_EXIST`) is shared between missing stored
+/// routines and missing savepoints; it maps to `Usage` here and `Transaction` inside
+/// `pool_run_savepoint`. Full diagnostic fields remain available via `Mysql.last_server_error`.
+priv fn map_server_error(srv: mysql.ServerError) -> sql.Error {
+    if srv.is_unique() { return .UniqueViolation }
+    if srv.is_foreign_key() { return .ForeignKeyViolation }
+    if srv.is_not_null() || srv.is_check() { return .Constraint }
+    if srv.is_deadlock() { return .Busy }
+    if srv.is_lock_timeout() { return .Timeout }
+    if srv.is_invalid_password() { return .Connection }
+    match srv.code {
+        1_064u16 | 1_065u16 | 1_149u16 => .Syntax { at: 0u64 }, // ER_PARSE_ERROR, ER_EMPTY_QUERY, ER_SYNTAX_ERROR
+        1_290u16 | 1_792u16 | 1_836u16 => .Usage, // ER_OPTION_PREVENTS_STATEMENT, ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION, ER_READ_ONLY_MODE
+        1_040u16 | 1_203u16 | 1_226u16 | 3_572u16 => .Busy, // ER_CON_COUNT_ERROR, ER_TOO_MANY_USER_CONNECTIONS, ER_USER_LIMIT_REACHED, ER_LOCK_NOWAIT
+        1_317u16 | 1_969u16 | 3_024u16 => .Timeout, // ER_QUERY_INTERRUPTED, MariaDB ER_STATEMENT_TIMEOUT, MySQL ER_QUERY_TIMEOUT
+        1_042u16 | 1_043u16 | 1_044u16 | 1_047u16 | 1_053u16 | 1_077u16 | 1_080u16 | 1_129u16 | 1_130u16 | 1_152u16 | 1_153u16 | 1_154u16 | 1_155u16 | 1_156u16 | 1_157u16 | 1_158u16 | 1_159u16 | 1_160u16 | 1_161u16 | 1_927u16 | 3_169u16 => .Connection,
+        1_049u16 | 1_054u16 | 1_091u16 | 1_142u16 | 1_143u16 | 1_146u16 | 1_210u16 | 1_241u16 | 1_242u16 | 1_295u16 | 1_304u16 | 1_305u16 => .Usage,
+        1_180u16 | 1_181u16 | 1_192u16 | 1_206u16 | 1_399u16 | 1_402u16 | 1_568u16 | 3_100u16 | 3_101u16 => .Transaction,
+        1_264u16 | 1_265u16 | 1_292u16 | 1_366u16 | 1_406u16 | 1_690u16 | 3_140u16 | 3_141u16 => .Decode,
+        _ => map_sqlstate(srv.sql_state),
+    }
+}
+
+/// Map a `mysql.Error` onto the uniform `sql.Error` taxonomy.
+priv fn map_mysql_error(e: mysql.Error) -> sql.Error {
+    match e {
+        .Config(_) => .Usage,
+        .Io(_) => .Connection,
+        .Timeout(_) => .Timeout,
+        .Protocol(_) => .Internal,
+        .Auth(_) => .Connection,
+        .Tls(_) => .Connection,
+        .Server(srv) => map_server_error(srv),
+        .Codec(_) => .Decode,
+        .Closed => .Connection,
+        .Unsupported(_) => .Usage,
+    }
+}
+
+/// Map `sql.TxMode` to `mysql.TxOptions`.
+///
+/// MySQL has no eager write-lock `BEGIN IMMEDIATE` mode; `Deferred` uses the server's session
+/// default isolation and access mode, `Immediate` requests `READ COMMITTED` with explicit
+/// `READ WRITE` (via `format_begin_set_sql`), `Exclusive` requests `SERIALIZABLE` with explicit
+/// `READ WRITE`, and `ReadOnly` requests `READ COMMITTED` with `READ ONLY`. For explicit
+/// isolation or `WITH CONSISTENT SNAPSHOT`, use `Mysql.begin_with`.
+@derive(Copy, Eq)
+priv enum TxAccess {
+    Default,
+    ReadWrite,
+    ReadOnly,
+}
+
+priv fn tx_mode_to_options(mode: sql.TxMode) -> (mysql.TxOptions, TxAccess) {
+    match mode {
+        .Deferred => (mysql.TxOptions {}, .Default),
+        .Immediate => (mysql.TxOptions { isolation: .Some(.ReadCommitted), read_only: false }, .ReadWrite),
+        .Exclusive => (mysql.TxOptions { isolation: .Some(.Serializable), read_only: false }, .ReadWrite),
+        .ReadOnly => (mysql.TxOptions { isolation: .Some(.ReadCommitted), read_only: true }, .ReadOnly),
+    }
+}
+
+/// Format an optional one-shot `SET TRANSACTION ...` statement preceding `START TRANSACTION`.
+priv fn format_set_transaction_sql(options: mysql.TxOptions, access: TxAccess) -> Option<str> {
+    if options.isolation is .None && (access is .Default) {
+        return .None
+    }
+    let out: str = "SET TRANSACTION "
+    if options.isolation is .Some(iso) {
+        let level: str = match iso {
+            .ReadUncommitted => "ISOLATION LEVEL READ UNCOMMITTED",
+            .ReadCommitted => "ISOLATION LEVEL READ COMMITTED",
+            .RepeatableRead => "ISOLATION LEVEL REPEATABLE READ",
+            .Serializable => "ISOLATION LEVEL SERIALIZABLE",
+        }
+        out.push(level)
+        match access {
+            .ReadOnly => out.push(", READ ONLY"),
+            .ReadWrite => out.push(", READ WRITE"),
+            .Default => (),
+        }
+    } else {
+        match access {
+            .ReadOnly => out.push("READ ONLY"),
+            .ReadWrite => out.push("READ WRITE"),
+            .Default => (),
+        }
+    }
+    .Some(out)
+}
+
+/// Format the `START TRANSACTION` statement for `options`.
+priv fn format_start_transaction_sql(options: mysql.TxOptions) -> str {
+    if options.consistent_snapshot {
+        "START TRANSACTION WITH CONSISTENT SNAPSHOT"
+    } else {
+        "START TRANSACTION"
+    }
+}
+
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+}
+
+@inline
+priv fn is_utf8_bom_at(bs: [u8], pos: u64) -> bool {
+    let n: u64 = bs.len()
+    pos <= n && n - pos >= 3u64 && bs[pos] == 0xEFu8 && bs[pos + 1u64] == 0xBBu8 && bs[pos + 2u64] == 0xBFu8
+}
+
+/// True when `bs[pos..]` starts a MySQL (`/*!...`) or MariaDB (`/*M!...`) executable comment.
+@inline
+priv fn is_exec_comment_at(bs: [u8], pos: u64) -> bool {
+    let n: u64 = bs.len()
+    if pos >= n || n - pos < 3u64 || bs[pos] != '/' || bs[pos + 1u64] != '*' {
+        return false
+    }
+    if bs[pos + 2u64] == '!' {
+        return true
+    }
+    n - pos >= 4u64 && bs[pos + 2u64] == 'M' && bs[pos + 3u64] == '!'
+}
+
+/// Skip optional single leading UTF-8 BOM (only when `pos == 0`), ASCII whitespace, and ordinary
+/// `-- ` / `#` / `/*...*/` comments. Returns `(new_pos, hit_exec_or_malformed)`.
+priv fn skip_leading_trivia(src: str, start: u64) -> (u64, bool) {
+    let bs: [u8] = src
+    let n: u64 = bs.len()
+    let i: u64 = start
+    if i == 0u64 && is_utf8_bom_at(bs, 0u64) {
+        i = 3u64
+    }
+    while i < n {
+        let b: u8 = bs[i]
+        if is_ascii_ws(b) {
+            i += 1u64
+            continue
+        }
+        if is_exec_comment_at(bs, i) {
+            return (i, true)
+        }
+        if (n - i >= 2u64 && b == '/' && bs[i + 1u64] == '*')
+            || (n - i >= 2u64 && b == '-' && bs[i + 1u64] == '-')
+            || b == '#'
+        {
+            let end_res: Result<u64, sql.Error> = try sql.internal.skip_sql_span(src, i, .Mysql)
+            let .Ok(end) = end_res else { return (i, true) }
+            if end > i {
+                i = end
+                continue
+            }
+        }
+        break
+    }
+    (i, false)
+}
+
+priv fn match_ascii_kw_end(bs: [u8], pos: u64, lower_kw: str) -> Option<u64> {
+    let kb: [u8] = lower_kw
+    let klen: u64 = kb.len()
+    let n: u64 = bs.len()
+    if pos > n || n - pos < klen { return .None }
+    for j in 0u64..klen {
+        let b: u8 = bs[pos + j]
+        let lb: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if lb != kb[j] { return .None }
+    }
+    let end: u64 = pos + klen
+    if end < n {
+        let c: u8 = bs[end]
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80u8 {
+            return .None
+        }
+    }
+    .Some(end)
+}
+
+priv fn match_ascii_kw(bs: [u8], pos: u64, lower_kw: str) -> bool {
+    match_ascii_kw_end(bs, pos, lower_kw) is .Some(_)
+}
+
+/// True when `src` starts (after optional BOM and ordinary trivia) with a statement that can
+/// change transaction boundaries (`CALL`, `EXECUTE`, MySQL/MariaDB executable comment, DDL,
+/// `LOCK`/`UNLOCK`, `LOAD`, `BEGIN`, `START`, `COMMIT`, `ROLLBACK`, `XA`, `SET`, `TRUNCATE`,
+/// `RENAME`, `GRANT`, `REVOKE`, `INSTALL`, `UNINSTALL`, `FLUSH`, `RESET`, `CACHE`, `LOAD`).
+/// Used to decide whether a failed statement inside `.In(tx_id)` must latch `aborted = true`
+/// because `ERR_Packet` carries no `STATUS_IN_TRANS` flag.
+priv fn may_affect_tx_on_error(src: str) -> bool {
+    let bs: [u8] = src
+    let (i, hit_exec): (u64, bool) = skip_leading_trivia(src, 0u64)
+    if hit_exec { return true }
+    if i >= bs.len() { return false }
+    match_ascii_kw(bs, i, "call")
+        || match_ascii_kw(bs, i, "execute")
+        || match_ascii_kw(bs, i, "create")
+        || match_ascii_kw(bs, i, "alter")
+        || match_ascii_kw(bs, i, "drop")
+        || match_ascii_kw(bs, i, "truncate")
+        || match_ascii_kw(bs, i, "rename")
+        || match_ascii_kw(bs, i, "begin")
+        || match_ascii_kw(bs, i, "start")
+        || match_ascii_kw(bs, i, "commit")
+        || match_ascii_kw(bs, i, "rollback")
+        || match_ascii_kw(bs, i, "lock")
+        || match_ascii_kw(bs, i, "unlock")
+        || match_ascii_kw(bs, i, "xa")
+        || match_ascii_kw(bs, i, "set")
+        || match_ascii_kw(bs, i, "grant")
+        || match_ascii_kw(bs, i, "revoke")
+        || match_ascii_kw(bs, i, "flush")
+        || match_ascii_kw(bs, i, "reset")
+        || match_ascii_kw(bs, i, "load")
+        || match_ascii_kw(bs, i, "install")
+        || match_ascii_kw(bs, i, "uninstall")
+        || match_ascii_kw(bs, i, "optimize")
+        || match_ascii_kw(bs, i, "analyze")
+        || match_ascii_kw(bs, i, "repair")
+        || match_ascii_kw(bs, i, "check")
+        || match_ascii_kw(bs, i, "cache")
+        || match_ascii_kw(bs, i, "stop")
+        || match_ascii_kw(bs, i, "change")
+        || match_ascii_kw(bs, i, "backup")
+        || match_ascii_kw(bs, i, "restore")
+        || match_ascii_kw(bs, i, "if")
+        || match_ascii_kw(bs, i, "case")
+        || match_ascii_kw(bs, i, "loop")
+        || match_ascii_kw(bs, i, "while")
+        || match_ascii_kw(bs, i, "repeat")
+        || match_ascii_kw(bs, i, "for")
+}
+
+/// Classification of raw SQL submitted inside a managed `.In(tx_id)` transaction.
+@derive(Copy, Eq)
+priv enum TxSqlKind {
+    /// Normal statement (including `ROLLBACK TO [SAVEPOINT]`); forward unchanged.
+    Normal,
+    /// Plain `COMMIT` or `COMMIT [WORK|TRANSACTION]` (without `AND ...`); normalize to
+    /// `COMMIT AND NO CHAIN NO RELEASE` so server `completion_type=CHAIN` cannot silently open
+    /// a replacement transaction under the same `tx_id`.
+    PlainCommit,
+    /// Plain `ROLLBACK` or `ROLLBACK [WORK|TRANSACTION]` (without `TO` or `AND ...`); normalize
+    /// to `ROLLBACK AND NO CHAIN NO RELEASE`.
+    PlainRollback,
+    /// Explicit chaining, nested begin, `XA`, or executable-comment-masked transaction boundary
+    /// (`BEGIN`, `START TRANSACTION`, `COMMIT AND CHAIN`, `COMMIT /*! ... */`, `ROLLBACK AND
+    /// CHAIN`, `XA`, or leading executable comment): reject with `sql.Error.Usage` before dispatch.
+    Forbidden,
+}
+
+priv fn classify_tx_sql(src: str) -> TxSqlKind {
+    let bs: [u8] = src
+    let n: u64 = bs.len()
+    let (i, hit_exec): (u64, bool) = skip_leading_trivia(src, 0u64)
+    if hit_exec { return .Forbidden }
+    if i >= n { return .Normal }
+    if match_ascii_kw(bs, i, "begin")
+        || match_ascii_kw(bs, i, "xa")
+        || match_ascii_kw(bs, i, "if")
+        || match_ascii_kw(bs, i, "case")
+        || match_ascii_kw(bs, i, "loop")
+        || match_ascii_kw(bs, i, "while")
+        || match_ascii_kw(bs, i, "repeat")
+        || match_ascii_kw(bs, i, "for")
+    {
+        return .Forbidden
+    }
+    // MariaDB `SET STATEMENT ... FOR <stmt>` can wrap arbitrary transaction-boundary SQL.
+    if match_ascii_kw_end(bs, i, "set") is .Some(after_set) {
+        let (j, ec): (u64, bool) = skip_leading_trivia(src, after_set)
+        if ec || match_ascii_kw(bs, j, "statement") {
+            return .Forbidden
+        }
+    }
+    if match_ascii_kw_end(bs, i, "start") is .Some(after) {
+        let (j, ec): (u64, bool) = skip_leading_trivia(src, after)
+        if ec || match_ascii_kw(bs, j, "transaction") {
+            return .Forbidden
+        }
+        return .Normal
+    }
+    let is_commit: bool = false
+    let after_end: Option<u64> = match match_ascii_kw_end(bs, i, "commit") {
+        .Some(p) => { is_commit = true; .Some(p) }
+        .None => match_ascii_kw_end(bs, i, "rollback"),
+    }
+    if after_end is .Some(pos0) {
+        let (p1, ec1): (u64, bool) = skip_leading_trivia(src, pos0)
+        if ec1 { return .Forbidden }
+        let (p2, ec2): (u64, bool) = match match_ascii_kw_end(bs, p1, "work") {
+            .Some(q) => skip_leading_trivia(src, q),
+            .None => match match_ascii_kw_end(bs, p1, "transaction") {
+                .Some(q) => skip_leading_trivia(src, q),
+                .None => (p1, false),
+            },
+        }
+        if ec2 { return .Forbidden }
+        if !is_commit && match_ascii_kw(bs, p2, "to") {
+            return .Normal
+        }
+        if p2 >= n {
+            return if is_commit { .PlainCommit } else { .PlainRollback }
+        }
+        if match_ascii_kw_end(bs, p2, "and") is .Some(q) {
+            let (p3, ec3): (u64, bool) = skip_leading_trivia(src, q)
+            if ec3 { return .Forbidden }
+            if match_ascii_kw_end(bs, p3, "no") is .Some(q2) {
+                let (p4, ec4): (u64, bool) = skip_leading_trivia(src, q2)
+                if ec4 { return .Forbidden }
+                if match_ascii_kw_end(bs, p4, "chain") is .Some(q3) {
+                    let (p5, ec5): (u64, bool) = skip_leading_trivia(src, q3)
+                    if ec5 { return .Forbidden }
+                    if p5 >= n { return .Normal }
+                    // Allow only optional `[NO] RELEASE` with no trailing tokens.
+                    let (p6, ec6): (u64, bool) = match match_ascii_kw_end(bs, p5, "no") {
+                        .Some(q4) => skip_leading_trivia(src, q4),
+                        .None => (p5, false),
+                    }
+                    if ec6 { return .Forbidden }
+                    if match_ascii_kw_end(bs, p6, "release") is .Some(q5) {
+                        let (p7, ec7): (u64, bool) = skip_leading_trivia(src, q5)
+                        if !ec7 && p7 >= n { return .Normal }
+                    }
+                    return .Forbidden
+                }
+            }
+            return .Forbidden
+        }
+        return .Forbidden
+    }
+    .Normal
+}
+
+/// Rewrite plain `COMMIT`/`ROLLBACK` inside `.In(tx_id)` (when parameterless) to explicit
+/// `AND NO CHAIN NO RELEASE`, rejecting `Forbidden` transaction-boundary SQL with `Error.Usage`.
+priv fn normalize_tx_sql(src: str, param_count: u64) -> str fails { sql.Error } {
+    match classify_tx_sql(src) {
+        .Normal => src.clone(),
+        .Forbidden => fail sql.Error.Usage,
+        .PlainCommit => if param_count == 0u64 { "COMMIT AND NO CHAIN NO RELEASE" } else { fail sql.Error.Usage },
+        .PlainRollback => if param_count == 0u64 { "ROLLBACK AND NO CHAIN NO RELEASE" } else { fail sql.Error.Usage },
+    }
+}
+
+/// Quote/comment-aware scan for inline session-state mutations outside quoted literals and
+/// ordinary comments: user-variable assignment (`:=`), `INTO @var`, advisory locks (`GET_LOCK`),
+/// or embedded MySQL/MariaDB executable comments (`/*!...*/`, `/*M!...*/`).
+priv fn has_inline_session_mutation(src: str, start: u64) -> bool {
+    let bs: [u8] = src
+    let n: u64 = bs.len()
+    let i: u64 = start
+    while i < n {
+        let b: u8 = bs[i]
+        if is_exec_comment_at(bs, i) {
+            return true
+        }
+        if b == 39u8 || b == 34u8 || b == 96u8
+            || (n - i >= 2u64 && b == '/' && bs[i + 1u64] == '*')
+            || (n - i >= 2u64 && b == '-' && bs[i + 1u64] == '-')
+            || b == '#'
+        {
+            let end_res: Result<u64, sql.Error> = try sql.internal.skip_sql_span(src, i, .Mysql)
+            let .Ok(end) = end_res else { return true }
+            i = if end > i { end } else { i + 1u64 }
+            continue
+        }
+        if b == ':' && i + 1u64 < n && bs[i + 1u64] == '=' {
+            return true
+        }
+        let at_word_start: bool = i == 0u64 || !((bs[i - 1u64] >= 'A' && bs[i - 1u64] <= 'Z') || (bs[i - 1u64] >= 'a' && bs[i - 1u64] <= 'z') || (bs[i - 1u64] >= '0' && bs[i - 1u64] <= '9') || bs[i - 1u64] == '_' || bs[i - 1u64] == '$' || bs[i - 1u64] >= 0x80u8)
+        if at_word_start {
+            if match_ascii_kw_end(bs, i, "get_lock") is .Some(_) {
+                return true
+            }
+            if match_ascii_kw_end(bs, i, "last_insert_id") is .Some(after_lid) {
+                let (j, ec): (u64, bool) = skip_leading_trivia(src, after_lid)
+                if ec { return true }
+                if j < n && bs[j] == '(' {
+                    let (k, ec2): (u64, bool) = skip_leading_trivia(src, j + 1u64)
+                    if ec2 || (k < n && bs[k] != ')') {
+                        return true
+                    }
+                }
+            }
+            if match_ascii_kw_end(bs, i, "into") is .Some(after) {
+                let (j, ec): (u64, bool) = skip_leading_trivia(src, after)
+                if ec { return true }
+                if j < n && bs[j] == '@' { return true }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// True when `src` may mutate session-level state (`USE`, `SET`, `LOCK`, `UNLOCK`, `FLUSH`,
+/// `HANDLER`, `PREPARE`, `DEALLOCATE`, `EXECUTE`, `CALL`, `CREATE [OR REPLACE] TEMPORARY`,
+/// `CREATE /*! ... */`, `:=`, `INTO @var`, `GET_LOCK`, or executable comments). Used to discard
+/// the connection on release/commit/rollback so session state does not leak to the next pooled
+/// borrower when `reset_on_release` is `false`.
+priv fn may_mutate_session_state(src: str) -> bool {
+    let bs: [u8] = src
+    let (i, hit_exec): (u64, bool) = skip_leading_trivia(src, 0u64)
+    if hit_exec { return true }
+    if i >= bs.len() { return false }
+    if match_ascii_kw(bs, i, "use")
+        || match_ascii_kw(bs, i, "set")
+        || match_ascii_kw(bs, i, "lock")
+        || match_ascii_kw(bs, i, "unlock")
+        || match_ascii_kw(bs, i, "flush")
+        || match_ascii_kw(bs, i, "handler")
+        || match_ascii_kw(bs, i, "backup")
+        || match_ascii_kw(bs, i, "restore")
+        || match_ascii_kw(bs, i, "prepare")
+        || match_ascii_kw(bs, i, "deallocate")
+        || match_ascii_kw(bs, i, "execute")
+        || match_ascii_kw(bs, i, "call")
+        || match_ascii_kw(bs, i, "if")
+        || match_ascii_kw(bs, i, "case")
+        || match_ascii_kw(bs, i, "loop")
+        || match_ascii_kw(bs, i, "while")
+        || match_ascii_kw(bs, i, "repeat")
+        || match_ascii_kw(bs, i, "for")
+    {
+        return true
+    }
+    if match_ascii_kw_end(bs, i, "create") is .Some(after) {
+        let (j, ec1): (u64, bool) = skip_leading_trivia(src, after)
+        if ec1 { return true }
+        if match_ascii_kw(bs, j, "temporary") { return true }
+        if match_ascii_kw_end(bs, j, "or") is .Some(after_or) {
+            let (k, ec2): (u64, bool) = skip_leading_trivia(src, after_or)
+            if ec2 { return true }
+            if match_ascii_kw_end(bs, k, "replace") is .Some(after_rep) {
+                let (m, ec3): (u64, bool) = skip_leading_trivia(src, after_rep)
+                if ec3 || match_ascii_kw(bs, m, "temporary") { return true }
+            }
+        }
+    }
+    has_inline_session_mutation(src, i)
+}
+
+priv fn contains_qmark(bs: [u8]) -> bool {
+    let n: u64 = bs.len()
+    std.bytes.find_byte(bs, 0u64, n, '?') < n
+}
+
+priv fn find_mysql_sql_special(bs: [u8], start: u64, n: u64, stop_semi: bool) -> u64 {
+    let i: u64 = start
+    while i < n {
+        let b: u8 = bs[i]
+        if b == '\'' || b == '"' || b == '`' || b == '-' || b == '/' || b == '#' || b == '?' || (stop_semi && b == ';') {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Rewrite numbered `?1`, `?2`, ... placeholders outside MySQL quoted literals (`'...'`, `"..."`
+/// with default backslash escapes), backtick identifiers (`` `...` ``), `-- ` / `#` line comments,
+/// and non-nested `/* ... */` block comments (skipped via `sql.internal.skip_sql_span(..., .Mysql)`)
+/// into positional `?` placeholders while reordering/expanding `params` accordingly.
+///
+/// Assumes default MySQL/MariaDB server quoting mode (`ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES`
+/// off). Mixed bare `?` and numbered `?N` follow SQLite / `sql.pg` rules: a bare `?` takes the
+/// next 1-based slot after the highest numbered or auto-assigned slot seen so far.
+///
+/// Plain `?`-only SQL (no numbered `?N`) and SQL without `?` return `src` and `params` unchanged.
+/// Fails with:
+/// - `sql.Error.Syntax { at }` on unterminated literals, backtick identifiers, or block comments
+///   (checked before `Usage` errors);
+/// - `sql.Error.Usage` on `?0`, numeric overflow, index `> params.len()`, expanded placeholder
+///   count `> MAX_PARAMS` (`65_535`), or an executable comment (`/*!...*/` / `/*M!...*/`)
+///   containing `?` when numbered rewriting is requested.
+priv fn rewrite_placeholders(src: str, move params: Vec<mysql.Param>) -> (str, Vec<mysql.Param>) fails { sql.Error } {
+    let bs: [u8] = src
+    let n: u64 = bs.len()
+    if !contains_qmark(bs) {
+        return (src.clone(), move params)
+    }
+    let q_pos: Vec<u64> = []
+    let q_count: u64 = 0u64
+    let has_numbered: bool = false
+    let has_exec_comment_qmark: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        i = find_mysql_sql_special(bs, i, n, false)
+        if i >= n { break }
+        let b: u8 = bs[i]
+        if b == '?' {
+            q_count += 1u64
+            if q_count <= MAX_PARAMS {
+                q_pos.push(i)
+            }
+            if i + 1u64 < n && std.text.is_ascii_digit(bs[i + 1u64]) {
+                has_numbered = true
+            }
+            i += 1u64
+        } else {
+            let is_ec: bool = is_exec_comment_at(bs, i)
+            let end: u64 = sql.internal.skip_sql_span(src, i, .Mysql)?
+            if end > i {
+                if is_ec && std.bytes.find_byte(bs, i, end, '?') < end {
+                    has_exec_comment_qmark = true
+                }
+                i = end
+            } else {
+                i += 1u64
+            }
+        }
+    }
+    if has_exec_comment_qmark && has_numbered {
+        fail sql.Error.Usage
+    }
+    if !has_numbered || q_count == 0u64 {
+        return (src.clone(), move params)
+    }
+    if q_count > MAX_PARAMS {
+        fail sql.Error.Usage
+    }
+    let param_count: u64 = params.len()
+    let out_sql: str = std.text.with_capacity(n)
+    let out_params: Vec<mysql.Param> = Vec.with_capacity<mysql.Param>(q_count)
+    let seg_start: u64 = 0u64
+    let next_idx: u64 = 1u64
+    for j in q_pos {
+        if j > seg_start {
+            out_sql.push(src[seg_start..j])
+        }
+        let target: u64 = if j + 1u64 < n && std.text.is_ascii_digit(bs[j + 1u64]) {
+            let dstart: u64 = j + 1u64
+            let dend: u64 = dstart
+            while dend < n && std.text.is_ascii_digit(bs[dend]) {
+                dend += 1u64
+            }
+            let num: u64 = try {
+                std.num.parse_u64(src[dstart..dend])?
+            } catch {
+                std.Malformed { .. } => fail sql.Error.Usage,
+                std.Overflow { .. } => fail sql.Error.Usage,
+            }
+            if num == 0u64 || num > param_count || num > MAX_PARAMS {
+                fail sql.Error.Usage
+            }
+            if num >= next_idx {
+                next_idx = num + 1u64
+            }
+            seg_start = dend
+            num
+        } else {
+            if next_idx == 0u64 || next_idx > param_count || next_idx > MAX_PARAMS {
+                fail sql.Error.Usage
+            }
+            let cur: u64 = next_idx
+            next_idx += 1u64
+            seg_start = j + 1u64
+            cur
+        }
+        out_sql.push("?")
+        out_params.push(params[target - 1u64].clone())
+    }
+    if seg_start < n {
+        out_sql.push(src[seg_start..n])
+    }
+    (move out_sql, move out_params)
+}
+
+/// Rewrite numbered `?N` placeholders only when `params` is non-empty, leaving parameterless SQL
+/// (including DDL or queries containing literal `?` without bind arguments) untouched.
+priv fn prepare_sql_for_mysql(src: str, move params: Vec<mysql.Param>) -> (str, Vec<mysql.Param>) fails { sql.Error } {
+    if params.len() == 0u64 {
+        return (src.clone(), move params)
+    }
+    rewrite_placeholders(src, move params)?
+}
+
+priv fn trim_ascii_ws(src: str, start: u64, end: u64) -> str {
+    let bs: [u8] = src
+    let lo: u64 = start
+    let hi: u64 = end
+    while lo < hi && is_ascii_ws(bs[lo]) {
+        lo += 1u64
+    }
+    while hi > lo && is_ascii_ws(bs[hi - 1u64]) {
+        hi -= 1u64
+    }
+    src[lo..hi].clone()
+}
+
+/// Split `script` on top-level `;` outside MySQL quoted literals, backtick identifiers, and
+/// comments using `sql.internal.skip_sql_span(..., .Mysql)`.
+///
+/// Assumes default MySQL/MariaDB quoting mode (`ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` off).
+/// Strips at most one leading UTF-8 BOM at byte offset 0 (preserving original byte offsets in
+/// syntax errors). Whitespace-only and comment-only segments are omitted (except MySQL `/*!...*/`
+/// and MariaDB `/*M!...*/` executable comments, which the server executes as SQL).
+/// Fails with `sql.Error.Syntax { at }` on unterminated literals, backtick identifiers, or block
+/// comments. Note: `CREATE TRIGGER`/`PROCEDURE` bodies containing internal `;` are not split-aware
+/// (`CLIENT_MULTI_STATEMENTS` stays disabled).
+priv fn split_mysql_script(script: str) -> Vec<str> fails { sql.Error } {
+    let bs: [u8] = script
+    let n: u64 = bs.len()
+    let out: Vec<str> = []
+    let i: u64 = if is_utf8_bom_at(bs, 0u64) { 3u64 } else { 0u64 }
+    let seg_start: u64 = i
+    let has_code: bool = false
+    while i < n {
+        let next: u64 = find_mysql_sql_special(bs, i, n, true)
+        if !has_code && next > i {
+            for k in i..next {
+                if !is_ascii_ws(bs[k]) {
+                    has_code = true
+                    break
+                }
+            }
+        }
+        i = next
+        if i >= n { break }
+        let b: u8 = bs[i]
+        if b == ';' {
+            if has_code {
+                out.push(trim_ascii_ws(script, seg_start, i))
+            }
+            seg_start = i + 1u64
+            has_code = false
+            i += 1u64
+            continue
+        }
+        if b == '?' {
+            has_code = true
+            i += 1u64
+            continue
+        }
+        let is_ec: bool = is_exec_comment_at(bs, i)
+        let end: u64 = sql.internal.skip_sql_span(script, i, .Mysql)?
+        if end > i {
+            if b == '\'' || b == '"' || b == '`' || is_ec {
+                has_code = true
+            }
+            i = end
+        } else {
+            has_code = true
+            i += 1u64
+        }
+    }
+    if has_code && seg_start < n {
+        out.push(trim_ascii_ws(script, seg_start, n))
+    }
+    out
+}
+
+/// Convert an application-level `sql.Val` to a `mysql.Param`.
+///
+/// - Rejects non-finite `f64` (`NaN`, `+/-Infinity`) with `sql.Error.Usage` before acquiring a
+///   connection (MySQL does not support IEEE non-finite floats).
+/// - `Val.Ext` requires `dialect == .Mysql`, `binary == true`, and only `TAG_UNSIGNED` or the low
+///   8-bit `TYPE_*` byte set (rejecting reserved bits and `TYPE_NULL`).
+///   - `TYPE_LONGLONG | TAG_UNSIGNED` requires an exact 8-byte little-endian payload (decoding to
+///     `Param.Uint` to round-trip `BIGINT UNSIGNED` > `i64.MAX` produced by `mysql_value_to_val`).
+///   - `TYPE_FLOAT` requires 4 bytes representing a finite `f32`; `TYPE_DOUBLE` requires 8 bytes
+///     representing a finite `f64`.
+///   - Other valid MySQL binary tags forward verbatim as `Param.Raw`.
+priv fn val_to_mysql_param(v: sql.Val) -> mysql.Param fails { sql.Error } {
+    match v {
+        sql.Val.Null => mysql.Param.null(),
+        sql.Val.Bool(b) => mysql.Param.bool(b),
+        sql.Val.Int(i) => mysql.Param.int(i),
+        sql.Val.Real(f) => {
+            if !f.is_finite() {
+                fail sql.Error.Usage
+            }
+            mysql.Param.double(f)
+        }
+        sql.Val.Text(s) => mysql.Param.text(s),
+        sql.Val.Bytes(b) => mysql.Param.bytes(b.clone()),
+        sql.Val.Ext { dialect, tag, binary, bytes } => {
+            if dialect != sql.Dialect.Mysql || !binary {
+                fail sql.Error.Usage
+            }
+            let allowed_mask: u32 = mysql.TAG_UNSIGNED | 0xFFu32
+            if (tag & (allowed_mask ^ 0xFFFF_FFFFu32)) != 0u32 {
+                fail sql.Error.Usage
+            }
+            let unsigned: bool = (tag & mysql.TAG_UNSIGNED) != 0u32
+            let field_type: u8 = (tag & 0xFFu32).to_u8()
+            if field_type == mysql.TYPE_NULL {
+                fail sql.Error.Usage
+            }
+            if tag == MYSQL_TAG_BIGINT_UNSIGNED {
+                if bytes.len() != 8u64 {
+                    fail sql.Error.Usage
+                }
+                let u: u64 = std.bytes.load_u64_le(bytes.view_of(), 0u64)
+                return mysql.Param.uint(u)
+            }
+            if field_type == mysql.TYPE_FLOAT {
+                if bytes.len() != 4u64 || unsigned {
+                    fail sql.Error.Usage
+                }
+                let f: f32 = std.f32.from_bits(std.bytes.load_u32_le(bytes.view_of(), 0u64))
+                if !f.is_finite() { fail sql.Error.Usage }
+                return mysql.Param.float(f)
+            }
+            if field_type == mysql.TYPE_DOUBLE {
+                if bytes.len() != 8u64 || unsigned {
+                    fail sql.Error.Usage
+                }
+                let d: f64 = std.f64.from_bits(std.bytes.load_u64_le(bytes.view_of(), 0u64))
+                if !d.is_finite() { fail sql.Error.Usage }
+                return mysql.Param.double(d)
+            }
+            mysql.Param.raw(field_type, unsigned, bytes.clone())
+        }
+    }
+}
+
+/// Convert a slice of `sql.Val` parameters into `Vec<mysql.Param>`, checking `MAX_PARAMS`.
+/// Fails with `sql.Error.Usage` when `params.len() > MAX_PARAMS` (`65_535`).
+priv fn vals_to_mysql_params(params: [sql.Val]) -> Vec<mysql.Param> fails { sql.Error } {
+    let n: u64 = params.len()
+    if n > MAX_PARAMS {
+        fail sql.Error.Usage
+    }
+    let out: Vec<mysql.Param> = Vec.with_capacity<mysql.Param>(n)
+    for i in 0u64..n {
+        out.push(val_to_mysql_param(params[i])?)
+    }
+    out
+}
+
+/// Convert one decoded `mysql.Value` into a `sql.Val`.
+///
+/// - `Uint(u)` with `u <= i64.MAX` maps to `Val.Int(u.to_i64())` so `@derive(sql.Row)` `u64` /
+///   `bool` decoders work directly.
+/// - `Uint(u)` with `u > i64.MAX` maps to `Val.Ext { dialect: .Mysql, tag: TYPE_LONGLONG |
+///   TAG_UNSIGNED, binary: true, bytes: le8 }` without silent wrapping.
+/// - Non-finite `Float`/`Double` fail with `sql.Error.Decode`.
+/// - `Decimal`, `Json`, `Date`, `Time`, and `DateTime` map to canonical `Val.Text` (via
+///   `to_text()` for temporal values, matching `sql.pg`'s text representation).
+priv fn mysql_value_to_val(move v: mysql.Value) -> sql.Val fails { sql.Error } {
+    match move v {
+        .Null => .Null,
+        .Int(i) => .Int(i),
+        .Uint(u) => {
+            if u <= I64_MAX_U64 {
+                .Int(u.to_i64())
+            } else {
+                let le: Vec<u8> = Vec.with_capacity<u8>(8u64)
+                le.push_u64_le(u)
+                .Ext {
+                    dialect: .Mysql,
+                    tag: MYSQL_TAG_BIGINT_UNSIGNED,
+                    binary: true,
+                    bytes: move le,
+                }
+            }
+        }
+        .Float(f) => {
+            if !f.is_finite() { fail sql.Error.Decode }
+            .Real(f.to_f64())
+        }
+        .Double(d) => {
+            if !d.is_finite() { fail sql.Error.Decode }
+            .Real(d)
+        }
+        .Text(s) => .Text(move s),
+        .Bytes(b) => .Bytes(move b),
+        .Decimal(s) => .Text(move s),
+        .Json(s) => .Text(move s),
+        .Date(d) => .Text(d.to_text()),
+        .Time(t) => .Text(t.to_text()),
+        .DateTime(dt) => .Text(dt.to_text()),
+    }
+}
+
+/// Convert an owned `mysql.QueryResult` into `sql.Rows`, validating row width against `columns`.
+priv fn mysql_result_to_rows(move res: mysql.QueryResult) -> sql.Rows fails { sql.Error } {
+    let mysql.QueryResult { columns: cols, rows, .. } = move res
+    let ncols: u64 = cols.len()
+    let columns: Vec<str> = Vec.with_capacity<str>(ncols)
+    for c in 0u64..ncols {
+        columns.push(cols[c].name.clone())
+    }
+    let items: Vec<sql.Record> = Vec.with_capacity<sql.Record>(rows.len())
+    for row in move rows {
+        if row.len() != ncols {
+            fail sql.Error.Decode
+        }
+        let vals: Vec<sql.Val> = Vec.with_capacity<sql.Val>(ncols)
+        for cell in move row {
+            vals.push(mysql_value_to_val(move cell)?)
+        }
+        items.push(sql.Record { vals })
+    }
+    sql.Rows { columns, items }
+}
+
+/// Narrow `mysql.ExecResult.rows_affected` (`u64`) into `sql.BatchOut.Exec.changes` (`i64`),
+/// failing `sql.Error.Decode` if it exceeds `i64.MAX` (note: checked after execution).
+priv fn rows_affected_to_i64(n: u64) -> i64 fails { sql.Error } {
+    if n > I64_MAX_U64 {
+        fail sql.Error.Decode
+    }
+    n.to_i64()
+}
