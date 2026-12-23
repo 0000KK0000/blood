@@ -1,0 +1,212 @@
+/// Two-bit isolation check deciding when bare incoming callable parameters stay clear of `CAP_UNK` in `VbCapMap`.
+namespace blood.prove;
+
+priv const CAP_ISO_IN: u8 = 1u8
+priv const CAP_ISO_LOC: u8 = 2u8
+priv const CAP_ISO_BOTH: u8 = 3u8
+
+priv fn vb_is_bare_callable_param(types: Vec<compiler.BirTypeNode>, slot: compiler.BirSlot, holds: bool) -> bool {
+    let ti = slot.ty.to_u64()
+    holds && (slot.kind is compiler.BirSlotKind.ParamBorrow || slot.kind is compiler.BirSlotKind.ParamValue || slot.kind is compiler.BirSlotKind.ParamSink)
+        && ti < types.len() && (types[ti] is compiler.BirTypeNode.Closure || types[ti] is compiler.BirTypeNode.Fn)
+}
+
+priv fn vb_cap_slot_starts_unk(types: Vec<compiler.BirTypeNode>, slot: compiler.BirSlot, holds: bool, isolate_params: bool) -> bool {
+    holds && !(slot.kind is compiler.BirSlotKind.Local || slot.kind is compiler.BirSlotKind.Temp)
+        && !(isolate_params && vb_is_bare_callable_param(types, slot, true))
+}
+
+priv fn cap_iso_add(mut tab: Vec<u8>, i: u64, bits: u8, mut changed: bool) {
+    let next = tab[i] | bits
+    if next != tab[i] { tab[i] = next; changed = true }
+}
+
+priv fn cap_iso_args(iregs: Vec<u8>, islots: Vec<u8>, args: Vec<compiler.BirCallArg>, capture: bool) -> Option<u8> {
+    let bits: u8 = 0
+    for a in args {
+        match a {
+            compiler.BirCallArg.ByPlace { place, .. } => {
+                if place.root.to_u64() >= islots.len() { return Option.None }
+                if capture { bits = bits | CAP_ISO_LOC }
+                bits = bits | islots[place.root.to_u64()]
+            }
+            compiler.BirCallArg.ByValue { reg, .. } => {
+                if reg.to_u64() >= iregs.len() { return Option.None }
+                bits = bits | iregs[reg.to_u64()]
+            }
+        }
+    }
+    Option.Some(bits)
+}
+
+priv fn cap_iso_store(f: compiler.BirFunction, mut islots: Vec<u8>, place: compiler.BirPlace, bits: u8, mut changed: bool) -> bool {
+    let si = place.root.to_u64()
+    if si >= islots.len() { return false }
+    if (bits & CAP_ISO_LOC) != 0 && !(f.slots[si].kind is compiler.BirSlotKind.Local || f.slots[si].kind is compiler.BirSlotKind.Temp) { return false }
+    cap_iso_add(mut islots, si, bits, mut changed)
+    true
+}
+
+/// At entry a bare Closure or Fn parameter cannot hold a MakeStackFn of this activation.
+/// Drop its CAP_UNK seed only while incoming and local callables stay isolated: a call
+/// (including through a capture) could relay one through a caller-owned cell. Unknown
+/// callables carry the two bits. Also bail on interior-mutable slots, raw-memory/alias
+/// hazards, indirect writes (index, variant, or deref) of local captures, CCall, and
+/// parameter-slot writes. As in
+/// verify_bir_own, a zero-argument direct call cannot invoke a stashed stack closure
+/// through a hidden global.
+priv fn vb_cap_params_isolated(types: Vec<compiler.BirTypeNode>, f: compiler.BirFunction, cfg: BirCfg,
+    all: Vec<VbCapPlace>, has_mut: bool, reg_hold: Vec<bool>, slot_hold: Vec<bool>) -> bool {
+    let nr = f.reg_types.len(); let ns = f.slots.len()
+    if cfg.flags.has_field_alias_hazard
+        || cfg.nb.to_u64() != f.blocks.len() || cfg.nr.to_u64() != nr || cfg.ns.to_u64() != ns
+        || cfg.def_block.len() < nr || reg_hold.len() < nr || slot_hold.len() < ns {
+        return false
+    }
+    let candidate = for si in 0..ns { if vb_is_bare_callable_param(types, f.slots[si], slot_hold[si]) { break true } } else { false }
+    if !candidate { return false }
+    let iregs = [if cfg.def_block.get(ri) == cfg.nb && reg_hold[ri] { CAP_ISO_BOTH } else { 0u8 } for ri in 0..nr]
+    let islots = [if !vb_cap_slot_starts_unk(types, f.slots[si], slot_hold[si], false) { 0u8 }
+        else if vb_is_bare_callable_param(types, f.slots[si], true) { CAP_ISO_IN } else { CAP_ISO_BOTH } for si in 0..ns]
+    let has_csr = cfg.inst_d0.len() > 0 && cfg.read_off.len() > 0
+    let rbuf: Vec<u32> = []
+    let wbuf: Vec<u32> = []
+    loop {
+        let changed = false
+        let k: u64 = 0
+        for blk in f.blocks { for inst in blk.insts {
+            // Validate even unused operands in raw BIR. Aggregate ops propagate all reads.
+            let reads: u8 = 0
+            if has_csr {
+                if k >= cfg.inst_d0.len() || k + 1 >= cfg.read_off.len() || (cfg.inst_d1.len() > 0 && k >= cfg.inst_d1.len()) { return false }
+                let r0 = cfg.read_off.get(k).to_u64(); let r1 = cfg.read_off.get(k + 1).to_u64()
+                if r0 > r1 || r1 > cfg.read_regs.len() { return false }
+                for ri in r0..r1 {
+                    let r = cfg.read_regs.get(ri).to_u64()
+                    if r >= nr { return false }
+                    reads = reads | iregs[r]
+                }
+            } else {
+                rbuf.clear(); compiler.op_push_reads(inst.op, mut rbuf)
+                for r in rbuf {
+                    if r.to_u64() >= nr { return false }
+                    reads = reads | iregs[r.to_u64()]
+                }
+            }
+            if vb_op_field_alias_hazard(inst.op) { return false }
+            let broadcast: u8 = 0
+            let unknown_defs = false
+            match inst.op {
+                compiler.BirOp.MakeStackFn { dst, captures, .. } => {
+                    let Option.Some(bits) = cap_iso_args(iregs, islots, captures, true) else { return false }
+                    if dst.to_u64() >= nr { return false }
+                    cap_iso_add(mut iregs, dst.to_u64(), bits, mut changed)
+                }
+                compiler.BirOp.MakeFn { dst, .. } | compiler.BirOp.Copy { dst, .. } | compiler.BirOp.ExtractField { dst, .. }
+                | compiler.BirOp.ExtractEnumField { dst, .. } | compiler.BirOp.MakeStruct { dst, .. }
+                | compiler.BirOp.MakeEnum { dst, .. } | compiler.BirOp.ConstructRec { dst, .. } | compiler.BirOp.MakeTuple { dst, .. } => {
+                    if dst.to_u64() >= nr { return false }
+                    cap_iso_add(mut iregs, dst.to_u64(), reads, mut changed)
+                }
+                compiler.BirOp.MakeArrayRepeat { dst, elem: src, .. } | compiler.BirOp.BufFilled { dst, elem: src, .. }
+                | compiler.BirOp.ArenaAllocSlice { dst, init: src, .. } | compiler.BirOp.SliceSub { dst, src, .. } => {
+                    if dst.to_u64() >= nr || src.to_u64() >= nr { return false }
+                    let bits = iregs[src.to_u64()]
+                    cap_iso_add(mut iregs, dst.to_u64(), bits, mut changed)
+                }
+                compiler.BirOp.LoadPlace { dst, place } | compiler.BirOp.BufPop { dst, place, .. }
+                | compiler.BirOp.BufSlice { dst, place, .. }
+                | compiler.BirOp.LendPlace { dst, place } | compiler.BirOp.BufGet { dst, source: compiler.BirBufRead.Place { place }, .. } => {
+                    if dst.to_u64() >= nr || place.root.to_u64() >= ns { return false }
+                    cap_iso_add(mut iregs, dst.to_u64(), islots[place.root.to_u64()], mut changed)
+                }
+                compiler.BirOp.RtBindBorrow { dst, place, src } => {
+                    if dst.to_u64() >= nr || src.to_u64() >= nr || place.root.to_u64() >= ns { return false }
+                    let bits = islots[place.root.to_u64()] | iregs[src.to_u64()]
+                    cap_iso_add(mut iregs, dst.to_u64(), bits, mut changed)
+                }
+                compiler.BirOp.TakeSlot { dst, slot: s } | compiler.BirOp.TakeRec { dst, owner: s, .. } => {
+                    if dst.to_u64() >= nr || s.to_u64() >= ns { return false }
+                    cap_iso_add(mut iregs, dst.to_u64(), islots[s.to_u64()], mut changed)
+                }
+                compiler.BirOp.StorePlace { place, src } | compiler.BirOp.BufPush { place, elem: src }
+                | compiler.BirOp.BufSet { place, elem: src, .. } | compiler.BirOp.BufCopyBytes { place, src: Option.Some { value: src }, .. }
+                | compiler.BirOp.BufPushWithinCap { place, elem: src, .. } => {
+                    if src.to_u64() >= nr { return false }
+                    let bits = iregs[src.to_u64()]
+                    if !cap_iso_store(f, mut islots, place, bits, mut changed) { return false }
+                    if bits != 0 && vb_place_has_indirect_proj(place) { broadcast = bits }
+                    if inst.op is compiler.BirOp.BufPushWithinCap { dst, .. } {
+                        if dst.to_u64() >= nr { return false }
+                        cap_iso_add(mut iregs, dst.to_u64(), bits, mut changed)
+                    }
+                }
+                compiler.BirOp.SwapPlaces { a, b } => {
+                    if a.root.to_u64() >= ns || b.root.to_u64() >= ns { return false }
+                    let bits = islots[a.root.to_u64()] | islots[b.root.to_u64()]
+                    if !cap_iso_store(f, mut islots, a, bits, mut changed) || !cap_iso_store(f, mut islots, b, bits, mut changed) { return false }
+                    if bits != 0 && (vb_place_has_indirect_proj(a) || vb_place_has_indirect_proj(b)) { broadcast = bits }
+                }
+                compiler.BirOp.Call { args, .. } | compiler.BirOp.CallFn { args, .. } | compiler.BirOp.CCall { args, .. } => {
+                    // Includes Inout and Move places, before inspecting the arguments.
+                    wbuf.clear(); compiler.op_push_writes(inst.op, mut wbuf)
+                    for w in wbuf {
+                        if w.to_u64() >= ns { return false }
+                        if slot_hold[w.to_u64()] { cap_iso_add(mut islots, w.to_u64(), CAP_ISO_BOTH, mut changed) }
+                    }
+                    let Option.Some(bits) = cap_iso_args(iregs, islots, args, false) else { return false }
+                    let cm = bits
+                    if inst.op is compiler.BirOp.CallFn { callee, .. } {
+                        if callee.to_u64() >= nr { return false }
+                        cm = cm | iregs[callee.to_u64()]
+                    }
+                    if cm == CAP_ISO_BOTH || (inst.op is compiler.BirOp.CCall && (cm & CAP_ISO_LOC) != 0) { return false }
+                    if cm != 0 {
+                        if has_mut {
+                            for c in all {
+                                if !c.mutates { continue }
+                                let si = c.place.root.to_u64()
+                                if si >= ns { return false }
+                                if (cm & CAP_ISO_LOC) != 0 && slot_hold[si] {
+                                    if vb_place_has_indirect_proj(c.place) { return false }
+                                    cap_iso_add(mut islots, si, CAP_ISO_BOTH, mut changed)
+                                }
+                            }
+                        }
+                        if cap_args_deref_mut(inst.op) { broadcast = cm }
+                    }
+                    unknown_defs = true
+                }
+                _ => {
+                    if compiler.any_op_bare_slot(inst.op, |s| s.to_u64() >= ns)
+                        || compiler.any_op_place(inst.op, |place, _| place.root.to_u64() >= ns) { return false }
+                    unknown_defs = true
+                }
+            }
+            if broadcast != 0 {
+                if (broadcast & CAP_ISO_LOC) != 0 { return false }
+                for si in 0..ns { if slot_hold[si] { cap_iso_add(mut islots, si, broadcast, mut changed) } }
+            }
+            if unknown_defs {
+                // The strict CFG fills absent definitions with nr. Raw BIR has explicit options.
+                let (d0, d1) = if has_csr {
+                    let a = cfg.inst_d0.get(k)
+                    let b = if cfg.inst_d1.len() > 0 { cfg.inst_d1.get(k) } else { cfg.nr }
+                    (if a == cfg.nr { Option<u32>.None } else { Option.Some(a) },
+                     if b == cfg.nr { Option<u32>.None } else { Option.Some(b) })
+                } else { compiler.op_defs(inst.op) }
+                if d0 is Option.Some { value: d } {
+                    if d.to_u64() >= nr { return false }
+                    if reg_hold[d.to_u64()] { cap_iso_add(mut iregs, d.to_u64(), CAP_ISO_BOTH, mut changed) }
+                }
+                if d1 is Option.Some { value: d } {
+                    if d.to_u64() >= nr { return false }
+                    if reg_hold[d.to_u64()] { cap_iso_add(mut iregs, d.to_u64(), CAP_ISO_BOTH, mut changed) }
+                }
+            }
+            k += 1
+        } }
+        if !changed { break }
+    }
+    true
+}
