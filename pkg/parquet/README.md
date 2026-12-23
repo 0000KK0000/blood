@@ -28,6 +28,33 @@ fn sum_price_for_region(file: [u8], region_id: i64) -> parquet.FilterSumResult f
 }
 ```
 
+### Read a column by row group
+
+```blood
+fn first_id(file: [u8]) -> Option<i64> fails { parquet.Error } {
+    let meta = parquet.read_metadata_slice(file)?
+    let id = parquet.find_column(meta, "id")?
+    for rg in 0..meta.row_groups.len() {
+        let col = parquet.read_column_slice(file, meta, rg, id)?
+        let .Int64(ids) = col.values else { fail .InvalidQuery { msg: "expected INT64 id" } }
+        for row in 0..ids.len() {
+            if col.valid[row] { return .Some(ids[row]) }
+        }
+    }
+    .None
+}
+```
+
+Read each desired column with the same row group index to assemble rows. The owned
+`Column` has one physical value per row (`.Int32`, `.Int64`, `.Double` or `.Bytes`).
+Ignore slots where `valid[row]` is false. For `.Bytes(values)`, `values.get(row)` borrows
+the raw bytes; an empty string can be valid. Dictionary entries share storage. Each decoded column is limited
+to 256 MiB per row group, including validity, byte ranges and dictionary bytes.
+
+Leaf indexes follow physical chunk order, including nested fields. Use `find_column`
+for exact flat names, or skip `leaf.is_nested` when enumerating leaves. Selecting a
+nested or repeated field returns `UnsupportedSchema`.
+
 Other entry points over `[u8]`:
 
 - `parquet.read_metadata_slice(file)` — validates header/trailer `PAR1` magic and parses the Thrift footer without reading data pages.
@@ -48,7 +75,7 @@ Other entry points over `[u8]`:
 | Area | Supported | Missing |
 |---|---|---|
 | Direction | Read-only (`[u8]` slices) | Writer; streaming or positioned file I/O |
-| Pages | Flat Parquet V1 (`DataPage`) and V2 (`DataPageV2`) | Nested schemas, `REPEATED` columns, external `file_path` chunks |
+| Pages | Flat Parquet V1 (`DataPage`) and V2 (`DataPageV2`) alongside nested columns | Decoding nested or `REPEATED` values, external `file_path` chunks |
 | Metadata | Thrift TCompactProtocol footer and page headers, `FileMetaData.column_orders` | Bloom filters, Parquet `ColumnIndex` / `OffsetIndex` |
 | Repetition | `REQUIRED` and `OPTIONAL` (definition-level null bitmaps) | Repetition levels (`REPEATED`) |
 | Physical types | `INT32`, `INT64`, `DOUBLE`, `BYTE_ARRAY` (sums over `INT32`/`INT64` into `I128`) | `BOOLEAN`, `FLOAT`, `INT96`, `FIXED_LEN_BYTE_ARRAY`, `DECIMAL` decoding |
@@ -56,4 +83,4 @@ Other entry points over `[u8]`:
 | Compression | `UNCOMPRESSED`, `SNAPPY`, `ZSTD` (`std.compress.zstd`), `GZIP` (`std.compress.gzip`) | `LZ4`, `LZ4_RAW`, `BROTLI`, `LZO` |
 | Statistics pruning | Row-group min/max pruning (requires `TYPE_DEFINED_ORDER` and modern `min_value`/`max_value`; signed integers, finite `DOUBLE` excluding `!=`, and lexicographic `BYTE_ARRAY`; skips unsigned integers and `DECIMAL`/`INTERVAL`/`UUID`; NaN-safe; prunes empty/all-null row groups) plus exported `stats_can_match` helper | Automatic per-page statistics pruning, unsigned min/max pruning |
 | Integrity & security | Bounded Thrift nesting, footer/page/list/row-group size limits, expansion-ratio guard, duplicate-dictionary and signed-zero handling | Page CRC verification, modular encryption |
-| Query API | Metadata inspection, exact `sum`, exact `stats`, predicate `filter_sum` | General row or column-vector materialization API |
+| Query API | Row-group column values and validity, metadata inspection, exact `sum`, exact `stats`, predicate `filter_sum` | Streaming row iterator |

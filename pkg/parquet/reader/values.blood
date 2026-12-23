@@ -1,0 +1,146 @@
+/// Materialize one flat physical column from a single row group.
+namespace parquet
+
+/// Values and validity have one entry per row, in file order. Ignore the
+/// placeholder (zero or empty bytes) wherever `valid[row]` is false.
+pub struct Column {
+    pub values: ColumnValues,
+    pub valid: Vec<bool>,
+}
+
+/// Physical values without logical type conversions.
+pub enum ColumnValues {
+    Int32(Vec<i32>),
+    Int64(Vec<i64>),
+    Double(Vec<f64>),
+    Bytes(BinaryValues),
+}
+
+/// Owned byte strings. Rows referencing the same dictionary entry share its storage.
+pub struct BinaryValues {
+    priv data: Vec<u8>,
+    priv ranges: Vec<(u32, u32)>,
+}
+
+/// Borrow a row's bytes. Returns None for an out-of-range row; check `Column.valid` for nulls.
+pub fn BinaryValues.get(values: BinaryValues, row: u64) -> Option<[u8]> from { values } {
+    if row >= values.ranges.len() { return .None }
+    let (start, end) = values.ranges[row]
+    .Some(values.data[start.to_u64()..end.to_u64()])
+}
+
+priv fn append_plain_bytes(mut values: BinaryValues, pay: [u8], mut pos: u64, budget: u64) fails { Error } {
+    if pay.len() - pos < 4 { fail .Truncated }
+    let n = std.bytes.load_u32_le(pay, pos).to_u64()
+    pos += 4
+    if n > pay.len() - pos { fail .Truncated }
+    let start = values.data.len()
+    if start > budget || n > budget - start { fail .SizeLimit }
+    values.data.push_bytes(pay[pos..pos + n])
+    values.ranges.push((start.to_u32(), values.data.len().to_u32()))
+    pos += n
+}
+
+/// Bound the decoded column payload, including validity, byte ranges and dictionary bytes.
+priv const MAX_COLUMN_BYTES: u64 = 268435456
+
+/// Read `meta.leaves[col_idx]` from `meta.row_groups[rg_idx]`. The result
+/// owns its storage and does not borrow the file or decode sibling columns.
+pub fn read_column_slice(file: [u8], meta: FileMetaData, rg_idx: u64, col_idx: u64) -> Column fails { Error } {
+    check_col_index(meta, col_idx)?
+    if rg_idx >= meta.row_groups.len() {
+        fail .InvalidQuery { msg: "row group index out of range" }
+    }
+    let pt = meta.leaves[col_idx].phys_type
+    if pt != .Int32 && pt != .Int64 && pt != .Double && pt != .ByteArray {
+        fail .UnsupportedType { code: physical_type_code(pt) }
+    }
+    let optional = meta.leaves[col_idx].repetition == .Optional
+    let (codec, rows, start, len) = resolve_chunk_loc(meta, rg_idx, col_idx, file.len())?
+    // Account for one validity byte and either a scalar or a pair of u32 offsets.
+    let row_bytes: u64 = if pt == .Int32 { 5 } else { 9 }
+    if rows > MAX_COLUMN_BYTES / row_bytes { fail .SizeLimit }
+    let budget = MAX_COLUMN_BYTES - rows * row_bytes
+    let chunk = file[start..start + len]
+    let sc = QueryScratch.new()
+    let valid: Vec<bool> = []
+    let ints: Vec<i32> = []
+    let longs: Vec<i64> = []
+    let doubles: Vec<f64> = []
+    let bytes = BinaryValues { data: [], ranges: [] }
+    let dict_len: u64 = 0
+    let pos: u64 = 0
+    while valid.len() < rows {
+        let page_start = pos
+        let (hdr, off) = parse_page_header(chunk, pos)?
+        pos = off + hdr.compressed_page_size.to_u64()
+        let body = chunk[off..pos]
+        if hdr.page_type == .IndexPage { continue }
+        if hdr.page_type == .DictionaryPage {
+            if page_start != 0 { fail .InvalidDictionary }
+            dict_len = load_dictionary_page(hdr, body, codec, pt, mut sc)?
+            if pt == .ByteArray {
+                if sc.dict_str_data.len() > budget { fail .SizeLimit }
+                bytes.data = std.mem.take(mut sc.dict_str_data)
+            }
+            continue
+        }
+        if data_page_num_values(hdr)? > rows - valid.len() { fail .InvalidPage }
+        let page = prepare_data_page(hdr, body, codec, optional, mut sc)?
+        let raw: [u8] = if page.in_page_buf { sc.page_buf.view_of() } else { body }
+        let pay = raw[page.val_start..page.val_start + page.val_len]
+        let dict = page.encoding == .PlainDictionary || page.encoding == .RleDictionary
+        let delta = page.encoding == .DeltaBinaryPacked
+        if dict {
+            if page.non_null > 0 && dict_len == 0 { fail .InvalidDictionary }
+            decode_dict_codes(pay, page.non_null, mut sc.codes)?
+        } else if delta && (pt == .Int32 || pt == .Int64) {
+            decode_delta_binary_packed_i64(pay, page.non_null, pt == .Int32, mut sc.delta_vals)?
+        } else if page.encoding != .Plain {
+            fail .UnsupportedEncoding { code: encoding_code(page.encoding) }
+        } else {
+            let width: u64 = if pt == .Int32 || pt == .ByteArray { 4 } else { 8 }
+            if page.non_null > pay.len() / width { fail .Truncated }
+        }
+
+        // Codes and PLAIN/DELTA values are dense; only present rows consume one.
+        let i: u64 = 0
+        let byte_pos: u64 = 0
+        for row in 0..page.num_values {
+            let present = page.all_valid || bitset_test(sc.def_bits, row)
+            valid.push(present)
+            let code: u64 = if present && dict { sc.codes[i].to_u64() } else { 0 }
+            if present && dict && code >= dict_len { fail .InvalidDictionary }
+            if pt == .Int32 {
+                ints.push(if !present { 0 }
+                    else if dict { sc.dict_i32[code] }
+                    else if delta { sc.delta_vals[i].to_i32() }
+                    else { std.bytes.load_i32_le(pay, i * 4) })
+            } else if pt == .Int64 {
+                longs.push(if !present { 0 }
+                    else if dict { sc.dict_i64[code] }
+                    else if delta { sc.delta_vals[i] }
+                    else { std.bytes.load_i64_le(pay, i * 8) })
+            } else if pt == .Double {
+                doubles.push(if !present { 0.0 }
+                    else if dict { sc.dict_f64[code] }
+                    else { std.f64.from_bits(std.bytes.load_u64_le(pay, i * 8)) })
+            } else if !present {
+                bytes.ranges.push((0, 0))
+            } else if dict {
+                bytes.ranges.push((sc.dict_str_off[code].to_u32(), sc.dict_str_off[code + 1].to_u32()))
+            } else {
+                append_plain_bytes(mut bytes, pay, mut byte_pos, budget)?
+            }
+            if present { i += 1 }
+        }
+    }
+    let values: ColumnValues = match pt {
+        .Int32 => .Int32(move ints),
+        .Int64 => .Int64(move longs),
+        .Double => .Double(move doubles),
+        .ByteArray => .Bytes(move bytes),
+        _ => fail .UnsupportedType { code: physical_type_code(pt) },
+    }
+    Column { values: move values, valid: move valid }
+}
