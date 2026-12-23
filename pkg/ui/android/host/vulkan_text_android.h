@@ -115,7 +115,10 @@ BLOOD_VK_INTERNAL void blood_vk_text_set_scale(BloodVkText *vt, float scale);
 // Zeroes `*out` on entry. Returns `true` when preparation completes (including when `vt` is
 // `NULL` or unavailable, `nr == 0`, caller input slices are null, or zero quads are emitted).
 // Batches above `BLOOD_ANDROID_ATLAS_MAX_RUNS` are clamped and logged once on Android rather
-// than failing. Returns `false` (leaving `*out` zeroed except `out->device_lost`, and keeping
+// than failing. A single `TextRun` may emit multiple quads when wrapped or split across
+// atlas-shelf chunks; the scratch buffer grows up to `BLOOD_ANDROID_ATLAS_MAX_RUNS` when
+// saturated, and any emitted quads beyond that cap are truncated in paint order. Returns
+// `false` (leaving `*out` zeroed except `out->device_lost`, and keeping
 // any pending dirty atlas rows intact for retry) on invalid `out` or `frame_idx`, transient
 // scratch/shaping/staging/vertex-buffer failures, missing atlas pixels, an uninitialized atlas
 // with no pending upload for non-empty quads, or `VK_ERROR_DEVICE_LOST` (`out->device_lost`).

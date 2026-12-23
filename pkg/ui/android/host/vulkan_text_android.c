@@ -84,6 +84,12 @@ static bool vt_src_font_metrics(void *ctx, float size_pt, uint32_t face, float o
     return blood_android_text_font_metrics((BloodAndroidText *)ctx, size_pt, face, out);
 }
 
+static float vt_src_measure(
+    void *ctx, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t face) {
+    return blood_android_text_measure(
+        (BloodAndroidText *)ctx, text, text_len, size_pt, face, NULL, 0u);
+}
+
 static bool vt_dispatch_complete(const BloodVkTextVk *vk) {
     if (vk == NULL || vk->device == VK_NULL_HANDLE) return false;
 #define BLOOD_VK_TEXT_CHECK(s) if (vk->s == NULL) return false;
@@ -422,6 +428,7 @@ BLOOD_VK_INTERNAL BloodVkText *blood_vk_text_create(
     const BloodAndroidTextSource src = {
         .ctx = vt->text, .rasterize = vt_src_rasterize,
         .font_metrics = vt_src_font_metrics, .free_bitmap = blood_android_text_free_bitmap,
+        .measure = vt_src_measure,
     };
     vt->atlas = blood_android_text_atlas_create(dim, scale, &src);
     if (vt->atlas == NULL) goto fail;
@@ -500,13 +507,22 @@ BLOOD_VK_INTERNAL bool blood_vk_text_prepare(
     }
     if (!vt_ensure_scratch(vt, run_n)) return false;
 
-    uint32_t base_n = 0u, ov_n = 0u;
-    if (!blood_android_text_atlas_shape(
-            vt->atlas, runs, run_n, bytes, nb, clips, nc, vt->scratch, run_n, &base_n, &ov_n)) {
-        return false;
+    uint32_t out_cap = vt->scratch_cap;
+    uint32_t base_n = 0u, ov_n = 0u, total = 0u;
+    for (;;) {
+        if (!blood_android_text_atlas_shape(
+                vt->atlas, runs, run_n, bytes, nb, clips, nc,
+                vt->scratch, out_cap, &base_n, &ov_n)) {
+            return false;
+        }
+        if (base_n > out_cap || ov_n > out_cap - base_n) return false;
+        total = base_n + ov_n;
+        if (total < out_cap || out_cap >= BLOOD_ANDROID_ATLAS_MAX_RUNS) break;
+        uint32_t next_cap = out_cap > BLOOD_ANDROID_ATLAS_MAX_RUNS / 2u
+            ? BLOOD_ANDROID_ATLAS_MAX_RUNS : out_cap * 2u;
+        if (!vt_ensure_scratch(vt, next_cap)) return false;
+        out_cap = vt->scratch_cap;
     }
-    if (base_n > run_n || ov_n > run_n - base_n) return false;
-    uint32_t total = base_n + ov_n;
     if (total == 0u) return true;
 
     uint32_t dy0 = 0u, dy1 = 0u;

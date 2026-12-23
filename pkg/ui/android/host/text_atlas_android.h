@@ -1,16 +1,19 @@
 // C23 shelf-packed R8 text-run atlas, collision-free run cache, and `TextRun` quad emitter.
 //
-// Shapes single-line `TextRun` entries into normalized textured quads backed by a single
-// square R8 alpha atlas (1 px outer zero-alpha border and 1 px gutter between packed
-// runs, safe for `CLAMP_TO_EDGE` linear filtering). Multi-line wrapping
-// and ellipsis truncation are handled in a later change.
+// Shapes `TextRun` entries into normalized textured quads backed by a single square R8
+// alpha atlas (1 px outer zero-alpha border and 1 px gutter between packed runs, safe
+// for `CLAMP_TO_EDGE` linear filtering). Runs taller than `size_pt * 2.2` without
+// `UI_RUN_TRIM_CAP` wrap on `\n`, ASCII spaces, and UTF-8 grapheme/emoji cluster
+// boundaries (matching `HostText.wrap` and the other native UI hosts); lines wider than
+// `dim - 2` px or longer than `BLOOD_ANDROID_ATLAS_MAX_KEY_BYTES` are split into
+// contiguous chunks on UTF-8 cluster boundaries so they are never dropped.
 //
 // Threading and lifetime contract:
 // - Instances are NOT internally synchronized; callers must serialize all access on the
 //   owning renderer thread.
 // - The `src->ctx` passed to `blood_android_text_atlas_create` (and any backing state
-//   referenced by `src->rasterize`, `src->font_metrics`, and `src->free_bitmap`) must
-//   remain alive until `blood_android_text_atlas_destroy` returns.
+//   referenced by `src->rasterize`, `src->font_metrics`, `src->measure`, and
+//   `src->free_bitmap`) must remain alive until `blood_android_text_atlas_destroy` returns.
 // - `face` indices `>= 7` are normalized to slot `0` before lookup and rasterization to
 //   match `pkg/ui/android/host/text_android.h` without duplicating cache entries.
 #pragma once
@@ -26,11 +29,12 @@
 extern "C" {
 #endif
 
-#define BLOOD_ANDROID_ATLAS_DEFAULT_DIM 2048u
-#define BLOOD_ANDROID_ATLAS_MIN_DIM     256u
-#define BLOOD_ANDROID_ATLAS_MAX_DIM     4096u
-#define BLOOD_ANDROID_ATLAS_MAX_RUNS    262144u
+#define BLOOD_ANDROID_ATLAS_DEFAULT_DIM   2048u
+#define BLOOD_ANDROID_ATLAS_MIN_DIM       256u
+#define BLOOD_ANDROID_ATLAS_MAX_DIM       4096u
+#define BLOOD_ANDROID_ATLAS_MAX_RUNS      262144u
 #define BLOOD_ANDROID_ATLAS_MAX_KEY_BYTES 65536u
+#define BLOOD_ANDROID_ATLAS_MAX_RUN_BYTES 1048576u
 
 typedef struct BloodAndroidTextAtlas BloodAndroidTextAtlas;
 
@@ -52,6 +56,15 @@ typedef struct BloodAndroidTextSource {
     bool (*font_metrics)(void *ctx, float size_pt, uint32_t face, float out[4]);
     // Release a bitmap returned by a successful `rasterize` call.
     void (*free_bitmap)(BloodAndroidTextBitmap *bmp);
+    // Optional (may be `NULL`). Return horizontal advance of `text[0..text_len)` in
+    // logical dp (`>= 0`, finite) without rasterizing. When `NULL`, wrapping falls back
+    // to measuring via `rasterize` and freeing the temporary bitmap.
+    float (*measure)(
+        void *ctx,
+        const uint8_t *text,
+        uint64_t text_len,
+        float size_pt,
+        uint32_t face);
 } BloodAndroidTextSource;
 
 typedef struct BloodAndroidTextQuad {
@@ -81,8 +94,9 @@ BLOOD_ANDROID_EXPORT BloodAndroidTextAtlas *blood_android_text_atlas_create(
 // Destroy `a` and release all host memory owned by it. Safe to call with `NULL`.
 BLOOD_ANDROID_EXPORT void blood_android_text_atlas_destroy(BloodAndroidTextAtlas *a);
 
-// Zero the pixel buffer, reset shelf packing, evict all cached runs and font metrics,
-// mark `[0, dim)` dirty, and increment the atlas generation. Safe to call with `NULL`.
+// Zero the pixel buffer, reset shelf packing, evict all cached runs, font metrics, and
+// width measurements, mark `[0, dim)` dirty, and increment the atlas generation. Safe to
+// call with `NULL`.
 BLOOD_ANDROID_EXPORT void blood_android_text_atlas_clear(BloodAndroidTextAtlas *a);
 
 // Update the display scale (px/dp). If `scale` differs from the current scale (and is
@@ -92,8 +106,22 @@ BLOOD_ANDROID_EXPORT bool blood_android_text_atlas_set_scale(
     BloodAndroidTextAtlas *a,
     float scale);
 
-// Shape single-line `runs[0..run_count)` into `out[0..out_cap)`. Both `*out_base_count`
-// and `*out_overlay_count` are zeroed on entry whenever non-`NULL`.
+// Shape `runs[0..run_count)` into `out[0..out_cap)`. A single `TextRun` may emit more
+// than one quad when it wraps across lines or is split across multiple atlas-shelf
+// chunks. Both `*out_base_count` and `*out_overlay_count` are zeroed on entry whenever
+// non-`NULL`.
+//
+// Runs with `(align & UI_RUN_TRIM_CAP) != 0` or `rect[3] <= size_pt * 2.2f` are emitted
+// as a single vertically centered line (on cap height when `UI_RUN_TRIM_CAP` is set and
+// `cap_height > 0`, otherwise on `ascent - descent`). Taller runs without
+// `UI_RUN_TRIM_CAP` are wrapped on `\n`, ASCII spaces, and UTF-8 grapheme/emoji cluster
+// boundaries (for overlong words), top-aligned inside `rect` with line pitch
+// `ascent + descent + leading` (falling back to `FontMetrics.fallback` when
+// `font_metrics` is unavailable) until a line's bottom exceeds `rect[1] + rect[3] + 0.5 px`.
+//
+// Any single line whose rasterized width exceeds `dim - 2` px or whose byte length
+// exceeds `BLOOD_ANDROID_ATLAS_MAX_KEY_BYTES` (64 KiB) is split into contiguous chunks
+// on UTF-8 cluster boundaries so each chunk fits in the atlas.
 //
 // Emitted quads are partitioned into `[0, *out_base_count)` (base, ascending `band`,
 // stable within band) followed by `[*out_base_count, *out_base_count + *out_overlay_count)`
@@ -104,9 +132,9 @@ BLOOD_ANDROID_EXPORT bool blood_android_text_atlas_set_scale(
 // an earlier frame), `shape` clears the atlas once, bumps its generation, marks
 // `[0, dim)` dirty, and restarts emission for that frame so no emitted quad references
 // evicted UVs. If a single frame exceeds atlas capacity, remaining misses are skipped
-// without a second clear. Runs wider or taller than `dim - 2` or longer than
-// `BLOOD_ANDROID_ATLAS_MAX_KEY_BYTES` (64 KiB) are skipped without resetting the atlas.
-// `text_bytes` may be `NULL` when `text_len == 0`.
+// without a second clear. Single clusters wider than `dim - 2` px, lines taller than
+// `dim - 2` px, and runs longer than `BLOOD_ANDROID_ATLAS_MAX_RUN_BYTES` (1 MiB) are
+// skipped without resetting the atlas. `text_bytes` may be `NULL` when `text_len == 0`.
 //
 // Returns `false` on invalid arguments (including `run_count > BLOOD_ANDROID_ATLAS_MAX_RUNS`)
 // or scratch-buffer allocation failure.

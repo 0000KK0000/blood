@@ -722,11 +722,18 @@ static BloodAndroidText *g_font_metrics_t = NULL;
 static float g_font_metrics_size = 0.0f;
 static uint32_t g_font_metrics_face = 0u;
 static float *g_font_metrics_out = NULL;
+static int g_measure_text_calls = 0;
+static BloodAndroidText *g_measure_text_t = NULL;
+static const uint8_t *g_measure_text_ptr = NULL;
+static uint64_t g_measure_text_len = 0u;
+static float g_measure_text_size = 0.0f;
+static uint32_t g_measure_text_face = 0u;
 
 static bool g_shape_ok = true;
 static uint32_t g_shape_base = 0u;
 static uint32_t g_shape_ov = 0u;
 static bool g_shape_emit = false;
+static bool g_shape_clamp_to_cap = false;
 static int g_shape_calls = 0;
 static const TextRun *g_shape_runs = NULL;
 static uint32_t g_shape_run_count = 0u;
@@ -808,8 +815,13 @@ void blood_android_text_destroy(BloodAndroidText *t) {
 float blood_android_text_measure(
     BloodAndroidText *t, const uint8_t *text, uint64_t text_len, float size_pt,
     uint32_t face, const uint8_t *family, uint64_t family_len) {
-    (void)t; (void)text; (void)text_len; (void)size_pt; (void)face;
     (void)family; (void)family_len;
+    g_measure_text_calls++;
+    g_measure_text_t = t;
+    g_measure_text_ptr = text;
+    g_measure_text_len = text_len;
+    g_measure_text_size = size_pt;
+    g_measure_text_face = face;
     return 11.0f;
 }
 
@@ -936,8 +948,17 @@ bool blood_android_text_atlas_shape(
         out[1].fade_clip_y[0] = 20.5f; out[1].fade_clip_y[1] = 21.5f;
         out[1].overlay = 1u; out[1].band = 5u;
     }
-    if (out_base_count != NULL) *out_base_count = g_shape_base;
-    if (out_overlay_count != NULL) *out_overlay_count = g_shape_ov;
+    uint32_t ret_base = g_shape_base;
+    uint32_t ret_ov = g_shape_ov;
+    if (g_shape_clamp_to_cap) {
+        if (ret_base > out_cap) ret_base = out_cap;
+        if (ret_ov > out_cap - ret_base) ret_ov = out_cap - ret_base;
+        if (out != NULL && ret_base + ret_ov > 0u) {
+            memset(out, 0, (size_t)(ret_base + ret_ov) * sizeof(out[0]));
+        }
+    }
+    if (out_base_count != NULL) *out_base_count = ret_base;
+    if (out_overlay_count != NULL) *out_overlay_count = ret_ov;
     return true;
 }
 
@@ -1372,6 +1393,7 @@ static int run_text_tests(void) {
     CHECK(g_atlas_create_src.free_bitmap == blood_android_text_free_bitmap);
     CHECK(g_atlas_create_src.rasterize != NULL);
     CHECK(g_atlas_create_src.font_metrics != NULL);
+    CHECK(g_atlas_create_src.measure != NULL);
 
     BloodAndroidTextBitmap bmp;
     memset(&bmp, 0, sizeof(bmp));
@@ -1393,6 +1415,13 @@ static int run_text_tests(void) {
     CHECK(g_font_metrics_size == 15.0f && g_font_metrics_face == 3u);
     CHECK(g_font_metrics_out == fm);
     CHECK(fm[0] == 10.0f && fm[1] == 2.0f && fm[2] == 1.0f && fm[3] == 7.0f);
+
+    CHECK(g_atlas_create_src.measure(
+        g_atlas_create_src.ctx, sample_text, 2u, 16.0f, 1u) == 11.0f);
+    CHECK(g_measure_text_calls == 1);
+    CHECK(g_measure_text_t == fake_text);
+    CHECK(g_measure_text_ptr == sample_text && g_measure_text_len == 2u);
+    CHECK(g_measure_text_size == 16.0f && g_measure_text_face == 1u);
 
     // 2. Every blood_vk_text_prepare early-return branch zeroes *out first.
     BloodVkTextFramePrep prep;
@@ -1541,8 +1570,9 @@ static int run_text_tests(void) {
     CHECK(g_shape_calls == shape_before + 1);
     g_shape_ok = true;
 
-    // 6. Invalid emitted counts are rejected before overflow.
-    g_shape_base = 2u;
+    // 6. Invalid emitted counts (exceeding scratch out_cap) are rejected before overflow.
+    CHECK(vt->scratch_cap == BLOOD_ANDROID_ATLAS_MAX_RUNS);
+    g_shape_base = BLOOD_ANDROID_ATLAS_MAX_RUNS + 1u;
     g_shape_ov = 0u;
     memset(&prep, 0x5A, sizeof(prep));
     CHECK(blood_vk_text_prepare(vt, 0u, &g_run_zero, 1u, NULL, 0u, NULL, 0u,
@@ -1556,7 +1586,7 @@ static int run_text_tests(void) {
                                 &prep) == false);
     CHECK(prep_is_zero(&prep));
 
-    g_shape_base = 1u;
+    g_shape_base = BLOOD_ANDROID_ATLAS_MAX_RUNS;
     g_shape_ov = 1u;
     memset(&prep, 0x5A, sizeof(prep));
     CHECK(blood_vk_text_prepare(vt, 0u, &g_run_zero, 1u, NULL, 0u, NULL, 0u,
@@ -1870,6 +1900,56 @@ static int run_text_tests(void) {
     CHECK(g_atlas_destroy_calls == 1);
     CHECK(g_text_destroy_calls == 1);
     CHECK(g_gpu_destroy_calls == gpu_before);
+    CHECK(g_live_host_allocs == 0);
+    CHECK(g_stub_errors == 0);
+
+    // 14. Single run emitting multiple quads (wrapped/chunked) doubles scratch when full.
+    bool dl_grow = true;
+    BloodVkText *vt_grow = blood_vk_text_create(vm, 1.0f, 256u, &vk, rp, &dl_grow);
+    CHECK(vt_grow != NULL && dl_grow == false);
+    g_shape_ok = true;
+    g_shape_emit = false;
+    g_shape_clamp_to_cap = true;
+    g_shape_base = 300u;
+    g_shape_ov = 0u;
+    g_dirty_enabled = true;
+    g_dirty_y0 = 0u;
+    g_dirty_y1 = 4u;
+    g_pixels_return = g_pixels_data;
+    shape_before = g_shape_calls;
+    memset(&prep, 0x5A, sizeof(prep));
+    CHECK(blood_vk_text_prepare(vt_grow, 0u, &g_run_zero, 1u, NULL, 0u, NULL, 0u,
+                                &prep) == true);
+    CHECK(g_shape_calls == shape_before + 2);
+    CHECK(vt_grow->scratch_cap == BLOOD_VK_TEXT_INITIAL_QUADS * 2u);
+    CHECK(g_shape_out_cap == BLOOD_VK_TEXT_INITIAL_QUADS * 2u);
+    CHECK(prep.total_quads == 300u);
+    CHECK(prep.band_counts[0] == 300u);
+    CHECK(prep.has_upload == true);
+
+    // OOM while doubling on saturation preserves prior scratch and reports failure.
+    BloodAndroidTextQuad *kept_scratch = vt_grow->scratch;
+    g_shape_base = 600u;
+    g_shape_ov = 0u;
+    g_fail_malloc = true;
+    memset(&prep, 0x5A, sizeof(prep));
+    CHECK(blood_vk_text_prepare(vt_grow, 0u, &g_run_zero, 1u, NULL, 0u, NULL, 0u,
+                                &prep) == false);
+    CHECK(prep_is_zero(&prep));
+    CHECK(vt_grow->scratch == kept_scratch);
+    CHECK(vt_grow->scratch_cap == BLOOD_VK_TEXT_INITIAL_QUADS * 2u);
+    g_fail_malloc = false;
+
+    // Count exceeding current scratch_cap (512) is rejected.
+    g_shape_clamp_to_cap = false;
+    g_shape_base = vt_grow->scratch_cap + 1u;
+    g_shape_ov = 0u;
+    memset(&prep, 0x5A, sizeof(prep));
+    CHECK(blood_vk_text_prepare(vt_grow, 0u, &g_run_zero, 1u, NULL, 0u, NULL, 0u,
+                                &prep) == false);
+    CHECK(prep_is_zero(&prep));
+
+    blood_vk_text_destroy(vt_grow, true);
     CHECK(g_live_host_allocs == 0);
     CHECK(g_stub_errors == 0);
 
