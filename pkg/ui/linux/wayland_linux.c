@@ -369,6 +369,7 @@ static void kbd_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd,
     (void)k;
     LinuxShell *s = d;
     if (fmt == WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP) {
+        compose_reset(s);
         if (s->xkb_st) { xkb_state_unref(s->xkb_st); s->xkb_st = NULL; }
         if (s->xkb_map) { xkb_keymap_unref(s->xkb_map); s->xkb_map = NULL; }
         if (fd >= 0) close(fd);
@@ -384,6 +385,7 @@ static void kbd_keymap(void *d, struct wl_keyboard *k, uint32_t fmt, int32_t fd,
                 if (map) {
                     struct xkb_state *nst = xkb_state_new(map);
                     if (nst) {
+                        compose_reset(s);
                         if (s->xkb_st) xkb_state_unref(s->xkb_st);
                         if (s->xkb_map) xkb_keymap_unref(s->xkb_map);
                         s->xkb_map = map;
@@ -407,6 +409,7 @@ static void kbd_enter(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_su
 // The pointer may stay over the surface after the keyboard stops reporting modifiers.
 static void reset_keyboard_state(LinuxShell *s) {
     s->rep_active = false;
+    compose_reset(s);
     if (s->xkb_st) xkb_state_update_mask(s->xkb_st, 0, 0, 0, 0, 0, 0);
 }
 static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t ser, struct wl_surface *sf) {
