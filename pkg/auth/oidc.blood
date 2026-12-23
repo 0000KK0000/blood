@@ -1,0 +1,1499 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Pure-Blood sans-I/O OpenID Connect (OIDC) Discovery 1.0, JWKS (RFC 7517), monotonic-clock
+/// JWKS TTL/cooldown cache, and callback-backed ID-token verification over `pkg/jwt.verify_with`.
+/// Zero `unsafe`, zero FFI, zero network/clock I/O.
+///
+/// Only asymmetric JWS algorithms are represented ([[JwsAlg]]: `EdDSA`, `RS256/384/512`,
+/// `PS256/384/512`, `ES256/384`); `none` and `HS*` are unconditionally excluded. For `ES256` and
+/// `ES384`, JWS signatures passed to `verify_sig` are raw IEEE P1363 `r || s` (64 / 96 bytes),
+/// **not** ASN.1 DER.
+///
+/// `parse_jwks` performs **structural** validation only (exact coordinate widths, uncompressed
+/// `0x04` prefix, RSA Base64urlUInt modulus/exponent bounds); it does not perform elliptic-curve
+/// on-curve or subgroup checks because `pkg/auth` carries no TLS/ECC dependency. Callers of
+/// [[verify_id_token_with]] must supply a `verify_sig` callback backed by a strict cryptographic
+/// public-key importer and verifier (such as `pkg/auth/http` + `pkg/tls` + `std.crypto`).
+///
+/// Tests: `oidc_tests.blood`.
+namespace auth;
+
+/// Default maximum discovery document size in bytes (64 KiB).
+pub const OIDC_DEFAULT_DISCOVERY_MAX_BYTES: u64 = 65_536
+
+/// Default maximum JWKS document size in bytes (256 KiB).
+pub const OIDC_DEFAULT_JWKS_MAX_BYTES: u64 = 262_144
+
+/// Default maximum number of entries in a JWKS `keys` array.
+pub const OIDC_DEFAULT_JWKS_MAX_KEYS: u64 = 64
+
+priv const OIDC_MAX_DISCOVERY_FIELDS: u64 = 256
+priv const OIDC_MAX_JWKS_TOP_FIELDS: u64 = 64
+priv const OIDC_MAX_JWK_FIELDS: u64 = 64
+priv const OIDC_MAX_ALG_VALUES: u64 = 128
+priv const OIDC_MAX_KEY_OPS: u64 = 32
+priv const OIDC_MAX_SUB_BYTES: u64 = 255
+priv const OIDC_RSA_MIN_BITS: u64 = 2048
+priv const OIDC_RSA_MAX_BITS: u64 = 8192
+priv const OIDC_RSA_MAX_BYTES: u64 = 1024
+priv const OIDC_RSA_MIN_E: u64 = 65_537
+priv const OIDC_RSA_E_MAX_BITS: u64 = 33
+priv const OIDC_NS_PER_MS: u64 = 1_000_000
+priv const OIDC_MS_PER_SEC: u64 = 1_000
+
+/// Asymmetric JWS signing algorithms permitted for OIDC ID tokens.
+///
+/// `none` and symmetric `HS*` algorithms are intentionally absent and unconditionally rejected.
+/// `ES256` and `ES384` use raw fixed-width IEEE P1363 `r || s` signatures (64 and 96 bytes,
+/// respectively), not ASN.1 DER.
+@derive(std.Eq, std.Show, Copy)
+pub enum JwsAlg {
+    EdDSA,
+    RS256,
+    RS384,
+    RS512,
+    PS256,
+    PS384,
+    PS512,
+    ES256,
+    ES384,
+}
+
+/// Canonical JOSE `alg` header string for `alg`.
+@inline
+pub fn JwsAlg.as_str(alg: JwsAlg) -> str {
+    match alg {
+        .EdDSA => "EdDSA",
+        .RS256 => "RS256",
+        .RS384 => "RS384",
+        .RS512 => "RS512",
+        .PS256 => "PS256",
+        .PS384 => "PS384",
+        .PS512 => "PS512",
+        .ES256 => "ES256",
+        .ES384 => "ES384",
+    }
+}
+
+/// Parses an exact case-sensitive JOSE `alg` string. Returns `.None` for `none`, `HS*`, and any
+/// unsupported algorithm.
+pub fn JwsAlg.parse(s: str) -> Option<JwsAlg> {
+    if s == "EdDSA" { return .Some(.EdDSA) }
+    if s == "RS256" { return .Some(.RS256) }
+    if s == "RS384" { return .Some(.RS384) }
+    if s == "RS512" { return .Some(.RS512) }
+    if s == "PS256" { return .Some(.PS256) }
+    if s == "PS384" { return .Some(.PS384) }
+    if s == "PS512" { return .Some(.PS512) }
+    if s == "ES256" { return .Some(.ES256) }
+    if s == "ES384" { return .Some(.ES384) }
+    .None
+}
+
+@inline
+priv fn JwsAlg.bit(alg: JwsAlg) -> u16 {
+    match alg {
+        .EdDSA => 1u16,
+        .RS256 => 2u16,
+        .RS384 => 4u16,
+        .RS512 => 8u16,
+        .PS256 => 16u16,
+        .PS384 => 32u16,
+        .PS512 => 64u16,
+        .ES256 => 128u16,
+        .ES384 => 256u16,
+    }
+}
+
+/// Explicit set of permitted asymmetric [[JwsAlg]] values.
+///
+/// An empty set fails closed with [[OidcError.EmptyAlgorithmPolicy]].
+@derive(std.Eq, std.Show, Copy)
+pub struct JwsAlgSet {
+    priv mask: u16
+}
+
+/// An empty algorithm set (fails closed on verification).
+@inline
+pub fn JwsAlgSet.empty() -> JwsAlgSet { JwsAlgSet { mask: 0u16 } }
+
+/// A set permitting only `alg`.
+@inline
+pub fn JwsAlgSet.only(alg: JwsAlg) -> JwsAlgSet { JwsAlgSet { mask: alg.bit() } }
+
+/// Returns a set equal to `set` plus `alg`.
+@inline
+pub fn JwsAlgSet.with(set: JwsAlgSet, alg: JwsAlg) -> JwsAlgSet {
+    JwsAlgSet { mask: set.mask | alg.bit() }
+}
+
+/// Default OIDC algorithm set: `RS256 | ES256 | EdDSA`.
+@inline
+pub fn JwsAlgSet.default_oidc() -> JwsAlgSet {
+    JwsAlgSet { mask: JwsAlg.RS256.bit() | JwsAlg.ES256.bit() | JwsAlg.EdDSA.bit() }
+}
+
+/// Whether `set` permits `alg`.
+@inline
+pub fn JwsAlgSet.contains(set: JwsAlgSet, alg: JwsAlg) -> bool {
+    (set.mask & alg.bit()) != 0u16
+}
+
+/// Whether `set` permits no algorithms.
+@inline
+pub fn JwsAlgSet.is_empty(set: JwsAlgSet) -> bool { set.mask == 0u16 }
+
+/// Number of algorithms permitted in `set`.
+@inline
+pub fn JwsAlgSet.len(set: JwsAlgSet) -> u64 { set.mask.popcount().to_u64() }
+
+/// Errors returned by OIDC discovery, JWKS, cache, and ID-token verification helpers.
+///
+/// Carries only fixed tags and numeric metadata; never embeds raw tokens, keys, nonces, or HTTP
+/// response bodies in `std.Show` output.
+@derive(std.Eq, std.Show, Copy)
+pub enum OidcError {
+    /// Caller-supplied validation or option value is invalid (e.g. empty `client_id`, `nonce`,
+    /// `access_token`, or `trusted_additional_audiences` entry, or `require_at_hash: true` without
+    /// `access_token`).
+    InvalidConfig,
+    /// Issuer URL failed validation (e.g. empty, non-HTTP(S), query, fragment, userinfo, or
+    /// `http://` when not allowed).
+    InvalidIssuer,
+    /// A discovery endpoint URL failed validation.
+    InvalidUrl,
+    /// Input document or token exceeded its configured byte/field cap.
+    ResponseTooLarge { max: u64, actual: u64 },
+    /// JWKS `keys` array contained more entries than `JwksOptions.max_keys`.
+    TooManyKeys { max: u64, actual: u64 },
+    /// Discovery document was not valid strict JSON or lacked required fields.
+    InvalidDiscovery,
+    /// Discovery `issuer` or ID-token `iss` did not match the expected issuer byte-for-byte.
+    IssuerMismatch,
+    /// JWKS document was not valid strict JSON or lacked a `keys` array.
+    InvalidJwks,
+    /// A recognized JWK entry was malformed, contained private fields, had duplicate/inconsistent
+    /// `key_ops`, or violated structural key bounds.
+    InvalidJwk,
+    /// `IdTokenValidation.allowed_algorithms` was empty (fail closed).
+    EmptyAlgorithmPolicy,
+    /// Token `alg` was `none`, `HS*`, unsupported, or not in `allowed_algorithms`.
+    UnsupportedAlgorithm,
+    /// Token header contained a forbidden parameter (`crit`, `b64`, `zip`, `enc`, `cty`, `jwk`,
+    /// `jku`, `x5u`, `x5c`) or did not satisfy `required_typ`.
+    UnsupportedHeader,
+    /// No compatible key in `Jwks` matched the token's `kid` (or `Jwks` had no compatible key).
+    KeyNotFound,
+    /// Multiple compatible keys matched the token's `kid`, or `kid` was omitted with 2+ compatible
+    /// keys present.
+    AmbiguousKey,
+    /// A key matched `kid` (or was selected), but its family/curve, pinned `alg`, or unpinned RSA
+    /// multi-algorithm policy disagreed with the token's `alg` (RFC 8725 §3.1).
+    KeyAlgorithmMismatch,
+    /// Signature decoding/length or the caller-supplied verification callback failed.
+    InvalidSignature,
+    /// Compact token framing, base64url, header, or payload JSON was invalid.
+    InvalidToken,
+    /// Duplicate top-level JSON key (including Unicode-escaped duplicates).
+    DuplicateKey,
+    /// A required registered or OIDC claim was absent.
+    MissingClaim,
+    /// A claim had an invalid JSON type, encoding, or out-of-range value.
+    InvalidClaim,
+    /// Token `sub` claim was the empty string `""`.
+    EmptySubject,
+    /// Token `aud` claim was absent, empty, did not contain `client_id`, or included an untrusted
+    /// additional audience (OIDC Core §3.1.3.7).
+    InvalidAudience,
+    /// Token had multiple `aud` entries without an `azp` claim (OIDC Core §3.1.3.7).
+    MissingAuthorizedParty,
+    /// Token `azp` claim did not equal `client_id` (OIDC Core §3.1.3.7).
+    InvalidAuthorizedParty,
+    /// Token `nonce` claim was absent or did not match the expected nonce in constant time.
+    InvalidNonce,
+    /// `require_at_hash` was `true` and the token lacked an `at_hash` claim.
+    MissingAtHash,
+    /// Token `at_hash` did not match the supplied `access_token` in constant time.
+    InvalidAtHash,
+    /// `max_auth_age_secs` was set and the token lacked an `auth_time` claim.
+    MissingAuthTime,
+    /// Token `auth_time` was older than `max_auth_age_secs + leeway`.
+    AuthTooOld,
+    /// Token `auth_time` was strictly after `now + leeway`.
+    AuthTimeInFuture,
+    /// Token `exp` was at or before `now - leeway`.
+    Expired { exp: i64, now: i64 },
+    /// Token `nbf` was strictly after `now + leeway`.
+    NotYetValid { nbf: i64, now: i64 },
+    /// Token `iat` was strictly after `now + leeway` with `reject_future_iat: true`.
+    IssuedInFuture { iat: i64, now: i64 },
+    /// Reserved for HTTP adapters when a discovery/JWKS fetch returns a `3xx` redirect.
+    UnexpectedRedirect { status: u16 },
+    /// Reserved for HTTP adapters when a discovery/JWKS fetch returns a non-`200` status.
+    HttpStatus { status: u16 },
+    /// Reserved for HTTP adapters reporting transport-layer failures.
+    Transport,
+    /// Reserved for HTTP adapters when a JWKS refresh is suppressed by the cooldown window.
+    CooldownActive { retry_after_ms: u64 },
+}
+
+/// Verified subset of an OpenID Provider Metadata document (OIDC Discovery 1.0 §3).
+@derive(std.Eq, std.Show)
+pub struct OidcDiscovery {
+    pub issuer: str
+    pub authorization_endpoint: str
+    pub token_endpoint: str
+    pub jwks_uri: str
+    pub userinfo_endpoint: Option<str>
+    pub id_token_signing_alg_values_supported: Vec<str>
+}
+
+/// Structurally validated asymmetric public key material parsed from a JWK
+/// (RFC 7517 / RFC 7518 / RFC 8037).
+///
+/// Structural validation does **not** verify EC on-curve/subgroup membership or Ed25519 encoding
+/// validity; the cryptographic backend passed to [[verify_id_token_with]] must reject invalid
+/// public keys during verification.
+@derive(std.Eq, std.Show)
+pub enum JwkKey {
+    /// RSA public key as minimal big-endian unsigned bytes (Base64urlUInt, no leading zero bytes).
+    /// `n` is odd and `2048..=8192` bits; `e` is odd and `65537 <= e < 2^33`.
+    Rsa { n: Vec<u8>, e: Vec<u8> },
+    /// Uncompressed NIST P-256 point `0x04 || x || y` (32-byte coordinates; not curve-checked here).
+    EcP256 { point: [u8; 65] },
+    /// Uncompressed NIST P-384 point `0x04 || x || y` (48-byte coordinates; not curve-checked here).
+    EcP384 { point: [u8; 97] },
+    /// Ed25519 public key (32 bytes; not point-decompression-checked here).
+    Ed25519 { public_key: [u8; 32] },
+}
+
+/// One structurally validated public signing JWK.
+@derive(std.Eq, std.Show)
+pub struct Jwk {
+    pub kid: Option<str>
+    pub alg: Option<JwsAlg>
+    pub key: JwkKey
+}
+
+/// Collection of structurally validated public signing JWKs backed by a `Vec` (not `std.Map`,
+/// avoiding unseeded HashDoS on untrusted `kid` values; default cap 64 entries).
+@derive(std.Eq, std.Show)
+pub struct Jwks {
+    priv keys: Vec<Jwk>
+}
+
+/// Returns an empty [[Jwks]].
+@inline
+pub fn Jwks.empty() -> Jwks { Jwks { keys: Vec.new<Jwk>() } }
+
+/// Wraps caller-supplied `keys` in a [[Jwks]]. [[verify_id_token_with]] still enforces structural
+/// key bounds before invoking `verify_sig`.
+@inline
+pub fn Jwks.from_keys(move keys: Vec<Jwk>) -> Jwks { Jwks { keys } }
+
+/// Number of validated public signing keys in `jwks`.
+@inline
+pub fn Jwks.len(jwks: Jwks) -> u64 { jwks.keys.len() }
+
+/// Whether `jwks` holds zero keys.
+@inline
+pub fn Jwks.is_empty(jwks: Jwks) -> bool { jwks.keys.is_empty() }
+
+/// Borrows the underlying slice of structurally validated keys.
+@inline
+pub fn Jwks.keys(jwks: Jwks) -> [Jwk] from { jwks } { jwks.keys.view_of() }
+
+/// Whether `jwks` contains at least one key whose `kid` equals `kid`.
+pub fn Jwks.contains_kid(jwks: Jwks, kid: str) -> bool {
+    for i in 0u64..jwks.keys.len() {
+        if jwks.keys[i].kid is .Some(k) {
+            if k == kid { return true }
+        }
+    }
+    false
+}
+
+/// Options controlling [[parse_discovery]].
+@derive(std.Eq, std.Show, Copy)
+pub struct DiscoveryOptions {
+    /// Allow `http://` for `issuer` and discovered endpoint URLs. Leave `false` outside tests.
+    pub allow_insecure_http: bool = false
+    /// Maximum accepted discovery response body length in bytes (default: 64 KiB).
+    pub max_bytes: u64 = OIDC_DEFAULT_DISCOVERY_MAX_BYTES
+}
+
+/// Options controlling [[parse_jwks]].
+@derive(std.Eq, std.Show, Copy)
+pub struct JwksOptions {
+    /// Maximum accepted JWKS response body length in bytes (default: 256 KiB).
+    pub max_bytes: u64 = OIDC_DEFAULT_JWKS_MAX_BYTES
+    /// Maximum number of raw entries allowed in the JWKS `keys` array (default: 64).
+    pub max_keys: u64 = OIDC_DEFAULT_JWKS_MAX_KEYS
+}
+
+/// Policy for validating an OIDC ID token via [[verify_id_token_with]].
+///
+/// `issuer` is validated as an `http(s)://` URL with no query, fragment, userinfo, or control
+/// bytes (offline callers may pass `http://` only for local tests; [[parse_discovery]] and
+/// [[discovery_url]] strictly require `https://` by default).
+@derive(std.Show)
+pub struct IdTokenValidation {
+    /// Explicitly permitted asymmetric algorithms (default: `RS256 | ES256 | EdDSA`).
+    /// Note: per RFC 8725 §3.1, an RSA JWK without a pinned `alg` is accepted only when
+    /// `allowed_algorithms` permits **at most one** RSA algorithm.
+    pub allowed_algorithms: JwsAlgSet = JwsAlgSet.default_oidc()
+    /// Exact expected `iss` claim value (no trailing-slash normalization).
+    pub issuer: str
+    /// Expected client identifier; must appear in `aud` and equal `azp` when present/required.
+    pub client_id: str
+    /// Caller-supplied current Unix timestamp in seconds (no ambient clock access).
+    pub now: i64
+    /// Allowed clock skew in seconds for `exp`, `nbf`, `iat`, and `auth_time` (default: 60).
+    pub leeway: u64 = 60
+    /// Additional `aud` values explicitly trusted by this relying party when `aud` is an array
+    /// containing entries other than `client_id` (OIDC Core §3.1.3.7). Defaults to empty (fail
+    /// closed: any untrusted extra audience is rejected).
+    pub trusted_additional_audiences: Vec<str> = []
+    /// Expected `nonce` claim, verified in constant time via `std.Redacted.eq_str`.
+    pub nonce: Option<std.Redacted<str>> = .None
+    /// Companion `access_token` used to verify `at_hash` when present (or required).
+    pub access_token: Option<std.Redacted<str>> = .None
+    /// Require both `access_token` and an `at_hash` claim (default: `false`, matching OIDC Code flow).
+    pub require_at_hash: bool = false
+    /// Optional maximum authentication age in seconds (`now - auth_time <= max_auth_age_secs + leeway`).
+    pub max_auth_age_secs: Option<u64> = .None
+    /// Require the `iat` claim to be present (default: `true`).
+    pub require_iat: bool = true
+    /// Reject `iat` strictly after `now + leeway` (default: `true`).
+    pub reject_future_iat: bool = true
+    /// Optional expected `typ` header (checked via `pkg/jwt`'s RFC 7519 §5.1 media-type equality).
+    /// When `.None` (default), an absent `typ` is permitted for OIDC interoperability, while an
+    /// explicit `typ` must be `"JWT"` or `"application/JWT"` (ASCII case-insensitive); other
+    /// explicit types such as `"at+jwt"` or `"logout+jwt"` are rejected to prevent cross-JWT
+    /// substitution (RFC 8725 §3.12). Because `typ` cannot distinguish untyped JWTs, distinct
+    /// token types sharing a key/issuer/audience still require mutually exclusive validation rules
+    /// (such as `nonce`, `at_hash`, or separate signing keys).
+    pub required_typ: Option<str> = .None
+    /// Defensive token decoding limits forwarded to `pkg/jwt.verify_with`.
+    pub limits: jwt.Limits = jwt.Limits.default()
+}
+
+/// Constructs an [[IdTokenValidation]] with default fail-closed settings for `(issuer, client_id, now)`.
+pub fn IdTokenValidation.new(issuer: str, client_id: str, now: i64) -> IdTokenValidation {
+    IdTokenValidation {
+        issuer: issuer.clone(),
+        client_id: client_id.clone(),
+        now,
+    }
+}
+
+/// Sets the expected `nonce` on `v`.
+@inline
+pub fn IdTokenValidation.with_nonce(
+    move v: IdTokenValidation,
+    move nonce: std.Redacted<str>,
+) -> IdTokenValidation {
+    v.nonce = .Some(move nonce)
+    v
+}
+
+/// Sets the companion `access_token` used for `at_hash` verification on `v`.
+@inline
+pub fn IdTokenValidation.with_access_token(
+    move v: IdTokenValidation,
+    move access_token: std.Redacted<str>,
+) -> IdTokenValidation {
+    v.access_token = .Some(move access_token)
+    v
+}
+
+/// Verified OIDC ID token returned by [[verify_id_token_with]].
+///
+/// `std.Show` prints `"IdToken"` so `nonce`, `at_hash`, and `payload_json` (which may hold PII)
+/// are never formatted accidentally.
+pub struct IdToken {
+    pub header: jwt.RawHeader
+    pub claims: jwt.Claims
+    pub sub: str
+    pub nonce: Option<str>
+    pub azp: Option<str>
+    pub at_hash: Option<str>
+    pub auth_time: Option<i64>
+    pub payload_json: str
+}
+
+impl std.Show for IdToken {
+    fn show(_x: Self, mut s: str) { s.push("IdToken") }
+}
+
+/// Options controlling the pure [[JwksCache]] TTL and refresh-cooldown state machine.
+@derive(std.Eq, std.Show, Copy)
+pub struct JwksCacheOptions {
+    /// TTL used when `store` is called with `max_age_secs: .None` (default: 5 min).
+    pub default_ttl_ms: u64 = 300_000
+    /// Upper clamp on TTL, including `Cache-Control: max-age` values (default: 24 h).
+    pub max_ttl_ms: u64 = 86_400_000
+    /// Minimum spacing between refreshes (or after failure) to stop unknown-`kid` DoS storms
+    /// (default: 30 s).
+    pub refresh_cooldown_ms: u64 = 30_000
+    /// JWKS parsing options kept alongside cache configuration for HTTP wrappers.
+    pub jwks: JwksOptions = JwksOptions {}
+}
+
+/// Outcome of querying [[JwksCache.lookup]].
+@derive(std.Eq, std.Show)
+pub enum JwksLookup {
+    /// Cache holds a fresh snapshot matching `kid` (or no specific `kid` was requested).
+    Hit { jwks: Jwks },
+    /// Cache is empty, expired, or lacks `kid`, and the refresh cooldown is not active.
+    RefreshRequired { stale: Option<Jwks> },
+    /// A refresh is needed, but `refresh_cooldown_ms` has not elapsed since the last refresh or
+    /// failed attempt.
+    Cooldown { retry_after_ms: u64, stale: Option<Jwks> },
+}
+
+/// Pure monotonic-clock JWKS TTL and refresh-cooldown state machine (zero I/O, zero locks).
+///
+/// All timestamps `now_ns` must come from a monotonic clock in nanoseconds. Arithmetic never
+/// overflows or traps, `lookup` does not treat timestamps earlier than `stored_at_ns` as fresh,
+/// and `store`/`record_failure` never move the cooldown timestamp backward. Note that `lookup` is
+/// read-only and does not reserve an in-flight refresh; concurrent HTTP wrappers must serialize or
+/// coalesce refreshes externally.
+pub struct JwksCache {
+    priv entries: Option<Jwks>
+    priv stored_at_ns: u64
+    priv expires_ns: u64
+    priv last_refresh_ns: Option<u64>
+    priv options: JwksCacheOptions
+}
+
+/// Creates an empty [[JwksCache]] using `options`.
+pub fn JwksCache.new(options: JwksCacheOptions = JwksCacheOptions {}) -> JwksCache {
+    JwksCache {
+        entries: .None,
+        stored_at_ns: 0u64,
+        expires_ns: 0u64,
+        last_refresh_ns: .None,
+        options,
+    }
+}
+
+/// Computes remaining cooldown milliseconds at `now_ns` (`0` when not in cooldown) with exact
+/// upward rounding across the full `u64` range (no nanosecond-multiplication overflow).
+priv fn jwks_cache_retry_after_ms(c: JwksCache, now_ns: u64) -> u64 {
+    let .Some(last) = c.last_refresh_ns else { return 0u64 }
+    let ms: u64 = c.options.refresh_cooldown_ms
+    if ms == 0u64 { return 0u64 }
+    if now_ns < last { return ms }
+    let elapsed_ms: u64 = (now_ns - last) / OIDC_NS_PER_MS
+    if elapsed_ms >= ms { return 0u64 }
+    ms - elapsed_ms
+}
+
+/// Queries the cache at monotonic timestamp `now_ns` for an optional key identifier `kid`.
+pub fn JwksCache.lookup(c: JwksCache, kid: Option<str>, now_ns: u64) -> JwksLookup {
+    match c.entries {
+        .Some(jwks) => {
+            let fresh: bool = now_ns >= c.stored_at_ns && now_ns < c.expires_ns
+            let kid_ok: bool = match kid {
+                .None => true,
+                .Some(k) => jwks.contains_kid(k),
+            }
+            if fresh && kid_ok {
+                return .Hit { jwks: jwks.clone() }
+            }
+            let retry: u64 = jwks_cache_retry_after_ms(c, now_ns)
+            if retry > 0u64 {
+                .Cooldown { retry_after_ms: retry, stale: .Some(jwks.clone()) }
+            } else {
+                .RefreshRequired { stale: .Some(jwks.clone()) }
+            }
+        }
+        .None => {
+            let retry: u64 = jwks_cache_retry_after_ms(c, now_ns)
+            if retry > 0u64 {
+                .Cooldown { retry_after_ms: retry, stale: .None }
+            } else {
+                .RefreshRequired { stale: .None }
+            }
+        }
+    }
+}
+
+priv fn jwks_cache_advance_refresh(prev: Option<u64>, now_ns: u64) -> Option<u64> {
+    match prev {
+        .Some(p) => if now_ns >= p { .Some(now_ns) } else { .Some(p) },
+        .None => .Some(now_ns),
+    }
+}
+
+/// Atomically replaces the cached snapshot at `now_ns`, clamping `max_age_secs` (or
+/// `default_ttl_ms` when `.None`) to `max_ttl_ms`.
+pub fn JwksCache.store(
+    mut c: JwksCache,
+    move jwks: Jwks,
+    now_ns: u64,
+    max_age_secs: Option<u64> = .None,
+) {
+    let raw_ms: u64 = match max_age_secs {
+        .Some(secs) => secs.saturating_mul(OIDC_MS_PER_SEC),
+        .None => c.options.default_ttl_ms,
+    }
+    let ttl_ms: u64 = if raw_ms > c.options.max_ttl_ms { c.options.max_ttl_ms } else { raw_ms }
+    let ttl_ns: u64 = ttl_ms.saturating_mul(OIDC_NS_PER_MS)
+    c.entries = .Some(move jwks)
+    c.stored_at_ns = now_ns
+    c.expires_ns = now_ns.saturating_add(ttl_ns)
+    c.last_refresh_ns = jwks_cache_advance_refresh(c.last_refresh_ns, now_ns)
+}
+
+/// Records a failed JWKS refresh at `now_ns`, activating `refresh_cooldown_ms` without discarding
+/// any previously cached stale snapshot or moving the cooldown timestamp backward.
+pub fn JwksCache.record_failure(mut c: JwksCache, now_ns: u64) {
+    c.last_refresh_ns = jwks_cache_advance_refresh(c.last_refresh_ns, now_ns)
+}
+
+// --- Internal helpers for RSA/key validation, discovery, JWKS, and ID-token checks ---
+
+/// Bit length of a non-empty big-endian magnitude with no leading zero byte (`n[0] != 0`).
+priv fn oidc_uint_bits(n: [u8]) -> u64 {
+    if n.is_empty() || n[0] == 0u8 { return 0u64 }
+    let top: u8 = n[0]
+    let top_bits: u64 = 0u64
+    while top > 0u8 {
+        top_bits += 1u64
+        top >>= 1u8
+    }
+    (n.len() - 1u64) * 8u64 + top_bits
+}
+
+/// Matches `pkg/tls.rsa_key_ok`: both `n` and `e` non-empty with no leading zero byte
+/// (Base64urlUInt), `n` odd and `2048..=8192` bits, `e` odd and `65537 <= e < 2^33`.
+priv fn oidc_rsa_key_ok(n: [u8], e: [u8]) -> bool {
+    if n.is_empty() || n.len() > OIDC_RSA_MAX_BYTES || n[0] == 0u8 { return false }
+    if (n[n.len() - 1u64] & 1u8) == 0u8 { return false }
+    let bits: u64 = oidc_uint_bits(n)
+    if bits < OIDC_RSA_MIN_BITS || bits > OIDC_RSA_MAX_BITS { return false }
+    if e.is_empty() || e.len() > 5u64 || e[0] == 0u8 { return false }
+    let ev: u64 = 0u64
+    for i in 0u64..e.len() {
+        ev = (ev << 8u64) | e[i].to_u64()
+    }
+    (ev & 1u64) == 1u64 && ev >= OIDC_RSA_MIN_E && (ev >> OIDC_RSA_E_MAX_BITS) == 0u64
+}
+
+/// Validates structural invariants on a [[JwkKey]] (guards keys constructed via [[Jwks.from_keys]]).
+priv fn oidc_jwk_key_valid(key: JwkKey) -> bool {
+    match key {
+        .Rsa { n, e } => oidc_rsa_key_ok(n.view_of(), e.view_of()),
+        .EcP256 { point } => point[0] == 4u8,
+        .EcP384 { point } => point[0] == 4u8,
+        .Ed25519 { .. } => true,
+    }
+}
+
+@inline
+priv fn oidc_alg_is_rsa(alg: JwsAlg) -> bool {
+    match alg {
+        .RS256 | .RS384 | .RS512 | .PS256 | .PS384 | .PS512 => true,
+        .EdDSA | .ES256 | .ES384 => false,
+    }
+}
+
+/// Number of RSA algorithms (`RS*` / `PS*`) permitted in `set`.
+priv fn oidc_rsa_alg_count(set: JwsAlgSet) -> u64 {
+    let rsa_mask: u16 = JwsAlg.RS256.bit() | JwsAlg.RS384.bit() | JwsAlg.RS512.bit()
+        | JwsAlg.PS256.bit() | JwsAlg.PS384.bit() | JwsAlg.PS512.bit()
+    let m: u16 = set.mask & rsa_mask
+    m.popcount().to_u64()
+}
+
+/// Whether `key`'s family/curve matches `alg`.
+@inline
+priv fn oidc_key_matches_alg(key: JwkKey, alg: JwsAlg) -> bool {
+    match (key, alg) {
+        (.Rsa { .. }, a) => oidc_alg_is_rsa(a),
+        (.EcP256 { .. }, .ES256) => true,
+        (.EcP384 { .. }, .ES384) => true,
+        (.Ed25519 { .. }, .EdDSA) => true,
+        _ => false,
+    }
+}
+
+/// Whether `jwk` is compatible with `alg` under `allowed`: enforces key family/curve match, pinned
+/// `jwk.alg == alg` when present, and RFC 8725 §3.1 single-algorithm binding for unpinned RSA keys
+/// (requiring `oidc_rsa_alg_count(allowed) == 1` when `jwk.alg` is absent).
+@inline
+priv fn oidc_jwk_compatible(jwk: Jwk, alg: JwsAlg, allowed: JwsAlgSet) -> bool {
+    if !oidc_key_matches_alg(jwk.key, alg) { return false }
+    match jwk.alg {
+        .Some(pinned) => pinned == alg,
+        .None => if jwk.key is .Rsa { .. } { oidc_rsa_alg_count(allowed) == 1u64 } else { true },
+    }
+}
+
+/// Expected decoded JWS signature byte length for `(key, alg)` per RFC 7518 / RFC 8017 / RFC 8037.
+@inline
+priv fn oidc_expected_sig_len(key: JwkKey, alg: JwsAlg) -> u64 {
+    match (key, alg) {
+        (.Ed25519 { .. }, .EdDSA) => 64u64,
+        (.EcP256 { .. }, .ES256) => 64u64,
+        (.EcP384 { .. }, .ES384) => 96u64,
+        (.Rsa { n, .. }, _) => n.len(),
+        _ => 0u64,
+    }
+}
+
+/// Tight upper bound on decoded signature bytes across `set` (capped at `jwt.MAX_EXTERNAL_SIG_BYTES`).
+priv fn oidc_max_sig_bytes(set: JwsAlgSet) -> u64 {
+    if oidc_rsa_alg_count(set) > 0u64 { return jwt.MAX_EXTERNAL_SIG_BYTES }
+    if set.contains(.ES384) { return 96u64 }
+    64u64
+}
+
+priv fn oidc_alg_set_to_vec(set: JwsAlgSet) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(9u64)
+    if set.contains(.EdDSA) { out.push("EdDSA") }
+    if set.contains(.RS256) { out.push("RS256") }
+    if set.contains(.RS384) { out.push("RS384") }
+    if set.contains(.RS512) { out.push("RS512") }
+    if set.contains(.PS256) { out.push("PS256") }
+    if set.contains(.PS384) { out.push("PS384") }
+    if set.contains(.PS512) { out.push("PS512") }
+    if set.contains(.ES256) { out.push("ES256") }
+    if set.contains(.ES384) { out.push("ES384") }
+    out
+}
+
+/// Strictly decodes `s` using unpadded base64url (rejecting padding and non-canonical trailing bits).
+priv fn oidc_b64url_decode(s: str) -> Vec<u8> fails { OidcError } {
+    try { std.enc.base64_decode_vec_with(s, .UrlNoPad, .Strict)? } catch {
+        std.Malformed { .. } => fail .InvalidJwk
+    }
+}
+
+/// Computes `at_hash` per OIDC Core §3.1.3.8 / §3.2.2.9 into `out`, returning the encoded ASCII
+/// length (`22` for SHA-256, `32` for SHA-384, `43` for SHA-512). `EdDSA` (Ed25519) uses SHA-512.
+priv fn oidc_compute_at_hash_into(access_token: [u8], alg: JwsAlg, mut out: [u8; 43]) -> u64 {
+    match alg {
+        .RS256 | .PS256 | .ES256 => {
+            let d: [u8; 32] = [0u8; 32]
+            defer std.mem.volatile_zero(mut d)
+            std.crypto.sha256_into(access_token, mut d)
+            std.enc.base64_encode_into(d[0..16], .UrlNoPad, mut out)
+        }
+        .RS384 | .PS384 | .ES384 => {
+            let d: [u8; 48] = [0u8; 48]
+            defer std.mem.volatile_zero(mut d)
+            std.crypto.sha384_into(access_token, mut d)
+            std.enc.base64_encode_into(d[0..24], .UrlNoPad, mut out)
+        }
+        .RS512 | .PS512 | .EdDSA => {
+            let d: [u8; 64] = [0u8; 64]
+            defer std.mem.volatile_zero(mut d)
+            std.crypto.sha512_into(access_token, mut d)
+            std.enc.base64_encode_into(d[0..32], .UrlNoPad, mut out)
+        }
+    }
+}
+
+@inline
+priv fn oidc_ascii_eq_icase(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        let ca: u8 = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32u8 } else { a[i] }
+        let cb: u8 = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32u8 } else { b[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+/// Whether `typ` equals `"JWT"` under RFC 7519 §5.1 media-type equality (ASCII case-insensitive
+/// `"jwt"` or `"application/jwt"`). Zero allocations; safe on arbitrary UTF-8.
+priv fn oidc_typ_is_jwt(typ: str) -> bool {
+    let tb: [u8] = typ
+    let prefix: [u8] = "application/"
+    let jwt_b: [u8] = "jwt"
+    if tb.len() == 3u64 { return oidc_ascii_eq_icase(tb, jwt_b) }
+    if tb.len() == 15u64 {
+        return oidc_ascii_eq_icase(tb[0..12], prefix) && oidc_ascii_eq_icase(tb[12..15], jwt_b)
+    }
+    false
+}
+
+/// Returns `true` if `jwks` contains any entry with the same RSA public-key material `(n, e)`
+/// as `key` pinned to a different `alg` than `alg` (RFC 8725 §3.1).
+priv fn oidc_rsa_has_conflicting_pin(jwks: Jwks, key: JwkKey, alg: JwsAlg) -> bool {
+    let .Rsa { n, e } = key else { return false }
+    for i in 0u64..jwks.keys.len() {
+        if jwks.keys[i].alg is .Some(other_alg) {
+            if other_alg != alg {
+                if jwks.keys[i].key is .Rsa { n: n2, e: e2 } {
+                    if n.view_of().eq(n2.view_of()) && e.view_of().eq(e2.view_of()) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` if `key` is an embedded/remote key JWS header parameter rejected by OIDC
+/// verification (`jwk`, `jku`, `x5u`, `x5c`). Thumbprints (`x5t`, `x5t#S256`) remain allowed.
+@inline
+priv fn oidc_is_forbidden_header_key(key: str) -> bool {
+    key == "jwk" || key == "jku" || key == "x5u" || key == "x5c"
+}
+
+/// Returns `true` if the base64url-encoded JWS protected header (already validated and bounded by
+/// `jwt.verify_with`) contains `jwk`, `jku`, `x5u`, or `x5c` (including Unicode-escaped names).
+priv fn oidc_header_has_forbidden_key(hdr_b64: [u8], max_header_bytes: u64) -> bool {
+    let rem: u64 = hdr_b64.len() & 3u64
+    if rem == 1u64 { return true }
+    let extra: u64 = if rem == 0u64 { 0u64 } else { rem - 1u64 }
+    let dec_len: u64 = (hdr_b64.len() >> 2u64) * 3u64 + extra
+    if dec_len > max_header_bytes { return true }
+    let .Ok(raw) = try std.enc.base64_decode_vec_with(hdr_b64, .UrlNoPad, .Strict) else {
+        return true
+    }
+    let res: Result<bool, std.json.Bad> = try {
+        let p: std.json.Pull = std.json.Pull.with_surrogates(raw.view_of(), .Reject)
+        p.enter_object()?
+        let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+        while true {
+            let .Some(key) = auth_json_next_key(mut p, mut scratch)? else { break }
+            if oidc_is_forbidden_header_key(key) { return true }
+            p.skip_value()?
+        }
+        .Ok(false)
+    } catch {
+        std.json.Bad { .. } => return true
+    }
+    match res {
+        .Ok(found) => found,
+        .Err(_) => true,
+    }
+}
+
+priv struct OidcExtraClaims {
+    priv nonce: Option<str>
+    priv azp: Option<str>
+    priv at_hash: Option<str>
+    priv auth_time: Option<i64>
+}
+
+/// Extracts and type-checks OIDC-specific claims (`nonce`, `azp`, `at_hash`, `auth_time`) from an
+/// already signature-verified and duplicate-checked payload JSON string.
+priv fn oidc_extract_extra_claims(payload_json: str) -> OidcExtraClaims fails { OidcError } {
+    try { oidc_extract_extra_claims_inner(payload_json)? } catch {
+        std.json.Bad { .. } => fail .InvalidToken
+        _ => ?
+    }
+}
+
+priv fn oidc_extract_extra_claims_inner(payload_json: str) -> OidcExtraClaims
+    fails { OidcError, std.json.Bad } {
+    let p: std.json.Pull = std.json.Pull.with_surrogates(payload_json, .Reject)
+    p.enter_object()?
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let seen: u8 = 0u8
+    let nonce: Option<str> = .None
+    let azp: Option<str> = .None
+    let at_hash: Option<str> = .None
+    let auth_time: Option<i64> = .None
+    while true {
+        let .Some(key) = auth_json_next_key(mut p, mut scratch)? else { break }
+        if key == "nonce" {
+            if (seen & 1u8) != 0u8 { fail .DuplicateKey }
+            seen |= 1u8
+            if !(p.peek_kind()? is .Str) { fail .InvalidClaim }
+            nonce = .Some(p.read_str()?)
+        } else if key == "azp" {
+            if (seen & 2u8) != 0u8 { fail .DuplicateKey }
+            seen |= 2u8
+            if !(p.peek_kind()? is .Str) { fail .InvalidClaim }
+            azp = .Some(p.read_str()?)
+        } else if key == "at_hash" {
+            if (seen & 4u8) != 0u8 { fail .DuplicateKey }
+            seen |= 4u8
+            if !(p.peek_kind()? is .Str) { fail .InvalidClaim }
+            at_hash = .Some(p.read_str()?)
+        } else if key == "auth_time" {
+            if (seen & 8u8) != 0u8 { fail .DuplicateKey }
+            seen |= 8u8
+            if !(p.peek_kind()? is .Number) { fail .InvalidClaim }
+            let ts: i64 = try { p.read_i64()? } catch {
+                std.json.Bad { .. } => fail .InvalidClaim
+            }
+            auth_time = .Some(ts)
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !p.at_end() { fail .InvalidToken }
+    OidcExtraClaims { nonce, azp, at_hash, auth_time }
+}
+
+priv fn oidc_map_jwt_error(err: jwt.Error) -> OidcError {
+    match err {
+        .EmptyAlgorithmPolicy => .EmptyAlgorithmPolicy,
+        .UnsupportedAlgorithm | .AlgorithmNotAllowed { .. } => .UnsupportedAlgorithm,
+        .KeyAlgorithmMismatch { .. } => .KeyAlgorithmMismatch,
+        .UnsupportedHeaderParam | .InvalidType => .UnsupportedHeader,
+        .InvalidSignature => .InvalidSignature,
+        .DuplicateKey { .. } => .DuplicateKey,
+        .TokenTooLarge { max, actual } => .ResponseTooLarge { max, actual },
+        .MissingClaim { .. } => .MissingClaim,
+        .InvalidClaimType { .. } => .InvalidClaim,
+        .InvalidIssuer => .IssuerMismatch,
+        .InvalidAudience => .InvalidAudience,
+        .Expired { exp, now } => .Expired { exp, now },
+        .NotYetValid { nbf, now } => .NotYetValid { nbf, now },
+        .IssuedInFuture { iat, now } => .IssuedInFuture { iat, now },
+        .MalformedToken | .InvalidBase64 { .. } | .InvalidJson { .. }
+            | .InvalidHeader | .InvalidKeyLength { .. } | .KeyWiped
+            | .InvalidSubject | .PayloadNotObject => .InvalidToken,
+    }
+}
+
+/// Whether `key` is a private-key JWK parameter (RFC 7518 §6.2.2 / §6.3.2, RFC 8037 §2).
+@inline
+priv fn oidc_is_private_jwk_field(key: str) -> bool {
+    key == "d" || key == "p" || key == "q" || key == "dp" || key == "dq" || key == "qi" || key == "oth"
+}
+
+@inline
+priv fn oidc_is_enc_key_op(op: str) -> bool {
+    op == "encrypt" || op == "decrypt" || op == "wrapKey" || op == "unwrapKey"
+        || op == "deriveKey" || op == "deriveBits"
+}
+
+@inline
+priv fn oidc_is_sig_key_op(op: str) -> bool {
+    op == "sign" || op == "verify"
+}
+
+/// Parses one JWK object with deterministic precedence:
+/// 1. Reject duplicate object members and malformed structural/classification fields (`kty`, `use`,
+///    `key_ops` including duplicate entries and `use`/`key_ops` conflicts per RFC 7517 §4.3, `alg`,
+///    `kid`).
+/// 2. Reject private-key fields (`d`, `p`, `q`, `dp`, `dq`, `qi`, `oth`) on recognized asymmetric
+///    key types (`RSA`, `EC`, `OKP`) regardless of `use`/`key_ops`/`alg`.
+/// 3. Skip non-signing (`use != "sig"` or `key_ops` without `"verify"`), `kty: "oct"`, unknown
+///    `kty`, unsupported `alg` (`HS*`, `none`, etc.), unsupported curves, and mismatched
+///    `kty`/`alg`.
+/// 4. Validate material for the surviving key classification (Base64urlUInt, RSA bounds, exact
+///    EC/Ed25519 coordinate lengths).
+priv fn oidc_parse_one_jwk(mut p: std.json.Pull) -> Option<Jwk> fails { OidcError, std.json.Bad } {
+    if !(p.peek_kind()? is .Object) { fail .InvalidJwk }
+    p.enter_object()?
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tracker: AuthJsonKeyTracker = auth_json_key_tracker(OIDC_MAX_JWK_FIELDS)
+
+    let kty_opt: Option<str> = .None
+    let use_opt: Option<str> = .None
+    let has_key_ops: bool = false
+    let has_verify_op: bool = false
+    let has_sig_op: bool = false
+    let has_enc_op: bool = false
+    let alg_opt: Option<str> = .None
+    let kid_opt: Option<str> = .None
+    let n_opt: Option<str> = .None
+    let e_opt: Option<str> = .None
+    let crv_opt: Option<str> = .None
+    let x_opt: Option<str> = .None
+    let y_opt: Option<str> = .None
+    let bad_rsa: bool = false
+    let bad_crv: bool = false
+    let bad_x: bool = false
+    let bad_y: bool = false
+    let has_private_field: bool = false
+
+    while true {
+        let .Some(key) = auth_json_next_key(mut p, mut scratch)? else { break }
+        if auth_json_key_insert(mut tracker, key) != 0u8 { fail .InvalidJwk }
+        if key == "kty" {
+            if !(p.peek_kind()? is .Str) { fail .InvalidJwk }
+            kty_opt = .Some(p.read_str()?)
+        } else if key == "use" {
+            if !(p.peek_kind()? is .Str) { fail .InvalidJwk }
+            use_opt = .Some(p.read_str()?)
+        } else if key == "key_ops" {
+            if !(p.peek_kind()? is .Array) { fail .InvalidJwk }
+            has_key_ops = true
+            p.enter_array()?
+            let seen_ops: Vec<str> = Vec.new<str>()
+            while true {
+                let .Some(ek) = p.next_elem_kind()? else { break }
+                if seen_ops.len() >= OIDC_MAX_KEY_OPS || !(ek is .Str) { fail .InvalidJwk }
+                let op: str = p.read_str()?
+                for j in 0u64..seen_ops.len() {
+                    if seen_ops[j] == op { fail .InvalidJwk }
+                }
+                if op == "verify" { has_verify_op = true }
+                if oidc_is_sig_key_op(op) { has_sig_op = true }
+                if oidc_is_enc_key_op(op) { has_enc_op = true }
+                seen_ops.push(move op)
+            }
+        } else if key == "alg" {
+            if !(p.peek_kind()? is .Str) { fail .InvalidJwk }
+            alg_opt = .Some(p.read_str()?)
+        } else if key == "kid" {
+            if !(p.peek_kind()? is .Str) { fail .InvalidJwk }
+            kid_opt = .Some(p.read_str()?)
+        } else if key == "n" {
+            if p.peek_kind()? is .Str { n_opt = .Some(p.read_str()?) }
+            else { bad_rsa = true; p.skip_value()? }
+        } else if key == "e" {
+            if p.peek_kind()? is .Str { e_opt = .Some(p.read_str()?) }
+            else { bad_rsa = true; p.skip_value()? }
+        } else if key == "crv" {
+            if p.peek_kind()? is .Str { crv_opt = .Some(p.read_str()?) }
+            else { bad_crv = true; p.skip_value()? }
+        } else if key == "x" {
+            if p.peek_kind()? is .Str { x_opt = .Some(p.read_str()?) }
+            else { bad_x = true; p.skip_value()? }
+        } else if key == "y" {
+            if p.peek_kind()? is .Str { y_opt = .Some(p.read_str()?) }
+            else { bad_y = true; p.skip_value()? }
+        } else {
+            if oidc_is_private_jwk_field(key) { has_private_field = true }
+            p.skip_value()?
+        }
+    }
+
+    let .Some(kty) = kty_opt else { fail .InvalidJwk }
+    let is_asym_kty: bool = kty == "RSA" || kty == "EC" || kty == "OKP"
+    if is_asym_kty && has_private_field { fail .InvalidJwk }
+
+    if has_key_ops {
+        if use_opt is .Some(u) {
+            if u == "sig" && has_enc_op { fail .InvalidJwk }
+            if u == "enc" && has_sig_op { fail .InvalidJwk }
+        }
+    }
+
+    if use_opt is .Some(u) {
+        if u != "sig" { return .None }
+    }
+    if has_key_ops && !has_verify_op { return .None }
+    if kty == "oct" || !is_asym_kty { return .None }
+
+    let parsed_alg: Option<JwsAlg> = match alg_opt {
+        .Some(a) => match JwsAlg.parse(a) {
+            .Some(pa) => .Some(pa),
+            .None => return .None,
+        },
+        .None => .None,
+    }
+
+    if kty == "RSA" {
+        if parsed_alg is .Some(pa) {
+            if !oidc_alg_is_rsa(pa) { return .None }
+        }
+        if bad_rsa { fail .InvalidJwk }
+        let .Some(ns) = n_opt else { fail .InvalidJwk }
+        let .Some(es) = e_opt else { fail .InvalidJwk }
+        let n: Vec<u8> = oidc_b64url_decode(ns)?
+        let e: Vec<u8> = oidc_b64url_decode(es)?
+        if !oidc_rsa_key_ok(n.view_of(), e.view_of()) { fail .InvalidJwk }
+        return .Some(Jwk { kid: kid_opt, alg: parsed_alg, key: .Rsa { n, e } })
+    }
+
+    if kty == "EC" {
+        if parsed_alg is .Some(pa) {
+            if !(pa is .ES256 || pa is .ES384) { return .None }
+        }
+        if bad_crv { fail .InvalidJwk }
+        let .Some(crv) = crv_opt else { fail .InvalidJwk }
+        if crv == "P-256" {
+            if parsed_alg is .Some(pa) {
+                if !(pa is .ES256) { return .None }
+            }
+            if bad_x || bad_y { fail .InvalidJwk }
+            let .Some(xs) = x_opt else { fail .InvalidJwk }
+            let .Some(ys) = y_opt else { fail .InvalidJwk }
+            let x: Vec<u8> = oidc_b64url_decode(xs)?
+            let y: Vec<u8> = oidc_b64url_decode(ys)?
+            if x.len() != 32u64 || y.len() != 32u64 { fail .InvalidJwk }
+            let point: [u8; 65] = [0u8; 65]
+            point[0] = 4u8
+            for i in 0u64..32u64 {
+                point[1u64 + i] = x[i]
+                point[33u64 + i] = y[i]
+            }
+            return .Some(Jwk { kid: kid_opt, alg: parsed_alg, key: .EcP256 { point } })
+        }
+        if crv == "P-384" {
+            if parsed_alg is .Some(pa) {
+                if !(pa is .ES384) { return .None }
+            }
+            if bad_x || bad_y { fail .InvalidJwk }
+            let .Some(xs) = x_opt else { fail .InvalidJwk }
+            let .Some(ys) = y_opt else { fail .InvalidJwk }
+            let x: Vec<u8> = oidc_b64url_decode(xs)?
+            let y: Vec<u8> = oidc_b64url_decode(ys)?
+            if x.len() != 48u64 || y.len() != 48u64 { fail .InvalidJwk }
+            let point: [u8; 97] = [0u8; 97]
+            point[0] = 4u8
+            for i in 0u64..48u64 {
+                point[1u64 + i] = x[i]
+                point[49u64 + i] = y[i]
+            }
+            return .Some(Jwk { kid: kid_opt, alg: parsed_alg, key: .EcP384 { point } })
+        }
+        return .None
+    }
+
+    // kty == "OKP"
+    if parsed_alg is .Some(pa) {
+        if !(pa is .EdDSA) { return .None }
+    }
+    if bad_crv { fail .InvalidJwk }
+    let .Some(crv) = crv_opt else { fail .InvalidJwk }
+    if crv == "Ed25519" {
+        if parsed_alg is .Some(pa) {
+            if !(pa is .EdDSA) { return .None }
+        }
+        if bad_x { fail .InvalidJwk }
+        let .Some(xs) = x_opt else { fail .InvalidJwk }
+        let x: Vec<u8> = oidc_b64url_decode(xs)?
+        if x.len() != 32u64 { fail .InvalidJwk }
+        let public_key: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            public_key[i] = x[i]
+        }
+        return .Some(Jwk { kid: kid_opt, alg: parsed_alg, key: .Ed25519 { public_key } })
+    }
+    .None
+}
+
+// --- Public OIDC API ---
+
+/// Builds the OpenID Provider Configuration URL per OIDC Discovery 1.0 §4.1: strips at most one
+/// trailing `/` from `issuer` and appends `/.well-known/openid-configuration` (preserving any path
+/// component).
+///
+/// Rejects queries, fragments, userinfo, control/whitespace bytes, empty hosts, and `http://`
+/// unless `allow_insecure_http` is `true`.
+pub fn discovery_url(issuer: str, allow_insecure_http: bool = false) -> str fails { OidcError } {
+    if auth_validate_http_url(issuer, allow_insecure_http, false, false) is .Some(_) {
+        fail .InvalidIssuer
+    }
+    let base: str = if issuer.ends_with("/") {
+        issuer[0u64..issuer.len() - 1u64].clone()
+    } else {
+        issuer.clone()
+    }
+    "${base}/.well-known/openid-configuration"
+}
+
+/// Parses an OIDC Discovery 1.0 document subset strictly, enforcing `options.max_bytes`,
+/// duplicate-key rejection (including Unicode escapes), exact byte-for-byte
+/// `doc.issuer == expected_issuer` (OIDC Discovery §4.3; no trailing-slash normalization), required
+/// non-empty `id_token_signing_alg_values_supported` containing `"RS256"` (OIDC Discovery §3), and
+/// `https://` on all endpoints unless `options.allow_insecure_http` is `true`.
+///
+/// Other mandatory OIDC Discovery §3 fields not represented in [[OidcDiscovery]] (such as
+/// `response_types_supported` and `subject_types_supported`) are outside this subset parser's
+/// contract.
+pub fn parse_discovery(
+    expected_issuer: str,
+    body: [u8],
+    options: DiscoveryOptions = DiscoveryOptions {},
+) -> OidcDiscovery fails { OidcError } {
+    if auth_validate_http_url(expected_issuer, options.allow_insecure_http, false, false) is .Some(_) {
+        fail .InvalidIssuer
+    }
+    if body.len() > options.max_bytes {
+        fail .ResponseTooLarge { max: options.max_bytes, actual: body.len() }
+    }
+    try { parse_discovery_inner(expected_issuer, body, options)? } catch {
+        std.json.Bad { .. } => fail .InvalidDiscovery
+        _ => ?
+    }
+}
+
+priv fn parse_discovery_inner(
+    expected_issuer: str,
+    body: [u8],
+    options: DiscoveryOptions,
+) -> OidcDiscovery fails { OidcError, std.json.Bad } {
+    let p: std.json.Pull = std.json.Pull.with_surrogates(body, .Reject)
+    p.enter_object()?
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tracker: AuthJsonKeyTracker = auth_json_key_tracker(OIDC_MAX_DISCOVERY_FIELDS)
+
+    let issuer_opt: Option<str> = .None
+    let auth_ep_opt: Option<str> = .None
+    let token_ep_opt: Option<str> = .None
+    let jwks_uri_opt: Option<str> = .None
+    let userinfo_opt: Option<str> = .None
+    let saw_signing_algs: bool = false
+    let has_rs256: bool = false
+    let algs: Vec<str> = Vec.new<str>()
+
+    while true {
+        let .Some(key) = auth_json_next_key(mut p, mut scratch)? else { break }
+        let rc: u8 = auth_json_key_insert(mut tracker, key)
+        if rc == 1u8 { fail .DuplicateKey }
+        if rc == 2u8 {
+            fail .ResponseTooLarge { max: OIDC_MAX_DISCOVERY_FIELDS, actual: OIDC_MAX_DISCOVERY_FIELDS + 1u64 }
+        }
+        if key == "issuer" {
+            if !(p.peek_kind()? is .Str) { fail .InvalidDiscovery }
+            issuer_opt = .Some(p.read_str()?)
+        } else if key == "authorization_endpoint" {
+            if !(p.peek_kind()? is .Str) { fail .InvalidDiscovery }
+            auth_ep_opt = .Some(p.read_str()?)
+        } else if key == "token_endpoint" {
+            if !(p.peek_kind()? is .Str) { fail .InvalidDiscovery }
+            token_ep_opt = .Some(p.read_str()?)
+        } else if key == "jwks_uri" {
+            if !(p.peek_kind()? is .Str) { fail .InvalidDiscovery }
+            jwks_uri_opt = .Some(p.read_str()?)
+        } else if key == "userinfo_endpoint" {
+            if !(p.peek_kind()? is .Str) { fail .InvalidDiscovery }
+            userinfo_opt = .Some(p.read_str()?)
+        } else if key == "id_token_signing_alg_values_supported" {
+            if !(p.peek_kind()? is .Array) { fail .InvalidDiscovery }
+            saw_signing_algs = true
+            p.enter_array()?
+            while true {
+                let .Some(ek) = p.next_elem_kind()? else { break }
+                if algs.len() >= OIDC_MAX_ALG_VALUES || !(ek is .Str) { fail .InvalidDiscovery }
+                let a: str = p.read_str()?
+                if a.is_empty() || auth_has_control(a) { fail .InvalidDiscovery }
+                if a == "RS256" { has_rs256 = true }
+                algs.push(move a)
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !p.at_end() { fail .InvalidDiscovery }
+
+    let .Some(issuer) = issuer_opt else { fail .InvalidDiscovery }
+    let .Some(authorization_endpoint) = auth_ep_opt else { fail .InvalidDiscovery }
+    let .Some(token_endpoint) = token_ep_opt else { fail .InvalidDiscovery }
+    let .Some(jwks_uri) = jwks_uri_opt else { fail .InvalidDiscovery }
+    if !saw_signing_algs || algs.is_empty() || !has_rs256 { fail .InvalidDiscovery }
+
+    if issuer != expected_issuer { fail .IssuerMismatch }
+    if auth_validate_http_url(authorization_endpoint, options.allow_insecure_http, true, false) is .Some(_) {
+        fail .InvalidUrl
+    }
+    if auth_validate_http_url(token_endpoint, options.allow_insecure_http, true, false) is .Some(_) {
+        fail .InvalidUrl
+    }
+    if auth_validate_http_url(jwks_uri, options.allow_insecure_http, true, false) is .Some(_) {
+        fail .InvalidUrl
+    }
+    if userinfo_opt is .Some(ref_u) {
+        if auth_validate_http_url(ref_u, options.allow_insecure_http, true, false) is .Some(_) {
+            fail .InvalidUrl
+        }
+    }
+    OidcDiscovery {
+        issuer,
+        authorization_endpoint,
+        token_endpoint,
+        jwks_uri,
+        userinfo_endpoint: userinfo_opt,
+        id_token_signing_alg_values_supported: algs,
+    }
+}
+
+/// Parses a JWKS document (RFC 7517) structurally, skipping symmetric (`kty: "oct"`), non-signing
+/// (`use != "sig"` or `key_ops` lacking `"verify"`), unknown `kty`, unsupported curves (such as
+/// `P-521` or `Ed448`), unsupported `alg` (such as `HS256` or `none`), and mismatched `kty`/`alg`
+/// entries.
+///
+/// Fails [[OidcError.TooManyKeys]] if the raw `keys` array exceeds `options.max_keys` (counting
+/// skipped entries), and fails [[OidcError.InvalidJwk]] on duplicate JSON keys, private-key fields
+/// on recognized asymmetric key types (`RSA`, `EC`, `OKP`, even when skipped by `use`/`key_ops`/
+/// `alg`), duplicate `key_ops` or `use`/`key_ops` conflicts (RFC 7517 §4.3), malformed strict
+/// unpadded base64url, leading zero bytes in RSA Base64urlUInt (`n`/`e`), RSA keys outside
+/// `2048..=8192` bits or odd `65537 <= e < 2^33`, or wrong-length EC/Ed25519 coordinates.
+///
+/// Does not perform EC on-curve/subgroup validation; `verify_sig` must validate public keys.
+pub fn parse_jwks(body: [u8], options: JwksOptions = JwksOptions {}) -> Jwks fails { OidcError } {
+    if body.len() > options.max_bytes {
+        fail .ResponseTooLarge { max: options.max_bytes, actual: body.len() }
+    }
+    try { parse_jwks_inner(body, options)? } catch {
+        std.json.Bad { .. } => fail .InvalidJwks
+        _ => ?
+    }
+}
+
+priv fn parse_jwks_inner(body: [u8], options: JwksOptions) -> Jwks fails { OidcError, std.json.Bad } {
+    let p: std.json.Pull = std.json.Pull.with_surrogates(body, .Reject)
+    p.enter_object()?
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    let tracker: AuthJsonKeyTracker = auth_json_key_tracker(OIDC_MAX_JWKS_TOP_FIELDS)
+    let saw_keys: bool = false
+    let keys: Vec<Jwk> = Vec.new<Jwk>()
+
+    while true {
+        let .Some(key) = auth_json_next_key(mut p, mut scratch)? else { break }
+        let rc: u8 = auth_json_key_insert(mut tracker, key)
+        if rc == 1u8 { fail .DuplicateKey }
+        if rc == 2u8 {
+            fail .ResponseTooLarge { max: OIDC_MAX_JWKS_TOP_FIELDS, actual: OIDC_MAX_JWKS_TOP_FIELDS + 1u64 }
+        }
+        if key == "keys" {
+            if !(p.peek_kind()? is .Array) { fail .InvalidJwks }
+            saw_keys = true
+            p.enter_array()?
+            let total: u64 = 0u64
+            while true {
+                let .Some(_) = p.next_elem_kind()? else { break }
+                total += 1u64
+                if total > options.max_keys {
+                    fail .TooManyKeys { max: options.max_keys, actual: total }
+                }
+                if oidc_parse_one_jwk(mut p)? is .Some(jwk) {
+                    keys.push(move jwk)
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !p.at_end() || !saw_keys { fail .InvalidJwks }
+    Jwks { keys }
+}
+
+/// Verifies an OIDC ID token using `pkg/jwt.verify_with` and a caller-supplied asymmetric
+/// signature verifier callback `verify_sig(jwk, alg, signing_input, sig_bytes)`.
+///
+/// The `verify_sig` callback must use a strict cryptographic public-key importer and verifier
+/// (including EC on-curve/subgroup validation and Ed25519 key checks; [[parse_jwks]] checks
+/// structure only).
+///
+/// Enforces:
+/// - Non-empty `validation.allowed_algorithms` (asymmetric only; `none` and `HS*` rejected;
+///   passes `jwt.AlgorithmSet.empty()` to `jwt.verify_with`).
+/// - Rejects `crit`, `b64`, `zip`, `enc`, `cty`, `jwk`, `jku`, `x5u`, and `x5c` header parameters
+///   (including Unicode-escaped header keys). `x5t` and `x5t#S256` remain permitted.
+/// - Strict key selection: if `kid` is present, matches only keys with equal `kid` (never falls
+///   back to un-`kid`ed keys); if `kid` is absent, requires **exactly one** compatible key;
+///   multiple compatible matches fail [[OidcError.AmbiguousKey]]; an unpinned RSA key (`alg: .None`)
+///   is accepted only when `allowed_algorithms` permits at most one RSA algorithm (RFC 8725 §3.1).
+/// - Exact decoded signature length before calling `verify_sig` (`64` for `EdDSA`/`ES256`,
+///   `96` for `ES384`, `n.len()` for `RS*`/`PS*`). `ES256`/`ES384` signatures are raw IEEE P1363
+///   `r || s`, not ASN.1 DER.
+/// - Verify-before-decode payload handling, duplicate-key rejection (including Unicode escapes),
+///   and OIDC Core §2/§3.1.3.7/§3.1.3.8 claims: exact `iss`, non-empty printable-ASCII `sub`
+///   (`<= 255` bytes), `exp`, `nbf`, `iat`, `aud` containing `client_id` with every additional
+///   audience in `validation.trusted_additional_audiences`, `azp == client_id` (required when
+///   `aud.len() > 1`, verified whenever present), constant-time `nonce`, constant-time `at_hash`
+///   (SHA-256/384/512; `EdDSA` uses SHA-512), and overflow-safe `max_auth_age_secs`.
+pub fn verify_id_token_with(
+    token: str,
+    jwks: Jwks,
+    validation: IdTokenValidation,
+    verify_sig: (Jwk, JwsAlg, [u8], [u8]) -> bool,
+) -> IdToken fails { OidcError } {
+    if validation.allowed_algorithms.is_empty() { fail .EmptyAlgorithmPolicy }
+    if auth_validate_http_url(validation.issuer, true, false, false) is .Some(_) {
+        fail .InvalidIssuer
+    }
+    if validation.client_id.is_empty() { fail .InvalidConfig }
+    for i in 0u64..validation.trusted_additional_audiences.len() {
+        if validation.trusted_additional_audiences[i].is_empty() { fail .InvalidConfig }
+    }
+    if validation.nonce is .Some(n) {
+        if n.expose().is_empty() { fail .InvalidConfig }
+    }
+    if validation.require_at_hash && validation.access_token is .None { fail .InvalidConfig }
+    if validation.access_token is .Some(at) {
+        if at.expose().is_empty() { fail .InvalidConfig }
+    }
+
+    let allowed_algs: Vec<str> = oidc_alg_set_to_vec(validation.allowed_algorithms)
+    let max_sig_bytes: u64 = oidc_max_sig_bytes(validation.allowed_algorithms)
+    let jwt_val: jwt.Validation = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.empty(),
+        now: validation.now,
+        leeway: validation.leeway,
+        require_exp: true,
+        require_iat: validation.require_iat,
+        require_iss: true,
+        require_sub: true,
+        require_aud: true,
+        reject_future_iat: validation.reject_future_iat,
+        issuer: .Some(validation.issuer.clone()),
+        audience: .Some(validation.client_id.clone()),
+        required_typ: match validation.required_typ {
+            .Some(t) => .Some(t.clone()),
+            .None => .None,
+        },
+        limits: validation.limits,
+    }
+
+    let cb_err: Option<OidcError> = .None
+    let raw_tok: jwt.RawToken = try {
+        jwt.verify_with(token, allowed_algs.view_of(), jwt_val, max_sig_bytes) { hdr, signing_input, sig_bytes =>
+            if hdr.cty is .Some(_) {
+                cb_err = .Some(.UnsupportedHeader)
+                return false
+            }
+            if validation.required_typ is .None {
+                if hdr.typ is .Some(actual_typ) {
+                    if !oidc_typ_is_jwt(actual_typ) {
+                        cb_err = .Some(.UnsupportedHeader)
+                        return false
+                    }
+                }
+            }
+            let .Some(dot1) = signing_input.find_byte_opt('.') else {
+                cb_err = .Some(.InvalidToken)
+                return false
+            }
+            if oidc_header_has_forbidden_key(signing_input[0..dot1], validation.limits.max_header_bytes) {
+                cb_err = .Some(.UnsupportedHeader)
+                return false
+            }
+            let .Some(alg) = JwsAlg.parse(hdr.alg) else {
+                cb_err = .Some(.UnsupportedAlgorithm)
+                return false
+            }
+            if !validation.allowed_algorithms.contains(alg) {
+                cb_err = .Some(.UnsupportedAlgorithm)
+                return false
+            }
+
+            let matched_idx: Option<u64> = .None
+            let saw_kid_mismatch: bool = false
+            for i in 0u64..jwks.keys.len() {
+                let kid_ok: bool = match hdr.kid {
+                    .Some(hk) => match jwks.keys[i].kid {
+                        .Some(jk) => jk == hk,
+                        .None => false,
+                    },
+                    .None => true,
+                }
+                if !kid_ok { continue }
+                if oidc_jwk_compatible(jwks.keys[i], alg, validation.allowed_algorithms) {
+                    if matched_idx is .Some(_) {
+                        cb_err = .Some(.AmbiguousKey)
+                        return false
+                    }
+                    matched_idx = .Some(i)
+                } else if hdr.kid is .Some(_) || oidc_key_matches_alg(jwks.keys[i].key, alg) {
+                    saw_kid_mismatch = true
+                }
+            }
+
+            let .Some(idx) = matched_idx else {
+                cb_err = .Some(if saw_kid_mismatch { .KeyAlgorithmMismatch } else { .KeyNotFound })
+                return false
+            }
+            if !oidc_jwk_key_valid(jwks.keys[idx].key) {
+                cb_err = .Some(.InvalidJwk)
+                return false
+            }
+            if oidc_rsa_has_conflicting_pin(jwks, jwks.keys[idx].key, alg) {
+                cb_err = .Some(.KeyAlgorithmMismatch)
+                return false
+            }
+            let want_sig_len: u64 = oidc_expected_sig_len(jwks.keys[idx].key, alg)
+            if sig_bytes.len() != want_sig_len {
+                return false
+            }
+            verify_sig(jwks.keys[idx], alg, signing_input, sig_bytes)
+        }?
+    } catch {
+        err => {
+            if err is .InvalidSignature {
+                if cb_err is .Some(ce) { fail ce }
+            }
+            fail oidc_map_jwt_error(err)
+        }
+    }
+
+    let .Some(alg) = JwsAlg.parse(raw_tok.header.alg) else { fail .UnsupportedAlgorithm }
+    let sub: str = match raw_tok.claims.sub {
+        .Some(s) => s.clone(),
+        .None => fail .MissingClaim,
+    }
+    if sub.is_empty() { fail .EmptySubject }
+    let sb: [u8] = sub
+    if sb.len() > OIDC_MAX_SUB_BYTES { fail .InvalidClaim }
+    for i in 0u64..sb.len() {
+        if sb[i] < 32u8 || sb[i] > 126u8 { fail .InvalidClaim }
+    }
+
+    let extra: OidcExtraClaims = oidc_extract_extra_claims(raw_tok.payload_json)?
+
+    match raw_tok.claims.aud {
+        .Some(aud) => {
+            if !aud.contains(validation.client_id) { fail .InvalidAudience }
+            if aud is .Many(xs) {
+                for i in 0u64..xs.len() {
+                    let entry: str = xs[i]
+                    if entry != validation.client_id
+                        && !validation.trusted_additional_audiences.contains(entry)
+                    {
+                        fail .InvalidAudience
+                    }
+                }
+            }
+            if aud.len() > 1u64 && extra.azp is .None { fail .MissingAuthorizedParty }
+        }
+        .None => fail .MissingClaim,
+    }
+    if extra.azp is .Some(actual_azp) {
+        if actual_azp != validation.client_id { fail .InvalidAuthorizedParty }
+    }
+
+    if validation.nonce is .Some(expected_nonce) {
+        let .Some(actual_nonce) = extra.nonce else { fail .InvalidNonce }
+        if !expected_nonce.eq_str(actual_nonce) { fail .InvalidNonce }
+    }
+
+    if validation.require_at_hash && extra.at_hash is .None { fail .MissingAtHash }
+    if validation.access_token is .Some(at) {
+        if extra.at_hash is .Some(actual_at_hash) {
+            let expected_buf: [u8; 43] = [0u8; 43]
+            defer std.mem.volatile_zero(mut expected_buf)
+            let at_s: view str = at.expose()
+            let at_b: [u8] = at_s
+            let expected_len: u64 = oidc_compute_at_hash_into(at_b, alg, mut expected_buf)
+            let actual_b: [u8] = actual_at_hash
+            if actual_b.len() != expected_len
+                || !std.crypto.ct_eq_fixed(actual_b, expected_buf[0..expected_len])
+            {
+                fail .InvalidAtHash
+            }
+        }
+    }
+
+    if validation.max_auth_age_secs is .Some(max_age) {
+        let .Some(at_ts) = extra.auth_time else { fail .MissingAuthTime }
+        if at_ts > validation.now {
+            if at_ts.wrapping_sub(validation.now).to_u64() > validation.leeway {
+                fail .AuthTimeInFuture
+            }
+        } else {
+            let age: u64 = validation.now.wrapping_sub(at_ts).to_u64()
+            let limit: u64 = max_age.saturating_add(validation.leeway)
+            if age > limit { fail .AuthTooOld }
+        }
+    }
+
+    IdToken {
+        header: raw_tok.header,
+        claims: raw_tok.claims,
+        sub,
+        nonce: extra.nonce,
+        azp: extra.azp,
+        at_hash: extra.at_hash,
+        auth_time: extra.auth_time,
+        payload_json: raw_tok.payload_json,
+    }
+}
