@@ -1,0 +1,379 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Pure-Blood HMAC-SHA-256 signed double-submit CSRF tokens (32-byte CSPRNG nonce, optional
+/// session binding, key-ring rotation) and `Sec-Fetch-Site` Fetch Metadata validation.
+/// Zero `unsafe`, zero FFI; requires only `std.sys.Random` for key and token generation.
+///
+/// Token wire format (87 ASCII bytes): `base64url_nopad(nonce[32]) || "." || base64url_nopad(tag[32])`.
+/// MAC input: `"blood-csrf-v1\0" || tag_byte || [u64_be(sid.len) || sid] || nonce[32]`, where
+/// `tag_byte` is `0x00` for `.None` and `0x01` for `.Some(sid)` so unbound tokens cannot collide
+/// with `.Some("")`.
+///
+/// Tests: `csrf_tests.blood`.
+namespace auth;
+
+/// Minimum CSRF HMAC key length in bytes (256 bits).
+pub const CSRF_MIN_KEY_LEN: u64 = 32
+
+/// Length in bytes of the random per-token nonce (256 bits).
+pub const CSRF_NONCE_LEN: u64 = 32
+
+/// Exact ASCII length of an encoded CSRF token (`43 + 1 + 43`).
+pub const CSRF_TOKEN_LEN: u64 = 87
+
+/// Length in bytes of one unpadded base64url-encoded 32-byte segment.
+priv const CSRF_SEG_LEN: u64 = 43
+
+/// Domain-separation prefix `"blood-csrf-v1\0"` (14 bytes).
+priv const CSRF_DOMAIN: [u8; 14] = [
+    98u8, 108u8, 111u8, 111u8, 100u8, 45u8, 99u8, 115u8, 114u8, 102u8, 45u8, 118u8, 49u8, 0u8,
+]
+
+/// Errors returned by CSRF key, token, and Fetch Metadata helpers.
+@derive(std.Eq, std.Show, Copy)
+pub enum CsrfError {
+    /// Key material is shorter than [[CSRF_MIN_KEY_LEN]] (32 bytes).
+    KeyTooShort { min: u64, actual: u64 },
+    /// The signing key (or every key in the ring during verification) has been wiped.
+    KeyWiped,
+    /// Operating-system entropy source failed.
+    EntropyFailed,
+    /// Reserved for HTTP adapter when the CSRF cookie is absent.
+    MissingCookie,
+    /// Reserved for HTTP adapter when the submitted CSRF token is absent.
+    MissingToken,
+    /// Reserved for HTTP adapter when the cookie and submitted token do not match.
+    TokenMismatch,
+    /// Reserved for HTTP adapter when a CSRF token or duplicate cookie header is invalid.
+    InvalidToken,
+    /// Unsafe request failed `Sec-Fetch-Site` Fetch Metadata validation.
+    CrossSiteForbidden,
+}
+
+/// Pre-keyed HMAC-SHA-256 CSRF signing key.
+///
+/// Intentionally non-`Copy` and does not implement `std.Eq`. `std.Show` prints `"CsrfKey"`.
+/// Call [[CsrfKey.wipe]] (or use `std.crypto.Wipe`) to erase key material in place.
+pub struct CsrfKey {
+    priv mac: std.crypto.HmacSha256
+    priv wiped: bool
+}
+
+/// Constructs a [[CsrfKey]] from raw key bytes. Fails [[CsrfError.KeyTooShort]] if shorter than 32 bytes.
+pub fn CsrfKey.from_bytes(secret: [u8]) -> CsrfKey fails { CsrfError } {
+    if secret.len() < CSRF_MIN_KEY_LEN {
+        fail .KeyTooShort { min: CSRF_MIN_KEY_LEN, actual: secret.len() }
+    }
+    CsrfKey { mac: std.crypto.HmacSha256.new(secret), wiped: false }
+}
+
+/// Generates a fresh 32-byte [[CsrfKey]] from `std.sys.Random`.
+pub fn CsrfKey.generate() -> CsrfKey needs { std.sys.Random } fails { CsrfError } {
+    let secret: Vec<u8> = std.sys.Random.bytes(CSRF_MIN_KEY_LEN) catch {
+        std.os.Errno { .. } => fail .EntropyFailed
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut secret)
+    if secret.len() != CSRF_MIN_KEY_LEN { fail .EntropyFailed }
+    CsrfKey { mac: std.crypto.HmacSha256.new(secret.view_of()), wiped: false }
+}
+
+/// Overwrites both inner and outer HMAC-SHA-256 key states in place and marks `k` wiped.
+@inline
+pub fn CsrfKey.wipe(mut k: CsrfKey) {
+    k.mac.wipe()
+    k.wiped = true
+}
+
+/// Whether `k` has been wiped.
+@inline
+pub fn CsrfKey.is_wiped(k: CsrfKey) -> bool {
+    k.wiped || k.mac.is_wiped()
+}
+
+impl std.Show for CsrfKey {
+    fn show(_x: Self, mut s: str) { s.push("CsrfKey") }
+}
+
+impl std.crypto.Wipe for CsrfKey {
+    @inline fn wipe_in_place(mut x: Self) { x.wipe() }
+    @inline fn wipe_blank() -> Self {
+        CsrfKey { mac: std.crypto.Wipe.wipe_blank(), wiped: true }
+    }
+    @inline fn wipe_transfer(mut src: Self, mut dst: Self) {
+        std.crypto.Wipe.wipe_transfer(mut src.mac, mut dst.mac)
+        dst.wiped = src.wiped
+        src.wiped = true
+    }
+}
+
+/// Active CSRF signing key plus zero or more previous keys accepted during rotation.
+///
+/// Intentionally non-`Copy` and does not implement `std.Eq`. `std.Show` prints `"CsrfKeyRing"`.
+pub struct CsrfKeyRing {
+    priv current: CsrfKey
+    priv previous: Vec<CsrfKey>
+}
+
+/// Creates a key ring containing only `current`.
+pub fn CsrfKeyRing.new(move current: CsrfKey) -> CsrfKeyRing {
+    CsrfKeyRing { current, previous: Vec.new<CsrfKey>() }
+}
+
+/// Appends `key` as a previous verification-only key for rotation.
+pub fn CsrfKeyRing.with_previous(move ring: CsrfKeyRing, move key: CsrfKey) -> CsrfKeyRing {
+    ring.previous.push(move key)
+    ring
+}
+
+/// Wipes the current key and every previous key in place.
+pub fn CsrfKeyRing.wipe(mut ring: CsrfKeyRing) {
+    ring.current.wipe()
+    for k in mut ring.previous {
+        k.wipe()
+    }
+}
+
+impl std.Show for CsrfKeyRing {
+    fn show(_x: Self, mut s: str) { s.push("CsrfKeyRing") }
+}
+
+impl std.crypto.Wipe for CsrfKeyRing {
+    @inline fn wipe_in_place(mut x: Self) { x.wipe() }
+    @inline fn wipe_blank() -> Self {
+        CsrfKeyRing { current: std.crypto.Wipe.wipe_blank(), previous: Vec.new<CsrfKey>() }
+    }
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        dst.wipe()
+        std.crypto.Wipe.wipe_transfer(mut src.current, mut dst.current)
+        dst.previous = std.mem.replace(mut src.previous, Vec.new<CsrfKey>())
+    }
+}
+
+/// Encoded signed CSRF token wrapped in `std.Redacted<str>` (`Show` prints `"<REDACTED>"`, no `Eq`).
+///
+/// Intentionally does not implement `std.crypto.Wipe`: `str` values are immutable and not `Wipe`
+/// in Blood, so `CsrfToken` uses `std.Redacted<str>` for log/display redaction matching the API spec.
+pub struct CsrfToken {
+    priv raw: std.Redacted<str>
+}
+
+/// Borrows the raw 87-byte encoded token string for placement in a cookie, header, or form field.
+@inline
+pub fn CsrfToken.expose(t: CsrfToken) -> view str from { t } {
+    t.raw.expose()
+}
+
+impl std.Show for CsrfToken {
+    fn show(_x: Self, mut s: str) { s.push("<REDACTED>") }
+}
+
+/// Computes `HMAC-SHA256(key, "blood-csrf-v1\0" || tag_byte || [u64_be(sid.len) || sid] || nonce)`.
+priv fn csrf_compute_mac(key: CsrfKey, session_id: Option<str>, nonce: [u8; 32], mut out: [u8; 32])
+    requires !key.is_wiped() {
+    let m: std.crypto.HmacSha256 = key.mac.fork()
+    defer m.wipe()
+    m.update(CSRF_DOMAIN)
+    match session_id {
+        .None => {
+            let tag_byte: [u8; 1] = [0u8]
+            m.update(tag_byte)
+        }
+        .Some(sid) => {
+            let tag_byte: [u8; 1] = [1u8]
+            let len_buf: [u8; 8] = [0u8; 8]
+            std.bytes.store_u64_be_slice(mut len_buf, 0, sid.len())
+            m.update(tag_byte)
+            m.update(len_buf)
+            m.update(sid)
+        }
+    }
+    m.update(nonce)
+    m.finish_into_wipe(mut out)
+}
+
+/// Generates a new signed 87-byte CSRF token using `keys`'s current key, optionally bound to
+/// `session_id`.
+///
+/// Authenticated applications should pass `.Some(session_id)` (with an unpredictable, rotated
+/// session identifier). Unbound (`.None`) tokens are transferable between sessions sharing the
+/// same key if an attacker can inject or shadow cookies. Use host-only `__Host-` cookies
+/// (`Secure`, `Path=/`, no `Domain`), and require HTTP adapters to verify there is strictly one
+/// occurrence of the expected CSRF cookie name across all `Cookie` headers (including repeated
+/// names within a single header) before selecting a value.
+///
+/// Fails [[CsrfError.KeyWiped]] if the current key has been wiped (before requesting entropy).
+pub fn csrf_generate(keys: CsrfKeyRing, session_id: Option<str> = .None) -> CsrfToken
+    needs { std.sys.Random } fails { CsrfError } {
+    if keys.current.is_wiped() { fail .KeyWiped }
+    let rand_vec: Vec<u8> = std.sys.Random.bytes(CSRF_NONCE_LEN) catch {
+        std.os.Errno { .. } => fail .EntropyFailed
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut rand_vec)
+    if rand_vec.len() != CSRF_NONCE_LEN { fail .EntropyFailed }
+
+    let nonce: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut nonce)
+    for i in 0u64..CSRF_NONCE_LEN {
+        nonce[i] = rand_vec[i]
+    }
+
+    let tag: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut tag)
+    csrf_compute_mac(keys.current, session_id, nonce, mut tag)
+
+    let encoded: [u8; 87] = [0u8; 87]
+    defer std.mem.volatile_zero(mut encoded)
+    let _ = std.enc.base64_encode_into(nonce, .UrlNoPad, mut encoded[0..CSRF_SEG_LEN])
+    encoded[CSRF_SEG_LEN] = 46u8
+    let _ = std.enc.base64_encode_into(tag, .UrlNoPad, mut encoded[CSRF_SEG_LEN + 1..CSRF_TOKEN_LEN])
+    let tok: str = std.text.from_utf8_slice(encoded) catch {
+        std.Malformed { .. } => fail .InvalidToken
+    }
+    CsrfToken { raw: std.Redacted.new(move tok) }
+}
+
+/// Verifies a signed double-submit CSRF token pair against `keys` and optional `session_id`.
+///
+/// Pass the same `.Some(session_id)` used at generation for authenticated routes; see
+/// [[csrf_generate]] for the cookie-isolation requirements of unbound (`.None`) mode.
+///
+/// Fails [[CsrfError.KeyWiped]] if every key in `keys` is wiped. Otherwise verifies exact 87-byte
+/// length, compares `cookie_token` and `submitted_token` with `std.crypto.ct_eq_fixed`, strictly
+/// decodes the `UrlNoPad` nonce and tag, and checks `current` plus every non-wiped `previous` key
+/// without short-circuiting.
+pub fn csrf_verify(
+    keys: CsrfKeyRing,
+    cookie_token: str,
+    submitted_token: str,
+    session_id: Option<str> = .None,
+) -> bool fails { CsrfError } {
+    let has_active: bool = !keys.current.is_wiped()
+    for i in 0u64..keys.previous.len() {
+        if !keys.previous[i].is_wiped() { has_active = true }
+    }
+    if !has_active { fail .KeyWiped }
+
+    if cookie_token.len() != CSRF_TOKEN_LEN || submitted_token.len() != CSRF_TOKEN_LEN {
+        return false
+    }
+    if !std.crypto.ct_eq_fixed(cookie_token, submitted_token) {
+        return false
+    }
+
+    let bytes: [u8] = cookie_token
+    if bytes[CSRF_SEG_LEN] != 46u8 { return false }
+
+    let nonce: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut nonce)
+    let nonce_len: u64 = std.enc.base64_decode_into(bytes[0..CSRF_SEG_LEN], .UrlNoPad, mut nonce) catch {
+        std.Malformed { .. } => return false
+    }
+    if nonce_len != CSRF_NONCE_LEN { return false }
+
+    let tag: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut tag)
+    let tag_len: u64 = std.enc.base64_decode_into(bytes[CSRF_SEG_LEN + 1..CSRF_TOKEN_LEN], .UrlNoPad, mut tag) catch {
+        std.Malformed { .. } => return false
+    }
+    if tag_len != 32 { return false }
+
+    let expected: [u8; 32] = [0u8; 32]
+    defer std.mem.volatile_zero(mut expected)
+    let matched: u64 = 0
+    if !keys.current.is_wiped() {
+        csrf_compute_mac(keys.current, session_id, nonce, mut expected)
+        let ok: u64 = if std.crypto.ct_eq_fixed(expected, tag) { 1u64 } else { 0u64 }
+        matched = (matched | ok.black_box()).black_box()
+    }
+    for i in 0u64..keys.previous.len() {
+        if !keys.previous[i].is_wiped() {
+            csrf_compute_mac(keys.previous[i], session_id, nonce, mut expected)
+            let ok: u64 = if std.crypto.ct_eq_fixed(expected, tag) { 1u64 } else { 0u64 }
+            matched = (matched | ok.black_box()).black_box()
+        }
+    }
+    std.crypto.ct_is_zero_u64(matched) == 0u64
+}
+
+/// Parsed value of the `Sec-Fetch-Site` Fetch Metadata header.
+@derive(std.Eq, std.Show, Copy)
+pub enum FetchSite {
+    SameOrigin,
+    SameSite,
+    CrossSite,
+    None,
+    Missing,
+    Unknown,
+}
+
+/// Policy controlling which `Sec-Fetch-Site` values pass [[check_fetch_metadata]] on unsafe methods.
+@derive(std.Eq, std.Show, Copy)
+pub struct FetchMetadataPolicy {
+    /// Allow `same-site` requests (default `false`).
+    pub allow_same_site: bool = false
+    /// Allow requests omitting `Sec-Fetch-Site` (default `true`, for non-browser or older clients).
+    pub allow_missing: bool = true
+}
+
+/// Strict policy disallowing both `same-site` and missing `Sec-Fetch-Site` headers.
+@inline
+pub fn FetchMetadataPolicy.strict() -> FetchMetadataPolicy {
+    FetchMetadataPolicy { allow_same_site: false, allow_missing: false }
+}
+
+/// Whether `method` is an HTTP safe method per RFC 9110 §9.2.1 (exact uppercase `GET`, `HEAD`,
+/// `OPTIONS`, or `TRACE`).
+pub fn is_safe_method(method: str) -> bool {
+    method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "TRACE"
+}
+
+/// Parses a `Sec-Fetch-Site` header value after trimming HTTP optional whitespace (`SP` / `HTAB`).
+///
+/// Matches exact lowercase RFC 8941 structured-field tokens (`same-origin`, `same-site`,
+/// `cross-site`, `none`). `.None` yields [[FetchSite.Missing]]; any other value (including empty,
+/// uppercase, or newline-containing strings) yields [[FetchSite.Unknown]].
+pub fn parse_fetch_site(header: Option<str>) -> FetchSite {
+    let .Some(raw) = header else { return .Missing }
+    let bytes: [u8] = raw
+    let lo: u64 = 0
+    let hi: u64 = bytes.len()
+    while lo < hi && (bytes[lo] == 32u8 || bytes[lo] == 9u8) {
+        lo += 1
+    }
+    while hi > lo && (bytes[hi - 1] == 32u8 || bytes[hi - 1] == 9u8) {
+        hi -= 1
+    }
+    let trimmed: [u8] = bytes[lo..hi]
+    if slice_eq(trimmed, "same-origin") { return .SameOrigin }
+    if slice_eq(trimmed, "same-site") { return .SameSite }
+    if slice_eq(trimmed, "cross-site") { return .CrossSite }
+    if slice_eq(trimmed, "none") { return .None }
+    .Unknown
+}
+
+/// Validates a request's `Sec-Fetch-Site` header against `policy`.
+///
+/// Safe methods ([[is_safe_method]]) always pass. Unsafe methods allow `same-origin` and `none`
+/// (direct user-initiated navigation), allow `same-site` only when `policy.allow_same_site` is
+/// `true`, allow missing headers only when `policy.allow_missing` is `true`, and reject
+/// `cross-site` and `unknown` with [[CsrfError.CrossSiteForbidden]].
+pub fn check_fetch_metadata(
+    method: str,
+    sec_fetch_site: Option<str>,
+    policy: FetchMetadataPolicy = FetchMetadataPolicy {},
+) fails { CsrfError } {
+    if is_safe_method(method) { return }
+    match parse_fetch_site(sec_fetch_site) {
+        .SameOrigin => {}
+        .None => {}
+        .SameSite => {
+            if !policy.allow_same_site { fail .CrossSiteForbidden }
+        }
+        .Missing => {
+            if !policy.allow_missing { fail .CrossSiteForbidden }
+        }
+        .CrossSite => fail .CrossSiteForbidden
+        .Unknown => fail .CrossSiteForbidden
+    }
+}
