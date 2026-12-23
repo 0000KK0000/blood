@@ -258,9 +258,9 @@ notes="$tmp/notes.md"
   printf -- '- `%s` (SHA-256 `%s`)\n' "$api_sigs_name" "$api_sigs_sha"
   printf -- '- `%s` (SHA-256 `%s`)\n' "$sums_name" "$combined_digest"
   if [ "$include_windows" = true ]; then
-    printf '\n*(Windows x86_64 is experimental in 0.x and was staged from a verified `.github/workflows/windows.yml` cold-bootstrap run at this commit.)*\n'
+    printf '\n*(Windows x86_64 is experimental in 0.x and was built and verified via `.github/workflows/windows.yml` cold-bootstrap in this release run.)*\n'
   else
-    printf '\n*(Windows x86_64 is experimental in 0.x and is not included in this release; under immutable releases, pass `include_windows=true` with a verified `.github/workflows/windows.yml` `windows_artifact_run` before publishing.)*\n'
+    printf '\n*(Windows x86_64 is experimental in 0.x and was omitted from this release via `include_windows=false`.)*\n'
   fi
 } > "$notes"
 

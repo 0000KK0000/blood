@@ -26,8 +26,7 @@ publish=${INPUT_PUBLISH:-false}
 input_tag=${INPUT_TAG:-}
 open_seed_pr=${INPUT_OPEN_SEED_PR:-true}
 include_linux_arm64=${INPUT_INCLUDE_LINUX_ARM64:-true}
-include_windows=${INPUT_INCLUDE_WINDOWS:-false}
-windows_run=${INPUT_WINDOWS_ARTIFACT_RUN:-}
+include_windows=${INPUT_INCLUDE_WINDOWS:-true}
 input_release_sha=${INPUT_RELEASE_SHA:-}
 
 case "$publish" in
@@ -58,11 +57,11 @@ base_sha=${GITHUB_SHA:-$(git -C "$root" rev-parse --verify HEAD 2>/dev/null || t
 is_git_sha "$base_sha" || die "Could not resolve base commit SHA ('$base_sha')."
 target_sha=${input_release_sha:-$base_sha}
 
-if [ "$publish" = true ] || [ "$include_windows" = true ] || [ "$target_sha" != "$base_sha" ]; then
+if [ "$publish" = true ] || [ "$target_sha" != "$base_sha" ]; then
   repo=${GITHUB_REPOSITORY:-}
   [[ "$repo" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] ||
     die "Invalid or missing GITHUB_REPOSITORY: '$repo'."
-  [ -n "${GH_TOKEN:-}" ] || die "GH_TOKEN is required when publish=true, include_windows=true, or release_sha is set."
+  [ -n "${GH_TOKEN:-}" ] || die "GH_TOKEN is required when publish=true or release_sha is set."
 fi
 
 if [ "$target_sha" != "$base_sha" ]; then
@@ -131,24 +130,6 @@ else
   open_seed_pr=false
 fi
 
-if [ "$include_windows" = true ]; then
-  [ "$event" = workflow_dispatch ] ||
-    die "include_windows requires workflow_dispatch (got '$event')."
-  [ -n "$windows_run" ] ||
-    die "Set 'windows_artifact_run' to a successful windows.yml cold_bootstrap run ID at this commit when include_windows=true."
-  is_run_id "$windows_run" ||
-    die "Invalid windows_artifact_run: '$windows_run' (expected a positive numeric Actions run ID)."
-  expected_branch=""
-  if [ "$publish" = true ] || [ "$ref" = refs/heads/dev ] || [ "$ref" = refs/heads/production ]; then
-    expected_branch=${ref#refs/heads/}
-  fi
-  verify_windows_artifact_run "$repo" "$windows_run" "$target_sha" "$expected_branch"
-else
-  if [ -n "$windows_run" ]; then
-    die "The 'windows_artifact_run' input ('$windows_run') is only valid when include_windows=true; leave it empty otherwise."
-  fi
-fi
-
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   {
     echo "version=$version"
@@ -159,11 +140,10 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
     echo "open_seed_pr=$open_seed_pr"
     echo "include_linux_arm64=$include_linux_arm64"
     echo "include_windows=$include_windows"
-    echo "windows_artifact_run=$windows_run"
   } >> "$GITHUB_OUTPUT"
 fi
 
-echo "plan: version=$version tag=$expected_tag prev_tag=$prev_tag release_sha=$target_sha publish=$publish open_seed_pr=$open_seed_pr include_linux_arm64=$include_linux_arm64 include_windows=$include_windows windows_artifact_run=${windows_run:-none}"
+echo "plan: version=$version tag=$expected_tag prev_tag=$prev_tag release_sha=$target_sha publish=$publish open_seed_pr=$open_seed_pr include_linux_arm64=$include_linux_arm64 include_windows=$include_windows"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   {
     echo "### Compiler release plan"
@@ -173,10 +153,6 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     echo "- Mode: \`$([ "$publish" = true ] && echo publish || echo check)\`"
     echo "- Open seed-bump PR: \`$open_seed_pr\`"
     echo "- Linux arm64: \`$include_linux_arm64\`"
-    if [ "$include_windows" = true ]; then
-      echo "- Windows x86_64 (experimental in 0.x): \`true\` (run \`$windows_run\`)"
-    else
-      echo "- Windows x86_64 (experimental in 0.x): \`false\`"
-    fi
+    echo "- Windows x86_64 (experimental in 0.x): \`$include_windows\`"
   } >> "$GITHUB_STEP_SUMMARY"
 fi

@@ -158,7 +158,7 @@ verify_workflows_unchanged() {
   is_git_sha "$t_tree" && is_git_sha "$b_tree" ||
     die "Unexpected .github/workflows tree SHA (target='${t_tree:-none}', base='${b_tree:-none}')."
   [ "$t_tree" = "$b_tree" ] ||
-    die ".github/workflows differs between release_sha $target ($t_tree) and default branch HEAD $base ($b_tree); GITHUB_TOKEN cannot tag or release an ancestor with differing workflow files without workflow-write scope. Re-run windows.yml on a commit whose .github/workflows matches the default branch (normal merges that do not edit .github/workflows remain compatible)."
+    die ".github/workflows differs between release_sha $target ($t_tree) and default branch HEAD $base ($b_tree); GITHUB_TOKEN cannot tag or release an ancestor with differing workflow files without workflow-write scope. Use a release_sha whose .github/workflows matches the default branch (normal merges that do not edit .github/workflows remain compatible)."
 }
 
 # verify_workflows_match_main <repo> <target-sha>: resolve the repository's live default branch
@@ -206,60 +206,6 @@ compiler_version_at_ref() {
       die "Could not read compiler/ir/version.blood at $sha in $repo."
     compiler_version "$tmp"
   )
-}
-
-# is_run_id <value>: true for a positive decimal GitHub Actions run ID without leading zeros.
-is_run_id() {
-  [[ "$1" =~ ^[1-9][0-9]*$ ]]
-}
-
-# verify_windows_artifact_run <repo> <run-id> <expected-sha> [expected-branch]: require a
-# successful windows.yml dispatch at the expected commit and, when specified, on the expected
-# branch. The cold-bootstrap gate must have passed and its artifact must still be available.
-verify_windows_artifact_run() {
-  local repo=$1 run_id=$2 expected_sha=$3 expected_branch="${4:-}"
-  local run_json jobs_json artifacts_json match_count latest_expired summary
-  local artifact_name="blood-windows-x86_64-cold-bootstrap"
-  local gate_job="Verify the Windows compiler archive"
-  is_run_id "$run_id" ||
-    die "Invalid windows_artifact_run: '$run_id' (expected a positive numeric Actions run ID)."
-  [[ "$expected_sha" =~ ^[0-9a-f]{40}$ ]] ||
-    die "Invalid expected commit SHA: '$expected_sha'."
-  [ -n "${GH_TOKEN:-}" ] || die "GH_TOKEN is required to verify workflow run $run_id."
-  run_json=$(gh api "repos/$repo/actions/runs/$run_id") ||
-    die "Could not query workflow run $run_id in $repo."
-  if ! jq -e --arg repo "$repo" --arg sha "$expected_sha" --arg branch "$expected_branch" '
-    .path == ".github/workflows/windows.yml" and
-    .event == "workflow_dispatch" and
-    .status == "completed" and
-    .conclusion == "success" and
-    .head_sha == $sha and
-    ($branch == "" or .head_branch == $branch) and
-    (.repository.full_name // "") == $repo and
-    (.head_repository.full_name // "") == $repo
-  ' <<< "$run_json" > /dev/null; then
-    summary=$(jq -r '"path=\(.path // "") event=\(.event // "") status=\(.status // "") conclusion=\(.conclusion // "") head_sha=\(.head_sha // "") head_branch=\(.head_branch // "") repo=\(.repository.full_name // "") head_repo=\(.head_repository.full_name // "")"' <<< "$run_json" 2>/dev/null || true)
-    die "Workflow run $run_id is not a successful windows.yml workflow_dispatch at $expected_sha in $repo ($summary)."
-  fi
-  jobs_json=$(gh api --paginate "repos/$repo/actions/runs/$run_id/jobs?per_page=100" |
-    jq -s 'map(.jobs // []) | add // []') ||
-    die "Could not query jobs for workflow run $run_id in $repo."
-  jq -e --arg job "$gate_job" '
-    any(.[]; .name == $job and .status == "completed" and .conclusion == "success")
-  ' <<< "$jobs_json" > /dev/null ||
-    die "Workflow run $run_id did not complete '$gate_job' successfully (cold_bootstrap must pass)."
-  artifacts_json=$(gh api --paginate "repos/$repo/actions/runs/$run_id/artifacts?per_page=100" |
-    jq -s 'map(.artifacts // []) | add // []') ||
-    die "Could not query artifacts for workflow run $run_id in $repo."
-  match_count=$(jq --arg n "$artifact_name" '[.[] | select(.name == $n)] | length' <<< "$artifacts_json")
-  [ "$match_count" -ge 1 ] ||
-    die "Workflow run $run_id has no '$artifact_name' artifact."
-  # actions/download-artifact@v4 picks the highest-ID matching artifact when downloading by name.
-  latest_expired=$(jq -r --arg n "$artifact_name" '
-    [.[] | select(.name == $n)] | sort_by(.id) | last | if .expired == false then "false" else "true" end
-  ' <<< "$artifacts_json")
-  [ "$latest_expired" = "false" ] ||
-    die "Latest artifact '$artifact_name' from workflow run $run_id has expired; re-run windows.yml cold_bootstrap at $expected_sha."
 }
 
 # compiler_version <root>: exact X.Y.Z from <root>/compiler/ir/version.blood.
