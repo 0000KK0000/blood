@@ -1590,7 +1590,7 @@ test "Channel<u64>: uncontended bounded send/recv/try_send/drain never wakes not
         }
         // `recv` took every item on its fast path: no receiver parked, so zero wakes fired.
         assert ch.wake_count() == 0u32;
-        assert chan_full_wake_pending(ch) == 1u32 && chan_not_full_seq<u64>(ch) == 0u32;
+        assert chan_full_wake_pending(ch) == 0u32 && chan_not_full_seq<u64>(ch) == 0u32;
 
         for k in 0u64..cap { assert ch.try_send(k).is_ok() }
         match ch.try_send(cap) {
@@ -1602,8 +1602,8 @@ test "Channel<u64>: uncontended bounded send/recv/try_send/drain never wakes not
         let out: Vec<u64> = Vec.new<u64>();
         assert ch.drain(mut out) == cap;
         assert out[cap - 1u64] == cap;
-        // Nobody ever cleared `full_wake_pending`, so no receive bumped `not_full`.
-        assert chan_full_wake_pending(ch) == 1u32 && chan_not_full_seq<u64>(ch) == 0u32;
+        // Nobody ever incremented `full_wake_pending`, so no receive bumped `not_full`.
+        assert chan_full_wake_pending(ch) == 0u32 && chan_not_full_seq<u64>(ch) == 0u32;
 
         // Close still bumps `not_full` unconditionally.
         ch.close();
@@ -1612,10 +1612,10 @@ test "Channel<u64>: uncontended bounded send/recv/try_send/drain never wakes not
     }
 }
 
-/// Spins until a sender has cleared `full_wake_pending`, then gives it time to reach `park_u32`.
+/// Spins until at least one sender has registered in `full_wake_pending`, then gives it time to reach `park_u32`.
 priv fn chan_wait_sender_armed(ch: Channel<u64>) {
     loop {
-        if chan_full_wake_pending(ch) == 0u32 { break () }
+        if chan_full_wake_pending(ch) >= CHAN_WAIT_PARK_INC { break () }
         continue
     }
     chan_settle(chan_addrs<u64>(ch.ptr), 20_000_000u64);
@@ -3871,5 +3871,122 @@ test "Channel<u64>: timed-out sibling receiver leaves remaining parked receiver 
     assert Atomic.into_inner(move short_to) == 1u32;
     assert Atomic.into_inner(move long_got) == 42u64;
     assert std.rt.atomic_load_at<u32>(wp_a, Ordering.Acquire) == 0u32;
+    Channel.release<u64>(move ch);
+}
+
+test "Channel<u64>: N parked bounded senders wake cleanly on single recv and multi-slot drain without stranding" {
+    let n: u64 = channel_pool_n(8u64);
+    if n < 4u64 { return }
+    let senders: u64 = n;
+    let ch = Channel.new<u64>(2u64);
+    assert ch.try_send(1000u64).is_ok() && ch.try_send(2000u64).is_ok();
+    let addrs = chan_addrs<u64>(ch.ptr);
+    let fwp_a: u64 = addrs.fwp;
+    let sent_cnt = Atomic.new<u64>(0u64);
+    let sca: u64 = atomic_addr_of(sent_cnt);
+    let sum: u64 = 0u64;
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let jobs: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.with_capacity(senders);
+            for i in 0u64..senders {
+                let v: u64 = i + 1u64;
+                let j: std.tasks.Task<(), std.tasks.NoError> = fork {
+                    assert ch.send(v).is_ok();
+                    let _ = std.rt.atomic_fetch_add_at<u64>(sca, 1u64, Ordering.Release);
+                };
+                jobs.push_linear(move j);
+            }
+            let target_fwp: u32 = senders.to_u32() * CHAN_WAIT_PARK_INC;
+            let tries: u64 = 0u64;
+            loop {
+                if std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) >= target_fwp || tries >= 500u64 { break () }
+                tries = tries + 1u64;
+                chan_settle(addrs, 1_000_000u64);
+            }
+            assert std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) == target_fwp;
+            // Single `recv` frees 1 slot -> exactly 1 sender completes; remaining stay parked.
+            let first = try { ch.recv()? } catch { ChannelClosed {} => 0u64 };
+            sum = sum + first;
+            let w1: u64 = 0u64;
+            loop {
+                if std.rt.atomic_load_at<u64>(sca, Ordering.Acquire) >= 1u64 || w1 >= 1000u64 { break () }
+                w1 = w1 + 1u64;
+                chan_settle(addrs, 1_000_000u64);
+            }
+            assert std.rt.atomic_load_at<u64>(sca, Ordering.Acquire) == 1u64;
+            // Drain empties both buffered slots (and may also collect an item pushed concurrently
+            // between `chan_drain`'s two passes once pass 1 wakes a sender), waking every replacement
+            // sender for the drained slots without stranding.
+            let out: Vec<u64> = Vec.new<u64>();
+            let drained = ch.drain(mut out);
+            assert drained >= 2u64 && drained <= senders + 1u64;
+            for x in out { sum = sum + x }
+            let want_after_drain: u64 = 1u64 + drained;
+            let want_clamped: u64 = if want_after_drain > senders { senders } else { want_after_drain };
+            let w2: u64 = 0u64;
+            loop {
+                if std.rt.atomic_load_at<u64>(sca, Ordering.Acquire) >= want_clamped || w2 >= 1000u64 { break () }
+                w2 = w2 + 1u64;
+                chan_settle(addrs, 1_000_000u64);
+            }
+            assert std.rt.atomic_load_at<u64>(sca, Ordering.Acquire) >= want_clamped;
+            // Receive the remaining items so every sender finishes.
+            let got: u64 = 1u64 + drained;
+            let total_items: u64 = senders + 2u64;
+            while got < total_items {
+                sum = sum + (try { ch.recv()? } catch { ChannelClosed {} => 0u64 });
+                got = got + 1u64;
+            }
+            for j in move jobs { std.tasks.Task.join_ok(move j); }
+        }
+    }
+    assert Atomic.into_inner(move sent_cnt) == senders;
+    assert sum == 3000u64 + senders * (senders + 1u64) / 2u64;
+    assert std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) == 0u32;
+    Channel.release<u64>(move ch);
+}
+
+test "Channel<u64>: cancelled parked sender decrements full_wake_pending and relays room to sibling" {
+    let n: u64 = channel_pool_n(3u64);
+    if n < 3u64 { return }
+    let ch = Channel.new<u64>(1u64);
+    assert ch.try_send(7u64).is_ok();
+    let addrs = chan_addrs<u64>(ch.ptr);
+    let fwp_a: u64 = addrs.fwp;
+    let sib_ok = Atomic.new<u32>(0u32);
+    let soa: u64 = atomic_addr_of(sib_ok);
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let sibling: std.tasks.Task<(), std.tasks.NoError> = fork {
+                if ch.send(99u64).is_ok() {
+                    std.rt.atomic_store_at<u32>(soa, 1u32, Ordering.Release);
+                }
+            };
+            let timed_out = try {
+                with_timeout(std.time.millis(30)) {
+                    let _ = ch.send(55u64);
+                };
+                false
+            } catch {
+                std.tasks.Timeout {} => true
+            };
+            assert timed_out;
+            // Wait until the cancelled sender has left its park slot and only sibling remains.
+            let tries: u64 = 0u64;
+            loop {
+                if std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) == CHAN_WAIT_PARK_INC || tries >= 500u64 { break () }
+                tries = tries + 1u64;
+                chan_settle(addrs, 1_000_000u64);
+            }
+            assert std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) == CHAN_WAIT_PARK_INC;
+            let a = try { ch.recv()? } catch { ChannelClosed {} => 0u64 };
+            assert a == 7u64;
+            std.tasks.Task.join_ok(move sibling);
+            let b = try { ch.recv()? } catch { ChannelClosed {} => 0u64 };
+            assert b == 99u64;
+        }
+    }
+    assert Atomic.into_inner(move sib_ok) == 1u32;
+    assert std.rt.atomic_load_at<u32>(fwp_a, Ordering.Acquire) == 0u32;
     Channel.release<u64>(move ch);
 }
