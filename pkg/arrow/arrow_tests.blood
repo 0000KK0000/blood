@@ -3376,3 +3376,922 @@ test "nullable binary and dirty-null dictionary deltas charge only valid payload
     )?)
     assert delta_existing_data_span(an_arr, 0u64)? == 0u64
 }
+
+priv fn test_unwrap_prim(move a: Array) -> PrimitiveArray fails { Error } {
+    match a {
+        .Primitive(p) => move p
+        _ => fail Error.TypeMismatch
+    }
+}
+
+priv fn test_push_ipc_msg(mut out: std.bytes.Bytes, fb_bytes: [u8], body: [u8]) {
+    let meta_len: u64 = fb_bytes.len()
+    let pad: u64 = (8u64 - (meta_len % 8u64)) % 8u64
+    let padded_meta: u64 = meta_len + pad
+    out.push_u32_le(IPC_CONTINUATION)
+    out.push_u32_le(padded_meta.to_u32())
+    out.push_bytes(fb_bytes)
+    for _ in 0u64..pad { out.push_byte(0u8) }
+    out.push_bytes(body)
+    let bpad: u64 = (8u64 - (body.len() % 8u64)) % 8u64
+    for _ in 0u64..bpad { out.push_byte(0u8) }
+}
+
+/// Encode a FlatBuffers `Schema` table with a single dictionary column whose `indexType`
+/// `Int` table can omit `is_signed` (default `false` per Arrow `Schema.fbs`), omit `bitWidth`,
+/// or omit `indexType` completely (default signed `Int32`).
+priv fn test_encode_dict_schema_table(
+    mut b: FbBuilder,
+    val_type_tag: u8,
+    dict_id: i64,
+    emit_index_table: bool,
+    emit_bit_width: bool,
+    bw: i32,
+    emit_is_signed: bool,
+    is_signed: bool
+) -> u32 {
+    let name_off: u32 = b.create_string("c")
+    let empty_children: [u32; 0] = []
+    let children_vec: u32 = b.create_offset_vector(empty_children)
+
+    let idx_opt: Option<u32> = if emit_index_table {
+        b.start_table(2u64)
+        if emit_bit_width { b.add_i32(0u64, bw) }
+        if emit_is_signed { b.add_bool(1u64, is_signed) }
+        .Some(b.end_table())
+    } else {
+        .None
+    }
+
+    b.start_table(4u64)
+    b.add_i64(0u64, dict_id)
+    if idx_opt is .Some(ioff) { b.add_uoffset(1u64, ioff) }
+    let dict_off: u32 = b.end_table()
+
+    // Value type table (Utf8 = 5 or Null = 1: both are empty FlatBuffers tables).
+    b.start_table(0u64)
+    let val_off: u32 = b.end_table()
+
+    b.start_table(7u64)
+    b.add_uoffset(0u64, name_off)
+    b.add_bool(1u64, true)
+    b.add_u8(2u64, val_type_tag)
+    b.add_uoffset(3u64, val_off)
+    b.add_uoffset(4u64, dict_off)
+    b.add_uoffset(5u64, children_vec)
+    let field_off: u32 = b.end_table()
+
+    let fields_arr: [u32; 1] = [field_off]
+    let fields_vec: u32 = b.create_offset_vector(fields_arr)
+
+    b.start_table(4u64)
+    b.add_uoffset(1u64, fields_vec)
+    b.end_table()
+}
+
+priv fn test_build_dict_schema_msg_fb(
+    val_type_tag: u8,
+    dict_id: i64,
+    emit_index_table: bool,
+    emit_bit_width: bool,
+    bw: i32,
+    emit_is_signed: bool,
+    is_signed: bool
+) -> std.bytes.Bytes {
+    let b: FbBuilder = FbBuilder.with_capacity(256u64)
+    let schema_off: u32 = test_encode_dict_schema_table(
+        mut b,
+        val_type_tag,
+        dict_id,
+        emit_index_table,
+        emit_bit_width,
+        bw,
+        emit_is_signed,
+        is_signed,
+    )
+    b.start_table(4u64)
+    b.add_i16(0u64, FB_METADATA_V5)
+    b.add_u8(1u64, FB_MSG_SCHEMA)
+    b.add_uoffset(2u64, schema_off)
+    b.add_i64(3u64, 0i64)
+    let root: u32 = b.end_table()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(b.finish(root))
+    out
+}
+
+/// Replace the leading Schema message of a Blood-written IPC stream with a spec-compliant
+/// FlatBuffers Schema message whose dictionary `indexType` omits `is_signed` (default `false`).
+priv fn test_make_omitted_unsigned_stream(
+    val_type_tag: u8,
+    bw: i32,
+    move batch: RecordBatch
+) -> std.bytes.Bytes fails { Error } {
+    let s: Schema = batch.schema().to_owned()
+    let raw_stream: std.bytes.Bytes = write_stream(s, [move batch])?
+    let src: [u8] = raw_stream.view_of()
+    let orig_meta_len: u64 = std.bytes.load_u32_le(src, 4u64).to_u64()
+    let rest_start: u64 = 8u64 + orig_meta_len
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len() + 64u64)
+    let schema_fb: std.bytes.Bytes = test_build_dict_schema_msg_fb(val_type_tag, 0i64, true, true, bw, false, false)
+    let empty_body: [u8; 0] = []
+    test_push_ipc_msg(mut out, schema_fb.view_of(), empty_body)
+    out.push_bytes(src[rest_start..src.len()])
+    out
+}
+
+/// Build an Arrow IPC File whose leading Schema AND Footer Schema omit `is_signed`
+/// on the dictionary `indexType` table (matching pyarrow / arrow-cpp / arrow-rs).
+priv fn test_make_omitted_unsigned_file(
+    val_type_tag: u8,
+    bw: i32,
+    dict_batches: [(Array, bool)],
+    record_batch: RecordBatch
+) -> std.bytes.Bytes fails { Error } {
+    let opts_w: IpcWriteOptions = IpcWriteOptions {}
+    let scratch_w: IpcCompressScratch = IpcCompressScratch.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_bytes(['A', 'R', 'R', 'O', 'W', '1', 0u8, 0u8])
+
+    let schema_fb: std.bytes.Bytes = test_build_dict_schema_msg_fb(val_type_tag, 0i64, true, true, bw, false, false)
+    let empty_body: [u8; 0] = []
+    test_push_ipc_msg(mut out, schema_fb.view_of(), empty_body)
+
+    let dict_blocks: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..dict_batches.len() {
+        let start_off: u64 = out.len()
+        let (meta_len, body_len): (u64, u64) = write_dictionary_message(
+            mut out,
+            0i64,
+            dict_batches[i].0,
+            dict_batches[i].1,
+            opts_w,
+            mut scratch_w,
+        )?
+        dict_blocks.push_u64_le(start_off)
+        dict_blocks.push_u32_le(meta_len.to_u32())
+        dict_blocks.push_u32_le(0u32)
+        dict_blocks.push_u64_le(body_len)
+    }
+
+    let rb_start: u64 = out.len()
+    let (rb_meta, rb_body): (u64, u64) = write_record_batch_message(mut out, record_batch, opts_w, mut scratch_w)?
+    let rec_blocks: std.bytes.Bytes = std.bytes.Bytes.new()
+    rec_blocks.push_u64_le(rb_start)
+    rec_blocks.push_u32_le(rb_meta.to_u32())
+    rec_blocks.push_u32_le(0u32)
+    rec_blocks.push_u64_le(rb_body)
+
+    out.push_u32_le(IPC_CONTINUATION)
+    out.push_u32_le(0u32)
+
+    let fb: FbBuilder = FbBuilder.with_capacity(512u64)
+    let f_schema_off: u32 = test_encode_dict_schema_table(mut fb, val_type_tag, 0i64, true, true, bw, false, false)
+    let d_vec: u32 = fb.create_struct_vector(dict_blocks.view_of(), dict_blocks.len() / 24u64, 8u64)
+    let r_vec: u32 = fb.create_struct_vector(rec_blocks.view_of(), rec_blocks.len() / 24u64, 8u64)
+    fb.start_table(4u64)
+    fb.add_i16(0u64, FB_METADATA_V5)
+    fb.add_uoffset(1u64, f_schema_off)
+    fb.add_uoffset(2u64, d_vec)
+    fb.add_uoffset(3u64, r_vec)
+    let root: u32 = fb.end_table()
+    let footer_bytes: [u8] = fb.finish(root)
+    out.push_bytes(footer_bytes)
+    out.push_u32_le(footer_bytes.len().to_u32())
+    out.push_bytes(['A', 'R', 'R', 'O', 'W', '1'])
+    out
+}
+
+/// Build an IPC stream with an explicit Schema header, one or more DictionaryBatches, and a raw
+/// single-column RecordBatch whose key bytes and optional null bitmap are provided verbatim.
+priv fn test_make_raw_dict_stream(
+    val_type_tag: u8,
+    emit_is_signed: bool,
+    is_signed: bool,
+    bw: i32,
+    dict_batches: [(Array, bool)],
+    key_bytes: [u8],
+    null_bitmap: [u8],
+    row_count: u64,
+    null_count: u64
+) -> std.bytes.Bytes fails { Error } {
+    let opts_w: IpcWriteOptions = IpcWriteOptions {}
+    let scratch_w: IpcCompressScratch = IpcCompressScratch.new()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    let schema_fb: std.bytes.Bytes = test_build_dict_schema_msg_fb(
+        val_type_tag,
+        0i64,
+        true,
+        true,
+        bw,
+        emit_is_signed,
+        is_signed,
+    )
+    let empty_body: [u8; 0] = []
+    test_push_ipc_msg(mut out, schema_fb.view_of(), empty_body)
+
+    for i in 0u64..dict_batches.len() {
+        let _ = write_dictionary_message(mut out, 0i64, dict_batches[i].0, dict_batches[i].1, opts_w, mut scratch_w)?
+    }
+
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(null_bitmap.len() + key_bytes.len() + 16u64)
+    let buf_descs: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Buffer 0: validity bitmap
+    buf_descs.push_u64_le(0u64)
+    buf_descs.push_u64_le(null_bitmap.len())
+    if null_bitmap.len() > 0u64 {
+        body.push_bytes(null_bitmap)
+        let pad0: u64 = (8u64 - (body.len() % 8u64)) % 8u64
+        for _ in 0u64..pad0 { body.push_byte(0u8) }
+    }
+    // Buffer 1: raw key bytes
+    let key_off: u64 = body.len()
+    buf_descs.push_u64_le(key_off)
+    buf_descs.push_u64_le(key_bytes.len())
+    body.push_bytes(key_bytes)
+    let pad1: u64 = (8u64 - (body.len() % 8u64)) % 8u64
+    for _ in 0u64..pad1 { body.push_byte(0u8) }
+
+    let nodes: std.bytes.Bytes = std.bytes.Bytes.new()
+    nodes.push_u64_le(row_count)
+    nodes.push_u64_le(null_count)
+
+    let fb: FbBuilder = FbBuilder.with_capacity(256u64)
+    let rb_off: u32 = build_record_batch_fb(mut fb, row_count, nodes.view_of(), buf_descs.view_of(), .None)
+    fb.start_table(4u64)
+    fb.add_i16(0u64, FB_METADATA_V5)
+    fb.add_u8(1u64, FB_MSG_RECORD_BATCH)
+    fb.add_uoffset(2u64, rb_off)
+    fb.add_i64(3u64, body.len().to_i64())
+    let root: u32 = fb.end_table()
+    test_push_ipc_msg(mut out, fb.finish(root), body.view_of())
+
+    out.push_u32_le(IPC_CONTINUATION)
+    out.push_u32_le(0u32)
+    out
+}
+
+test "unsigned dictionary keys with omitted is_signed in IPC stream and file (#1374)" {
+    // 1. Exact #1374 repro: UInt8 with 200 entries (keys 0..200 including 128..199) and 256 entries (key 255).
+    let dt_u8: DataType = DataType.Dictionary {
+        key_type: DictKeyType.UInt8,
+        value_type: Box.new(DataType.Utf8),
+        ordered: false,
+    }
+    let schema_u8: Schema = Schema.new([Field.new_dict("c", dt_u8.clone(), true, 0i64)])
+    let kb200: UInt8Builder = UInt8Builder.with_capacity(200u64)
+    let vb200: StringBuilder = StringBuilder.with_capacity(200u64, 600u64)
+    for i in 0u64..200u64 {
+        kb200.append(i.to_u8())
+        vb200.append("${i}")?
+    }
+    let dv200: Array = vb200.finish()
+    let da200: Array = Array.Dictionary(
+        DictionaryArray.from_parts(
+            DictKeyType.UInt8,
+            false,
+            test_unwrap_prim(kb200.finish())?,
+            dv200.slice(0u64, dv200.len())?,
+        )?
+    )
+    let rb200: RecordBatch = RecordBatch.new(schema_u8.clone(), [move da200])?
+    let file200: std.bytes.Bytes = test_make_omitted_unsigned_file(
+        FB_TYPE_UTF8,
+        8i32,
+        [(move dv200, false)],
+        rb200,
+    )?
+    let stream200: std.bytes.Bytes = test_make_omitted_unsigned_stream(FB_TYPE_UTF8, 8i32, move rb200)?
+
+    let (s200, b200) = read_stream(stream200.view_of())?
+    assert s200.fields[0u64].data_type == dt_u8
+    assert b200.len() == 1u64
+    if b200[0u64].column(0u64) is .Dictionary(da) {
+        assert da.key_type() == DictKeyType.UInt8
+        assert da.len() == 200u64
+        assert da.key_index(0u64) == 0u64
+        assert da.key_index(127u64) == 127u64
+        assert da.key_index(128u64) == 128u64
+        assert da.key_index(199u64) == 199u64
+        if da.values() is .Binary(vals) {
+            assert vals.get_str(da.key_index(128u64))? == .Some("128")
+            assert vals.get_str(da.key_index(199u64))? == .Some("199")
+        } else { assert false }
+    } else { assert false }
+
+    // Round-trip re-encode via StreamWriter and FileWriter must preserve UInt8.
+    let rt_stream200: std.bytes.Bytes = write_stream(s200, b200.view_of())?
+    let (rts200, rtb200) = read_stream(rt_stream200.view_of())?
+    assert rts200.fields[0u64].data_type == dt_u8
+    if rtb200[0u64].column(0u64) is .Dictionary(da) {
+        assert da.key_type() == DictKeyType.UInt8
+        assert da.key_index(199u64) == 199u64
+    } else { assert false }
+
+    let rt_file200: std.bytes.Bytes = write_file(s200, b200.view_of())?
+    let (rtf_s200, rtf_b200) = read_file(rt_file200.view_of())?
+    assert rtf_s200.fields[0u64].data_type == dt_u8
+    if rtf_b200[0u64].column(0u64) is .Dictionary(da) {
+        assert da.key_index(128u64) == 128u64
+        assert da.key_index(199u64) == 199u64
+    } else { assert false }
+
+    let (fs200, fb200) = read_file(file200.view_of())?
+    assert fs200.fields[0u64].data_type == dt_u8
+    if fb200[0u64].column(0u64) is .Dictionary(da) {
+        assert da.key_type() == DictKeyType.UInt8
+        assert da.key_index(128u64) == 128u64
+        assert da.key_index(199u64) == 199u64
+    } else { assert false }
+
+    // UInt8 with 100 entries must keep UInt8 (not downgrade to Int8), and 256 entries supports key 255.
+    let kb100: UInt8Builder = UInt8Builder.with_capacity(100u64)
+    let vb100: StringBuilder = StringBuilder.with_capacity(100u64, 300u64)
+    for i in 0u64..100u64 {
+        kb100.append(i.to_u8())
+        vb100.append("${i}")?
+    }
+    let da100: Array = Array.Dictionary(
+        DictionaryArray.from_parts(DictKeyType.UInt8, false, test_unwrap_prim(kb100.finish())?, vb100.finish())?
+    )
+    let rb100: RecordBatch = RecordBatch.new(schema_u8.clone(), [move da100])?
+    let stream100: std.bytes.Bytes = test_make_omitted_unsigned_stream(FB_TYPE_UTF8, 8i32, move rb100)?
+    let (s100, b100) = read_stream(stream100.view_of())?
+    assert s100.fields[0u64].data_type == dt_u8
+    let rt100: std.bytes.Bytes = write_stream(s100, b100.view_of())?
+    let (rts100, _) = read_stream(rt100.view_of())?
+    assert rts100.fields[0u64].data_type == dt_u8
+
+    let kb256: UInt8Builder = UInt8Builder.with_capacity(3u64)
+    kb256.append(0u8)
+    kb256.append(128u8)
+    kb256.append(255u8)
+    let vb256: StringBuilder = StringBuilder.with_capacity(256u64, 768u64)
+    for i in 0u64..256u64 { vb256.append("${i}")? }
+    let da256: Array = Array.Dictionary(
+        DictionaryArray.from_parts(DictKeyType.UInt8, false, test_unwrap_prim(kb256.finish())?, vb256.finish())?
+    )
+    let rb256: RecordBatch = RecordBatch.new(schema_u8.clone(), [move da256])?
+    let stream256: std.bytes.Bytes = test_make_omitted_unsigned_stream(FB_TYPE_UTF8, 8i32, move rb256)?
+    let (s256, b256) = read_stream(stream256.view_of())?
+    assert s256.fields[0u64].data_type == dt_u8
+    if b256[0u64].column(0u64) is .Dictionary(da) {
+        assert da.key_index(1u64) == 128u64
+        assert da.key_index(2u64) == 255u64
+        if da.values() is .Binary(vals) {
+            assert vals.get_str(da.key_index(2u64))? == .Some("255")
+        } else { assert false }
+    } else { assert false }
+
+    // 2. UInt16 with 40000 values (keys >= 32768) in both IPC stream and IPC file, plus key 65535.
+    let dt_u16: DataType = DataType.Dictionary {
+        key_type: DictKeyType.UInt16,
+        value_type: Box.new(DataType.Utf8),
+        ordered: false,
+    }
+    let schema_u16: Schema = Schema.new([Field.new_dict("c", dt_u16.clone(), true, 0i64)])
+    let kb16: UInt16Builder = UInt16Builder.with_capacity(4u64)
+    kb16.append(0u16)
+    kb16.append(32767u16)
+    kb16.append(32768u16)
+    kb16.append(39999u16)
+    let vb16: StringBuilder = StringBuilder.with_capacity(40000u64, 40000u64)
+    for i in 0u64..40000u64 {
+        if i == 32768u64 { vb16.append("mid")? }
+        else if i == 39999u64 { vb16.append("last")? }
+        else { vb16.append("v")? }
+    }
+    let dv16: Array = vb16.finish()
+    let da16: Array = Array.Dictionary(
+        DictionaryArray.from_parts(
+            DictKeyType.UInt16,
+            false,
+            test_unwrap_prim(kb16.finish())?,
+            dv16.slice(0u64, dv16.len())?,
+        )?
+    )
+    let rb16: RecordBatch = RecordBatch.new(schema_u16.clone(), [move da16])?
+    let file16: std.bytes.Bytes = test_make_omitted_unsigned_file(
+        FB_TYPE_UTF8,
+        16i32,
+        [(move dv16, false)],
+        rb16,
+    )?
+    let stream16: std.bytes.Bytes = test_make_omitted_unsigned_stream(FB_TYPE_UTF8, 16i32, move rb16)?
+
+    let (s16, b16) = read_stream(stream16.view_of())?
+    assert s16.fields[0u64].data_type == dt_u16
+    if b16[0u64].column(0u64) is .Dictionary(da) {
+        assert da.key_type() == DictKeyType.UInt16
+        assert da.key_index(2u64) == 32768u64
+        assert da.key_index(3u64) == 39999u64
+        if da.values() is .Binary(vals) {
+            assert vals.get_str(da.key_index(2u64))? == .Some("mid")
+            assert vals.get_str(da.key_index(3u64))? == .Some("last")
+        } else { assert false }
+    } else { assert false }
+
+    let (fs16, fb16) = read_file(file16.view_of())?
+    assert fs16.fields[0u64].data_type == dt_u16
+    if fb16[0u64].column(0u64) is .Dictionary(da) {
+        assert da.key_index(2u64) == 32768u64
+        assert da.key_index(3u64) == 39999u64
+    } else { assert false }
+
+    let rt_f16: std.bytes.Bytes = write_file(fs16, fb16.view_of())?
+    let (rt_fs16, _) = read_file(rt_f16.view_of())?
+    assert rt_fs16.fields[0u64].data_type == dt_u16
+
+    // UInt16 max key 65535 with 65536 Null entries.
+    let u16_max_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    u16_max_bytes.push_u16_le(65535u16)
+    let u16_empty_nulls: [u8; 0] = []
+    let u16_max_stream: std.bytes.Bytes = test_make_raw_dict_stream(
+        FB_TYPE_NULL,
+        false,
+        false,
+        16i32,
+        [(Array.Null(NullArray.new(65536u64)), false)],
+        u16_max_bytes.view_of(),
+        u16_empty_nulls,
+        1u64,
+        0u64,
+    )?
+    let (s16_max, b16_max) = read_stream(u16_max_stream.view_of())?
+    assert s16_max.fields[0u64].data_type == DataType.Dictionary {
+        key_type: DictKeyType.UInt16,
+        value_type: Box.new(DataType.Null),
+        ordered: false,
+    }
+    if b16_max[0u64].column(0u64) is .Dictionary(da) {
+        assert da.key_index(0u64) == 65535u64
+    } else { assert false }
+
+    // 3. UInt32 with keys >= 2^31 (0x8000_0000 and 0x8000_0004) over zero-byte NullArray dictionary.
+    let dt_u32_null: DataType = DataType.Dictionary {
+        key_type: DictKeyType.UInt32,
+        value_type: Box.new(DataType.Null),
+        ordered: false,
+    }
+    let schema_u32: Schema = Schema.new([Field.new_dict("c", dt_u32_null.clone(), true, 0i64)])
+    let kb32: UInt32Builder = UInt32Builder.with_capacity(4u64)
+    kb32.append(0u32)
+    kb32.append(0x7fff_ffffu32)
+    kb32.append(0x8000_0000u32)
+    kb32.append(0x8000_0004u32)
+    let dv32_len: u64 = 0x8000_0005u64
+    let da32: Array = Array.Dictionary(
+        DictionaryArray.from_parts(
+            DictKeyType.UInt32,
+            false,
+            test_unwrap_prim(kb32.finish())?,
+            Array.Null(NullArray.new(dv32_len)),
+        )?
+    )
+    let rb32: RecordBatch = RecordBatch.new(schema_u32.clone(), [move da32])?
+    let file32: std.bytes.Bytes = test_make_omitted_unsigned_file(
+        FB_TYPE_NULL,
+        32i32,
+        [(Array.Null(NullArray.new(dv32_len)), false)],
+        rb32,
+    )?
+    let stream32: std.bytes.Bytes = test_make_omitted_unsigned_stream(FB_TYPE_NULL, 32i32, move rb32)?
+
+    let (s32, b32) = read_stream(stream32.view_of())?
+    assert s32.fields[0u64].data_type == dt_u32_null
+    if b32[0u64].column(0u64) is .Dictionary(da) {
+        assert da.key_type() == DictKeyType.UInt32
+        assert da.key_index(1u64) == 0x7fff_ffffu64
+        assert da.key_index(2u64) == 0x8000_0000u64
+        assert da.key_index(3u64) == 0x8000_0004u64
+    } else { assert false }
+
+    let (fs32, fb32) = read_file(file32.view_of())?
+    assert fs32.fields[0u64].data_type == dt_u32_null
+    if fb32[0u64].column(0u64) is .Dictionary(da) {
+        assert da.key_index(2u64) == 0x8000_0000u64
+        assert da.key_index(3u64) == 0x8000_0004u64
+    } else { assert false }
+
+    let rt_s32: std.bytes.Bytes = write_stream(s32, b32.view_of())?
+    let (rt_ss32, _) = read_stream(rt_s32.view_of())?
+    assert rt_ss32.fields[0u64].data_type == dt_u32_null
+
+    // 4. UInt64 in IPC stream & file + high-bit UInt64 (>= 2^63) in DictionaryArray.from_parts.
+    let dt_u64_null: DataType = DataType.Dictionary {
+        key_type: DictKeyType.UInt64,
+        value_type: Box.new(DataType.Null),
+        ordered: false,
+    }
+    let schema_u64: Schema = Schema.new([Field.new_dict("c", dt_u64_null.clone(), true, 0i64)])
+    let kb64: UInt64Builder = UInt64Builder.with_capacity(3u64)
+    kb64.append(0u64)
+    kb64.append(0x1_0000_0000u64)
+    kb64.append(0x7fff_ffff_ffff_fffeu64)
+    let dv64_ipc_len: u64 = 0x7fff_ffff_ffff_ffffu64
+    let da64: Array = Array.Dictionary(
+        DictionaryArray.from_parts(
+            DictKeyType.UInt64,
+            false,
+            test_unwrap_prim(kb64.finish())?,
+            Array.Null(NullArray.new(dv64_ipc_len)),
+        )?
+    )
+    let rb64: RecordBatch = RecordBatch.new(schema_u64.clone(), [move da64])?
+    let file64: std.bytes.Bytes = test_make_omitted_unsigned_file(
+        FB_TYPE_NULL,
+        64i32,
+        [(Array.Null(NullArray.new(dv64_ipc_len)), false)],
+        rb64,
+    )?
+    let stream64: std.bytes.Bytes = test_make_omitted_unsigned_stream(FB_TYPE_NULL, 64i32, move rb64)?
+
+    let (s64, b64) = read_stream(stream64.view_of())?
+    assert s64.fields[0u64].data_type == dt_u64_null
+    if b64[0u64].column(0u64) is .Dictionary(da) {
+        assert da.key_type() == DictKeyType.UInt64
+        assert da.key_index(1u64) == 0x1_0000_0000u64
+        assert da.key_index(2u64) == 0x7fff_ffff_ffff_fffeu64
+    } else { assert false }
+
+    let (fs64, fb64) = read_file(file64.view_of())?
+    assert fs64.fields[0u64].data_type == dt_u64_null
+    if fb64[0u64].column(0u64) is .Dictionary(da) {
+        assert da.key_index(2u64) == 0x7fff_ffff_ffff_fffeu64
+    } else { assert false }
+
+    let kb64_hi: UInt64Builder = UInt64Builder.with_capacity(2u64)
+    kb64_hi.append(0x8000_0000_0000_0000u64)
+    kb64_hi.append(0x8000_0000_0000_0004u64)
+    let da64_hi: DictionaryArray = DictionaryArray.from_parts(
+        DictKeyType.UInt64,
+        false,
+        test_unwrap_prim(kb64_hi.finish())?,
+        Array.Null(NullArray.new(0x8000_0000_0000_0005u64)),
+    )?
+    assert da64_hi.key_index(0u64) == 0x8000_0000_0000_0000u64
+    assert da64_hi.key_index(1u64) == 0x8000_0000_0000_0004u64
+
+    // 5. Delta dictionary (isDelta = true) with omitted-is_signed UInt8 in BOTH IPC stream and IPC file.
+    let vb_base: StringBuilder = StringBuilder.with_capacity(128u64, 384u64)
+    for i in 0u64..128u64 { vb_base.append("${i}")? }
+    let vb_delta: StringBuilder = StringBuilder.with_capacity(72u64, 216u64)
+    for i in 128u64..200u64 { vb_delta.append("${i}")? }
+    let dv_base: Array = vb_base.finish()
+    let dv_delta: Array = vb_delta.finish()
+    let delta_keys: [u8; 4] = [0u8, 127u8, 128u8, 199u8]
+    let empty_nulls: [u8; 0] = []
+    let delta_stream: std.bytes.Bytes = test_make_raw_dict_stream(
+        FB_TYPE_UTF8,
+        false,
+        false,
+        8i32,
+        [(dv_base.slice(0u64, dv_base.len())?, false), (dv_delta.slice(0u64, dv_delta.len())?, true)],
+        delta_keys,
+        empty_nulls,
+        4u64,
+        0u64,
+    )?
+    let (ds_s, ds_b) = read_stream(delta_stream.view_of())?
+    assert ds_s.fields[0u64].data_type == dt_u8
+    if ds_b[0u64].column(0u64) is .Dictionary(da) {
+        assert da.key_type() == DictKeyType.UInt8
+        assert da.key_index(0u64) == 0u64
+        assert da.key_index(1u64) == 127u64
+        assert da.key_index(2u64) == 128u64
+        assert da.key_index(3u64) == 199u64
+        if da.values() is .Binary(vals) {
+            assert vals.get_str(da.key_index(2u64))? == .Some("128")
+            assert vals.get_str(da.key_index(3u64))? == .Some("199")
+        } else { assert false }
+    } else { assert false }
+
+    // Same delta dictionary in IPC File format.
+    let kb_df: UInt8Builder = UInt8Builder.with_capacity(4u64)
+    kb_df.append(0u8)
+    kb_df.append(127u8)
+    kb_df.append(128u8)
+    kb_df.append(199u8)
+    let vb_full: StringBuilder = StringBuilder.with_capacity(200u64, 600u64)
+    for i in 0u64..200u64 { vb_full.append("${i}")? }
+    let da_df: Array = Array.Dictionary(
+        DictionaryArray.from_parts(DictKeyType.UInt8, false, test_unwrap_prim(kb_df.finish())?, vb_full.finish())?
+    )
+    let rb_df: RecordBatch = RecordBatch.new(schema_u8.clone(), [move da_df])?
+    let delta_file: std.bytes.Bytes = test_make_omitted_unsigned_file(
+        FB_TYPE_UTF8,
+        8i32,
+        [(move dv_base, false), (move dv_delta, true)],
+        rb_df,
+    )?
+    let (df_s, df_b) = read_file(delta_file.view_of())?
+    assert df_s.fields[0u64].data_type == dt_u8
+    if df_b[0u64].column(0u64) is .Dictionary(da) {
+        assert da.key_index(2u64) == 128u64
+        assert da.key_index(3u64) == 199u64
+        if da.values() is .Binary(vals) {
+            assert vals.get_str(da.key_index(2u64))? == .Some("128")
+            assert vals.get_str(da.key_index(3u64))? == .Some("199")
+        } else { assert false }
+    } else { assert false }
+
+    // 6. Schema defaults: absent indexType -> signed Int32; present Int table missing bitWidth -> InvalidSchema.
+    let absent_idx_fb: std.bytes.Bytes = test_build_dict_schema_msg_fb(FB_TYPE_UTF8, 0i64, false, false, 0i32, false, false)
+    let absent_stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    let empty_body: [u8; 0] = []
+    test_push_ipc_msg(mut absent_stream, absent_idx_fb.view_of(), empty_body)
+    absent_stream.push_u32_le(IPC_CONTINUATION)
+    absent_stream.push_u32_le(0u32)
+    let (absent_schema, _) = read_stream(absent_stream.view_of())?
+    assert absent_schema.fields[0u64].data_type == DataType.Dictionary {
+        key_type: DictKeyType.Int32,
+        value_type: Box.new(DataType.Utf8),
+        ordered: false,
+    }
+
+    let missing_bw_fb: std.bytes.Bytes = test_build_dict_schema_msg_fb(FB_TYPE_UTF8, 0i64, true, false, 0i32, false, false)
+    let missing_bw_stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    test_push_ipc_msg(mut missing_bw_stream, missing_bw_fb.view_of(), empty_body)
+    let r_missing_bw: Result<(Schema, Vec<RecordBatch>), Error> = try {
+        Result.Ok(read_stream(missing_bw_stream.view_of())?)
+    } catch { e => Result.Err(e) }
+    assert r_missing_bw is .Err(.InvalidSchema)
+}
+
+test "dictionary key bounds, signed negatives, unsigned overflow, and null raw bytes (#1374)" {
+    let empty_nulls: [u8; 0] = []
+
+    // 1. Unsigned out-of-bounds keys (== dict_len, high bit, u32::MAX, u64::MAX) MUST fail OutOfBounds.
+    let u8_oob_keys: [u8; 2] = [0u8, 200u8]
+    let u8_oob_stream: std.bytes.Bytes = test_make_raw_dict_stream(
+        FB_TYPE_NULL,
+        false,
+        false,
+        8i32,
+        [(Array.Null(NullArray.new(200u64)), false)],
+        u8_oob_keys,
+        empty_nulls,
+        2u64,
+        0u64,
+    )?
+    let r_u8_oob: Result<(Schema, Vec<RecordBatch>), Error> = try {
+        Result.Ok(read_stream(u8_oob_stream.view_of())?)
+    } catch { e => Result.Err(e) }
+    assert r_u8_oob is .Err(.OutOfBounds)
+
+    let u16_oob_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    u16_oob_bytes.push_u16_le(40000u16)
+    let u16_oob_stream: std.bytes.Bytes = test_make_raw_dict_stream(
+        FB_TYPE_NULL,
+        false,
+        false,
+        16i32,
+        [(Array.Null(NullArray.new(40000u64)), false)],
+        u16_oob_bytes.view_of(),
+        empty_nulls,
+        1u64,
+        0u64,
+    )?
+    let r_u16_oob: Result<(Schema, Vec<RecordBatch>), Error> = try {
+        Result.Ok(read_stream(u16_oob_stream.view_of())?)
+    } catch { e => Result.Err(e) }
+    assert r_u16_oob is .Err(.OutOfBounds)
+
+    let u32_oob_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    u32_oob_bytes.push_u32_le(0xffff_ffffu32)
+    let u32_oob_stream: std.bytes.Bytes = test_make_raw_dict_stream(
+        FB_TYPE_NULL,
+        false,
+        false,
+        32i32,
+        [(Array.Null(NullArray.new(10u64)), false)],
+        u32_oob_bytes.view_of(),
+        empty_nulls,
+        1u64,
+        0u64,
+    )?
+    let r_u32_oob: Result<(Schema, Vec<RecordBatch>), Error> = try {
+        Result.Ok(read_stream(u32_oob_stream.view_of())?)
+    } catch { e => Result.Err(e) }
+    assert r_u32_oob is .Err(.OutOfBounds)
+
+    let u64_max_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    u64_max_bytes.push_u64_le(std.u64.MAX)
+    let u64_oob_stream: std.bytes.Bytes = test_make_raw_dict_stream(
+        FB_TYPE_NULL,
+        false,
+        false,
+        64i32,
+        [(Array.Null(NullArray.new(10u64)), false)],
+        u64_max_bytes.view_of(),
+        empty_nulls,
+        1u64,
+        0u64,
+    )?
+    let r_u64_oob: Result<(Schema, Vec<RecordBatch>), Error> = try {
+        Result.Ok(read_stream(u64_oob_stream.view_of())?)
+    } catch { e => Result.Err(e) }
+    assert r_u64_oob is .Err(.OutOfBounds)
+
+    // UInt64 == dict_len (0x8000_0000_0000_0000 == dict_len) and u64::MAX via from_parts.
+    let u64_eq_b: UInt64Builder = UInt64Builder.with_capacity(1u64)
+    u64_eq_b.append(0x8000_0000_0000_0000u64)
+    let r_u64_eq: Result<DictionaryArray, Error> = try {
+        Result.Ok(DictionaryArray.from_parts(
+            DictKeyType.UInt64,
+            false,
+            test_unwrap_prim(u64_eq_b.finish())?,
+            Array.Null(NullArray.new(0x8000_0000_0000_0000u64)),
+        )?)
+    } catch { e => Result.Err(e) }
+    assert r_u64_eq is .Err(.OutOfBounds)
+
+    // 2. Signed negative keys (-1 and MIN) MUST STILL fail OutOfBounds for ALL 4 signed widths,
+    // even when dict_len is large enough that unsigned reinterpretation would be in bounds!
+    let i8_neg_bytes: [u8; 1] = [0xffu8]
+    let i8_neg_stream: std.bytes.Bytes = test_make_raw_dict_stream(
+        FB_TYPE_NULL,
+        true,
+        true,
+        8i32,
+        [(Array.Null(NullArray.new(256u64)), false)],
+        i8_neg_bytes,
+        empty_nulls,
+        1u64,
+        0u64,
+    )?
+    let r_i8_neg: Result<(Schema, Vec<RecordBatch>), Error> = try {
+        Result.Ok(read_stream(i8_neg_stream.view_of())?)
+    } catch { e => Result.Err(e) }
+    assert r_i8_neg is .Err(.OutOfBounds)
+
+    let i8_ok_bytes: [u8; 2] = [0u8, 127u8]
+    let i8_ok_stream: std.bytes.Bytes = test_make_raw_dict_stream(
+        FB_TYPE_NULL,
+        true,
+        true,
+        8i32,
+        [(Array.Null(NullArray.new(256u64)), false)],
+        i8_ok_bytes,
+        empty_nulls,
+        2u64,
+        0u64,
+    )?
+    let (si8, bi8) = read_stream(i8_ok_stream.view_of())?
+    assert si8.fields[0u64].data_type == DataType.Dictionary {
+        key_type: DictKeyType.Int8,
+        value_type: Box.new(DataType.Null),
+        ordered: false,
+    }
+    if bi8[0u64].column(0u64) is .Dictionary(da) {
+        assert da.key_index(1u64) == 127u64
+    } else { assert false }
+
+    let i16_neg_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    i16_neg_bytes.push_u16_le(0xffffu16)
+    let i16_neg_stream: std.bytes.Bytes = test_make_raw_dict_stream(
+        FB_TYPE_NULL,
+        true,
+        true,
+        16i32,
+        [(Array.Null(NullArray.new(65536u64)), false)],
+        i16_neg_bytes.view_of(),
+        empty_nulls,
+        1u64,
+        0u64,
+    )?
+    let r_i16_neg: Result<(Schema, Vec<RecordBatch>), Error> = try {
+        Result.Ok(read_stream(i16_neg_stream.view_of())?)
+    } catch { e => Result.Err(e) }
+    assert r_i16_neg is .Err(.OutOfBounds)
+
+    let i32_neg_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    i32_neg_bytes.push_u32_le(0x8000_0000u32)
+    let i32_neg_stream: std.bytes.Bytes = test_make_raw_dict_stream(
+        FB_TYPE_NULL,
+        true,
+        true,
+        32i32,
+        [(Array.Null(NullArray.new(0x8000_0005u64)), false)],
+        i32_neg_bytes.view_of(),
+        empty_nulls,
+        1u64,
+        0u64,
+    )?
+    let r_i32_neg: Result<(Schema, Vec<RecordBatch>), Error> = try {
+        Result.Ok(read_stream(i32_neg_stream.view_of())?)
+    } catch { e => Result.Err(e) }
+    assert r_i32_neg is .Err(.OutOfBounds)
+
+    let i64_neg_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    i64_neg_bytes.push_u64_le(0xffff_ffff_ffff_ffffu64)
+    let i64_neg_stream: std.bytes.Bytes = test_make_raw_dict_stream(
+        FB_TYPE_NULL,
+        true,
+        true,
+        64i32,
+        [(Array.Null(NullArray.new(10u64)), false)],
+        i64_neg_bytes.view_of(),
+        empty_nulls,
+        1u64,
+        0u64,
+    )?
+    let r_i64_neg: Result<(Schema, Vec<RecordBatch>), Error> = try {
+        Result.Ok(read_stream(i64_neg_stream.view_of())?)
+    } catch { e => Result.Err(e) }
+    assert r_i64_neg is .Err(.OutOfBounds)
+
+    // Valid non-negative signed Int16/Int32/Int64 keys still decode cleanly.
+    let i16_ok_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    i16_ok_bytes.push_u16_le(32767u16)
+    let i16_ok_stream: std.bytes.Bytes = test_make_raw_dict_stream(
+        FB_TYPE_NULL, true, true, 16i32,
+        [(Array.Null(NullArray.new(32768u64)), false)],
+        i16_ok_bytes.view_of(), empty_nulls, 1u64, 0u64,
+    )?
+    let (si16, bi16) = read_stream(i16_ok_stream.view_of())?
+    assert si16.fields[0u64].data_type == DataType.Dictionary {
+        key_type: DictKeyType.Int16, value_type: Box.new(DataType.Null), ordered: false,
+    }
+    if bi16[0u64].column(0u64) is .Dictionary(da) { assert da.key_index(0u64) == 32767u64 } else { assert false }
+
+    let i32_ok_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    i32_ok_bytes.push_u32_le(0x7fff_ffffu32)
+    let i32_ok_stream: std.bytes.Bytes = test_make_raw_dict_stream(
+        FB_TYPE_NULL, true, true, 32i32,
+        [(Array.Null(NullArray.new(0x8000_0000u64)), false)],
+        i32_ok_bytes.view_of(), empty_nulls, 1u64, 0u64,
+    )?
+    let (si32, bi32) = read_stream(i32_ok_stream.view_of())?
+    assert si32.fields[0u64].data_type == DataType.Dictionary {
+        key_type: DictKeyType.Int32, value_type: Box.new(DataType.Null), ordered: false,
+    }
+    if bi32[0u64].column(0u64) is .Dictionary(da) { assert da.key_index(0u64) == 0x7fff_ffffu64 } else { assert false }
+
+    let i64_ok_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    i64_ok_bytes.push_u64_le(0x7fff_ffff_ffff_fffeu64)
+    let i64_ok_stream: std.bytes.Bytes = test_make_raw_dict_stream(
+        FB_TYPE_NULL, true, true, 64i32,
+        [(Array.Null(NullArray.new(0x7fff_ffff_ffff_ffffu64)), false)],
+        i64_ok_bytes.view_of(), empty_nulls, 1u64, 0u64,
+    )?
+    let (si64, bi64) = read_stream(i64_ok_stream.view_of())?
+    assert si64.fields[0u64].data_type == DataType.Dictionary {
+        key_type: DictKeyType.Int64, value_type: Box.new(DataType.Null), ordered: false,
+    }
+    if bi64[0u64].column(0u64) is .Dictionary(da) { assert da.key_index(0u64) == 0x7fff_ffff_ffff_fffeu64 } else { assert false }
+
+    // 3. Null entries (validity bitmap = 0) with arbitrary 0xFF / -1 raw index bytes MUST succeed
+    // cleanly as null without failing OutOfBounds, for all unsigned & signed widths.
+    // Row 0 valid (key 0), row 1 NULL (raw all-0xFF bytes), row 2 valid (key 1): bitmap = 0b0000_0101 = 0x05.
+    let null_bm: [u8; 1] = [0x05u8]
+    for is_signed in [false, true] {
+        for bw in [8i32, 16i32, 32i32, 64i32] {
+            let raw_keys: std.bytes.Bytes = std.bytes.Bytes.new()
+            if bw == 8i32 {
+                raw_keys.push_byte(0u8)
+                raw_keys.push_byte(0xffu8)
+                raw_keys.push_byte(1u8)
+            } else if bw == 16i32 {
+                raw_keys.push_u16_le(0u16)
+                raw_keys.push_u16_le(0xffffu16)
+                raw_keys.push_u16_le(1u16)
+            } else if bw == 32i32 {
+                raw_keys.push_u32_le(0u32)
+                raw_keys.push_u32_le(0xffff_ffffu32)
+                raw_keys.push_u32_le(1u32)
+            } else {
+                raw_keys.push_u64_le(0u64)
+                raw_keys.push_u64_le(std.u64.MAX)
+                raw_keys.push_u64_le(1u64)
+            }
+            let st: std.bytes.Bytes = test_make_raw_dict_stream(
+                FB_TYPE_UTF8,
+                is_signed,
+                is_signed,
+                bw,
+                [(Array.from_strs(["alpha", "beta"])?, false)],
+                raw_keys.view_of(),
+                null_bm,
+                3u64,
+                1u64,
+            )?
+            let (_, batches) = read_stream(st.view_of())?
+            assert batches.len() == 1u64
+            if batches[0u64].column(0u64) is .Dictionary(da) {
+                assert da.len() == 3u64
+                assert da.null_count() == 1u64
+                assert da.is_valid(0u64)
+                assert !da.is_valid(1u64)
+                assert da.is_valid(2u64)
+                assert da.key_index(0u64) == 0u64
+                assert da.key_index(2u64) == 1u64
+                if da.values() is .Binary(vals) {
+                    assert vals.get_str(da.key_index(0u64))? == .Some("alpha")
+                    assert vals.get_str(da.key_index(2u64))? == .Some("beta")
+                } else { assert false }
+            } else { assert false }
+        }
+    }
+}
