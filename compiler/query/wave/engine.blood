@@ -388,9 +388,17 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(move ow
             // head keep `request.catalog` pinned.
             let attach_req = if at_owner && publication is .ReadOnly { request.clone() } else { QueryRequest { catalog: .None, ..request.clone() } }
             let own = try { open_or_reuse_cache(parent, attach_req, move resident, mut reused_cache)? } catch { fault => fail QueryFault.Cache(fault) }
+            let own = if publication is .WhenClean && !at_owner && (own.parent is .Some(seal) && seal.mixed) {
+                let opened = own.opened
+                own.close()
+                reused_cache = false
+                let fresh = engine_fresh(pin, request)
+                fresh.opened = opened
+                fresh
+            } else { own }
             if own.parent is .None && request.scope is .Roots && request.index is .BranchGreen &&
                 !request.collect_dependencies && own.mode is .Incremental {
-                match attach_selected_parent(mut owner, before, parent, request, attach_req, publication, own.opened, mut borrowed) {
+                match attach_selected_parent(mut owner, before, parent, request, attach_req, at_owner, publication, own.opened, mut borrowed) {
                     .Some(attached) => {
                         own.close()
                         attached
@@ -485,7 +493,8 @@ priv fn run_query_resident<S: blood_core.Stage<WaveRecorder> + std.Copy>(move ow
         // A checkout can select the same snapshot at a new generation. Its
         // answers still hold, but only a seal at the full new pin can repeat.
         let (at_pin, same_files) = match cache.parent {
-            .Some(seal) => (!cache.options_changed && seal.pin == pin, seal.checkout == request.checkout && seal.catalog == request.catalog)
+            // Facts from another question are reusable, its verdict is not: record this one.
+            .Some(seal) => (!cache.options_changed && seal.pin == pin && seal.coverage == seal_coverage(request), seal.checkout == request.checkout && seal.catalog == request.catalog)
             .None => (false, false)
         }
         let replayed_from: Option<CacheStamp> = match cache.parent {
@@ -624,9 +633,9 @@ priv fn access_only_roots(scope: QueryScope) -> bool {
     true
 }
 
-priv fn borrow_workspace(parent: CacheStamp, request: QueryRequest, attach_req: QueryRequest, publication: Publication, opened: Option<QueryIndex>) -> Option<Cache> needs { std.sys.Fs } {
+priv fn borrow_workspace(parent: CacheStamp, request: QueryRequest, attach_req: QueryRequest, publication: Publication, opened: Option<QueryIndex>, allow_cross_root: bool) -> Option<Cache> needs { std.sys.Fs } {
     let .Some((ws_dir, seal, foreign)) = borrow_candidate(request, publication, opened) else { return .None }
-    let attached = borrow_workspace_seal_at(parent, attach_req, ws_dir, seal) ?? return .None
+    let attached = borrow_workspace_seal_at(parent, attach_req, ws_dir, seal, allow_cross_root) ?? return .None
     attached.opened = opened
     attached.foreign = foreign
     .Some(move attached)
@@ -635,22 +644,32 @@ priv fn borrow_workspace(parent: CacheStamp, request: QueryRequest, attach_req: 
 /// Prefer the exact-head workspace seal over a stale generation-N selected ancestor for
 /// `.Access`-only scoped checks so generation advances reuse the workspace seal directly;
 /// non-access roots (such as builds) keep the ancestor-first order to preserve target memos.
-priv fn attach_selected_parent(mut owner: blood.store_v2.Session, before: blood_core.PublishFence, parent: CacheStamp, request: QueryRequest, attach_req: QueryRequest, publication: Publication, opened: Option<QueryIndex>, mut borrowed: bool) -> Option<Cache> needs { std.sys.Fs } {
+priv fn attach_selected_parent(mut owner: blood.store_v2.Session, before: blood_core.PublishFence, parent: CacheStamp, request: QueryRequest, attach_req: QueryRequest, at_owner: bool, publication: Publication, opened: Option<QueryIndex>, mut borrowed: bool) -> Option<Cache> needs { std.sys.Fs } {
+    // Cross-root facts reuse over a non-empty delta stays `.ReadOnly` until demand-only
+    // `.WhenClean` skipping lands; otherwise `wave_roots` would schedule unvisited cached readers
+    // of touched inputs and could surface out-of-scope diagnostics that a cold run omits.
+    let allow_cross_root = !(publication is .WhenClean) || at_owner
     let prefer_borrow = access_only_roots(request.scope)
     if prefer_borrow {
-        match borrow_workspace(parent, request, attach_req, publication, opened) {
+        match borrow_workspace(parent, request, attach_req, publication, opened, allow_cross_root) {
             .Some(attached) => { borrowed = true; return .Some(move attached) }
             .None => ()
         }
     }
+    if allow_cross_root && opened is .Some(prior) {
+        match attach_facts(parent, attach_req, request.cache_dir, prior) {
+            .Some(attached) => { attached.opened = opened; return .Some(move attached) }
+            .None => ()
+        }
+    }
     if opened is .Some(prior) && request.borrow_dir is .Some(_) {
-        match open_ancestor_cache(mut owner, before, request, prior) {
+        match open_ancestor_cache(mut owner, before, request, prior, publication is .ReadOnly) {
             .Some(attached) => { attached.opened = opened; return .Some(move attached) }
             .None => ()
         }
     }
     if !prefer_borrow {
-        match borrow_workspace(parent, request, attach_req, publication, opened) {
+        match borrow_workspace(parent, request, attach_req, publication, opened, allow_cross_root) {
             .Some(attached) => { borrowed = true; return .Some(move attached) }
             .None => ()
         }
@@ -660,11 +679,16 @@ priv fn attach_selected_parent(mut owner: blood.store_v2.Session, before: blood_
 
 /// Reuse an older seal from this same selected cache directory when the workspace head
 /// moved forward (for example after `blood check`) and K2 still holds that exact snapshot.
-priv fn open_ancestor_cache(mut owner: blood.store_v2.Session, before: blood_core.PublishFence, request: QueryRequest, seal: QueryIndex) -> Option<Cache> needs { std.sys.Fs } {
+priv fn open_ancestor_cache(mut owner: blood.store_v2.Session, before: blood_core.PublishFence, request: QueryRequest, seal: QueryIndex, allow_cross_root: bool) -> Option<Cache> needs { std.sys.Fs } {
     if seal.pin.fence.scope != before.scope || seal.pin.fence.generation.value >= before.generation.value { return .None }
     if !seal_shape_ok(seal) || seal.domains != request.domains { return .None }
     if !seal.opened.permits(request.ban, request.domains.check.space) { return .None }
-    if seal.coverage != seal_coverage(request) { return .None }
+    let match_ok = if allow_cross_root {
+        request.index is .BranchGreen && group_roots_pinned(request) && seal.facts == facts_coverage(request)
+    } else {
+        !seal.mixed && seal.coverage == seal_coverage(request)
+    }
+    if !match_ok { return .None }
     let base = seal.pin.fence.head
     if owner.view().version(base) != .Some(seal.pin.snapshot) {
         let admitted: Option<()> = try owner.admit_delta(base)
@@ -674,6 +698,39 @@ priv fn open_ancestor_cache(mut owner: blood.store_v2.Session, before: blood_cor
     .Some(Cache {
         pack_dir, ordinals, library: seal.library, pin: seal.pin, mode: request.mode,
         ancestor: true, parent: .Some(seal), image: .Some(seal.image),
+        cache_cap_bytes: query_cache_cap_from_env()
+    })
+}
+
+/// Attach a cache at this exact pin that was sealed for a different list of roots. Every memo in
+/// it is a fact about one definition and replays only when its own reads hold, and
+/// `populate_exact_roots` refuses a seal whose `coverage` differs, so no verdict is taken on the
+/// old question's word. Honors `request.catalog` from `attach_req` so read-only waves at the
+/// accepted head keep their catalog pin.
+///
+/// Unvisited memos surviving in a published `.BranchGreen` image stay sound across edits because
+/// `wave_roots` schedules every non-`demand_only` reader of changed inputs, `retire_deferred` /
+/// `withdraw` evicts uncomputed `demand_only` readers transitively, `retire_member` evicts deleted
+/// members, `retire_target_readers` evicts uncomputed direct target readers (marking
+/// `unverified_ranks` when non-transitive), and `store_ticket` preserves prior ranks while
+/// recording `ceiling` inversions into `cache.graph.rewinds` for `clean_prefix`.
+///
+/// Precondition: `seal` was decoded as `.BranchGreen` (`HEAD` under `SEAL_DOMAIN`, rejecting
+/// `.Selection` trailers under `SELECTION_SEAL_DOMAIN`); callers reach here only when
+/// `request.index is .BranchGreen` (via `open_or_reuse_cache` or `borrow_candidate` -> `read_seal`).
+/// Cross-root facts reuse on a `.WhenClean` wave passes only `at_owner` requests (empty delta against
+/// `parent`), so `wave_roots` does not wake unrelated cached readers; non-empty-delta cross-root
+/// reuse stays `.ReadOnly`. Seals published from a cross-root attachment carry
+/// `QueryIndex.mixed = true` (propagated until a cold rebuild), and `.WhenClean` waves with a
+/// non-empty delta decline `mixed` seals in `run_query_resident` right after `open_or_reuse_cache` (when `!at_owner`) and
+/// `open_ancestor_cache` / `borrow_workspace_seal_at`.
+priv fn attach_facts(parent: CacheStamp, request: QueryRequest, dir: str, seal: QueryIndex) -> Option<Cache> needs { std.sys.Fs } {
+    if !(request.index is .BranchGreen) { return .None }
+    if !group_roots_pinned(request) || !admits_parent(seal, parent, request) || seal.facts != facts_coverage(request) { return .None }
+    let (pack_dir, ordinals) = (try seal.open_packs(dir)).ok() ?? return .None
+    .Some(Cache {
+        pack_dir, ordinals, library: seal.library, pin: parent, mode: request.mode,
+        parent: .Some(seal), image: .Some(seal.image),
         cache_cap_bytes: query_cache_cap_from_env()
     })
 }
@@ -692,43 +749,72 @@ priv fn borrow_candidate(request: QueryRequest, publication: Publication, opened
     .None
 }
 
-/// Borrow an accepted workspace seal from `ws_dir` for a selected-root evaluation.
+/// True when `(key, raw)` is a self-authenticating `test_cohort_param_key(d)` entry whose bytes
+/// digest to `d` under `TEST_COHORT_ROSTER_DOMAIN`. Unverified `Group` parameters remain in the
+/// map so mismatched inputs stay isolated by `seal_coverage` and `facts_coverage`.
+priv fn is_verified_cohort_param(key: blood_core.InputKey, raw: [u8]) -> bool {
+    let .Group(d) = key.subject else { return false }
+    key == test_cohort_param_key(d) && blood_core.digest(TEST_COHORT_ROSTER_DOMAIN, raw) == d
+}
+
+/// True when every `Subject.Group` root in `request.scope` carries its matching verified cohort
+/// roster parameter in `request.parameters`, preventing a facts-matched parent seal from
+/// replaying a cached group product when its roster input is missing or mismatched.
+priv fn group_roots_pinned(request: QueryRequest) -> bool {
+    let .Roots(products) = request.scope else { return true }
+    for p in products {
+        if p.subject is .Group(d) {
+            let raw = request.parameters.get_view(test_cohort_param_key(d)) ?? return false
+            if blood_core.digest(TEST_COHORT_ROSTER_DOMAIN, raw.view_of()) != d { return false }
+        }
+    }
+    true
+}
+
+/// Cohort roster parameters are content-addressed and read only by their own `Subject.Group`
+/// link task, never by a workspace `Contract` / `Check` / `Access` proof.
+priv fn strip_group_parameters(params: Map<blood_core.InputKey, Vec<u8>>) -> Map<blood_core.InputKey, Vec<u8>> {
+    let out = Map.with_capacity<blood_core.InputKey, Vec<u8>>(params.len())
+    for key in params.keys_view() {
+        if key.subject is .Group(_) && key.kind is .Parameter {
+            if params.get_view(key) is .Some(raw) && is_verified_cohort_param(key, raw.view_of()) { continue }
+        }
+        if params.get_cloned(key) is .Some(raw) { out.insert(key, move raw) }
+    }
+    out
+}
+
+/// Borrow an accepted seal (workspace or selected-root) from `ws_dir` for a selected-root evaluation.
 /// Matches either the exact `CloseTarget` or the bare `blood check` target
 /// (`dev_image: false`, no exports/state/options) for the same `triple` and
 /// `runtime`; when `CloseTarget` differs, `options_changed = true` marks
 /// `close_target_key()` dirty (and `instance_changed = target.dev_image` marks
 /// `instance_target_key()` dirty) so every target-sensitive stage re-evaluates
 /// soundly while `.Contract` / `.Check` / `.Access` proofs reuse at 0 checks.
-/// Cohort roster parameters are content-addressed and read only by their own `Subject.Group`
-/// link task, never by a workspace `Contract` / `Check` / `Access` proof.
-priv fn strip_group_parameters(params: Map<blood_core.InputKey, Vec<u8>>) -> Map<blood_core.InputKey, Vec<u8>> {
-    let out = Map.with_capacity<blood_core.InputKey, Vec<u8>>(params.len())
-    for key in params.keys_view() {
-        if key.subject is .Group(_) && key.kind is .Parameter { continue }
-        if params.get_cloned(key) is .Some(raw) { out.insert(key, raw) }
-    }
-    out
-}
-
-priv fn borrow_workspace_seal_at(parent: CacheStamp, request: QueryRequest, ws_dir: str, seal: QueryIndex) -> Option<Cache> needs { std.sys.Fs } {
+priv fn borrow_workspace_seal_at(parent: CacheStamp, request: QueryRequest, ws_dir: str, seal: QueryIndex, allow_cross_root: bool) -> Option<Cache> needs { std.sys.Fs } {
+    if !group_roots_pinned(request) { return .None }
+    if !allow_cross_root && seal.mixed { return .None }
     let base_params = strip_group_parameters(request.parameters)
     let q = QueryRequest { cache_dir: ws_dir.clone(), scope: .Default(request.durable.clone()), parameters: base_params.clone(), ..request.clone() }
     if !reusable(seal, parent, q) { q.scope = .Workspace([]) }
     if reusable(seal, parent, q) {
         return (try engine_attach(parent, q, .Some((seal, .None)))).ok()
     }
-    let key = close_target_key()
-    let raw = base_params.get_view(key) ?? return .None
-    let target = blood_core.unpacked<CloseTarget>(raw.view_of()) ?? return .None
-    let dev_image = target.dev_image
-    let bare_bytes = blood_core.packed(CloseTarget { triple: move target.triple, runtime: move target.runtime })
-    if std.bytes.eq(bare_bytes.view_of(), raw.view_of()) { return .None }
-    let params = move base_params
-    params.insert(key, move bare_bytes)
+    if allow_cross_root {
+        match attach_facts(parent, q, ws_dir, seal) {
+            .Some(found) => return .Some(move found)
+            .None => ()
+        }
+    }
+    let (params, dev_image) = bare_close_target_params(base_params) ?? return .None
     let q_bare = QueryRequest { cache_dir: ws_dir.clone(), scope: .Default(request.durable.clone()), parameters: params, ..request.clone() }
     if !reusable(seal, parent, q_bare) { q_bare.scope = .Workspace([]) }
-    if !reusable(seal, parent, q_bare) { return .None }
-    let attached = (try engine_attach(parent, q_bare, .Some((seal, .None)))).ok() ?? return .None
+    let found: Option<Cache> = if reusable(seal, parent, q_bare) {
+        (try engine_attach(parent, q_bare, .Some((seal, .None)))).ok()
+    } else if allow_cross_root {
+        attach_facts(parent, q_bare, ws_dir, seal)
+    } else { .None }
+    let attached = move found ?? return .None
     attached.options_changed = true
     attached.instance_changed = dev_image
     .Some(move attached)
