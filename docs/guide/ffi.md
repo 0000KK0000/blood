@@ -2,7 +2,7 @@
 
 Declare FFI in the manifest: `extern service`, `@export`/`@c_fn` and `std.os.Libc` need `ffi: Ffi { symbols: [...] }` (exact names, or a trailing `*`). `symbols` also lists Objective-C selectors and classes (`"count"`, `"NSString"`), `"_Block_copy"` for `@objc_block`, and `"@indirect"`, which no `*` covers. With no C symbols of your own, `Ffi {}` is enough for `std.os.Libc`. An external package that uses FFI, or wraps one that does (`ui.app`), needs `Dep { allow_ffi: true }` or a root `Grant { via, allow_ffi: true }`; its callbacks go in `allow_callbacks`. With that flag on a direct dependency, `main` or a test can `provide` its service (`ui.WindowHost`) without an `ffi` field.
 
-C code to build and link goes in the `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link { ... }` with `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks` or `ld_flags`. For native targets, `ld_flags` takes `-pthread`, `-L<dir>` (no space) and `-Wl,-rpath,<dir>`; for WebAssembly, `--allow-undefined` and `--export-memory`. `<dir>` is in the package or a system folder.
+C code to build and link goes in the `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link { ... }` with `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks` or `ld_flags`. For native targets, `ld_flags` takes `-pthread`, `-L<dir>` (no space) and `-Wl,-rpath,<dir>`; for WebAssembly, `-L<dir>`, `--allow-undefined` and `--export-memory`. `<dir>` is in the package or a system folder; an rpath can also start with `@loader_path`, `@executable_path` or `@rpath`.
 
 ## Imports: `extern service`
 
@@ -53,7 +53,7 @@ pub struct Quad {
 
 `blood build app.main --target wasm32-wasip1 -o app.wasm` (or `wasm32-unknown-unknown --emit cdylib`, adding `--export-memory`). WASI supports `std.sys.Stdio`; other syscalls may fail. SIMD128 on (`BLOOD_CPU=-mno-simd128` off). For other linker flags, use a `BLOOD_WASM_LD` script (`exec .../wasm-ld "$@"`); edit the script to relink.
 
-- One thread: `std.tasks` and `std.sync` work, but tasks run one after another. A task that waits for a later one waits forever.
+- One thread: tasks run in order, and one that waits for a later one with no timeout (`Channel.recv`) never ends.
 - Imports: `extern service` + `ffi.symbols`; Wasm `common: Link { ld_flags: ["--allow-undefined"] }` needs its own package.
 - Buffers: `[T]`/`mut [T]` or `Option<Ptr<T>>`/`MutPtr` + `CSize`. JS: `u32` signed (`x >>> 0`), `u64` `BigInt`; rebuild views on `memory.grow`.
 - Scratch: `e.blood_alloc(n, 16) >>> 0` (0 fails), `e.blood_free(p, n)`; call `__wasm_call_ctors()` once if exported.

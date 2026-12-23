@@ -1,9 +1,9 @@
 # Concurrency and Parallelism
 
-Task code `needs { std.tasks.Tasks }`. `main` provides `std.tasks.PoolTasks` (threads) and leaves `Tasks` out of its own `needs`. A test can provide `std.tasks.Tasks.Deterministic` instead (fibers; add `std.tasks.SimClock` for virtual time).
+Task code `needs { std.tasks.Tasks }`. `main` provides `std.tasks.PoolTasks` (threads) and leaves `Tasks` out of its `needs`. A test can provide `std.tasks.Tasks.Deterministic` (fibers; add `std.tasks.SimClock` for virtual time).
 
-- **`Tasks.Deterministic` is for tests that use no real services.** In a built program, or in a test that reaches the real system, it runs tasks one after another, so `race` returns the first one in the list, not the fastest.
-- **WebAssembly has one thread.** `PoolTasks` runs tasks one after another there, and a task that waits for a later one waits forever.
+- **`Tasks.Deterministic` interleaves tasks only in the test VM.** Native code runs them in order, so `race` returns the first listed, not the fastest. Real services, `PoolTasks` and some `std` calls (`std.text.with_capacity`) make a test native; `--engine vm` refuses it.
+- **WebAssembly has one thread:** tasks run in order, and one that waits for a later one with no timeout (`Channel.recv`) never ends.
 
 ## Scoped tasks
 - `scope { ... }` / `scope(max_concurrency = N) { ... }` bounds children, joins on exit. A `fork` waiting for a slot may run a queued child itself.

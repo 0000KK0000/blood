@@ -100,10 +100,10 @@ not on the function.
 
 ## What a package may do
 
-Your own package may use any host access, unless `caps` in `package.blood` limits what its code can
-`provide` and its `main` can need. `test_caps` adds access for tests. Other packages in your workspace
-work the same way, but callers can pass in more: a function with `needs { std.sys.Env }` works even
-with `caps: []`.
+Your package may use any host access, unless `caps` in `package.blood` limits what its code can
+`provide`, `main` can need and dependencies can get. `test_caps` adds access for tests. Other workspace
+packages work the same way, but callers can pass in more: a function with `needs { std.sys.Env }`
+works even with `caps: []`.
 
 Blood refuses a fetched package that needs more than you grant:
 
