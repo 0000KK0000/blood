@@ -18,6 +18,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 | `windows-arm64` | `aarch64-pc-windows-msvc` | `exe`, `cdylib`, `dylib`, `ir` | Experimental, cross-compile only (ABI checks only) |
 | `wasm32-unknown` | `wasm32-unknown-unknown` | `exe`, `cdylib`, `ir` | Tested in CI (`ui-preview`); needs `wasm-ld` |
 | `wasm32-wasi` | `wasm32-wasip1` | `exe`, `cdylib`, `ir` | Cross-compile (no syscalls linked); needs `wasm-ld` |
+| `wasm32-threads` | `wasm32-unknown-unknown-threads` | `exe`, `cdylib`, `ir` | Opt-in threaded WebAssembly (shared imported memory, atomics); needs `wasm-ld` |
 | `ios-arm64` | `arm64-apple-ios17.0` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `ios-sim-arm64` | `arm64-apple-ios17.0-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `maccatalyst-arm64` | `arm64-apple-ios17.0-macabi` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
@@ -31,7 +32,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 
 ## Other accepted spellings
 
-- **WebAssembly aliases:** `wasm32` maps to `wasm32-unknown-unknown`; `wasi` and `wasip1` map to `wasm32-wasip1`.
+- **WebAssembly aliases:** `wasm32` maps to `wasm32-unknown-unknown`; `wasi` and `wasip1` map to `wasm32-wasip1`; `wasm32-threads` and `wasm32-unknown-unknown-threads` select the opt-in threaded target.
 - **Linux triples:** Distribution vendor tokens from `clang -dumpmachine` (such as `x86_64-redhat-linux-gnu` or `x86_64-alpine-linux-musl`) are accepted, as are `amd64` and `arm64`.
 - **Apple triples:** Omitting the OS version selects the floor shown above; versions below the floor are refused. `arm64_32`, `arm64e` and 32-bit Apple targets are not supported.
 - **Android triples:** `android` defaults to API 28; `android<N>` is accepted for `N >= 28`. Set `ANDROID_NDK_HOME`, `ANDROID_HOME` or `BLOOD_CC` when linking.
