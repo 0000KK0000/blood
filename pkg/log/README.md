@@ -1,8 +1,8 @@
 # log
 
-Standard-library-only structured logging and tracing sinks and combinators for `std.Log` (`Ring`, `Stderr`, `File`, `Filter`, `Filter.By`, `With`), with no external dependencies, capabilities, or FFI (`caps: []`).
+Standard-library-only structured logging and tracing sinks and combinators for `std.Log` (`Ring`, `Stderr`, `File`, `Filter`, `Filter.By`, `With`), with no external dependencies or FFI. The package declares `caps: [.Clock, .Env, .Fs, .Stdio]`: every sink needs `.Clock`, `File` also needs `.Fs`, `Stderr` needs `.Stdio`, and `Filter.Spec.from_env` needs `.Env`.
 
-The optional async-batched OTLP/HTTP Protobuf exporter lives in the separate [`pkg/log/otlp`](otlp/) child package (`log.otlp`), which carries `caps: [.Net]` for its `http` dependency (alongside `log`, `proto`, and `schedule`) so this root package stays `caps: []` and dependency-free.
+The optional async-batched OTLP/HTTP Protobuf exporter lives in the separate [`pkg/log/otlp`](otlp/) child package (`log.otlp`), which needs `.Net` and more for its `http` dependency (alongside `log`, `proto`, and `schedule`), so this root package stays dependency-free and never needs `.Net`.
 
 ## Public types and layers
 

@@ -5,7 +5,7 @@
 >
 > `grpc` uses TLS 1.3 via `pkg/http`, `pkg/tls/io`, and [Blood's TLS 1.3 implementation](../tls/README.md) when configured with TLS. See the [security policy](../../.github/SECURITY.md).
 
-`grpc` implements gRPC over HTTP/2 (`http.H2Socket`) in pure Blood: h2c opt-in or TLS 1.3 ALPN `h2`, wire protocol, metadata, status, framing, gzip, deadlines, `Channel`, `ServerConnection`, typed helpers, generated services and affine `Receiver` combinators. `caps: [.Net]`; deps `http`, `proto`. The app owns sockets, TLS identities and the accept loop.
+`grpc` implements gRPC over HTTP/2 (`http.H2Socket`) in pure Blood: h2c opt-in or TLS 1.3 ALPN `h2`, wire protocol, metadata, status, framing, gzip, deadlines, `Channel`, `ServerConnection`, typed helpers, generated services and affine `Receiver` combinators. `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`; deps `http`, `proto`. The app owns sockets, TLS identities and the accept loop.
 
 ## Quickstart
 
@@ -19,7 +19,7 @@ target/bproto check --grpc --proto-path schema --out src/generated v1/service.pr
 
 Operands are relative to `--proto-path`; `--out` gets deterministic `.pb.blood`, `.grpc.blood` and `bproto.manifest`. See [`apps/bproto/README.md`](../../apps/bproto/README.md) for CLI, safety and exit codes.
 
-**Deps.** Generated messages use `proto`; service sidecars use `grpc` and `proto`; methods carry `needs { std.sys.Net, std.sys.Poll, std.sys.Clock }`. Add `Dep { name: "grpc", caps: [.Net] }`, `Dep { name: "proto", caps: [] }`. Add `http`, `tls`, `tls.io` (pure Blood, no `allow_ffi: true`) only when wiring sockets/TLS; `ffi: Ffi {}` is only for native FFI. `bproto` is the generator, not a runtime dependency.
+**Deps.** Generated messages use `proto`; service sidecars use `grpc` and `proto`; methods carry `needs { std.sys.Net, std.sys.Poll, std.sys.Clock }`. Run `blood pkg add proto` and `blood pkg add grpc`. The second changes nothing at first and prints the `Dep` and `Grant` lines it needs. Paste those into the `deps` and `grants` lists in `package.blood` (in a workspace, `grants` go in `workspace.blood`), then run `blood pkg lock`. Packages in this repository use `Dep { name: "grpc", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }` and `Dep { name: "proto", caps: [] }`. A package that sets its own `caps` needs those six there too. Add `http`, `tls`, `tls.io` (pure Blood, no `allow_ffi: true`) only when wiring sockets/TLS; `ffi: Ffi {}` is only for native FFI. `bproto` is the generator, not a runtime dependency.
 
 ## Typed client
 
