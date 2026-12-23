@@ -1,0 +1,1880 @@
+/// Pure, sans-I/O HTTP and SOCKS5 proxy configuration, `NO_PROXY` matching, HTTP `CONNECT`
+/// framing, and RFC 1928 / RFC 1929 SOCKS5 client handshake codec.
+///
+/// This module performs no I/O, requires no capabilities (`needs {}`), contains no `unsafe`,
+/// and adds neither `std.sys.Env` nor external dependencies to `pkg/http`. Callers read
+/// environment variables once at the process boundary and pass them into
+/// [[ProxyConfig.from_env_vars]].
+///
+/// ## Security invariants
+///
+/// - **Credential redaction:** [[ProxyEndpoint]], [[ProxyConfig]], [[ProxyError]],
+///   [[Socks5Step]], and [[Socks5Client]] implement `std.Show` without emitting usernames,
+///   passwords, encoded `Proxy-Authorization` values, credential digests, raw proxy URLs, or
+///   wire handshake payloads.
+/// - **In-place zeroization:** Secret bytes are stored in `priv Vec<u8>` buffers (never `str`)
+///   so [[ProxyEndpoint.zeroize]], [[ProxyConfig.zeroize]], and [[Socks5Client.zeroize]] scrub
+///   backing memory in place via `std.crypto.Wipe.wipe_in_place` (covering full allocation
+///   capacity natively). Temporary staging buffers and BLAKE3 hashers are wiped before return.
+///   Callers own the `Vec<u8>` returned by [[format_connect_head]] and [[Socks5Step.Send]] and
+///   should wipe it after writing to the socket.
+/// - **Constant-time credential equality & pool isolation:** [[ProxyEndpoint]] derives a
+///   32-byte domain-separated BLAKE3 digest (`blood.http.proxy.auth.v1`) over the scheme tag
+///   and length-prefixed username and password for connection-pool keying (`[0u8; 32]` when no
+///   credentials are set). `std.Eq` combines `std.crypto.ct_eq_fixed` on `auth_digest` and
+///   `std.crypto.ct_eq` on raw credential buffers without short-circuiting between them (note
+///   `ct_eq` executes in time proportional to the left buffer's length; callers needing strict
+///   length-hiding equality should compare `auth_digest()` directly via `ct_eq_fixed`).
+/// - **Strict parsing:** Raw proxy URLs must be printable ASCII (`0x21..=0x7e`, RFC 3986),
+///   rejecting whitespace, control bytes, raw non-ASCII bytes (percent-encode UTF-8
+///   credentials), queries, fragments, backslashes, non-trivial paths (only an optional single
+///   trailing `/`), multiple `@` delimiters, unbracketed IPv6, IPv6 zone identifiers, and
+///   `https://` proxies (until nested TLS tunneling lands in `#496`). HTTP Basic usernames
+///   forbid `:` after decoding (RFC 7617 §2); SOCKS5 usernames and passwords require `1..=255`
+///   decoded UTF-8 bytes (RFC 1929 §2); decoded credentials forbid C0 controls and DEL (`0x7f`).
+/// - **Canonical `NO_PROXY` matching:** Both IP/CIDR rules and target IP literals are
+///   canonicalized via [[std.sys.IpAddr.to_canonical]] (and IPv4-mapped IPv6 CIDRs with prefix
+///   `>= 96`, such as `::ffff:10.0.0.0/104`, normalize to IPv4 CIDRs). Only exact IP, CIDR,
+///   domain / `.suffix`, and bare `*` are accepted; non-canonical obfuscated numeric hosts
+///   such as `127.1`, `0177.0.0.1`, `2130706433`, and `0x7f000001` are rejected.
+/// - **Smuggling & DNS-leak defenses:** [[parse_connect_reply]] rejects bare CR/LF, obs-fold,
+///   invalid header names or values, `Content-Length` / `Transfer-Encoding` on `2xx` replies
+///   (RFC 9110 §9.3.6), and any trailing bytes after `\r\n\r\n`. [[Socks5Client]] sends
+///   `ATYP=0x03` (domain name) for hostnames on both `socks5://` and `socks5h://` so DNS
+///   resolution stays on the proxy by default, rejects unoffered auth methods and trailing
+///   bytes at every phase, and transitions to a poisoned failed state on any error.
+namespace http
+
+/// Maximum accepted byte length of a single proxy URL passed to [[ProxyEndpoint.parse]].
+priv const PROXY_MAX_URL_BYTES: u64 = 8_192u64
+
+/// Maximum accepted byte length of a raw `NO_PROXY` list passed to [[NoProxy.parse]].
+priv const PROXY_MAX_NO_PROXY_BYTES: u64 = 65_536u64
+
+/// Maximum number of parsed rules accepted in a single [[NoProxy]] value.
+priv const PROXY_MAX_NO_PROXY_RULES: u64 = 1_024u64
+
+/// Maximum hostname length (RFC 1035 / RFC 1928 `ATYP=0x03` single-octet length).
+priv const PROXY_MAX_HOST_BYTES: u64 = 255u64
+
+/// Maximum length of an unsupported scheme token echoed by [[ProxyError.UnsupportedScheme]].
+priv const PROXY_MAX_SCHEME_SHOW: u64 = 16u64
+
+/// Maximum cumulative header line count accepted across an HTTP `CONNECT` response exchange.
+priv const PROXY_MAX_CONNECT_HEADERS: u64 = 1_024u64
+
+/// Maximum number of preceding `1xx` informational responses skipped before a final reply.
+priv const PROXY_MAX_CONNECT_INFO_RESPONSES: u64 = 16u64
+
+/// Maximum buffered receive bytes in [[Socks5Client]] (largest valid RFC 1928 reply is 262 B).
+priv const PROXY_SOCKS5_MAX_RECV: u64 = 512u64
+
+/// Domain-separation context passed to `std.hash.Blake3.derive_key` for credential digests.
+priv const PROXY_AUTH_DIGEST_CONTEXT: str = "blood.http.proxy.auth.v1"
+
+/// Supported proxy transport schemes.
+///
+/// Both `Socks5` and `Socks5h` forward hostnames with RFC 1928 `ATYP=0x03` in [[Socks5Client]]
+/// to avoid accidental local DNS leaks. `https://` proxies are rejected with
+/// [[ProxyError.UnsupportedScheme]] until `#496` adds non-socket TLS tunneling.
+@derive(std.Eq, std.Show, Copy)
+pub enum ProxyScheme {
+    Http,
+    Socks5,
+    Socks5h,
+}
+
+/// Failure produced by proxy URL parsing, `NO_PROXY` parsing, `CONNECT` framing, or SOCKS5
+/// handshaking.
+///
+/// Fixed `detail` messages never embed credentials, raw URLs, hostnames containing passwords,
+/// or wire payloads. [[ProxyError.UnsupportedScheme]] stores and displays at most 16 sanitized
+/// lowercase ASCII scheme characters (`[a-z0-9+.-]`).
+@derive(std.Eq)
+pub enum ProxyError {
+    InvalidUrl { detail: str },
+    UnsupportedScheme { scheme: str },
+    InvalidNoProxy { detail: str },
+    InvalidCredentials { detail: str },
+    InvalidTarget { detail: str },
+    Protocol { detail: str },
+    AuthRequired,
+    AuthFailed,
+    Rejected { status: u16 },
+    Socks5Reply { code: u8 },
+}
+
+priv fn proxy_push_sanitized_scheme(mut s: str, scheme: str) {
+    let n: u64 = if scheme.len() < PROXY_MAX_SCHEME_SHOW { scheme.len() } else { PROXY_MAX_SCHEME_SHOW }
+    let bs: [u8] = scheme
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b: u8 = bs[i]
+        if (b >= 'A' && b <= 'Z') {
+            buf.push_byte(b + 32u8)
+        } else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.' {
+            buf.push_byte(b)
+        } else {
+            break
+        }
+    }
+    if buf.is_empty() {
+        s.push("<invalid>")
+    } else {
+        let clean: str = std.text.from_utf8_slice(buf.view_of()) catch { std.Malformed { .. } => "<invalid>" }
+        s.push(clean)
+    }
+}
+
+priv fn proxy_socks5_reply_reason(code: u8) -> str {
+    match code {
+        1u8 => "general failure",
+        2u8 => "connection not allowed by ruleset",
+        3u8 => "network unreachable",
+        4u8 => "host unreachable",
+        5u8 => "connection refused",
+        6u8 => "TTL expired",
+        7u8 => "command not supported",
+        8u8 => "address type not supported",
+        _ => "unassigned reply code",
+    }
+}
+
+impl std.Show for ProxyError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            ProxyError.InvalidUrl { detail } => {
+                s.push("proxy: invalid url: ")
+                s.push(detail)
+            },
+            ProxyError.UnsupportedScheme { scheme } => {
+                s.push("proxy: unsupported scheme '")
+                proxy_push_sanitized_scheme(mut s, scheme)
+                s.push("'")
+            },
+            ProxyError.InvalidNoProxy { detail } => {
+                s.push("proxy: invalid no_proxy: ")
+                s.push(detail)
+            },
+            ProxyError.InvalidCredentials { detail } => {
+                s.push("proxy: invalid credentials: ")
+                s.push(detail)
+            },
+            ProxyError.InvalidTarget { detail } => {
+                s.push("proxy: invalid target: ")
+                s.push(detail)
+            },
+            ProxyError.Protocol { detail } => {
+                s.push("proxy: protocol error: ")
+                s.push(detail)
+            },
+            ProxyError.AuthRequired => {
+                s.push("proxy: authentication required")
+            },
+            ProxyError.AuthFailed => {
+                s.push("proxy: authentication failed")
+            },
+            ProxyError.Rejected { status } => {
+                s.push("proxy: connect rejected with status ")
+                std.text.push_u64(mut s, status.to_u64())
+            },
+            ProxyError.Socks5Reply { code } => {
+                s.push("proxy: socks5 reply ")
+                std.text.push_u64(mut s, code.to_u64())
+                s.push(" (")
+                s.push(proxy_socks5_reply_reason(code))
+                s.push(")")
+            },
+        }
+    }
+}
+
+/// A parsed, validated proxy endpoint.
+///
+/// `host` is ASCII-lowercased (canonical dotted-quad for IPv4, canonical RFC 5952 without
+/// brackets for IPv6). Custom `std.Show` redacts credentials as `***` (`http://***@host:port`).
+/// Call [[ProxyEndpoint.zeroize]] once the endpoint is no longer needed to scrub secret bytes
+/// and `auth_digest` in place.
+pub struct ProxyEndpoint {
+    /// Proxy transport scheme.
+    pub scheme: ProxyScheme,
+    /// Lowercased proxy hostname or canonical IP literal (unbracketed for IPv6).
+    pub host: str,
+    /// Proxy TCP port in `1..=65535` (defaults to `80` for `http`, `1080` for `socks5`/`socks5h`).
+    pub port: u16,
+    priv auth_header: Vec<u8>,
+    priv user: Vec<u8>,
+    priv pass: Vec<u8>,
+    priv has_creds: bool,
+    priv auth_digest: [u8; 32],
+}
+
+priv fn proxy_scheme_name(scheme: ProxyScheme) -> str {
+    match scheme {
+        ProxyScheme.Http => "http",
+        ProxyScheme.Socks5 => "socks5",
+        ProxyScheme.Socks5h => "socks5h",
+    }
+}
+
+priv fn proxy_scheme_tag(scheme: ProxyScheme) -> u8 {
+    match scheme {
+        ProxyScheme.Http => 1u8,
+        ProxyScheme.Socks5 => 2u8,
+        ProxyScheme.Socks5h => 3u8,
+    }
+}
+
+priv fn proxy_default_port(scheme: ProxyScheme) -> u16 {
+    match scheme {
+        ProxyScheme.Http => 80u16,
+        ProxyScheme.Socks5 | ProxyScheme.Socks5h => 1080u16,
+    }
+}
+
+priv fn proxy_format_endpoint(endpoint: ProxyEndpoint, include_redacted_auth: bool, mut s: str) {
+    s.push(proxy_scheme_name(endpoint.scheme))
+    s.push("://")
+    if include_redacted_auth && endpoint.has_creds {
+        s.push("***@")
+    }
+    let is_v6: bool = endpoint.host.contains(":")
+    if is_v6 {
+        s.push("[")
+        s.push(endpoint.host)
+        s.push("]")
+    } else {
+        s.push(endpoint.host)
+    }
+    s.push(":")
+    std.text.push_u64(mut s, endpoint.port.to_u64())
+}
+
+impl std.Show for ProxyEndpoint {
+    fn show(x: Self, mut s: str) {
+        proxy_format_endpoint(x, true, mut s)
+    }
+}
+
+impl std.Eq for ProxyEndpoint {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.scheme != b.scheme || a.port != b.port || a.has_creds != b.has_creds || a.host != b.host {
+            return false
+        }
+        let d_ok: u8 = if std.crypto.ct_eq_fixed(a.auth_digest, b.auth_digest) { 1u8 } else { 0u8 }
+        let h_ok: u8 = if std.crypto.ct_eq(a.auth_header.view_of(), b.auth_header.view_of()) { 1u8 } else { 0u8 }
+        let u_ok: u8 = if std.crypto.ct_eq(a.user.view_of(), b.user.view_of()) { 1u8 } else { 0u8 }
+        let p_ok: u8 = if std.crypto.ct_eq(a.pass.view_of(), b.pass.view_of()) { 1u8 } else { 0u8 }
+        (d_ok & h_ok & u_ok & p_ok).black_box() == 1u8
+    }
+}
+
+priv fn proxy_is_ctl(b: u8) -> bool {
+    b < 32u8 || b == 127u8
+}
+
+priv fn proxy_is_ows(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn proxy_is_ows_only(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0u64..bs.len() {
+        if !proxy_is_ows(bs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn proxy_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn proxy_is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn proxy_is_scheme_char(b: u8) -> bool {
+    proxy_is_ascii_alpha(b) || proxy_is_ascii_digit(b) || b == '+' || b == '-' || b == '.'
+}
+
+priv fn proxy_is_host_char(b: u8) -> bool {
+    proxy_is_ascii_alpha(b) || proxy_is_ascii_digit(b) || b == '-' || b == '.' || b == '_'
+}
+
+/// Parses a strict TCP port in `1..=65535` (1..=5 ASCII digits, no leading zeros).
+priv fn proxy_parse_port(bs: [u8], from: u64, to: u64) -> Option<u16> requires from <= to && to <= bs.len() {
+    let len: u64 = to - from
+    if len == 0u64 || len > 5u64 || bs[from] == '0' {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in from..to {
+        let b: u8 = bs[i]
+        if !proxy_is_ascii_digit(b) {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 65_535u64 {
+            return .None
+        }
+    }
+    if acc == 0u64 { .None } else { .Some(acc.to_u16()) }
+}
+
+/// Returns `true` when `bs[from..to]` looks like a numeric or `0x`-hex final label (WHATWG
+/// "ends in a number" / RFC 3696 §2), which rejects obfuscated IPv4 literals like `127.1`,
+/// `0177.0.0.1`, `2130706433`, and `0x7f000001`.
+priv fn proxy_label_is_numeric_or_hex(bs: [u8], from: u64, to: u64) -> bool requires from <= to && to <= bs.len() {
+    let len: u64 = to - from
+    if len == 0u64 {
+        return false
+    }
+    let all_digits: bool = for i in from..to {
+        if !proxy_is_ascii_digit(bs[i]) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_digits {
+        return true
+    }
+    if len >= 2u64 && bs[from] == '0' && (bs[from + 1u64] == 'x' || bs[from + 1u64] == 'X') {
+        return for i in (from + 2u64)..to {
+            if std.enc.HEX_VALUES[bs[i].to_u64()] >= 16u8 {
+                break false
+            }
+        } else {
+            true
+        }
+    }
+    false
+}
+
+/// Validates a non-IP ASCII hostname in `bs[from..to]` (after `Ipv4Addr` / `Ipv6Addr` checks).
+///
+/// Enforces the `1..=255`-byte RFC 1928 `ATYP=0x03` / presentation length ceiling (not RFC
+/// 1035's 63-byte per-label wire cap) over `[A-Za-z0-9._-]`, permits at most one trailing `.`,
+/// and rejects empty labels (`""`, `"."`, `".."`, `".a"`, `"a..b"`, `"a.."`) as well as
+/// numeric or `0x`-hex final labels (rejecting shorthand/octal/hex/decimal IPv4 bypasses).
+priv fn proxy_hostname_valid(bs: [u8], from: u64, to: u64) -> bool requires from <= to && to <= bs.len() {
+    let len: u64 = to - from
+    if len == 0u64 || len > PROXY_MAX_HOST_BYTES {
+        return false
+    }
+    let end: u64 = if bs[to - 1u64] == '.' { to - 1u64 } else { to }
+    if end == from || bs[from] == '.' {
+        return false
+    }
+    let last_label_start: u64 = from
+    let prev_dot: bool = false
+    for i in from..end {
+        let b: u8 = bs[i]
+        if !proxy_is_host_char(b) {
+            return false
+        }
+        if b == '.' {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+            last_label_start = i + 1u64
+        } else {
+            prev_dot = false
+        }
+    }
+    if prev_dot || last_label_start >= end {
+        return false
+    }
+    !proxy_label_is_numeric_or_hex(bs, last_label_start, end)
+}
+
+/// Copies validated ASCII bytes `bs[from..to]` into a lowercased `str`.
+priv fn proxy_ascii_lower_slice(bs: [u8], from: u64, to: u64) -> str fails { std.Malformed } requires from <= to && to <= bs.len() {
+    let raw: str = std.text.from_utf8_slice(bs[from..to])?
+    std.text.ascii_lower_str(raw)
+}
+
+/// Strictly percent-decodes `raw` into a fresh `Vec<u8>` (`+` stays `+`), rejecting malformed
+/// `%XX` escapes, invalid UTF-8, and decoded C0 control bytes or DEL (`0x7f`).
+priv fn proxy_percent_decode_cred(raw: [u8]) -> Vec<u8> fails { ProxyError } {
+    let out: Vec<u8> = Vec.with_capacity_u8(raw.len())
+    errdefer std.crypto.Wipe.wipe_in_place(mut out)
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let b: u8 = raw[i]
+        let decoded: u8 = if b == '%' {
+            if n - i < 3u64 {
+                fail .InvalidCredentials { detail: "truncated percent escape in credentials" }
+            }
+            let hi: u8 = std.enc.HEX_VALUES[raw[i + 1u64].to_u64()]
+            let lo: u8 = std.enc.HEX_VALUES[raw[i + 2u64].to_u64()]
+            if hi >= 16u8 || lo >= 16u8 {
+                fail .InvalidCredentials { detail: "invalid hex digit in credential percent escape" }
+            }
+            i += 3u64
+            (hi << 4u8) | lo
+        } else {
+            i += 1u64
+            b
+        }
+        if proxy_is_ctl(decoded) {
+            fail .InvalidCredentials { detail: "control byte disallowed in credentials" }
+        }
+        out.push(decoded)
+    }
+    std.bytes.validate_utf8(out.view_of()) catch {
+        std.Malformed { .. } => fail .InvalidCredentials { detail: "credentials must be valid UTF-8" },
+    }
+    out
+}
+
+/// Computes the domain-separated 32-byte BLAKE3 digest over `(scheme, user, pass)` using
+/// little-endian 64-bit length prefixes and wipes the local hasher before returning.
+priv fn proxy_compute_auth_digest(scheme: ProxyScheme, user: [u8], pass: [u8]) -> [u8; 32] {
+    let hasher: std.hash.Blake3 = std.hash.Blake3.derive_key(PROXY_AUTH_DIGEST_CONTEXT)
+    defer hasher.volatile_zero()
+    let tag: [u8; 1] = [proxy_scheme_tag(scheme)]
+    let ulen_buf: [u8; 8] = [0u8; 8]
+    let plen_buf: [u8; 8] = [0u8; 8]
+    defer std.mem.volatile_zero(mut ulen_buf)
+    defer std.mem.volatile_zero(mut plen_buf)
+    std.bytes.store_u64_le_slice(mut ulen_buf, 0u64, user.len())
+    std.bytes.store_u64_le_slice(mut plen_buf, 0u64, pass.len())
+    hasher.update(tag)
+    hasher.update(ulen_buf)
+    hasher.update(user)
+    hasher.update(plen_buf)
+    hasher.update(pass)
+    hasher.finish()
+}
+
+/// Encodes `user:pass` as RFC 7617 `"Basic <base64>"` into an exact-capacity `Vec<u8>`,
+/// wiping the intermediate concatenation buffer before returning.
+priv fn proxy_encode_basic_header(user: [u8], pass: [u8]) -> Vec<u8> fails { ProxyError } {
+    if std.bytes.find_byte(user, 0u64, user.len(), ':') < user.len() {
+        fail .InvalidCredentials { detail: "HTTP Basic username must not contain ':'" }
+    }
+    let pair_len: u64 = user.len() + 1u64 + pass.len()
+    let pair: Vec<u8> = Vec.with_capacity_u8(pair_len)
+    defer std.crypto.Wipe.wipe_in_place(mut pair)
+    pair.push_bytes(user)
+    pair.push(':')
+    pair.push_bytes(pass)
+
+    let enc_len: u64 = std.enc.base64_encoded_len(pair_len, std.enc.Base64.Standard)
+    let header: Vec<u8> = Vec.with_capacity_u8(6u64 + enc_len)
+    errdefer std.crypto.Wipe.wipe_in_place(mut header)
+    header.push_bytes(b"Basic ")
+    header.resize_u8(6u64 + enc_len, 0u8)
+    let wrote: u64 = std.enc.base64_encode_into(
+        pair.view_of(),
+        std.enc.Base64.Standard,
+        mut header.slice_mut(6u64, 6u64 + enc_len),
+    )
+    if wrote != enc_len {
+        fail .InvalidCredentials { detail: "base64 encoding length mismatch" }
+    }
+    header
+}
+
+/// Parses a proxy URL (`http://`, `socks5://`, or `socks5h://`) with optional percent-encoded
+/// `user[:pass]@` credentials and optional `:port`.
+///
+/// Default ports when omitted: `80` for `http`, `1080` for `socks5` and `socks5h`. A single
+/// trailing `/` is accepted; non-empty paths, queries, fragments, backslashes, whitespace,
+/// control bytes, multiple `@` signs, unbracketed IPv6, IPv6 zone identifiers, and `https://`
+/// proxies are rejected.
+pub fn ProxyEndpoint.parse(url: str) -> ProxyEndpoint fails { ProxyError } {
+    let n: u64 = url.len()
+    if n == 0u64 {
+        fail .InvalidUrl { detail: "empty proxy url" }
+    }
+    if n > PROXY_MAX_URL_BYTES {
+        fail .InvalidUrl { detail: "proxy url exceeds maximum length" }
+    }
+    let bs: [u8] = url
+    for i in 0u64..n {
+        let b: u8 = bs[i]
+        if b <= ' ' || b >= 127u8 {
+            fail .InvalidUrl { detail: "proxy url must contain only printable ASCII bytes" }
+        }
+    }
+    let scheme_end: u64 = std.bytes.find_byte(bs, 0u64, n, ':')
+    if scheme_end == 0u64 || scheme_end + 2u64 >= n || bs[scheme_end + 1u64] != '/' || bs[scheme_end + 2u64] != '/' {
+        fail .InvalidUrl { detail: "missing scheme or '://' separator" }
+    }
+    if !proxy_is_ascii_alpha(bs[0u64]) {
+        fail .InvalidUrl { detail: "scheme must start with an ASCII letter" }
+    }
+    for i in 1u64..scheme_end {
+        if !proxy_is_scheme_char(bs[i]) {
+            fail .InvalidUrl { detail: "invalid character in scheme" }
+        }
+    }
+    let scheme: ProxyScheme = if std.bytes.eq_ignore_ascii_case(bs, 0u64, scheme_end, "http") {
+        ProxyScheme.Http
+    } else if std.bytes.eq_ignore_ascii_case(bs, 0u64, scheme_end, "socks5") {
+        ProxyScheme.Socks5
+    } else if std.bytes.eq_ignore_ascii_case(bs, 0u64, scheme_end, "socks5h") {
+        ProxyScheme.Socks5h
+    } else {
+        let cap_end: u64 = if scheme_end < PROXY_MAX_SCHEME_SHOW { scheme_end } else { PROXY_MAX_SCHEME_SHOW }
+        let scheme_str: str = proxy_ascii_lower_slice(bs, 0u64, cap_end) catch {
+            std.Malformed { .. } => fail .InvalidUrl { detail: "invalid character in scheme" },
+        }
+        fail .UnsupportedScheme { scheme: scheme_str }
+    }
+
+    let auth_start: u64 = scheme_end + 3u64
+    if auth_start >= n {
+        fail .InvalidUrl { detail: "missing proxy host" }
+    }
+    let slash: u64 = n
+    let at_pos: u64 = n
+    let at_count: u64 = 0u64
+    for i in auth_start..n {
+        let b: u8 = bs[i]
+        if b == '?' || b == '#' || b == '\\' {
+            fail .InvalidUrl { detail: "query, fragment, and backslash are disallowed in proxy url" }
+        }
+        if b == '/' {
+            if slash < n || i + 1u64 != n {
+                fail .InvalidUrl { detail: "non-empty path disallowed in proxy url" }
+            }
+            slash = i
+        } else if b == '@' {
+            at_count += 1u64
+            at_pos = i
+        }
+    }
+    if at_count > 1u64 {
+        fail .InvalidUrl { detail: "multiple '@' delimiters disallowed in proxy authority" }
+    }
+    let auth_end: u64 = slash
+    if auth_start >= auth_end {
+        fail .InvalidUrl { detail: "empty proxy authority" }
+    }
+
+    let has_at: bool = at_count == 1u64
+    let host_start: u64 = if has_at { at_pos + 1u64 } else { auth_start }
+    if host_start >= auth_end {
+        fail .InvalidUrl { detail: "missing proxy host" }
+    }
+
+    // Parse host and optional port first so invalid URLs never touch credential buffers.
+    let host: str = ""
+    let port: u16 = proxy_default_port(scheme)
+    if bs[host_start] == '[' {
+        let close: u64 = std.bytes.find_byte(bs, host_start + 1u64, auth_end, ']')
+        if close >= auth_end || close == host_start + 1u64 {
+            fail .InvalidUrl { detail: "unterminated or empty bracketed IPv6 host" }
+        }
+        let v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse_bytes(bs[(host_start + 1u64)..close]) catch {
+            std.Malformed { .. } => fail .InvalidUrl { detail: "invalid IPv6 host literal" },
+        }
+        host = v6.text()
+        let after: u64 = close + 1u64
+        if after < auth_end {
+            if bs[after] != ':' {
+                fail .InvalidUrl { detail: "unexpected characters after bracketed IPv6 host" }
+            }
+            let .Some(p) = proxy_parse_port(bs, after + 1u64, auth_end) else {
+                fail .InvalidUrl { detail: "invalid proxy port" }
+            }
+            port = p
+        }
+    } else {
+        let colon: u64 = std.bytes.find_byte(bs, host_start, auth_end, ':')
+        let host_end: u64 = colon
+        if colon < auth_end {
+            if std.bytes.find_byte(bs, colon + 1u64, auth_end, ':') < auth_end {
+                fail .InvalidUrl { detail: "unbracketed IPv6 host or multiple ':' delimiters" }
+            }
+            let .Some(p) = proxy_parse_port(bs, colon + 1u64, auth_end) else {
+                fail .InvalidUrl { detail: "invalid proxy port" }
+            }
+            port = p
+        }
+        if host_end == host_start {
+            fail .InvalidUrl { detail: "empty proxy host" }
+        }
+        match (try std.sys.Ipv4Addr.parse_bytes(bs[host_start..host_end])) {
+            .Ok(v4) => { host = v4.text() },
+            .Err(_) => {
+                if !proxy_hostname_valid(bs, host_start, host_end) {
+                    fail .InvalidUrl { detail: "invalid proxy hostname" }
+                }
+                host = proxy_ascii_lower_slice(bs, host_start, host_end) catch {
+                    std.Malformed { .. } => fail .InvalidUrl { detail: "invalid proxy hostname" },
+                }
+            },
+        }
+    }
+
+    if !has_at {
+        return ProxyEndpoint {
+            scheme,
+            host,
+            port,
+            auth_header: [],
+            user: [],
+            pass: [],
+            has_creds: false,
+            auth_digest: [0u8; 32],
+        }
+    }
+
+    let uinfo_colon: u64 = std.bytes.find_byte(bs, auth_start, at_pos, ':')
+    let raw_user: [u8] = bs[auth_start..uinfo_colon]
+    let raw_pass: [u8] = if uinfo_colon < at_pos { bs[(uinfo_colon + 1u64)..at_pos] } else { b"" }
+    let user: Vec<u8> = proxy_percent_decode_cred(raw_user)?
+    errdefer std.crypto.Wipe.wipe_in_place(mut user)
+    let pass: Vec<u8> = proxy_percent_decode_cred(raw_pass)?
+    errdefer std.crypto.Wipe.wipe_in_place(mut pass)
+
+    if user.is_empty() && pass.is_empty() {
+        fail .InvalidCredentials { detail: "empty proxy userinfo" }
+    }
+
+    match scheme {
+        ProxyScheme.Http => {
+            let auth_header: Vec<u8> = proxy_encode_basic_header(user.view_of(), pass.view_of())?
+            errdefer std.crypto.Wipe.wipe_in_place(mut auth_header)
+            let digest: [u8; 32] = proxy_compute_auth_digest(scheme, user.view_of(), pass.view_of())
+            std.crypto.Wipe.wipe_in_place(mut user)
+            std.crypto.Wipe.wipe_in_place(mut pass)
+            ProxyEndpoint {
+                scheme,
+                host,
+                port,
+                auth_header: move auth_header,
+                user: [],
+                pass: [],
+                has_creds: true,
+                auth_digest: digest,
+            }
+        },
+        ProxyScheme.Socks5 | ProxyScheme.Socks5h => {
+            // RFC 1929 §2 specifies 1..=255 octets for both ULEN and PLEN.
+            if user.is_empty() || user.len() > 255u64 || pass.is_empty() || pass.len() > 255u64 {
+                fail .InvalidCredentials { detail: "SOCKS5 username and password must each be 1..=255 bytes" }
+            }
+            let digest: [u8; 32] = proxy_compute_auth_digest(scheme, user.view_of(), pass.view_of())
+            ProxyEndpoint {
+                scheme,
+                host,
+                port,
+                auth_header: [],
+                user: move user,
+                pass: move pass,
+                has_creds: true,
+                auth_digest: digest,
+            }
+        },
+    }
+}
+
+/// Returns `true` when `endpoint` carries non-zeroized proxy credentials.
+pub fn ProxyEndpoint.has_auth(endpoint: ProxyEndpoint) -> bool {
+    endpoint.has_creds
+}
+
+/// Returns the 32-byte domain-separated BLAKE3 digest of `endpoint`'s credentials (and scheme),
+/// or 32 zero bytes when `endpoint` carries no credentials. Safe to include in a pool key.
+pub fn ProxyEndpoint.auth_digest(endpoint: ProxyEndpoint) -> [u8; 32] {
+    endpoint.auth_digest
+}
+
+/// Returns the credential-free canonical pool key `"scheme://host:port"` (or
+/// `"scheme://[ipv6]:port"`). Pair with [[ProxyEndpoint.auth_digest]] to isolate pooled sockets
+/// across distinct credentials.
+pub fn ProxyEndpoint.pool_key(endpoint: ProxyEndpoint) -> str {
+    let out: str = ""
+    proxy_format_endpoint(endpoint, false, mut out)
+    out
+}
+
+/// Appends the `Proxy-Authorization` field value (`"Basic <base64>"`) to `out` when `endpoint`
+/// is an authenticated `http://` proxy, returning `true` if bytes were written.
+///
+/// Writes into a caller-owned `Vec<u8>` rather than returning an immutable `str` so callers can
+/// wipe the serialized request buffer in place after writing to the socket.
+pub fn ProxyEndpoint.auth_header_into(endpoint: ProxyEndpoint, mut out: Vec<u8>) -> bool {
+    if !(endpoint.scheme is ProxyScheme.Http) || !endpoint.has_creds || endpoint.auth_header.is_empty() {
+        return false
+    }
+    out.reserve_u8(endpoint.auth_header.len())
+    out.push_bytes(endpoint.auth_header.view_of())
+    true
+}
+
+/// Wipes all credential bytes and `auth_digest` held by `endpoint` in place and clears
+/// [[ProxyEndpoint.has_auth]] to `false`.
+pub fn ProxyEndpoint.zeroize(mut endpoint: ProxyEndpoint) {
+    std.crypto.Wipe.wipe_in_place(mut endpoint.auth_header)
+    std.crypto.Wipe.wipe_in_place(mut endpoint.user)
+    std.crypto.Wipe.wipe_in_place(mut endpoint.pass)
+    std.mem.volatile_zero(mut endpoint.auth_digest)
+    endpoint.has_creds = false
+}
+
+/// Internal parsed `NO_PROXY` rule (`port == 0` matches any port).
+@derive(std.Eq)
+priv enum NoProxyRule {
+    Any,
+    Domain { suffix: str, port: u16 },
+    Ip { addr: std.sys.IpAddr, port: u16 },
+    CidrV4 { net: u32, prefix: u8 },
+    CidrV6 { hi: u64, lo: u64, prefix: u8 },
+}
+
+/// Parsed `NO_PROXY` bypass matcher supporting `*`, exact/suffix domains (`example.com` and
+/// `.example.com`), optional `:port` on domains and exact IPs, IPv4/IPv6 literals, and
+/// IPv4/IPv6 CIDR ranges (with IPv4-mapped IPv6 canonicalization).
+@derive(std.Eq)
+pub struct NoProxy {
+    priv rules: Vec<NoProxyRule>,
+}
+
+/// Returns an empty [[NoProxy]] matcher that matches nothing.
+pub fn NoProxy.empty() -> NoProxy {
+    NoProxy { rules: [] }
+}
+
+@inline @overflow(wrap)
+priv fn proxy_mask_v4(bits: u32, prefix: u8) -> u32 {
+    if prefix == 0u8 {
+        return 0u32
+    }
+    if prefix >= 32u8 {
+        return bits
+    }
+    bits & (0xffff_ffffu32 << (32u8 - prefix).to_u32())
+}
+
+@inline @overflow(wrap)
+priv fn proxy_mask_v6_word(word: u64, keep: u8) -> u64 {
+    if keep == 0u8 {
+        return 0u64
+    }
+    if keep >= 64u8 {
+        return word
+    }
+    word & (0xffff_ffff_ffff_ffffu64 << (64u8 - keep).to_u64())
+}
+
+priv fn proxy_ipv6_words(ip: std.sys.Ipv6Addr) -> (u64, u64) {
+    let octs: [u8; 16] = ip.octets()
+    (std.bytes.load_u64_be(octs[0u64..16u64], 0u64), std.bytes.load_u64_be(octs[0u64..16u64], 8u64))
+}
+
+priv fn proxy_parse_prefix(bs: [u8], from: u64, to: u64, max: u8) -> Option<u8> requires from <= to && to <= bs.len() {
+    let len: u64 = to - from
+    if len == 0u64 || len > 3u64 {
+        return .None
+    }
+    if len > 1u64 && bs[from] == '0' {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in from..to {
+        let b: u8 = bs[i]
+        if !proxy_is_ascii_digit(b) {
+            return .None
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > max.to_u64() {
+            return .None
+        }
+    }
+    .Some(acc.to_u8())
+}
+
+priv fn proxy_parse_no_proxy_token(bs: [u8], from: u64, to: u64) -> NoProxyRule fails { ProxyError } requires from < to && to <= bs.len() {
+    for i in from..to {
+        let b: u8 = bs[i]
+        if b <= ' ' || b == 127u8 {
+            fail .InvalidNoProxy { detail: "whitespace or control byte inside no_proxy rule" }
+        }
+    }
+    let slash: u64 = std.bytes.find_byte(bs, from, to, '/')
+    if slash < to {
+        if slash == from || slash + 1u64 >= to {
+            fail .InvalidNoProxy { detail: "malformed CIDR rule" }
+        }
+        if bs[from] == '[' {
+            fail .InvalidNoProxy { detail: "bracketed IP disallowed in CIDR rule" }
+        }
+        let ip: std.sys.IpAddr = std.sys.IpAddr.parse_bytes(bs[from..slash]) catch {
+            std.Malformed { .. } => fail .InvalidNoProxy { detail: "invalid IP address in CIDR rule" },
+        }
+        return match ip {
+            std.sys.IpAddr.V4(v4) => {
+                let .Some(prefix) = proxy_parse_prefix(bs, slash + 1u64, to, 32u8) else {
+                    fail .InvalidNoProxy { detail: "invalid IPv4 CIDR prefix length" }
+                }
+                NoProxyRule.CidrV4 { net: proxy_mask_v4(v4.bits(), prefix), prefix }
+            },
+            std.sys.IpAddr.V6(v6) => {
+                let .Some(prefix) = proxy_parse_prefix(bs, slash + 1u64, to, 128u8) else {
+                    fail .InvalidNoProxy { detail: "invalid IPv6 CIDR prefix length" }
+                }
+                if prefix >= 96u8 {
+                    if v6.to_ipv4_mapped() is .Some(v4) {
+                        let p4: u8 = prefix - 96u8
+                        return NoProxyRule.CidrV4 { net: proxy_mask_v4(v4.bits(), p4), prefix: p4 }
+                    }
+                }
+                let (hi, lo): (u64, u64) = proxy_ipv6_words(v6)
+                let hi_keep: u8 = if prefix >= 64u8 { 64u8 } else { prefix }
+                let lo_keep: u8 = if prefix > 64u8 { prefix - 64u8 } else { 0u8 }
+                NoProxyRule.CidrV6 {
+                    hi: proxy_mask_v6_word(hi, hi_keep),
+                    lo: proxy_mask_v6_word(lo, lo_keep),
+                    prefix,
+                }
+            },
+        }
+    }
+
+    if bs[from] == '[' {
+        let close: u64 = std.bytes.find_byte(bs, from + 1u64, to, ']')
+        if close >= to || close == from + 1u64 {
+            fail .InvalidNoProxy { detail: "unterminated or empty bracketed IPv6 rule" }
+        }
+        let v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse_bytes(bs[(from + 1u64)..close]) catch {
+            std.Malformed { .. } => fail .InvalidNoProxy { detail: "invalid bracketed IPv6 rule" },
+        }
+        let port: u16 = 0u16
+        let after: u64 = close + 1u64
+        if after < to {
+            if bs[after] != ':' {
+                fail .InvalidNoProxy { detail: "unexpected trailing bytes after bracketed IPv6 rule" }
+            }
+            let .Some(p) = proxy_parse_port(bs, after + 1u64, to) else {
+                fail .InvalidNoProxy { detail: "invalid port in no_proxy rule" }
+            }
+            port = p
+        }
+        return NoProxyRule.Ip { addr: std.sys.IpAddr.V6(v6).to_canonical(), port }
+    }
+
+    let first_colon: u64 = std.bytes.find_byte(bs, from, to, ':')
+    if first_colon < to && std.bytes.find_byte(bs, first_colon + 1u64, to, ':') < to {
+        let v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse_bytes(bs[from..to]) catch {
+            std.Malformed { .. } => fail .InvalidNoProxy { detail: "invalid IPv6 rule or extra ':' delimiter" },
+        }
+        return NoProxyRule.Ip { addr: std.sys.IpAddr.V6(v6).to_canonical(), port: 0u16 }
+    }
+
+    let host_end: u64 = first_colon
+    let port: u16 = 0u16
+    if first_colon < to {
+        let .Some(p) = proxy_parse_port(bs, first_colon + 1u64, to) else {
+            fail .InvalidNoProxy { detail: "invalid port in no_proxy rule" }
+        }
+        port = p
+    }
+    if host_end == from {
+        fail .InvalidNoProxy { detail: "empty host in no_proxy rule" }
+    }
+    if host_end - from == 1u64 && bs[from] == '*' {
+        if port != 0u16 {
+            fail .InvalidNoProxy { detail: "wildcard '*' cannot include a port" }
+        }
+        return NoProxyRule.Any
+    }
+    match (try std.sys.Ipv4Addr.parse_bytes(bs[from..host_end])) {
+        .Ok(v4) => return NoProxyRule.Ip { addr: std.sys.IpAddr.V4(v4), port },
+        .Err(_) => (),
+    }
+
+    let dom_start: u64 = if bs[from] == '.' { from + 1u64 } else { from }
+    if dom_start >= host_end {
+        fail .InvalidNoProxy { detail: "empty domain in no_proxy rule" }
+    }
+    if !proxy_hostname_valid(bs, dom_start, host_end) {
+        fail .InvalidNoProxy { detail: "invalid domain in no_proxy rule" }
+    }
+    let dom_end: u64 = if bs[host_end - 1u64] == '.' { host_end - 1u64 } else { host_end }
+    let suffix: str = proxy_ascii_lower_slice(bs, dom_start, dom_end) catch {
+        std.Malformed { .. } => fail .InvalidNoProxy { detail: "invalid domain in no_proxy rule" },
+    }
+    NoProxyRule.Domain { suffix, port }
+}
+
+/// Parses a comma-separated `NO_PROXY` list.
+///
+/// Empty comma-separated entries are ignored; surrounding ASCII `SP` and `HTAB` are trimmed.
+/// Fails closed with [[ProxyError.InvalidNoProxy]] on control bytes, unsupported wildcards
+/// (such as `*.example.com` or `*:80`), CIDR-plus-port combinations, invalid ports or prefix
+/// lengths, or lists exceeding 65,536 bytes or 1,024 rules.
+pub fn NoProxy.parse(raw: str) -> NoProxy fails { ProxyError } {
+    let n: u64 = raw.len()
+    if n > PROXY_MAX_NO_PROXY_BYTES {
+        fail .InvalidNoProxy { detail: "no_proxy exceeds maximum length" }
+    }
+    let bs: [u8] = raw
+    for i in 0u64..n {
+        let b: u8 = bs[i]
+        if (b < 32u8 && b != '\t') || b >= 127u8 {
+            fail .InvalidNoProxy { detail: "control or non-ASCII byte disallowed in no_proxy" }
+        }
+    }
+    let rules: Vec<NoProxyRule> = []
+    let pos: u64 = 0u64
+    while pos < n {
+        let comma: u64 = std.bytes.find_byte(bs, pos, n, ',')
+        let a: u64 = pos
+        while a < comma && proxy_is_ows(bs[a]) {
+            a += 1u64
+        }
+        let b: u64 = comma
+        while b > a && proxy_is_ows(bs[b - 1u64]) {
+            b -= 1u64
+        }
+        if a < b {
+            if rules.len() >= PROXY_MAX_NO_PROXY_RULES {
+                fail .InvalidNoProxy { detail: "no_proxy exceeds maximum rule count" }
+            }
+            let rule: NoProxyRule = proxy_parse_no_proxy_token(bs, a, b)?
+            rules.push(move rule)
+        }
+        if comma >= n {
+            break
+        }
+        pos = comma + 1u64
+    }
+    NoProxy { rules }
+}
+
+/// Returns `true` when `(host, port)` matches any rule in `no_proxy` and should bypass the proxy.
+///
+/// `host` may be a bare hostname, IPv4 literal, bare IPv6 literal, or bracketed IPv6 literal
+/// (without a port). Both `example.com` and `.example.com` match `example.com` and its
+/// subdomains ASCII case-insensitively, ignoring a single trailing `.`. IP literals are
+/// canonicalized via [[std.sys.IpAddr.to_canonical]]. Performs zero heap allocations.
+pub fn NoProxy.matches(no_proxy: NoProxy, host: str, port: u16) -> bool {
+    if no_proxy.rules.is_empty() {
+        return false
+    }
+    let n: u64 = host.len()
+    if n == 0u64 {
+        return false
+    }
+    let bs: [u8] = host
+    let target_ip: Option<std.sys.IpAddr> = .None
+    let dom_end: u64 = 0u64
+    if bs[0u64] == '[' {
+        if n < 3u64 || bs[n - 1u64] != ']' {
+            return false
+        }
+        match (try std.sys.Ipv6Addr.parse_bytes(bs[1u64..(n - 1u64)])) {
+            .Ok(v6) => { target_ip = .Some(std.sys.IpAddr.V6(v6).to_canonical()) },
+            .Err(_) => return false,
+        }
+    } else {
+        match (try std.sys.IpAddr.parse_bytes(bs)) {
+            .Ok(ip) => { target_ip = .Some(ip.to_canonical()) },
+            .Err(_) => {
+                if !proxy_hostname_valid(bs, 0u64, n) {
+                    return false
+                }
+                dom_end = if bs[n - 1u64] == '.' { n - 1u64 } else { n }
+            },
+        }
+    }
+
+    for i in 0u64..no_proxy.rules.len() {
+        match no_proxy.rules[i] {
+            NoProxyRule.Any => return true,
+            NoProxyRule.Ip { addr, port: rule_port } => {
+                if rule_port != 0u16 && rule_port != port {
+                    continue
+                }
+                if target_ip is .Some(tip) && tip == addr {
+                    return true
+                }
+            },
+            NoProxyRule.CidrV4 { net, prefix } => {
+                if target_ip is .Some(std.sys.IpAddr.V4(v4)) {
+                    if proxy_mask_v4(v4.bits(), prefix) == net {
+                        return true
+                    }
+                }
+            },
+            NoProxyRule.CidrV6 { hi, lo, prefix } => {
+                if target_ip is .Some(std.sys.IpAddr.V6(v6)) {
+                    let (th, tl): (u64, u64) = proxy_ipv6_words(v6)
+                    let hi_keep: u8 = if prefix >= 64u8 { 64u8 } else { prefix }
+                    let lo_keep: u8 = if prefix > 64u8 { prefix - 64u8 } else { 0u8 }
+                    if proxy_mask_v6_word(th, hi_keep) == hi && proxy_mask_v6_word(tl, lo_keep) == lo {
+                        return true
+                    }
+                }
+            },
+            NoProxyRule.Domain { suffix, port: rule_port } => {
+                if target_ip is .Some(_) {
+                    continue
+                }
+                if rule_port != 0u16 && rule_port != port {
+                    continue
+                }
+                let slen: u64 = suffix.len()
+                if dom_end == slen {
+                    if std.bytes.eq_ignore_ascii_case(bs, 0u64, dom_end, suffix) {
+                        return true
+                    }
+                } else if dom_end > slen {
+                    let off: u64 = dom_end - slen
+                    if bs[off - 1u64] == '.' && std.bytes.eq_ignore_ascii_case(bs, off, dom_end, suffix) {
+                        return true
+                    }
+                }
+            },
+        }
+    }
+    false
+}
+
+/// Whole-value outbound proxy configuration (per-scheme endpoint plus [[NoProxy]] bypass rules).
+///
+/// Custom `std.Show` delegates to [[ProxyEndpoint]] and never reveals credentials.
+@derive(std.Eq)
+pub struct ProxyConfig {
+    /// Proxy used for `http://` targets when not bypassed by `no_proxy`.
+    pub http: Option<ProxyEndpoint> = .None,
+    /// Proxy used for `https://` targets when not bypassed by `no_proxy`.
+    pub https: Option<ProxyEndpoint> = .None,
+    /// Hosts and CIDR ranges that bypass proxying and connect directly.
+    pub no_proxy: NoProxy = NoProxy.empty(),
+}
+
+impl std.Show for ProxyConfig {
+    fn show(x: Self, mut s: str) {
+        s.push("ProxyConfig { http: ")
+        match x.http {
+            .Some(ep) => {
+                s.push("Some(")
+                std.Show.show(ep, mut s)
+                s.push(")")
+            },
+            .None => s.push("None"),
+        }
+        s.push(", https: ")
+        match x.https {
+            .Some(ep) => {
+                s.push("Some(")
+                std.Show.show(ep, mut s)
+                s.push(")")
+            },
+            .None => s.push("None"),
+        }
+        s.push(", no_proxy_rules: ")
+        std.text.push_u64(mut s, x.no_proxy.rules.len())
+        s.push(" }")
+    }
+}
+
+/// Returns a direct (no-proxy) [[ProxyConfig]].
+pub fn ProxyConfig.direct() -> ProxyConfig {
+    ProxyConfig {
+        http: .None,
+        https: .None,
+        no_proxy: NoProxy.empty(),
+    }
+}
+
+/// Returns a [[ProxyConfig]] routing both `http://` and `https://` traffic through `url`.
+pub fn ProxyConfig.all(url: str) -> ProxyConfig fails { ProxyError } {
+    let ep: ProxyEndpoint = ProxyEndpoint.parse(url)?
+    let ep_copy: ProxyEndpoint = ep.clone()
+    ProxyConfig {
+        http: .Some(move ep),
+        https: .Some(move ep_copy),
+        no_proxy: NoProxy.empty(),
+    }
+}
+
+/// Builds a [[ProxyConfig]] from explicit `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and
+/// `NO_PROXY` strings supplied by the caller (keeping `pkg/http` free of `std.sys.Env`).
+///
+/// Empty or ASCII `SP`/`HTAB`-only proxy strings are treated as unset (non-empty strings with
+/// leading/trailing whitespace or control bytes are still rejected by [[ProxyEndpoint.parse]]).
+/// `http_proxy` and `https_proxy` each fall back to `all_proxy` when unset; when both are set,
+/// `all_proxy` is ignored.
+pub fn ProxyConfig.from_env_vars(http_proxy: str, https_proxy: str, all_proxy: str, no_proxy: str) -> ProxyConfig fails { ProxyError } {
+    let np: NoProxy = NoProxy.parse(no_proxy)?
+    let has_http: bool = !proxy_is_ows_only(http_proxy)
+    let has_https: bool = !proxy_is_ows_only(https_proxy)
+    let has_all: bool = !proxy_is_ows_only(all_proxy)
+
+    let http_ep: Option<ProxyEndpoint> = if has_http {
+        .Some(ProxyEndpoint.parse(http_proxy)?)
+    } else if has_all {
+        .Some(ProxyEndpoint.parse(all_proxy)?)
+    } else {
+        .None
+    }
+    errdefer {
+        match move std.mem.replace(mut http_ep, .None) {
+            .Some(ep) => { ep.zeroize() },
+            .None => (),
+        }
+    }
+
+    let https_ep: Option<ProxyEndpoint> = if has_https {
+        .Some(ProxyEndpoint.parse(https_proxy)?)
+    } else if has_all {
+        if !has_http {
+            match http_ep {
+                .Some(ep) => .Some(ep.clone()),
+                .None => .None,
+            }
+        } else {
+            .Some(ProxyEndpoint.parse(all_proxy)?)
+        }
+    } else {
+        .None
+    }
+
+    ProxyConfig {
+        http: move http_ep,
+        https: move https_ep,
+        no_proxy: move np,
+    }
+}
+
+/// Resolves the proxy endpoint (if any) for `(scheme, host, port)`, honoring `config.no_proxy`.
+pub fn ProxyConfig.resolve(config: ProxyConfig, scheme: Scheme, host: str, port: u16) -> Option<ProxyEndpoint> {
+    if config.no_proxy.matches(host, port) {
+        return .None
+    }
+    match scheme {
+        Scheme.Http => match config.http {
+            .Some(ep) => .Some(ep.clone()),
+            .None => .None,
+        },
+        Scheme.Https => match config.https {
+            .Some(ep) => .Some(ep.clone()),
+            .None => .None,
+        },
+    }
+}
+
+/// Wipes credentials held by `config.http` and `config.https` in place while keeping their
+/// scheme, host, port, and `no_proxy` rules intact.
+pub fn ProxyConfig.zeroize(mut config: ProxyConfig) {
+    match move std.mem.replace(mut config.http, .None) {
+        .Some(ep) => {
+            ep.zeroize()
+            config.http = .Some(move ep)
+        },
+        .None => (),
+    }
+    match move std.mem.replace(mut config.https, .None) {
+        .Some(ep) => {
+            ep.zeroize()
+            config.https = .Some(move ep)
+        },
+        .None => (),
+    }
+}
+
+/// Validated normalized tunnel target (used by both HTTP `CONNECT` and [[Socks5Client]]).
+priv enum ProxyTarget {
+    V4(std.sys.Ipv4Addr),
+    V6(std.sys.Ipv6Addr),
+    Domain(str),
+}
+
+priv fn proxy_parse_target(target_host: str, target_port: u16) -> ProxyTarget fails { ProxyError } {
+    if target_port == 0u16 {
+        fail .InvalidTarget { detail: "target port must be 1..=65535" }
+    }
+    let n: u64 = target_host.len()
+    if n == 0u64 {
+        fail .InvalidTarget { detail: "empty target host" }
+    }
+    if n > PROXY_MAX_HOST_BYTES {
+        fail .InvalidTarget { detail: "target host exceeds 255 bytes" }
+    }
+    let bs: [u8] = target_host
+    if bs[0u64] == '[' {
+        if n < 3u64 || bs[n - 1u64] != ']' {
+            fail .InvalidTarget { detail: "unterminated bracketed IPv6 target host" }
+        }
+        let v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse_bytes(bs[1u64..(n - 1u64)]) catch {
+            std.Malformed { .. } => fail .InvalidTarget { detail: "invalid bracketed IPv6 target host" },
+        }
+        return ProxyTarget.V6(v6)
+    }
+    match (try std.sys.Ipv4Addr.parse_bytes(bs)) {
+        .Ok(v4) => return ProxyTarget.V4(v4),
+        .Err(_) => (),
+    }
+    if std.bytes.find_byte(bs, 0u64, n, ':') < n {
+        let v6: std.sys.Ipv6Addr = std.sys.Ipv6Addr.parse_bytes(bs) catch {
+            std.Malformed { .. } => fail .InvalidTarget { detail: "invalid target host containing ':'" },
+        }
+        return ProxyTarget.V6(v6)
+    }
+    if !proxy_hostname_valid(bs, 0u64, n) {
+        fail .InvalidTarget { detail: "invalid target hostname" }
+    }
+    let dom: str = proxy_ascii_lower_slice(bs, 0u64, n) catch {
+        std.Malformed { .. } => fail .InvalidTarget { detail: "invalid target hostname" },
+    }
+    ProxyTarget.Domain(dom)
+}
+
+priv fn proxy_push_u16_dec(mut out: Vec<u8>, v: u16) {
+    let s: str = ""
+    std.text.push_u64(mut s, v.to_u64())
+    let bs: [u8] = s
+    out.push_bytes(bs)
+}
+
+priv fn proxy_u16_dec_len(v: u16) -> u64 {
+    if v >= 10_000u16 { 5u64 }
+    else if v >= 1_000u16 { 4u64 }
+    else if v >= 100u16 { 3u64 }
+    else if v >= 10u16 { 2u64 }
+    else { 1u64 }
+}
+
+priv fn proxy_push_str(mut out: Vec<u8>, s: str) {
+    let bs: [u8] = s
+    out.push_bytes(bs)
+}
+
+priv fn proxy_push_authority_text(host_text: str, is_v6: bool, port: u16, mut out: Vec<u8>) {
+    if is_v6 {
+        out.push('[')
+        proxy_push_str(mut out, host_text)
+        out.push(']')
+    } else {
+        proxy_push_str(mut out, host_text)
+    }
+    out.push(':')
+    proxy_push_u16_dec(mut out, port)
+}
+
+priv fn proxy_connect_parts(move target: ProxyTarget, port: u16, proxy: ProxyEndpoint) -> (str, bool, u64) {
+    let (host_text, is_v6): (str, bool) = match move target {
+        ProxyTarget.V4(v4) => (v4.text(), false),
+        ProxyTarget.V6(v6) => (v6.text(), true),
+        ProxyTarget.Domain(dom) => (dom, false),
+    }
+    let bracket_len: u64 = if is_v6 { 2u64 } else { 0u64 }
+    let auth_len: u64 = host_text.len() + bracket_len + 1u64 + proxy_u16_dec_len(port)
+    let has_hdr: bool = proxy.has_creds && !proxy.auth_header.is_empty()
+    let hdr_len: u64 = if has_hdr { 21u64 + proxy.auth_header.len() + 2u64 } else { 0u64 }
+    // "CONNECT " (8) + auth + " HTTP/1.1\r\nHost: " (17) + auth + "\r\n" (2) + optional auth header + "\r\n" (2)
+    (host_text, is_v6, 29u64 + auth_len * 2u64 + hdr_len)
+}
+
+priv fn proxy_write_connect_head(host_text: str, is_v6: bool, port: u16, proxy: ProxyEndpoint, mut out: Vec<u8>) {
+    out.push_bytes(b"CONNECT ")
+    proxy_push_authority_text(host_text, is_v6, port, mut out)
+    out.push_bytes(b" HTTP/1.1\r\nHost: ")
+    proxy_push_authority_text(host_text, is_v6, port, mut out)
+    out.push_bytes(b"\r\n")
+    if proxy.has_creds && !proxy.auth_header.is_empty() {
+        out.push_bytes(b"Proxy-Authorization: ")
+        out.push_bytes(proxy.auth_header.view_of())
+        out.push_bytes(b"\r\n")
+    }
+    out.push_bytes(b"\r\n")
+}
+
+/// Appends an RFC 9110 §9.3.6 HTTP/1.1 `CONNECT` request head (`CONNECT`, `Host`, optional
+/// `Proxy-Authorization`, terminating CRLF) into `out`.
+///
+/// Validates `proxy.scheme`, `target_host`, and `target_port` before reserving the exact
+/// remaining capacity and writing any bytes, so no bytes are appended on failure and `out`
+/// cannot reallocate after credentials from this call are written. If `out` already holds
+/// unrelated secrets, pre-reserve capacity before calling. Callers should wipe `out` after
+/// sending when `proxy.has_auth()`.
+pub fn format_connect_head_into(target_host: str, target_port: u16, proxy: ProxyEndpoint, mut out: Vec<u8>) fails { ProxyError } {
+    if !(proxy.scheme is ProxyScheme.Http) {
+        fail .UnsupportedScheme { scheme: proxy_scheme_name(proxy.scheme) }
+    }
+    let target: ProxyTarget = proxy_parse_target(target_host, target_port)?
+    let (host_text, is_v6, needed): (str, bool, u64) = proxy_connect_parts(move target, target_port, proxy)
+    out.reserve_u8(needed)
+    proxy_write_connect_head(host_text, is_v6, target_port, proxy, mut out)
+}
+
+/// Formats an HTTP/1.1 `CONNECT` request head into an exact-capacity `Vec<u8>` (allocating
+/// nothing when validation fails). Callers should wipe the returned buffer in place after
+/// writing it to the socket when `proxy.has_auth()`.
+pub fn format_connect_head(target_host: str, target_port: u16, proxy: ProxyEndpoint) -> Vec<u8> fails { ProxyError } {
+    if !(proxy.scheme is ProxyScheme.Http) {
+        fail .UnsupportedScheme { scheme: proxy_scheme_name(proxy.scheme) }
+    }
+    let target: ProxyTarget = proxy_parse_target(target_host, target_port)?
+    let (host_text, is_v6, needed): (str, bool, u64) = proxy_connect_parts(move target, target_port, proxy)
+    let out: Vec<u8> = Vec.with_capacity_u8(needed)
+    proxy_write_connect_head(host_text, is_v6, target_port, proxy, mut out)
+    out
+}
+
+/// Outcome of parsing an HTTP `CONNECT` tunnel response head via [[parse_connect_reply]].
+@derive(std.Eq, std.Show, Copy)
+pub enum ConnectReply {
+    /// More bytes are needed before `\r\n\r\n` terminates the response head.
+    NeedMore,
+    /// The proxy accepted the tunnel with a `200..=299` status code and zero trailing bytes.
+    Established { status: u16 },
+}
+
+priv fn proxy_check_incomplete_line(buf: [u8], at: u64, limit: u64, total_len: u64, max_head_bytes: u64) fails { ProxyError } requires at <= limit && limit <= buf.len() {
+    if std.bytes.find_byte(buf, at, limit, '\n') < limit {
+        fail .Protocol { detail: "bare LF in connect response" }
+    }
+    if limit > at + 1u64 && std.bytes.find_byte(buf, at, limit - 1u64, '\r') < limit - 1u64 {
+        fail .Protocol { detail: "bare CR in connect response" }
+    }
+    if total_len >= max_head_bytes {
+        fail .Protocol { detail: "connect response head exceeds limit" }
+    }
+}
+
+/// Parses an HTTP/1.x `CONNECT` response head from `buf`.
+///
+/// Enforces strict RFC 9112 status-line and header framing:
+/// - Only `HTTP/1.0` and `HTTP/1.1` with a 3-digit status in `100..=599` are accepted.
+/// - Bare CR, bare LF, obs-fold, invalid field names, and invalid field-value bytes fail with
+///   [[ProxyError.Protocol]].
+/// - Any trailing bytes after the terminating `\r\n\r\n` fail with [[ProxyError.Protocol]] so
+///   plaintext injected by a proxy cannot spill into a subsequent TLS handshake. (Callers
+///   handling error-page bodies on non-`2xx` replies must slice `buf` to the response head.)
+/// - `407` fails with [[ProxyError.AuthRequired]].
+/// - Preceding `1xx` informational responses (RFC 9110 §15.2, except unexpected `101`) are
+///   validated and skipped under the cumulative `max_head_bytes` and header-count caps (up to
+///   16 informational responses), rejecting `Content-Length` / `Transfer-Encoding` on `1xx`
+///   and returning [[ConnectReply.NeedMore]] until the final response head is complete.
+/// - `101 Switching Protocols` fails with [[ProxyError.Rejected]].
+/// - `200..=299` fails closed with [[ProxyError.Protocol]] if `Content-Length` or
+///   `Transfer-Encoding` is present (RFC 9110 §9.3.6 forbids servers from sending them on
+///   `2xx` `CONNECT`; this codec intentionally rejects rather than ignores them to refuse
+///   ambiguous framing before tunneling); otherwise returns [[ConnectReply.Established]].
+/// - All other status codes fail with [[ProxyError.Rejected]].
+pub fn parse_connect_reply(buf: [u8], max_head_bytes: u64 = 16_384u64) -> ConnectReply fails { ProxyError } {
+    if max_head_bytes == 0u64 {
+        fail .Protocol { detail: "connect response head limit is zero" }
+    }
+    let total: u64 = buf.len()
+    let limit: u64 = if total < max_head_bytes { total } else { max_head_bytes }
+    let pos: u64 = 0u64
+    let header_count: u64 = 0u64
+    let info_count: u64 = 0u64
+
+    loop {
+        if pos >= limit {
+            if total >= max_head_bytes {
+                fail .Protocol { detail: "connect response head exceeds limit" }
+            }
+            return ConnectReply.NeedMore
+        }
+        let sl_end: u64 = http.line_end_of(buf, pos, limit)
+        if sl_end >= limit {
+            proxy_check_incomplete_line(buf, pos, limit, total, max_head_bytes)?
+            return ConnectReply.NeedMore
+        }
+        let sl_len: u64 = sl_end - pos
+        if sl_len < 12u64 {
+            fail .Protocol { detail: "truncated connect status line" }
+        }
+        if buf[pos] != 'H' || buf[pos + 1u64] != 'T' || buf[pos + 2u64] != 'T' || buf[pos + 3u64] != 'P'
+            || buf[pos + 4u64] != '/' || buf[pos + 5u64] != '1' || buf[pos + 6u64] != '.'
+            || (buf[pos + 7u64] != '0' && buf[pos + 7u64] != '1') || buf[pos + 8u64] != ' ' {
+            fail .Protocol { detail: "invalid HTTP version in connect status line" }
+        }
+        let d0: u8 = buf[pos + 9u64]
+        let d1: u8 = buf[pos + 10u64]
+        let d2: u8 = buf[pos + 11u64]
+        if !proxy_is_ascii_digit(d0) || !proxy_is_ascii_digit(d1) || !proxy_is_ascii_digit(d2) {
+            fail .Protocol { detail: "invalid status code in connect status line" }
+        }
+        let status: u16 = (d0 - 48u8).to_u16() * 100u16 + (d1 - 48u8).to_u16() * 10u16 + (d2 - 48u8).to_u16()
+        if status < 100u16 || status > 599u16 {
+            fail .Protocol { detail: "status code out of range 100..=599" }
+        }
+        if sl_len > 12u64 {
+            if buf[pos + 12u64] != ' ' {
+                fail .Protocol { detail: "expected space after connect status code" }
+            }
+            if http.field_value_end(buf, pos + 13u64, sl_end) != sl_end {
+                fail .Protocol { detail: "invalid byte in connect reason phrase" }
+            }
+        }
+
+        let at: u64 = sl_end + 2u64
+        let has_body_framing: bool = false
+        let head_end: u64 = 0u64
+        loop {
+            if at >= limit {
+                if total >= max_head_bytes {
+                    fail .Protocol { detail: "connect response head exceeds limit" }
+                }
+                return ConnectReply.NeedMore
+            }
+            let le: u64 = http.line_end_of(buf, at, limit)
+            if le >= limit {
+                proxy_check_incomplete_line(buf, at, limit, total, max_head_bytes)?
+                return ConnectReply.NeedMore
+            }
+            if le == at {
+                head_end = le + 2u64
+                break
+            }
+            header_count += 1u64
+            if header_count > PROXY_MAX_CONNECT_HEADERS {
+                fail .Protocol { detail: "too many headers in connect response" }
+            }
+            let colon: u64 = http.token_end(buf, at, le)
+            if colon == at || colon >= le || buf[colon] != ':' {
+                fail .Protocol { detail: "invalid header name in connect response" }
+            }
+            if http.field_value_end(buf, colon + 1u64, le) != le {
+                fail .Protocol { detail: "invalid header value in connect response" }
+            }
+            if std.bytes.eq_ignore_ascii_case(buf, at, colon, "content-length")
+                || std.bytes.eq_ignore_ascii_case(buf, at, colon, "transfer-encoding") {
+                has_body_framing = true
+            }
+            at = le + 2u64
+        }
+
+        if status == 101u16 {
+            fail .Rejected { status: 101u16 }
+        }
+        if status >= 100u16 && status <= 199u16 {
+            if has_body_framing {
+                fail .Protocol { detail: "1xx connect response must not carry Content-Length or Transfer-Encoding" }
+            }
+            info_count += 1u64
+            if info_count > PROXY_MAX_CONNECT_INFO_RESPONSES {
+                fail .Protocol { detail: "too many informational connect responses" }
+            }
+            pos = head_end
+            continue
+        }
+
+        if total > head_end {
+            fail .Protocol { detail: "unexpected trailing bytes after connect response head" }
+        }
+        if status == 407u16 {
+            fail .AuthRequired
+        }
+        if status >= 200u16 && status <= 299u16 {
+            if has_body_framing {
+                fail .Protocol { detail: "2xx connect response must not carry Content-Length or Transfer-Encoding" }
+            }
+            return ConnectReply.Established { status }
+        }
+        fail .Rejected { status }
+    }
+}
+
+/// Bound address reported by a SOCKS5 server in its RFC 1928 §6 `CONNECT` reply.
+///
+/// Custom `std.Show` redacts proxy-controlled `Domain` contents to their byte length so
+/// untrusted reply text cannot leak into logs; callers may still inspect the validated ASCII
+/// domain string by pattern matching.
+@derive(std.Eq)
+pub enum Socks5Addr {
+    V4(std.sys.Ipv4Addr),
+    V6(std.sys.Ipv6Addr),
+    Domain(str),
+}
+
+impl std.Show for Socks5Addr {
+    fn show(x: Self, mut s: str) {
+        match x {
+            Socks5Addr.V4(v4) => {
+                s.push("Socks5Addr.V4(")
+                std.Show.show(v4, mut s)
+                s.push(")")
+            },
+            Socks5Addr.V6(v6) => {
+                s.push("Socks5Addr.V6(")
+                std.Show.show(v6, mut s)
+                s.push(")")
+            },
+            Socks5Addr.Domain(dom) => {
+                s.push("Socks5Addr.Domain(<")
+                std.text.push_u64(mut s, dom.len())
+                s.push(" bytes>)")
+            },
+        }
+    }
+}
+
+/// Step returned by [[Socks5Client.feed]].
+///
+/// `Send` may contain an RFC 1929 username/password frame; custom `std.Show` prints only the
+/// byte count, and callers should wipe the `Vec<u8>` in place after writing it to the socket.
+@derive(std.Eq)
+pub enum Socks5Step {
+    /// More bytes are required from the proxy before advancing.
+    NeedMore,
+    /// Transmit these exact bytes to the proxy (wipe after sending).
+    Send(Vec<u8>),
+    /// The SOCKS5 `CONNECT` tunnel is open.
+    Connected { bound_addr: Socks5Addr, bound_port: u16 },
+}
+
+impl std.Show for Socks5Step {
+    fn show(x: Self, mut s: str) {
+        match x {
+            Socks5Step.NeedMore => s.push("Socks5Step.NeedMore"),
+            Socks5Step.Send(bytes) => {
+                s.push("Socks5Step.Send(<")
+                std.text.push_u64(mut s, bytes.len())
+                s.push(" bytes>)")
+            },
+            Socks5Step.Connected { bound_addr, bound_port } => {
+                s.push("Socks5Step.Connected { bound_addr: ")
+                std.Show.show(bound_addr, mut s)
+                s.push(", bound_port: ")
+                std.text.push_u64(mut s, bound_port.to_u64())
+                s.push(" }")
+            },
+        }
+    }
+}
+
+@derive(std.Eq, Copy)
+priv enum Socks5Phase {
+    Init,
+    AwaitMethod,
+    AwaitAuth,
+    AwaitReply,
+    Done,
+    Failed,
+}
+
+/// Sans-I/O RFC 1928 + RFC 1929 SOCKS5 `CONNECT` client state machine.
+///
+/// Call [[Socks5Client.start]] once to obtain the initial greeting, then feed incoming proxy
+/// bytes into [[Socks5Client.feed]] until [[Socks5Step.Connected]] or an error. Stored
+/// credentials are wiped as soon as authentication is sent or skipped (and on any error or
+/// explicit [[Socks5Client.zeroize]]). Any error transitions the client to a poisoned state.
+pub struct Socks5Client {
+    priv phase: Socks5Phase,
+    priv offered_auth: bool,
+    priv user: Vec<u8>,
+    priv pass: Vec<u8>,
+    priv connect_req: Vec<u8>,
+    priv recv: Vec<u8>,
+}
+
+impl std.Show for Socks5Client {
+    fn show(x: Self, mut s: str) {
+        s.push("Socks5Client { phase: ")
+        let name: str = match x.phase {
+            Socks5Phase.Init => "Init",
+            Socks5Phase.AwaitMethod => "AwaitMethod",
+            Socks5Phase.AwaitAuth => "AwaitAuth",
+            Socks5Phase.AwaitReply => "AwaitReply",
+            Socks5Phase.Done => "Done",
+            Socks5Phase.Failed => "Failed",
+        }
+        s.push(name)
+        s.push(" }")
+    }
+}
+
+priv fn proxy_build_socks5_connect(target: ProxyTarget, port: u16) -> Vec<u8> {
+    let req: Vec<u8> = match target {
+        ProxyTarget.V4(v4) => {
+            let out: Vec<u8> = Vec.with_capacity_u8(10u64)
+            out.push_bytes(b"\x05\x01\x00\x01")
+            let octs: [u8; 4] = v4.octets()
+            out.push_bytes(octs[0u64..4u64])
+            out
+        },
+        ProxyTarget.V6(v6) => {
+            let out: Vec<u8> = Vec.with_capacity_u8(22u64)
+            out.push_bytes(b"\x05\x01\x00\x04")
+            let octs: [u8; 16] = v6.octets()
+            out.push_bytes(octs[0u64..16u64])
+            out
+        },
+        ProxyTarget.Domain(dom) => {
+            let dbs: [u8] = dom
+            let out: Vec<u8> = Vec.with_capacity_u8(7u64 + dbs.len())
+            out.push_bytes(b"\x05\x01\x00\x03")
+            out.push(dbs.len().to_u8())
+            out.push_bytes(dbs)
+            out
+        },
+    }
+    req.push((port >> 8u16).to_u8())
+    req.push((port & 0xffu16).to_u8())
+    req
+}
+
+/// Creates a new [[Socks5Client]] targeting `(target_host, target_port)` via `proxy`.
+///
+/// Both [[ProxyScheme.Socks5]] and [[ProxyScheme.Socks5h]] send `ATYP=0x03` for hostnames so
+/// DNS resolution happens on the proxy by default. IPv4 literals use `ATYP=0x01` and IPv6
+/// literals use `ATYP=0x04`.
+pub fn Socks5Client.new(target_host: str, target_port: u16, proxy: ProxyEndpoint) -> Socks5Client fails { ProxyError } {
+    if !(proxy.scheme is ProxyScheme.Socks5 | ProxyScheme.Socks5h) {
+        fail .UnsupportedScheme { scheme: proxy_scheme_name(proxy.scheme) }
+    }
+    let target: ProxyTarget = proxy_parse_target(target_host, target_port)?
+    let connect_req: Vec<u8> = proxy_build_socks5_connect(target, target_port)
+    let user: Vec<u8> = []
+    let pass: Vec<u8> = []
+    let offered_auth: bool = false
+    if proxy.has_creds {
+        if proxy.user.is_empty() || proxy.user.len() > 255u64 || proxy.pass.is_empty() || proxy.pass.len() > 255u64 {
+            fail .InvalidCredentials { detail: "SOCKS5 username and password must each be 1..=255 bytes" }
+        }
+        user = proxy.user.clone()
+        pass = proxy.pass.clone()
+        offered_auth = true
+    }
+    Socks5Client {
+        phase: Socks5Phase.Init,
+        offered_auth,
+        user: move user,
+        pass: move pass,
+        connect_req: move connect_req,
+        recv: [],
+    }
+}
+
+priv fn Socks5Client.zeroize_creds(mut client: Socks5Client) {
+    std.crypto.Wipe.wipe_in_place(mut client.user)
+    std.crypto.Wipe.wipe_in_place(mut client.pass)
+}
+
+priv fn Socks5Client.poison(mut client: Socks5Client) {
+    client.zeroize_creds()
+    std.crypto.Wipe.wipe_in_place(mut client.recv)
+    client.connect_req.clear()
+    client.phase = Socks5Phase.Failed
+}
+
+/// Wipes any remaining credentials and buffered receive bytes in `client` and prevents further
+/// handshake transitions.
+pub fn Socks5Client.zeroize(mut client: Socks5Client) {
+    client.zeroize_creds()
+    std.crypto.Wipe.wipe_in_place(mut client.recv)
+    client.connect_req.clear()
+    client.offered_auth = false
+    if !(client.phase is Socks5Phase.Done) {
+        client.phase = Socks5Phase.Failed
+    }
+}
+
+/// Emits the initial RFC 1928 method-selection greeting and advances to awaiting the server's
+/// chosen method. Calling `start` more than once (or after `zeroize`) returns an empty vector.
+pub fn Socks5Client.start(mut client: Socks5Client) -> Vec<u8> {
+    if !(client.phase is Socks5Phase.Init) {
+        return []
+    }
+    client.phase = Socks5Phase.AwaitMethod
+    if client.offered_auth {
+        [0x05u8, 0x02u8, 0x00u8, 0x02u8]
+    } else {
+        [0x05u8, 0x01u8, 0x00u8]
+    }
+}
+
+/// Feeds incoming bytes received from the SOCKS5 proxy into `client`.
+///
+/// Rejects trailing bytes beyond the current handshake frame at every stage, rejects unoffered
+/// authentication methods, enforces strict `VER` and `RSV == 0x00` checks, and poisons `client`
+/// on any failure.
+pub fn Socks5Client.feed(mut client: Socks5Client, data: [u8]) -> Socks5Step fails { ProxyError } {
+    match client.phase {
+        Socks5Phase.Init => {
+            client.poison()
+            fail .Protocol { detail: "socks5 handshake not started" }
+        },
+        Socks5Phase.Done => {
+            client.poison()
+            fail .Protocol { detail: "unexpected bytes after socks5 connect completed" }
+        },
+        Socks5Phase.Failed => {
+            fail .Protocol { detail: "socks5 client is in failed state" }
+        },
+        Socks5Phase.AwaitMethod | Socks5Phase.AwaitAuth | Socks5Phase.AwaitReply => (),
+    }
+
+    if data.len() > PROXY_SOCKS5_MAX_RECV || client.recv.len() > PROXY_SOCKS5_MAX_RECV - data.len() {
+        client.poison()
+        fail .Protocol { detail: "socks5 reply exceeds buffer limit" }
+    }
+    if !data.is_empty() {
+        client.recv.push_bytes(data)
+    }
+
+    match client.phase {
+        Socks5Phase.AwaitMethod => {
+            if client.recv.len() < 2u64 {
+                return Socks5Step.NeedMore
+            }
+            if client.recv.len() > 2u64 {
+                client.poison()
+                fail .Protocol { detail: "unexpected trailing bytes after socks5 method selection" }
+            }
+            let ver: u8 = client.recv[0u64]
+            let method: u8 = client.recv[1u64]
+            client.recv.clear()
+            if ver != 0x05u8 {
+                client.poison()
+                fail .Protocol { detail: "unexpected socks5 version in method selection" }
+            }
+            if method == 0x00u8 {
+                client.zeroize_creds()
+                client.phase = Socks5Phase.AwaitReply
+                return Socks5Step.Send(std.mem.replace(mut client.connect_req, []))
+            }
+            if method == 0x02u8 {
+                if !client.offered_auth {
+                    client.poison()
+                    fail .Protocol { detail: "socks5 server selected unoffered auth method" }
+                }
+                let frame: Vec<u8> = Vec.with_capacity_u8(3u64 + client.user.len() + client.pass.len())
+                frame.push(0x01u8)
+                frame.push(client.user.len().to_u8())
+                frame.push_bytes(client.user.view_of())
+                frame.push(client.pass.len().to_u8())
+                frame.push_bytes(client.pass.view_of())
+                client.zeroize_creds()
+                client.phase = Socks5Phase.AwaitAuth
+                return Socks5Step.Send(move frame)
+            }
+            if method == 0xffu8 {
+                let offered: bool = client.offered_auth
+                client.poison()
+                if offered {
+                    fail .AuthFailed
+                }
+                fail .AuthRequired
+            }
+            client.poison()
+            fail .Protocol { detail: "socks5 server selected unsupported auth method" }
+        },
+        Socks5Phase.AwaitAuth => {
+            if client.recv.len() < 2u64 {
+                return Socks5Step.NeedMore
+            }
+            if client.recv.len() > 2u64 {
+                client.poison()
+                fail .Protocol { detail: "unexpected trailing bytes after socks5 auth reply" }
+            }
+            let ver: u8 = client.recv[0u64]
+            let status: u8 = client.recv[1u64]
+            client.recv.clear()
+            if ver != 0x01u8 {
+                client.poison()
+                fail .Protocol { detail: "unexpected socks5 auth reply version" }
+            }
+            if status != 0x00u8 {
+                client.poison()
+                fail .AuthFailed
+            }
+            client.phase = Socks5Phase.AwaitReply
+            Socks5Step.Send(std.mem.replace(mut client.connect_req, []))
+        },
+        Socks5Phase.AwaitReply => {
+            if client.recv.len() < 4u64 {
+                return Socks5Step.NeedMore
+            }
+            let ver: u8 = client.recv[0u64]
+            let rep: u8 = client.recv[1u64]
+            let rsv: u8 = client.recv[2u64]
+            let atyp: u8 = client.recv[3u64]
+            if ver != 0x05u8 {
+                client.poison()
+                fail .Protocol { detail: "unexpected socks5 version in connect reply" }
+            }
+            if rsv != 0x00u8 {
+                client.poison()
+                fail .Protocol { detail: "non-zero reserved byte in socks5 connect reply" }
+            }
+            if rep != 0x00u8 {
+                client.poison()
+                fail .Socks5Reply { code: rep }
+            }
+            let expected: u64 = if atyp == 0x01u8 {
+                10u64
+            } else if atyp == 0x04u8 {
+                22u64
+            } else if atyp == 0x03u8 {
+                if client.recv.len() < 5u64 {
+                    return Socks5Step.NeedMore
+                }
+                let dlen: u64 = client.recv[4u64].to_u64()
+                if dlen == 0u64 {
+                    client.poison()
+                    fail .Protocol { detail: "empty bound domain in socks5 connect reply" }
+                }
+                7u64 + dlen
+            } else {
+                client.poison()
+                fail .Protocol { detail: "unsupported address type in socks5 connect reply" }
+            }
+            if client.recv.len() < expected {
+                return Socks5Step.NeedMore
+            }
+            if client.recv.len() > expected {
+                client.poison()
+                fail .Protocol { detail: "unexpected trailing bytes after socks5 connect reply" }
+            }
+            let bound_addr: Socks5Addr = if atyp == 0x01u8 {
+                let octs: [u8; 4] = [
+                    client.recv[4u64],
+                    client.recv[5u64],
+                    client.recv[6u64],
+                    client.recv[7u64],
+                ]
+                Socks5Addr.V4(std.sys.Ipv4Addr.from_octets(octs))
+            } else if atyp == 0x04u8 {
+                let octs: [u8; 16] = [
+                    client.recv[4u64], client.recv[5u64], client.recv[6u64], client.recv[7u64],
+                    client.recv[8u64], client.recv[9u64], client.recv[10u64], client.recv[11u64],
+                    client.recv[12u64], client.recv[13u64], client.recv[14u64], client.recv[15u64],
+                    client.recv[16u64], client.recv[17u64], client.recv[18u64], client.recv[19u64],
+                ]
+                Socks5Addr.V6(std.sys.Ipv6Addr.from_octets(octs))
+            } else {
+                let dlen: u64 = client.recv[4u64].to_u64()
+                let dslice: [u8] = client.recv.view_of()[5u64..(5u64 + dlen)]
+                if !proxy_hostname_valid(dslice, 0u64, dlen) {
+                    client.poison()
+                    fail .Protocol { detail: "invalid socks5 bound domain" }
+                }
+                let dom: str = std.text.from_utf8_slice(dslice) catch {
+                    std.Malformed { .. } => {
+                        client.poison()
+                        fail .Protocol { detail: "invalid UTF-8 in socks5 bound domain" }
+                    },
+                }
+                Socks5Addr.Domain(dom)
+            }
+            let port_off: u64 = expected - 2u64
+            let bound_port: u16 = (client.recv[port_off].to_u16() << 8u16) | client.recv[port_off + 1u64].to_u16()
+            client.recv.clear()
+            client.phase = Socks5Phase.Done
+            Socks5Step.Connected { bound_addr, bound_port }
+        },
+        Socks5Phase.Init | Socks5Phase.Done | Socks5Phase.Failed => {
+            client.poison()
+            fail .Protocol { detail: "socks5 client is in invalid state" }
+        },
+    }
+}
