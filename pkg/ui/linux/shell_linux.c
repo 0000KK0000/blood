@@ -620,6 +620,14 @@ uint64_t blood_linux_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t
 // Opens the window; with UI_WINDOW_START_HIDDEN it stays unmapped (no buffer reaches a Wayland
 // surface, no map request an X11 one) until blood_linux_set_visible(host, 1).
 uint64_t blood_linux_open_kind(uint64_t w, uint64_t h, const uint8_t *title, uint64_t title_len, uint64_t kind) {
+#if !UI_LINUX_HAS_WGPU
+    // Report the missing renderer before a display connection can mask it.
+    fputs("ui linux: built without the wgpu-native v29 renderer; rebuild with webgpu/webgpu.h "
+          "and webgpu/wgpu.h on the include path. For a custom prefix use a BLOOD_CC wrapper "
+          "(see pkg/ui/README.md).\n", stderr);
+    errno = ENOSYS;
+    return 0;
+#endif
     LinuxShell *s = calloc(1, sizeof(LinuxShell));
     if (!s) return 0;
     uint64_t base_kind = kind & UI_WINDOW_KIND_MASK;

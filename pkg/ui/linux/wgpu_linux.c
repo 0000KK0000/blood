@@ -1517,11 +1517,9 @@ void ui_gpu_destroy(UiGpu *g) {
 
 #else
 #include <errno.h>
-#include <stdio.h>
 
 UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_pt, float scale) {
     (void)surf; (void)width_pt; (void)height_pt; (void)scale;
-    fprintf(stderr, "ui linux: built without webgpu headers; wgpu renderer unavailable\n");
     errno = ENOSYS;
     return NULL;
 }
