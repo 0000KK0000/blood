@@ -128,7 +128,7 @@ When you call such a function, you choose what happens to its errors:
 | `parse_line(line, number)?` | The error goes on to your own caller, so your `fails` has to list it too. |
 | `parse_line(line, number) ?? other` | You get the value `other` instead. |
 | `try { ... } catch { ... }` | Each `?` inside `try` sends its error to `catch`, where you decide what to do. |
-| `try parse_line(line, number)` | You get a `Result`: either `.Ok` with the value or `.Err` with the error. This works if there's only one kind of error. |
+| `try parse_line(line, number)` | You get a `Result`: either `.Ok` with the value or `.Err` with the error. Put it in a `let` before you `match` on it. This works if there's only one kind of error. |
 
 Two steps in `parse_line` can fail: `split_once` if there's no comma, and `parse_u64` if the amount isn't a number. For this program, both mean the same thing, so `catch` turns them into a `BadLine`. The `_` stands for any error.
 
@@ -191,7 +191,7 @@ test "add_all joins two lists" {
 }
 ```
 
-You write `mut` again in the call, so whoever reads it can see which value changes. Only the value before a dot doesn't need it, as in `expenses.push(e)`. Writing `move` in the call is up to you: `push` takes `e` over, too.
+You write `mut` again in the call, so whoever reads it can see which value changes. Only the value before a dot doesn't need it, as in `expenses.push(e)`. For a value of your own, you can leave out `move`: `push` takes `e` over, too.
 
 `append_move` moves everything from one list to the end of another. So after the call, `there` owns what was in `back`. If you use `back` again, the compiler shows you where it went:
 
@@ -425,7 +425,7 @@ The whole program is in [`guide/tour.blood`](guide/tour.blood). If you'd like to
 - Name the person who paid the most, on a line below the list.
 - Allow a comment after the amount, such as `Ada,120,hotel`.
 - Refuse a line without a name. At the moment, `,40` counts as somebody.
-- Write the report to a file as well, and test that with `MemFs`.
+- Write the report to a file as well, in a function that you test with `MemFs`.
 
 This tour left out a lot, such as traits, generics and closures.
 
