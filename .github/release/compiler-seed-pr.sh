@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # compiler-seed-pr.sh: creates branch ci/seed-<tag> with verified commits updating
-# .github/release/seed.json and the pinned-seed install lines in skills/blood/SKILL.md,
-# archives the published release notes and removes the pending notes file,
+# .github/release/seed.json, archives the published release notes and removes the pending notes file,
 # and opens a pull request against main for /.github/ CODEOWNERS review. Verifies the published
 # GitHub release assets against the expected SHA-256 digests first, and never force-pushes or
 # overwrites an existing branch with different content.
@@ -9,14 +8,16 @@
 
 export LC_ALL=C
 
-# Pinned-seed lines, as EREs with three leading groups (before, X.Y.Z, after). Only group 2 is
-# rewritten, and only on these lines, so older version notes elsewhere in the docs are never
-# touched. compiler/drive/skill_drift_tests.blood asserts the SKILL.md ones.
+# Version lines rewritten by --stamp-doc when packaging release archives, as EREs with three
+# leading groups (before, value, after). Only group 2 is rewritten, and only on these lines, so
+# older version notes elsewhere in the docs are never touched.
 v='[0-9]+\.[0-9]+\.[0-9]+'
 ver_line='^([[:space:]]*ver=)('"$v"')([[:space:]]*)$'
+ver_env_line='^([[:space:]]*ver=)("\$\{BLOOD_VERSION:\?[A-Za-z0-9 .,:_/-]+}")([[:space:]]*)$'
 skill_pins=(
   '^(\*\(Note: `v)('"$v"')(` archives are pending publication.*)$'
   "$ver_line"
+  "$ver_env_line"
   '^(.*The `v)('"$v"')(` snapshot matches the syntax below.*)$'
   '^(.*from source if no `v)('"$v"')(` archive is published yet.*)$'
 )
@@ -65,8 +66,8 @@ rewrite_pins() {
   done < "$in" > "$out"
 }
 
-# stamp_doc_file <readme|skill> <X.Y.Z> <in> <out>: atomically rewrite SKILL.md's pinned-seed lines,
-# or copy readme byte-for-byte unchanged (README.md carries no version pins).
+# stamp_doc_file <readme|skill> <X.Y.Z> <in> <out>: atomically stamp SKILL.md's version lines
+# for a release archive, or copy readme byte-for-byte unchanged (README.md carries no version pins).
 stamp_doc_file() {
   local kind=$1 ver=$2 in=$3 out=$4 out_dir prefix rem comp host_is_darwin
   case "$kind" in
@@ -135,6 +136,7 @@ stamp_doc_file() {
         line = $0
         sub(/^[ \t\r]+/, "", line)
         sub(/[ \t\r]+$/, "", line)
+        if (line == "ver=\"${ver#v}\"") next
         if (line ~ /^ver=/) {
           count++
           if (line != want) bad = 1
@@ -213,9 +215,10 @@ release_url=$(jq -er '.html_url' <<< "$rel_json")
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"; if [ -n "${stamp_doc_tmp:-}" ]; then rm -f -- "$stamp_doc_tmp"; fi' EXIT
 
-# The files a seed bump touches, by index: the manifest first, then the doc that pins its version.
+# The files a seed bump touches, by index (SKILL.md carries no pinned version in git and is
+# stamped only when packaging release archives via --stamp-doc).
 seed_path=.github/release/seed.json
-paths=("$seed_path" skills/blood/SKILL.md)
+paths=("$seed_path")
 
 # semver_cmp <a> <b>: compare two X.Y.Z strings, printing -1, 0 or 1.
 semver_cmp() {
@@ -272,11 +275,6 @@ fetch_file_opt() {
   return 2
 }
 
-# install_versions <file>: the distinct values of its `ver=` install lines.
-install_versions() {
-  sed -nE 's/^[[:space:]]*ver=([^[:space:]]*)[[:space:]]*$/\1/p' "$1" | sort -u
-}
-
 if [ "$include_linux_arm64" = true ]; then
   jq -n --arg tag "$tag" --arg linux_arm64 "$linux_arm64_sha" --arg linux "$linux_sha" --arg macos "$macos_sha" \
     '{tag: $tag, sha256: {"linux-arm64": $linux_arm64, "linux-x86_64": $linux, "macos-arm64": $macos}}' > "$tmp/want.0"
@@ -311,27 +309,6 @@ fi
 if [ "$cmp_v" -eq 0 ] && [ "$seed_same" != true ]; then
   die "Refusing to overwrite $seed_path digests for existing $tag."
 fi
-
-# When bumping seed.json, install lines must already name the current pin (or the new one). When
-# seed.json already matches $tag, allow repairing stale semver pins left behind on main (while still
-# refusing non-semver drift).
-found=$(install_versions "$tmp/main.1")
-[ -n "$found" ] || die "${paths[1]} at $main_sha has no ver= install line."
-while IFS= read -r got; do
-  if [ "$seed_same" = true ]; then
-    is_semver "$got" ||
-      die "${paths[1]} at $main_sha pins non-semver ver=$got while $seed_path is already at $tag; fix it by hand first."
-  else
-    [ "$got" = "$cur_version" ] || [ "$got" = "$version" ] ||
-      die "${paths[1]} at $main_sha pins ver=$got, neither $cur_version ($cur_tag in $seed_path) nor $version; fix it by hand first."
-  fi
-done <<< "$found"
-
-stamp_doc_file skill "$version" "$tmp/main.1" "$tmp/want.1"
-
-# The same lines skill_drift_tests.blood checks, so the PR never opens with a doc it would reject.
-[ "$(install_versions "$tmp/want.1")" = "$version" ] && grep -qF "\`v$version\`" "$tmp/want.1" ||
-  die "skills/blood/SKILL.md at $main_sha does not have the pinned-seed lines this script rewrites; update it to $tag by hand."
 
 repo_private=$(gh api "repos/$repo" --jq '.private') ||
   die "Could not query repository metadata for $repo."
@@ -406,7 +383,7 @@ if [ "$pending_op" = delete ]; then
   ops_lines+="$pending_path"$'\t'"removed"$'\n'
 fi
 if [ -z "$ops_lines" ]; then
-  echo "$seed_path, SKILL.md, and release notes on main already match $tag."
+  echo "$seed_path and release notes on main already match $tag."
   exit 0
 fi
 allowed_ops_json=$(printf '%s' "$ops_lines" | jq -Rsc '
@@ -415,11 +392,7 @@ allowed_ops_json=$(printf '%s' "$ops_lines" | jq -Rsc '
 
 branch="ci/seed-$tag"
 if [ "$seed_same" = true ]; then
-  if [ "$notes_op" != none ] || [ "$pending_op" != none ]; then
-    title="ci(seed): sync SKILL.md and release notes for $tag"
-  else
-    title="ci(seed): sync SKILL.md to $tag"
-  fi
+  title="ci(seed): sync release notes for $tag"
 else
   title="ci(seed): bump pinned bootstrap seed to $tag"
 fi
@@ -501,7 +474,7 @@ if [ "${#changed[@]}" -gt 0 ]; then
     fi
     [ "$branch_blob" = "${main_blob[i]}" ] ||
       die "Branch $branch already exists with different $path content; inspect it instead of overwriting."
-    if [ "$i" = 0 ]; then msg=$title; else msg="ci(seed): sync $path to $tag"; fi
+    msg=$title
     base64 < "$tmp/want.$i" | tr -d '\n\r' > "$tmp/b64.$i"
     jq -n \
       --arg msg "$msg" \
@@ -578,11 +551,15 @@ fi
 
 {
   echo "## Summary"
-  printf 'Bumps the pinned bootstrap seed in `%s` from `%s` to **`%s`** ([release](%s)' "$seed_path" "$cur_tag" "$tag" "$release_url"
+  if [ "$seed_same" = true ]; then
+    printf 'Archives release notes for **`%s`** ([release](%s)' "$tag" "$release_url"
+  else
+    printf 'Bumps the pinned bootstrap seed in `%s` from `%s` to **`%s`** ([release](%s)' "$seed_path" "$cur_tag" "$tag" "$release_url"
+  fi
   if [ -n "$run_url" ]; then
     printf ', [workflow run](%s)' "$run_url"
   fi
-  echo '; previous release tags and assets are untouched), and moves the pinned-seed install lines in SKILL.md with it.'
+  echo '; previous release tags and assets are untouched).'
   echo
   echo "### Files"
   while IFS=$'\t' read -r path status; do
@@ -594,7 +571,11 @@ fi
     esac
   done <<< "$ops_lines"
   echo
-  echo "> **Note:** Touches \`/.github/\`, so requires CODEOWNERS approval (\`@thdxr\` or \`@kitlangton\`). If \`pull_request\` checks did not auto-start because this PR was opened with \`GITHUB_TOKEN\`, close and reopen the PR (or push an update) to trigger CI before merging."
+  if [ "$seed_same" = true ]; then
+    echo "> **Note:** If \`pull_request\` checks did not auto-start because this PR was opened with \`GITHUB_TOKEN\`, close and reopen the PR (or push an update) to trigger CI before merging."
+  else
+    echo "> **Note:** Touches \`/.github/\`, so requires CODEOWNERS approval (\`@thdxr\` or \`@kitlangton\`). If \`pull_request\` checks did not auto-start because this PR was opened with \`GITHUB_TOKEN\`, close and reopen the PR (or push an update) to trigger CI before merging."
+  fi
   echo
   echo "### Verified SHA-256 Digests"
   echo "| Asset | SHA-256 |"

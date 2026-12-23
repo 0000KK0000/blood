@@ -113,6 +113,7 @@ install_versions_ok() {
             line = $0
             sub(/^[ \t\r]+/, "", line)
             sub(/[ \t\r]+$/, "", line)
+            if (line == "ver=\"${ver#v}\"") next
             if (line ~ /^ver=/) {
                 count++
                 if (line != want) bad = 1
@@ -575,14 +576,17 @@ assert_ok "readme trailing newline is preserved" ends_with_newline "$work/readme
 # --- 2. stamp-doc skill ----------------------------------------------------------------------
 cp "$root/skills/blood/SKILL.md" "$work/skill-in.md" || exit 2
 run_ok "--stamp-doc skill stamps a real SKILL copy to 9.8.7" sh "$stage" --stamp-doc skill 9.8.7 "$work/skill-in.md" "$work/skill-out.md"
-assert_ok "skill snapshot line is rewritten" grep -qF 'The `v9.8.7` snapshot matches the syntax below.' "$work/skill-out.md"
 assert_ok "skill ver= line is rewritten" grep -qxF '  ver=9.8.7' "$work/skill-out.md"
+assert_ok "skill leading-v normalization line is kept" grep -qxF '  ver="${ver#v}"' "$work/skill-out.md"
+assert_false "skill BLOOD_VERSION placeholder is replaced" grep -qF 'BLOOD_VERSION:?' "$work/skill-out.md"
+assert_false "skill carries no snapshot-pin line" grep -qF 'snapshot matches the syntax below' "$work/skill-out.md"
 assert_ok "skill non-pinned v0.0.17+ line is untouched" grep -qF '(`v0.0.17`+)' "$work/skill-out.md"
 assert_ok "skill every ver= line equals 9.8.7" install_versions_ok "$work/skill-out.md" 9.8.7
 assert_ok "skill seed-pin notes match 9.8.7" seed_pin_ok "$work/skill-out.md" 9.8.7
-assert_ok "skill names v9.8.7" grep -qF '`v9.8.7`' "$work/skill-out.md"
-assert_ok "skill only the two pinned lines changed" test "$(changed_lines "$work/skill-in.md" "$work/skill-out.md")" = 2
+assert_ok "skill only the ver= line changed" test "$(changed_lines "$work/skill-in.md" "$work/skill-out.md")" = 1
 assert_ok "skill trailing newline is preserved" ends_with_newline "$work/skill-out.md"
+run_ok "--stamp-doc skill restamp is idempotent" sh "$stage" --stamp-doc skill 9.8.7 "$work/skill-out.md" "$work/skill-restamp.md"
+assert_ok "skill restamp is byte-identical" cmp -s "$work/skill-out.md" "$work/skill-restamp.md"
 
 # Exercise the other pinned-note forms separately from the current skill.
 cat > "$work/skill-legacy-in.md" <<'EOF' || exit 2
@@ -632,6 +636,18 @@ printf 'only a seed note `v0.1.2` is pinned in `.github/release/seed.json`\n' > 
 run_bad "--stamp-doc skill rejects a missing ver= line" sh "$stage" --stamp-doc skill 9.8.7 "$work/missing-ver.md" "$work/missing-ver-out.md"
 assert_ok "missing ver= error names ver=" grep -q 'ver=' "$last_err"
 assert_false "missing ver= writes no output file" test -e "$work/missing-ver-out.md"
+
+printf '  ver="${BLOOD_VERSION:?set version}"' > "$work/env-nonl.md" || exit 2
+run_ok "--stamp-doc skill stamps BLOOD_VERSION placeholder without trailing newline" sh "$stage" --stamp-doc skill 9.8.7 "$work/env-nonl.md" "$work/env-nonl-out.md"
+printf '  ver=9.8.7' > "$work/env-nonl-want.md" || exit 2
+assert_ok "env placeholder without trailing newline has exact bytes" cmp -s "$work/env-nonl-out.md" "$work/env-nonl-want.md"
+
+for badline in '  ver="${BLOOD_VERSION:?}"' '  ver="${BLOOD_VERSION:-0.0.1}"' '  ver="${ver#v}"' '  ver=bogus'; do
+    printf '%s\n' "$badline" > "$work/bad-ver-line.md" || exit 2
+    rm -f "$work/bad-ver-line-out.md"
+    run_bad "--stamp-doc skill rejects malformed ver= line: $badline" sh "$stage" --stamp-doc skill 9.8.7 "$work/bad-ver-line.md" "$work/bad-ver-line-out.md"
+    assert_false "malformed ver= line writes no output file" test -e "$work/bad-ver-line-out.md"
+done
 
 for badver in 9.8 v9.8.7 9.8.7-rc1 01.2.3; do
     run_bad "--stamp-doc rejects non-semver version $badver" sh "$stage" --stamp-doc readme "$badver" "$work/inplace.md" "$work/badver-out.md"
