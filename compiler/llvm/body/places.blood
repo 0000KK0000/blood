@@ -89,14 +89,367 @@ pub fn staged_consts(f: BirFunction, m: BirModule, memo: EmitMemo) -> Vec<Staged
     staged
 }
 
+/// A register backed directly by a baked `const` struct's immutable `.rodata` global at byte
+/// offset `offset`: either a `LoadConstDef` root (`offset == 0`) or a chained `ExtractField`
+/// through stageable non-union, non-`std.Box`, non-interior-mutable structs.
+@derive(Copy)
+pub struct StagedConstReg { pub reg: u32, pub def: u32, pub offset: u64 }
+
+@derive(Copy)
+priv struct ExtractStep { priv base: u32, priv off: u64 }
+
+@derive(Copy)
+priv enum ExtractResolve { Unseen, Visiting, Bad, Ok { def: u32, off: u64 } }
+
+/// An explicit trap takes precedence over any unit metadata. A header without
+/// a local pool needs the backing proof from the constant shard.
+priv fn has_baked_struct(cd: BirConstDef, memo: EmitMemo) -> bool {
+    match cd.baked {
+        Option.Some(value) => value is BirConstValue.Value { .. }
+        Option.None => memo.mode is LlvmEmitMode.Unit && memo.syms.baked_structs.contains(cd.def)
+    }
+}
+
+/// Whether `ty` is a non-union, non-`std.Box`, non-interior-mutable struct held in a register
+/// cell (`uses_reg_cell`) that reaches no headerless recursive-enum cell or nested `std.Box` on an
+/// owning path (`type_has_rec_cell_in`, fail-closed on missing rows).
+///
+/// Excluding `type_has_rec_cell_in` guarantees VM/native `@budget(max_heap_allocs)` parity:
+/// baked `str`, `buf<T>` (without recursive cells), and plain/non-recursive-enum payloads stay
+/// shared at `LoadConstDef` (0 heap allocs) in both LLVM and `eval_clone_const_cells`, whereas
+/// structs reaching recursive enum cells or `std.Box` allocate on `LoadConstDef` clone and must
+/// keep cloning uniformly until the VM mirrors struct staging.
+priv fn stageable_struct_ty(m: BirModule, mut memo: AbiMemo, ty: u32) -> bool {
+    let tu = ty.to_u64()
+    if tu >= m.types.len() { return false }
+    let BirTypeNode.Struct { def } = m.types[tu] else { return false }
+    let Option.Some(row) = memo_struct_row(memo, def) else { return false }
+    let s = m.structs[row.to_u64()]
+    if s.repr is BirRepr.Union || s.interior_mut || is_std_box_struct(s.fields, s.field_ranges, m.types) {
+        return false
+    }
+    !interior_mut(m, mut memo, ty) && !type_has_rec_cell_in(m, memo, ty) && uses_reg_cell(m, mut memo, ty)
+}
+
+/// Whether `place` reads `slot` through a leading struct field projection.
+priv fn staged_struct_place_projects(place: BirPlace, slot: u32) -> bool {
+    place.root == slot && place.projections.len() > 0u64 && (place.projections[0] is BirProj.Field { .. })
+}
+
+/// Whether `place` names `slot` whole or through a leading struct field projection.
+priv fn staged_struct_place_reads(place: BirPlace, slot: u32) -> bool {
+    place.root == slot && (place.projections.len() == 0u64 || (place.projections[0] is BirProj.Field { .. }))
+}
+
+/// Whether `args` names `slot` at least once and every argument naming it passes it as a
+/// read-only place (whole or through a leading struct field projection).
+priv fn staged_struct_reads_by_call(args: Vec<BirCallArg>, slot: u32) -> bool {
+    let named = false
+    for a in args {
+        if a is BirCallArg.ByPlace { place, convention } && place.root == slot {
+            named = true
+            if !(convention is ParamConvention.Read) || !staged_struct_place_reads(place, slot) { return false }
+        }
+    }
+    named
+}
+
+/// How `inst` uses a candidate baked-struct staging `slot`. Enforces strict ownership and
+/// `BirValueUse.Consume`-only fill guards before delegating `BirOp.StorePlace` to
+/// `staged_const_slot_use` so `SlotUse.Fill` construction stays owned by the shared classifier.
+/// Rejects `Acquire`/`Inspect` fills, whole-slot `LoadPlace`, `Take`, `Replace`, `Lend`,
+/// `ScopeEnd`, mutable loans, writable slices, `BufGet { take: true }`, and non-`Read` call
+/// arguments.
+priv fn staged_const_struct_slot_use(f: BirFunction, m: BirModule, inst: BirInst, slot: u32) -> SlotUse {
+    if inst.ownership is Option.Some(value) {
+        match value {
+            OwnershipOp.Read { access, .. } | OwnershipOp.Copy { access, .. } => {
+                if !(inst.op is BirOp.LoadPlace) { return SlotUse.Other }
+                if !staged_struct_place_projects(access_place(access), slot) { return SlotUse.Other }
+            }
+            OwnershipOp.Fill { access, src } => {
+                let ap = access_place(access)
+                if !(src is BirValueUse.Consume) || ap.root != slot || ap.projections.len() != 0u64 {
+                    return SlotUse.Other
+                }
+                if !(inst.op is BirOp.StorePlace { place, src: op_src } && place.root == slot && place.projections.len() == 0u64 && operand_reg(src) == op_src) {
+                    return SlotUse.Other
+                }
+            }
+            OwnershipOp.Drop { access, .. } => {
+                let ap = access_place(access)
+                return if ap.root == slot && ap.projections.len() == 0u64 { SlotUse.Drop } else { SlotUse.Other }
+            }
+            _ => return SlotUse.Other
+        }
+    }
+    match inst.op {
+        BirOp.StorePlace { .. } => staged_const_slot_use(f, m, inst, slot)
+        BirOp.LoadPlace { place, .. } => if staged_struct_place_projects(place, slot) { SlotUse.Indexed } else { SlotUse.Other }
+        BirOp.LendPlace { dst, place } => {
+            if staged_struct_place_reads(place, slot) && dst.to_u64() < f.reg_types.len() {
+                let lt = f.reg_types[dst.to_u64()].to_u64()
+                if lt < m.types.len() && m.types[lt] is BirTypeNode.View { SlotUse.Indexed } else { SlotUse.Other }
+            } else { SlotUse.Other }
+        }
+        BirOp.BufLen { source, .. } => if source is BirBufRead.Place { place } && staged_struct_place_projects(place, slot) { SlotUse.Indexed } else { SlotUse.Other }
+        BirOp.BufGet { source, take, .. } => if !take && source is BirBufRead.Place { place } && staged_struct_place_projects(place, slot) { SlotUse.Indexed } else { SlotUse.Other }
+        BirOp.BufSlice { place, writable, .. } => if !writable && inst.ownership is Option.None && staged_struct_place_projects(place, slot) { SlotUse.Indexed } else { SlotUse.Other }
+        BirOp.SliceLen { place, .. } => if inst.ownership is Option.None && staged_struct_place_projects(place, slot) { SlotUse.Indexed } else { SlotUse.Other }
+        BirOp.Call { args, .. } | BirOp.CallFn { args, .. } => if staged_struct_reads_by_call(args, slot) { SlotUse.Indexed } else { SlotUse.Other }
+        _ => SlotUse.Other
+    }
+}
+
+priv fn is_matching_consume_fill(inst: BirInst) -> bool {
+    let Option.Some(OwnershipOp.Fill { access, src: BirValueUse.Consume { reg } }) = inst.ownership else { return false }
+    let ap = access_place(access)
+    ap.projections.len() == 0u64 && match inst.op {
+        BirOp.StorePlace { place, src } => place.root == ap.root && place.projections.len() == 0u64 && src == reg
+        _ => false
+    }
+}
+
+priv fn is_consume_drop_value(inst: BirInst, reg: u32) -> bool {
+    inst.op is BirOp.ContractEnd
+        && inst.ownership is Option.Some(OwnershipOp.DropValue { src: BirValueUse.Consume { reg: r } })
+        && r == reg
+}
+
+/// Standalone baked `const` struct staging:
+/// - `StagedConstReg`: single-def `LoadConstDef` of a baked stageable struct (plus chained
+///   `ExtractField` through stageable structs) whose only reads are `ExtractField` (with
+///   `ownership: None`), `DropValue(Consume)`, and at most one whole-slot `Consume` fill into an
+///   eligible staged struct slot.
+/// - `StagedConst`: single-fill temp/local slots filled from such a `LoadConstDef` and used only
+///   through field reads, read-only `ByPlace` calls (whole or field-projected), read-only
+///   `BufLen`/`BufGet`/`BufSlice`/`SliceLen`/`LendPlace` views, or their own whole drop.
+/// Multi-fill `Acquire` chains are intentionally left out (only single-`Consume` fills are staged
+/// here). Structs reaching recursive enum cells or nested `std.Box` (`type_has_rec_cell_in`) are
+/// also excluded so cloning/allocation budgets match the BIR VM.
+priv fn staged_const_structs(f: BirFunction, m: BirModule, mut memo: EmitMemo) -> (Vec<StagedConst>, Vec<StagedConstReg>) fails { BodyGap } {
+    if m.consts.len() == 0u64 || f.reg_types.len() == 0u64 { return ([], []) }
+    let is_mod = memo.mode is LlvmEmitMode.Module
+    if is_mod && memo.module_consts.trap is Option.Some { return ([], []) }
+    let has_struct_const = false
+    for bi in 0..f.blocks.len() {
+        let ni = f.blocks[bi].insts.len()
+        for ii in 0..ni {
+            if f.blocks[bi].insts[ii].op is BirOp.LoadConstDef { dst, .. }
+                && dst.to_u64() < f.reg_types.len()
+                && f.reg_types[dst.to_u64()].to_u64() < m.types.len()
+                && m.types[f.reg_types[dst.to_u64()].to_u64()] is BirTypeNode.Struct {
+                has_struct_const = true; break
+            }
+        }
+        if has_struct_const { break }
+    }
+    if !has_struct_const { return ([], []) }
+    if !is_mod && const_trap(m) is Option.Some { return ([], []) }
+    let nslots = f.slots.len()
+    let nregs = f.reg_types.len()
+    let fills: Vec<u64> = Vec.filled(nslots, 0u64)
+    let srcs: Vec<u32> = Vec.filled(nslots, 0u32)
+    let ok: Vec<bool> = Vec.filled(nslots, true)
+    let used: Vec<bool> = Vec.filled(nslots, false)
+    let defs: Vec<u64> = Vec.filled(nregs, 0u64)
+    let reads: Vec<u64> = Vec.filled(nregs, 0u64)
+    let extract_reads: Vec<u64> = Vec.filled(nregs, 0u64)
+    let fill_count: Vec<u64> = Vec.filled(nregs, 0u64)
+    let fill_slot: Vec<u32> = Vec.filled(nregs, 0u32)
+    let reg_bad: Vec<bool> = Vec.filled(nregs, false)
+    let consts: Vec<Option<u32>> = Vec.filled(nregs, Option<u32>.None)
+    let parents: Vec<Option<ExtractStep>> = Vec.filled(nregs, Option<ExtractStep>.None)
+    let sc_defs: Vec<u32> = Vec.new()
+    let sc_reads: Vec<u32> = Vec.new()
+    let sc_slots: Vec<u32> = Vec.new()
+    let sc_own_slots: Vec<u32> = Vec.new()
+    for b in f.blocks {
+        for inst in b.insts {
+            sc_defs.clear(); sc_reads.clear(); sc_slots.clear(); sc_own_slots.clear()
+            home_push_operands(inst.op, mut sc_defs, mut sc_reads, mut sc_slots)
+            if own_def_reg(inst.ownership) is Option.Some(od) && od.to_u64() < nregs {
+                defs[od.to_u64()] = defs[od.to_u64()] + 1u64
+                reg_bad[od.to_u64()] = true
+            }
+            for d in sc_defs {
+                let du = d.to_u64()
+                if du >= nregs { continue }
+                defs[du] = defs[du] + 1u64
+                if inst.op is BirOp.LoadConstDef { def_hash, .. } && inst.ownership is Option.None {
+                    consts[du] = Option<u32>.Some(def_hash)
+                }
+            }
+            for r in sc_reads {
+                if r.to_u64() < nregs { reads[r.to_u64()] = reads[r.to_u64()] + 1u64 }
+            }
+            if own_read_reg(inst.ownership) is Option.Some(or) && or.to_u64() < nregs {
+                if !is_matching_consume_fill(inst) && !is_consume_drop_value(inst, or) {
+                    reg_bad[or.to_u64()] = true
+                }
+            }
+            if inst.op is BirOp.ExtractField { dst, base_ty, base, field_idx } {
+                let bu = base.to_u64()
+                let du = dst.to_u64()
+                if inst.ownership is Option.None && dst != base && bu < nregs && du < nregs && base_ty == f.reg_types[bu] && stageable_struct_ty(m, mut memo.abi, base_ty) {
+                    let valid_field = match m.types[base_ty.to_u64()] {
+                        BirTypeNode.Struct { def: sdef } => match memo_struct_row(memo.abi, sdef) {
+                            Option.Some(row) => {
+                                let fs = m.structs[row.to_u64()].fields
+                                field_idx < fs.len() && same_bir_ty(m, fs[field_idx].ty, f.reg_types[du])
+                            }
+                            Option.None => false
+                        }
+                        _ => false
+                    }
+                    if valid_field {
+                        extract_reads[bu] = extract_reads[bu] + 1u64
+                        let dty = f.reg_types[du]
+                        if stageable_struct_ty(m, mut memo.abi, dty) {
+                            if field_offset(m, mut memo.abi, base_ty, field_idx) is Option.Some(off) {
+                                parents[du] = Option<ExtractStep>.Some(ExtractStep { base, off })
+                            }
+                        }
+                    } else {
+                        reg_bad[bu] = true
+                    }
+                } else if bu < nregs {
+                    reg_bad[bu] = true
+                }
+            }
+            own_slots(inst.ownership, mut sc_own_slots)
+            for os in sc_own_slots {
+                if !sc_slots.contains(os) { sc_slots.push(os) }
+            }
+            for si in 0..sc_slots.len() {
+                let s = sc_slots[si]
+                let dup = for pi in 0..si { if sc_slots[pi] == s { break true } } else { false }
+                if dup || s.to_u64() >= nslots { continue }
+                let su = s.to_u64()
+                match staged_const_struct_slot_use(f, m, inst, s) {
+                    // Ignore any auxiliary fill fields on `SlotUse.Fill`; `staged_const_struct_slot_use`
+                    // and `is_matching_consume_fill` already restrict fills to `BirValueUse.Consume`.
+                    SlotUse.Fill { src, .. } => {
+                        fills[su] = fills[su] + 1u64
+                        srcs[su] = src
+                        if src.to_u64() < nregs {
+                            let ru = src.to_u64()
+                            fill_count[ru] = fill_count[ru] + 1u64
+                            fill_slot[ru] = s
+                        }
+                    }
+                    SlotUse.Indexed => { used[su] = true }
+                    SlotUse.Drop => ()
+                    SlotUse.Other => { ok[su] = false }
+                }
+            }
+        }
+        if term_read(b.term) is Option.Some(r) && r.to_u64() < nregs {
+            reads[r.to_u64()] = reads[r.to_u64()] + 1u64
+            reg_bad[r.to_u64()] = true
+        }
+    }
+    let resolved: Vec<ExtractResolve> = Vec.filled(nregs, ExtractResolve.Unseen)
+    let staged: Vec<StagedConst> = []
+    let staged_regs: Vec<StagedConstReg> = []
+    for ru in 0..nregs {
+        let Option.Some(def) = consts[ru] else { continue }
+        if defs[ru] != 1u64 || reg_bad[ru] || fill_count[ru] > 1u64 { continue }
+        if reads[ru] != extract_reads[ru] + fill_count[ru] { continue }
+        if extract_reads[ru] == 0u64 && fill_count[ru] == 0u64 { continue }
+        let rty = f.reg_types[ru]
+        if !stageable_struct_ty(m, mut memo.abi, rty) { continue }
+        let crow = memo_const_row_or_gap(m, memo, def)?
+        let cd = m.consts[crow]
+        if rty != cd.ty || !has_baked_struct(cd, memo) || memo_static_const_text(m, memo, def) is Option.Some { continue }
+        if fill_count[ru] == 1u64 {
+            let sid = fill_slot[ru]
+            let su = sid.to_u64()
+            if su >= nslots { continue }
+            let slot = f.slots[su]
+            if slot.id != sid || !staged_const_slot_eligible(slot) || !ok[su] || !used[su] || fills[su] != 1u64 || srcs[su].to_u64() != ru || slot.ty != rty {
+                continue
+            }
+            staged.push(StagedConst { slot: sid, reg: ru.to_u32(), def })
+        }
+        resolved[ru] = ExtractResolve.Ok { def, off: 0u64 }
+        if extract_reads[ru] > 0u64 {
+            staged_regs.push(StagedConstReg { reg: ru.to_u32(), def, offset: 0u64 })
+        }
+    }
+    if staged_regs.len() > 0u64 {
+        for du in 0..nregs {
+            if !(resolved[du] is ExtractResolve.Unseen) || !(parents[du] is Option.Some) { continue }
+            let cur = du
+            let chain: Vec<u64> = []
+            let outcome = ExtractResolve.Bad
+            for _ in 0..(nregs + 1u64) {
+                match resolved[cur] {
+                    ExtractResolve.Ok { def, off } => { outcome = ExtractResolve.Ok { def, off }; break }
+                    ExtractResolve.Bad | ExtractResolve.Visiting => { outcome = ExtractResolve.Bad; break }
+                    ExtractResolve.Unseen => {
+                        let can_chain = defs[cur] == 1u64 && !reg_bad[cur] && fill_count[cur] == 0u64
+                            && extract_reads[cur] > 0u64 && reads[cur] == extract_reads[cur]
+                        let Option.Some(step) = (if can_chain { parents[cur] } else { Option<ExtractStep>.None }) else {
+                            outcome = ExtractResolve.Bad; break
+                        }
+                        resolved[cur] = ExtractResolve.Visiting
+                        chain.push(cur)
+                        cur = step.base.to_u64()
+                    }
+                }
+            }
+            while chain.len() > 0u64 {
+                let node = chain.pop() ?? break
+                match (outcome, parents[node]) {
+                    (ExtractResolve.Ok { def, off }, Option.Some(step)) => {
+                        match checked_add(off, step.off) {
+                            Option.Some(total) => {
+                                outcome = ExtractResolve.Ok { def, off: total }
+                                resolved[node] = outcome
+                                staged_regs.push(StagedConstReg { reg: node.to_u32(), def, offset: total })
+                            }
+                            Option.None => {
+                                outcome = ExtractResolve.Bad
+                                resolved[node] = ExtractResolve.Bad
+                            }
+                        }
+                    }
+                    _ => {
+                        outcome = ExtractResolve.Bad
+                        resolved[node] = ExtractResolve.Bad
+                    }
+                }
+            }
+        }
+    }
+    (staged, staged_regs)
+}
+
+/// Computes both baked fixed-array staged slots (`staged_consts`) and standalone baked struct
+/// staged slots and registers (`staged_const_structs`) for one function.
+pub fn plan_staged_consts(f: BirFunction, m: BirModule, mut memo: EmitMemo) -> (Vec<StagedConst>, Vec<StagedConstReg>) fails { BodyGap } {
+    let staged = staged_consts(f, m, memo)?
+    let (struct_slots, struct_regs) = staged_const_structs(f, m, mut memo)?
+    for s in struct_slots { staged.push(s) }
+    (staged, struct_regs)
+}
+
+/// The staged baked-struct entry backing register `reg`, if any.
+pub fn staged_const_reg_of(c: FnCtx, reg: u32) -> Option<StagedConstReg> {
+    for sr in c.staged_regs { if sr.reg == reg { break Option<StagedConstReg>.Some(sr) } } else { Option<StagedConstReg>.None }
+}
+
 /// The baked `const` the staged copy in `slot` stands for, if it is one.
 pub fn staged_def(c: FnCtx, slot: u32) -> Option<u32> {
     for s in c.staged { if s.slot == slot { break Option<u32>.Some(s.def) } } else { Option<u32>.None }
 }
 
-/// Whether `reg` fills a staged copy: its `LoadConstDef` emits nothing.
+/// Whether `reg` is backed by a staged constant: its `LoadConstDef` emits nothing.
 pub fn staged_reg(c: FnCtx, reg: u32) -> bool {
-    for s in c.staged { if s.reg == reg { break true } } else { false }
+    for s in c.staged { if s.reg == reg { return true } }
+    for sr in c.staged_regs { if sr.reg == reg { return true } }
+    false
 }
 
 /// Whether `place` is a staged copy's whole slot: its fill and drop emit nothing.
@@ -104,27 +457,49 @@ pub fn staged_whole(c: FnCtx, place: BirPlace) -> bool {
     place.projections.len() == 0 && staged_def(c, place.root) is Option.Some
 }
 
-/// The `.rodata` global an index read or read-only slice of a staged copy reads in place of the slot.
+/// The `.rodata` global an index/field read, read-only slice, or read-only whole-struct borrow of
+/// a staged copy reads in place of the slot.
 pub fn staged_const_base(c: FnCtx, m: BirModule, memo: EmitMemo, place: BirPlace) -> Option<str> fails { BodyGap } {
-    if !staged_reads_const_place(place, place.root) { return Option<str>.None }
+    let root = place.root.to_u64()
+    if root >= c.f.slots.len() { return Option<str>.None }
+    let ty = c.f.slots[root].ty.to_u64()
+    if ty >= m.types.len() { return Option<str>.None }
+    let ok = match m.types[ty] {
+        BirTypeNode.Struct { .. } => staged_struct_place_reads(place, place.root)
+        _ => staged_reads_const_place(place, place.root)
+    }
+    if !ok { return Option<str>.None }
     match staged_def(c, place.root) {
         Option.Some(def) => Option<str>.Some(memo_const_symbol(m, memo, def)?),
         Option.None => Option<str>.None
     }
 }
 
-/// Whether `place` reads strictly inside a staged baked `.rodata` constant array without crossing
-/// a pointer dereference or union field: every `str` baked into a constant blob
+/// Whether `place` reads strictly inside a staged baked `.rodata` constant without crossing a
+/// pointer dereference or union field: every `str` baked into a constant blob
 /// (`llvm_consts.blood`) has `cap == 0` (never heap-owned, SSO, or `STR_CAP_BORROWED`), so loading
 /// its `(ptr, len)` pair with literal `cap = 0` skips `@__blood_retain_*` and `str_rehome_insts`
 /// and lets LLVM fold downstream `cap`-guarded retain/drop checks away.
-priv fn staged_const_read_only_place(c: FnCtx, fe: FnEmitter, place: BirPlace) -> bool {
+priv fn staged_const_read_only_place(c: FnCtx, fe: FnEmitter, m: BirModule, place: BirPlace) -> bool {
     if place.projections.len() == 0 { return false }
     let root = place.root.to_u64()
-    if root >= fe.frame.slots.len() || !(fe.frame.slots[root] is SlotStorage.Ptr) { return false }
-    if !staged_reads_const_place(place, place.root) || staged_def(c, place.root) is Option.None { return false }
+    if root >= fe.frame.slots.len() || root >= c.f.slots.len() || !(fe.frame.slots[root] is SlotStorage.Ptr) { return false }
+    let ty = c.f.slots[root].ty.to_u64()
+    if ty >= m.types.len() { return false }
+    let ok = match m.types[ty] {
+        BirTypeNode.Struct { .. } => staged_struct_place_projects(place, place.root)
+        _ => staged_reads_const_place(place, place.root)
+    }
+    if !ok || staged_def(c, place.root) is Option.None { return false }
     for pr in place.projections { if pr is BirProj.Deref | BirProj.UnionField { return false } }
     true
+}
+
+/// Loads a `str` directly from a baked `.rodata` constant address `ptr` with literal `cap = 0`.
+priv fn emit_staged_const_str_load(mut out: str, mut fe: FnEmitter, m: BirModule, mut memo: EmitMemo, dst: u32, ptr: str, dst_ty: u32) {
+    let n = fresh_tmp(mut fe)
+    emit_slice_pair_load(mut out, fe, m, mut memo.abi, "lcs", "lcs", n, ptr, dst_ty)
+    push_str_handle(mut out, mut fe, dst, ir_id("%lcsp_", n), ir_id("%lcsl_", n), "0")
 }
 
 /// The bounds guard at a temp the surrounding arm already allocated, so the guard's names share
@@ -262,10 +637,14 @@ pub fn walk_place(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut m
     let ty = c.f.slots[root].ty
     let first: u64 = 0
     let ptr: str = match fe.frame.slots[root] {
-        SlotStorage.Ptr { name } => if mutable { name.clone() } else { match staged_const_base(c, m, memo, place)? {
-            Option.Some(value) => value,
-            Option.None => name.clone()
-        } }
+        SlotStorage.Ptr { name } => {
+            let resolved: str = if mutable { name.clone() } else { match staged_const_base(c, m, memo, place)? {
+                Option.Some(value) => value,
+                Option.None => name.clone()
+            } }
+            if resolved.len() == 0u64 { fail BodyGap { reason: "staged const slot has no writable storage" } }
+            resolved
+        }
         SlotStorage.IndirectPtr { cell } => {
             if mutable { fail BodyGap { reason: "mutable walk of a borrowed pointer slot" } }
             let ln = fresh_tmp(mut fe)
@@ -705,10 +1084,8 @@ pub fn push_place_load(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, 
             push_frozen_load(mut out, mut fe, c, m, mut memo, dst, ptr)?
             if retain && owns_buf(m, body_reg_ty(c, dst), mut memo.abi) { glue_retain(mut out, mut fe, c, m, mut memo, body_reg_ty(c, dst), ir_id("%areg_", dst.to_u64()))? }
             else if !retain { rehome_borrowed_strs(mut out, mut fe, c, m, mut memo, dst, ptr)? }
-        } else if dst_is_str && staged_const_read_only_place(c, fe, place) {
-            let n = fresh_tmp(mut fe)
-            emit_slice_pair_load(mut out, fe, m, mut memo.abi, "lcs", "lcs", n, ptr, body_reg_ty(c, dst))
-            push_str_handle(mut out, mut fe, dst, ir_id("%lcsp_", n), ir_id("%lcsl_", n), "0")
+        } else if dst_is_str && staged_const_read_only_place(c, fe, m, place) {
+            emit_staged_const_str_load(mut out, mut fe, m, mut memo, dst, ptr, body_reg_ty(c, dst))
         } else if retain { retained_load(mut out, mut fe, c, m, mut memo, dst, ptr)? }
         else { push_load(mut out, fe, c, m, mut memo, dst, ptr)?; rehome_borrowed_strs(mut out, mut fe, c, m, mut memo, dst, ptr)? }
     }
