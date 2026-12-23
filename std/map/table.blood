@@ -11,6 +11,9 @@ namespace std;
 priv fn locate_slot<K, V>(m: Map<K, V>, mixed: u32, entry: u32) -> u64 {
     let nw: u64 = m.ctrl.len()
     if nw < 2 { return located(NO_ENTRY) }
+    let ilen: u64 = m.idx.len()
+    assert ilen >= (nw << 3)
+    let smask: u64 = ilen - 1
     let nmask: u64 = nw - 2
     let m32: u64 = mixed.to_u64()
     let h2: u8 = swar_h2(m32).to_u8()
@@ -19,7 +22,7 @@ priv fn locate_slot<K, V>(m: Map<K, V>, mixed: u32, entry: u32) -> u64 {
         let base: u64 = g2 << 3
         let ms: u32 = ctrl_match16(ctrl_load16(m.ctrl, g2), h2)
         while ms != 0u32 {
-            let s: u64 = base + ms.trailing_zeros().to_u64()
+            let s: u64 = (base + ms.trailing_zeros().to_u64()) & smask
             if m.idx.get(s) == entry { return s }
             ms = ms & (ms - 1u32)
         }
@@ -39,13 +42,26 @@ priv fn reseat<K, V>(mut m: Map<K, V>, mixed: u32, old: u32, to: u32) {
     m.idx.set(locate_slot<K, V>(m, mixed, old), to)
 }
 
+/// Pre-probed emptiness state of a removed slot's aligned 16-slot SIMD group so [[std.Map.remove]]
+/// skips reloading `ctrl` on home-group hits while overflow/shift/retain callers query on demand.
+@derive(Copy)
+priv enum EraseGroup {
+    HasEmpty,
+    Full,
+    Unknown,
+}
+
 /// Marks table slot `s` as empty (`0x80`) when its aligned 16-slot group already contains an
 /// empty byte (refunding `growth_left` only while `TOMB_BIT` is clear, so tombstones cannot stay
 /// pinned forever under churn), or deleted (`0xFE`) otherwise.
 @overflow(wrap)
-priv fn erase_slot<K, V>(mut m: Map<K, V>, s: u64) {
-    let g2: u64 = (s >> 4) << 1
-    let tag: u64 = if ctrl_empty16(ctrl_load16(m.ctrl, g2)) != 0u32 {
+priv fn erase_slot_in<K, V>(mut m: Map<K, V>, s: u64, grp: EraseGroup) {
+    let has_empty: bool = match grp {
+        EraseGroup.HasEmpty => true,
+        EraseGroup.Full => false,
+        EraseGroup.Unknown => ctrl_empty16(ctrl_load16(m.ctrl, (s >> 4) << 1)) != 0u32,
+    }
+    let tag: u64 = if has_empty {
         if (m.growth_left & TOMB_BIT) == 0 { m.growth_left = m.growth_left + 1 }
         0x80
     } else {
@@ -53,9 +69,17 @@ priv fn erase_slot<K, V>(mut m: Map<K, V>, s: u64) {
         0xFE
     }
     let wi: u64 = s >> 3
-    let w: u64 = m.ctrl.get(wi)
-    let sh: u64 = (s & 7) << 3
-    m.ctrl.set(wi, (w & ~(0xFFu64 << sh)) | (tag << sh))
+    if wi < m.ctrl.len() {
+        let w: u64 = m.ctrl.get(wi)
+        let sh: u64 = (s & 7) << 3
+        m.ctrl.set(wi, (w & ~(0xFFu64 << sh)) | (tag << sh))
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn erase_slot<K, V>(mut m: Map<K, V>, s: u64) {
+    erase_slot_in<K, V>(mut m, s, EraseGroup.Unknown)
 }
 
 /// Drops the entry at `(slot, i)`, moving every later entry up one in place and renumbering every
@@ -98,6 +122,7 @@ priv fn shift_at<K: std.Eq + std.Hash, V>(mut m: Map<K, V>, slot: u64, i: u64) -
 /// no key is hashed again. It reserves `keys`, `values` and `hash_lo` to `max_load + 1`, so no
 /// `place_vacant` push grows a row before the next rebuild and `replace` keeps a scratch slot,
 /// [[reindex_index]].
+@cold
 @overflow(wrap)
 priv fn reindex<K: std.Eq + std.Hash, V>(mut m: Map<K, V>) {
     let n: u64 = m.keys.len()
@@ -137,6 +162,7 @@ priv fn capacity_for(n: u64) -> u64 requires n < MAP_MAX_LOAD {
 /// overwritten); `reindex_index` never grows the entry rows, so callers reserve `keys`, `values`,
 /// and `hash_lo` separately (`reindex` before, `std.Map.reserve` after). It reads no key and no value,
 /// so every `Map<K, V>` shares this one body instead of a copy per instantiation.
+@cold
 @overflow(wrap)
 priv fn reindex_index(mut ctrl: buf<u64>, mut idx: buf<u32>, mut growth_left: u64, hash_lo: buf<u32>, cap: u64) {
     let hs: [u32] = hash_lo.view_of()
@@ -219,6 +245,7 @@ priv fn reindex_index(mut ctrl: buf<u64>, mut idx: buf<u32>, mut growth_left: u6
 @inline
 pub fn std.Map.for_each<K, V>(m: Map<K, V>, f: |K, V| -> () fails E) fails E {
     let n: u64 = m.keys.len()
+    assert m.values.len() >= n
     for i in 0..n {
         f(m.keys.get(i), m.values.get(i))?
     }
@@ -349,6 +376,91 @@ pub fn std.Map.update_or_insert<K: std.Eq + std.Hash, V>(
             map_place_vacant<K, V>(mut m, slot, tag, group, rehash, move k, move v)
         },
     }
+}
+
+/// Updates the value at borrowed `key` in a `Map<str, V>` in place with `update` when present,
+/// or inserts `make()` (cloning `key` into an owned `str` only on a miss) when absent, in a
+/// single probe with zero heap allocations on hit and no `Clone` requirement on `V`.
+/// Returns the entry index of `key`.
+@overflow(wrap)
+pub fn std.Map.update_or_insert_str<V>(
+    mut m: Map<str, V>,
+    key: view str,
+    make: || -> V from { make } fails E,
+    update: |mut V| -> () fails E,
+) -> u64 fails E {
+    match probe_str_home(m.ctrl, m.idx, m.keys, key) {
+        SeekStrHome.Hit { index } => {
+            update(mut m.values[index])?
+            index
+        },
+        SeekStrHome.EmptyGroup { slot, mixed } => {
+            if m.growth_left.to_i64() > 0 {
+                let v: V = make()?
+                let owned: str = key.to_owned()
+                return map_commit_home<str, V>(mut m, slot, mixed, move owned, move v)
+            }
+            update_or_insert_str_slow<V>(mut m, key, mixed, make, update)?
+        },
+        SeekStrHome.Slow { mixed } => update_or_insert_str_slow<V>(mut m, key, mixed, make, update)?,
+        SeekStrHome.Cold => update_or_insert_str_cold<V>(mut m, key, make, update)?,
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn update_or_insert_str_slow<V>(
+    mut m: Map<str, V>,
+    key: view str,
+    mixed: u64,
+    make: || -> V from { make } fails E,
+    update: |mut V| -> () fails E,
+) -> u64 fails E {
+    match map_probe_slot_str<V>(m, key, mixed) {
+        MapSlot.Occupied { index, .. } => {
+            let i: u64 = index.to_u64()
+            update(mut m.values[i])?
+            i
+        },
+        MapSlot.Vacant { slot, tag, group, rehash } => {
+            let v: V = make()?
+            let owned: str = key.to_owned()
+            map_place_vacant<str, V>(mut m, slot, tag, group, rehash, move owned, move v)
+        },
+    }
+}
+
+@cold
+@overflow(wrap)
+priv fn update_or_insert_str_cold<V>(
+    mut m: Map<str, V>,
+    key: view str,
+    make: || -> V from { make } fails E,
+    update: |mut V| -> () fails E,
+) -> u64 fails E {
+    let mixed: u64 = swar_mix(hash_bytes(key))
+    let nw: u64 = m.ctrl.len()
+    if nw < 2 {
+        let v: V = make()?
+        let owned: str = key.to_owned()
+        map_init_first<str, V>(mut m, move owned, move v, mixed)
+        return 0
+    }
+    let e0: u64 = home_first_entry(m.ctrl, m.idx, nw, mixed)
+    if e0 == NO_ENTRY {
+        let slot: u64 = map_str_home_slot(m.ctrl, m.growth_left, mixed, nw)
+        if slot != NO_ENTRY {
+            let v: V = make()?
+            let owned: str = key.to_owned()
+            return map_commit_home<str, V>(mut m, slot, mixed, move owned, move v)
+        }
+        return update_or_insert_str_slow<V>(mut m, key, mixed, make, update)?
+    }
+    if e0 < m.keys.len() && map_str_eq_slow(m.keys.get(e0), key) {
+        update(mut m.values[e0])?
+        return e0
+    }
+    update_or_insert_str_slow<V>(mut m, key, mixed, make, update)?
 }
 
 /// Runs `f` on the value at `k` lent as `mut` in place when `k` is present, without cloning
