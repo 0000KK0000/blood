@@ -129,6 +129,7 @@ typedef struct BloodAndroidHost {
     bool                        keyboard_show_rejected;
     bool                        keyboard_sync_in_flight;
     uint64_t                    keyboard_dismiss_seq;
+    uint64_t                    keyboard_show_seq;
     // Snapshotted at AMOTION_EVENT_ACTION_DOWN; deliberately not reset by blood_android_reset_pointer (which runs right before EV_UP).
     uint64_t                    tap_keyboard_dismiss_seq;
 } BloodAndroidHost;
@@ -544,8 +545,8 @@ static void blood_android_reset_pointer(BloodAndroidHost *host) {
 // Defers showing until focused, resumed, and not user-dismissed; re-shows when
 // keyboard_retry_show is set; always permits hide while keyboard_open is true.
 // A rejected show attempt suppresses further shows through keyboard_show_rejected until it
-// is cleared by focus gain, resume, an explicit tap, or a wants_keyboard false-to-true
-// transition.
+// is cleared by focus gain, resume, an explicit tap, a wants_keyboard false-to-true
+// transition, or a surface reset/replacement.
 static inline int blood_android_keyboard_action(
     bool wants_keyboard,
     bool keyboard_open,
@@ -572,11 +573,16 @@ static inline bool blood_android_can_sync_keyboard(const BloodAndroidHost *host)
            !host->keyboard_sync_in_flight;
 }
 
+static inline void blood_android_bump_keyboard_show_seq(BloodAndroidHost *host) {
+    host->keyboard_show_rejected = false;
+    host->keyboard_show_seq++;
+}
+
 static void blood_android_reset_surface_keyboard(BloodAndroidHost *host) {
     host->wants_keyboard = false;
     host->keyboard_shown_in_tap = false;
     host->keyboard_retry_show = host->keyboard_open;
-    host->keyboard_show_rejected = false;
+    blood_android_bump_keyboard_show_seq(host);
 }
 
 static void blood_android_note_back_dismiss(BloodAndroidHost *host) {
@@ -585,7 +591,7 @@ static void blood_android_note_back_dismiss(BloodAndroidHost *host) {
         host->keyboard_open) {
         host->keyboard_open = false;
         host->keyboard_retry_show = false;
-        host->keyboard_show_rejected = false;
+        blood_android_bump_keyboard_show_seq(host);
         host->keyboard_dismissed = host->wants_keyboard;
         host->keyboard_shown_in_tap = false;
         host->keyboard_dismiss_seq++;
@@ -706,12 +712,14 @@ done:
     return ok;
 }
 
-// Caller must hold a pin on `host`. Returns true if hide ran or show succeeded, or false if
-// nothing ran or a show request was rejected.
+// Caller must hold a pin on `host`. Returns true if hide ran, show succeeded, or a re-entrant
+// keyboard lifecycle/trigger transition occurred during the call (`keyboard_show_seq` changed),
+// or false if nothing ran or a show request was rejected with no newer transition.
 static bool blood_android_sync_keyboard(BloodAndroidHost *host) {
     int act = blood_android_pending_keyboard_action(host);
     if (act == 0) return false;
     host->keyboard_retry_show = false;
+    uint64_t show_seq = host->keyboard_show_seq;
     if (act > 0) {
         host->keyboard_shown_in_tap = true;
     }
@@ -728,19 +736,33 @@ static bool blood_android_sync_keyboard(BloodAndroidHost *host) {
     } else {
         ANativeActivity_hideSoftInput(activity, ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY);
     }
-    host->keyboard_open = act > 0 ? shown : false;
-    host->keyboard_retry_show = false;
-    // A rejected showSoftInput must not spin: setting keyboard_retry_show would make
-    // blood_android_unpin replay synchronously up to the configure replay cap and post
-    // AChoreographer frames on every vsync. Latch keyboard_show_rejected instead and return
-    // false so unpin drops the pin with no replay or frame. Guarding on live focused,
-    // resumed, and wants_keyboard state keeps a re-entrant focus loss or pause/destroy
-    // during the rejected call from latching rejection after the lifecycle reset already ran.
-    host->keyboard_show_rejected = act > 0 && !shown &&
-        host->wants_keyboard && host->window_focused &&
-        !host->paused && !host->stopped && !host->destroyed;
+    bool seq_changed = host->keyboard_show_seq != show_seq;
+    if (act < 0) {
+        host->keyboard_open = false;
+    } else if (shown) {
+        if (!seq_changed ||
+            (!host->paused && !host->stopped && !host->destroyed && !host->keyboard_dismissed)) {
+            host->keyboard_open = true;
+        }
+    } else {
+        host->keyboard_open = false;
+        if (!seq_changed) {
+            // A rejected showSoftInput must not spin: setting keyboard_retry_show would make
+            // blood_android_unpin replay synchronously up to the configure replay cap and post
+            // AChoreographer frames on every vsync. Latch keyboard_show_rejected instead and
+            // return false so unpin drops the pin with no replay or frame. Guarding on
+            // !seq_changed and live pending-action state avoids dropping re-entrant ABA
+            // transitions (focus 0->1, pause->resume, wants 1->0->1, tap) or latching after
+            // teardown, dismissal, or deconfiguration.
+            host->keyboard_show_rejected =
+                host->wants_keyboard && host->window_focused &&
+                !host->paused && !host->stopped && !host->destroyed &&
+                host->configured && host->window != NULL && !host->trapped &&
+                !host->keyboard_dismissed;
+        }
+    }
     host->keyboard_sync_in_flight = false;
-    return act < 0 || shown;
+    return act < 0 || shown || seq_changed;
 }
 
 // Caller must hold a pin on `host`. Returns true if `host` is not destroyed after
@@ -802,7 +824,7 @@ static bool blood_android_dispatch_pinned(
         host->keyboard_dismissed = false;
         host->keyboard_shown_in_tap = false;
         host->keyboard_retry_show = false;
-        host->keyboard_show_rejected = false;
+        blood_android_bump_keyboard_show_seq(host);
         return true;
     }
 
@@ -817,7 +839,7 @@ static bool blood_android_dispatch_pinned(
     host->wants_keyboard = new_wants_keyboard;
     if (!new_wants_keyboard) {
         host->keyboard_dismissed = false;
-        host->keyboard_show_rejected = false;
+        blood_android_bump_keyboard_show_seq(host);
         if (!host->keyboard_open) {
             host->keyboard_retry_show = false;
         }
@@ -831,7 +853,7 @@ static bool blood_android_dispatch_pinned(
         // blur, resize, or Back dismiss still observes it.
         host->keyboard_dismissed = false;
         host->keyboard_retry_show = true;
-        host->keyboard_show_rejected = false;
+        blood_android_bump_keyboard_show_seq(host);
     }
     if (kind == BLOOD_ANDROID_EV_UP) {
         host->keyboard_shown_in_tap = false;
@@ -1854,7 +1876,7 @@ static void blood_android_on_resume(ANativeActivity *activity) {
     bool was_paused = host->paused;
     host->paused = false;
     if (was_paused) {
-        host->keyboard_show_rejected = false;
+        blood_android_bump_keyboard_show_seq(host);
     }
     if (!host->stopped && host->window != NULL) {
         blood_android_configure_window_pinned(host, true);
@@ -1983,7 +2005,7 @@ static void blood_android_on_pause(ANativeActivity *activity) {
     host->keyboard_dismissed = false;
     host->keyboard_shown_in_tap = false;
     host->keyboard_retry_show = false;
-    host->keyboard_show_rejected = false;
+    blood_android_bump_keyboard_show_seq(host);
     blood_android_reset_pointer(host);
     (void)blood_android_unpin(host);
 }
@@ -2002,7 +2024,7 @@ static void blood_android_on_stop(ANativeActivity *activity) {
     host->keyboard_dismissed = false;
     host->keyboard_shown_in_tap = false;
     host->keyboard_retry_show = false;
-    host->keyboard_show_rejected = false;
+    blood_android_bump_keyboard_show_seq(host);
     blood_android_reset_pointer(host);
     (void)blood_android_unpin(host);
 }
@@ -2032,7 +2054,7 @@ static void blood_android_on_destroy(ANativeActivity *activity) {
     host->keyboard_dismissed = false;
     host->keyboard_shown_in_tap = false;
     host->keyboard_retry_show = false;
-    host->keyboard_show_rejected = false;
+    blood_android_bump_keyboard_show_seq(host);
     ANativeWindow *old_win = host->window;
     host->window = NULL;
     blood_android_next_gen(&host->window_gen);
@@ -2059,7 +2081,7 @@ static void blood_android_on_window_focus_changed(ANativeActivity *activity, int
         host->window_focused = false;
         host->keyboard_dismissed = false;
         host->keyboard_retry_show = false;
-        host->keyboard_show_rejected = false;
+        blood_android_bump_keyboard_show_seq(host);
         host->keyboard_shown_in_tap = false;
         blood_android_reset_pointer(host);
         if (host->event_in_flight || host->configure_in_flight || host->draining_retired) {
@@ -2075,7 +2097,7 @@ static void blood_android_on_window_focus_changed(ANativeActivity *activity, int
         host->blur_pending = false;
         if (!was_focused) {
             host->keyboard_dismissed = false;
-            host->keyboard_show_rejected = false;
+            blood_android_bump_keyboard_show_seq(host);
             if (host->keyboard_open) {
                 host->keyboard_retry_show = true;
             }
