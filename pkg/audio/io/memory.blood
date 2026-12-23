@@ -1,0 +1,678 @@
+/// Deterministic in-memory test host (`Host.Memory` / `MemoryCtrl`) and stateless zero-allocation
+/// null host (`Host.Null`). Timed waits never sleep and no OS audio device is ever opened.
+namespace audio.io
+
+/// Drain behavior for output streams opened under `Host.Memory`.
+@derive(Copy, Eq, Show)
+pub enum MemoryOutputMode {
+    /// Accepted output frames drain immediately (unless the stream is paused).
+    AutoDrain
+    /// Accepted output frames stay buffered until consumed via `MemoryCtrl.pull_output`.
+    Manual
+}
+
+/// Snapshot of an output stream recorded inside a `Host.Memory` scope.
+pub struct RecordedStream {
+    /// Stream identifier assigned when the output stream was opened.
+    pub id: StreamId
+    /// Negotiated PCM format of the stream.
+    pub format: Format
+    /// All sanitized interleaved `f32` samples accepted by `write_within` on this stream.
+    pub samples: Vec<f32>
+    /// Whether `drain_within` succeeded after the most recent accepted write.
+    pub drained: bool
+    /// Whether `close` has been called on this stream.
+    pub closed: bool
+}
+
+/// Control and inspection service paired with `Host.Memory`.
+pub service MemoryCtrl {
+    /// Sets the output drain mode for subsequently opened output streams (default: `AutoDrain`).
+    fn set_output_mode(mode: MemoryOutputMode)
+    /// Overrides the negotiated format returned by `Host.open` for `dir` (`.None` uses request/default).
+    fn set_negotiated_format(dir: Direction, format: Option<Format>)
+    /// Arms a one-shot error returned by the next valid `Host` operation (after validating config,
+    /// handle state, direction, slice alignment, empty slices, disconnection, and paused drains).
+    /// When `Error.Timeout` is consumed by `write_within` or `read_within`, it returns `0` frames
+    /// without transferring samples, preserving the zero-on-timeout contract.
+    fn set_next_error(err: Option<Error>)
+    /// Appends raw interleaved `f32` samples to the pending queue loaded into the next opened input
+    /// stream (fragments across calls combine before opening; trailing partial frames are ignored).
+    fn queue_initial_input(samples: [f32])
+    /// Pushes whole interleaved frames into a live, connected input stream (trailing partial frame
+    /// ignored); excess whole frames are dropped (newest) and saturate `dropped_frames` and `xruns`.
+    fn push_input(id: StreamId, samples: [f32])
+    /// Consumes `frames` whole frames from a live, connected `Manual` output stream (capped at
+    /// `MAX_RING_BYTES` bytes per call; oversized requests return `[]`). Zero-fills underruns and
+    /// saturates `dropped_frames` and `xruns`. Returns silence without draining while paused.
+    fn pull_output(id: StreamId, frames: u64) -> Vec<f32>
+    /// Marks live stream `id` as disconnected so subsequent fallible ops fail `Error.DeviceDisconnected`.
+    fn disconnect(id: StreamId)
+    /// Returns cloned snapshots of every output stream opened in this scope (in open order).
+    fn recorded_outputs() -> Vec<RecordedStream>
+    /// Returns the count of streams (output and input) that have not yet been closed.
+    fn open_count() -> u64
+    /// Clears all streams, recordings, queued input, overrides, and armed errors, restoring defaults.
+    /// Keeps `StreamId` allocation strictly monotonic so handles from before `reset` cannot be reused.
+    fn reset()
+}
+
+priv struct LiveStream {
+    priv id: StreamId
+    priv dir: Direction
+    priv format: Format
+    priv capacity_frames: u64
+    priv mode: MemoryOutputMode
+    priv ring: audio.Ring
+    priv dropped_frames: u64
+    priv xruns: u64
+    priv paused: bool
+    priv disconnected: bool
+    priv record_index: u64
+}
+
+priv struct MemoryState {
+    priv next_id: u64
+    priv output_mode: MemoryOutputMode
+    priv negotiated_output: Option<Format>
+    priv negotiated_input: Option<Format>
+    priv next_error: Option<Error>
+    priv initial_input: Vec<f32>
+    priv streams: Vec<LiveStream>
+    priv recorded: Vec<RecordedStream>
+}
+
+priv fn empty_memory_state(next_id: u64) -> MemoryState {
+    MemoryState {
+        next_id
+        output_mode: .AutoDrain
+        negotiated_output: .None
+        negotiated_input: .None
+        next_error: .None
+        initial_input: []
+        streams: []
+        recorded: []
+    }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn find_stream_index(streams: Vec<LiveStream>, id: StreamId) -> Option<u64> {
+    if id.raw() == 0u64 {
+        return .None
+    }
+    for i in 0..streams.len() {
+        if streams[i].id.raw() == id.raw() {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn push_sanitized_to_ring(mut ring: audio.Ring, samples: [f32], count: u64) {
+    let scratch: [f32; 256] = [0.0f32; 256]
+    let pos: u64 = 0u64
+    while pos < count {
+        let step = std.num.min(256u64, count - pos)
+        for i in 0..step {
+            scratch[i] = sanitize_sample(samples[pos + i])
+        }
+        let _ = ring.push_bounded(scratch[0u64..step])
+        pos += step
+    }
+}
+
+priv fn enqueue_input_frames(mut stream: LiveStream, samples: [f32]) {
+    let ch = stream.format.channels.to_u64()
+    if ch == 0u64 {
+        return
+    }
+    let in_frames = samples.len() / ch
+    if in_frames == 0u64 {
+        return
+    }
+    let buffered = stream.ring.len() / ch
+    let free = if buffered >= stream.capacity_frames { 0u64 } else { stream.capacity_frames - buffered }
+    let take = std.num.min(in_frames, free)
+    if take > 0u64 {
+        let _ = stream.ring.push_bounded(samples[0u64..(take * ch)])
+    }
+    if in_frames > take {
+        stream.dropped_frames = saturating_add_u64(stream.dropped_frames, in_frames - take)
+        stream.xruns = saturating_add_u64(stream.xruns, 1u64)
+    }
+}
+
+priv fn take_next_error(mut st: MemoryState) -> Option<Error> {
+    if st.next_error is .Some(_) {
+        std.mem.take(mut st.next_error)
+    } else {
+        .None
+    }
+}
+
+priv fn release_memory_state(move state: std.sync.Shared<std.sync.Mutex<MemoryState>>) {
+    std.sync.Shared.release_mutex<MemoryState>(move state)
+}
+
+/// Deterministic in-memory `Host` and `MemoryCtrl` layer backed by `Shared<Mutex<MemoryState>>`.
+///
+/// Each `provide { audio.io.Host.Memory }` block owns fresh isolated state and releases the
+/// `Shared` handle via `defer` on scope exit. Timed waits never sleep; non-finite output samples
+/// (`NaN`, `±Inf`) are replaced with `0.0f32`.
+pub layer Host.Memory: Host, MemoryCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryState>> =
+        std.sync.Shared.new_mutex<MemoryState>(empty_memory_state(1u64))
+    defer release_memory_state(move state)
+
+    fn set_output_mode(mode: MemoryOutputMode) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st.output_mode = mode
+        })
+    }
+
+    fn set_negotiated_format(dir: Direction, format: Option<Format>) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            match dir {
+                .Output => { st.negotiated_output = format }
+                .Input => { st.negotiated_input = format }
+            }
+        })
+    }
+
+    fn set_next_error(err: Option<Error>) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st.next_error = match err {
+                .Some(e) => .Some(clone_error(e))
+                .None => .None
+            }
+        })
+    }
+
+    fn queue_initial_input(samples: [f32]) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            st.initial_input.reserve(samples.len())
+            for i in 0..samples.len() {
+                st.initial_input.push(samples[i])
+            }
+        })
+    }
+
+    fn push_input(id: StreamId, samples: [f32]) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            if find_stream_index(st.streams, id) is .Some(idx) {
+                if !st.streams[idx].disconnected && st.streams[idx].dir is .Input {
+                    enqueue_input_frames(mut st.streams[idx], samples)
+                }
+            }
+        })
+    }
+
+    fn pull_output(id: StreamId, frames: u64) -> Vec<f32> {
+        let out: Vec<f32> = []
+        if frames == 0u64 {
+            return out
+        }
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            let .Some(idx) = find_stream_index(st.streams, id) else { return }
+            if st.streams[idx].disconnected || !(st.streams[idx].dir is .Output) || !(st.streams[idx].mode is .Manual) {
+                return
+            }
+            let ch = st.streams[idx].format.channels.to_u64()
+            let .Some(want_samples) = st.streams[idx].format.samples_for_frames(frames) else { return }
+            if want_samples > MAX_RING_BYTES / 4u64 {
+                return
+            }
+            let buf = Vec.filled(want_samples, 0.0f32)
+            if !st.streams[idx].paused {
+                let buffered_frames = st.streams[idx].ring.len() / ch
+                let take_frames = std.num.min(frames, buffered_frames)
+                if take_frames > 0u64 {
+                    let _ = st.streams[idx].ring.drain_into(mut buf.items.slice_mut(0u64, take_frames * ch))
+                }
+                if take_frames < frames {
+                    st.streams[idx].dropped_frames = saturating_add_u64(st.streams[idx].dropped_frames, frames - take_frames)
+                    st.streams[idx].xruns = saturating_add_u64(st.streams[idx].xruns, 1u64)
+                }
+            }
+            out = move buf
+        })
+        out
+    }
+
+    fn disconnect(id: StreamId) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            if find_stream_index(st.streams, id) is .Some(idx) {
+                st.streams[idx].disconnected = true
+            }
+        })
+    }
+
+    fn recorded_outputs() -> Vec<RecordedStream> {
+        let recs: Vec<RecordedStream> = []
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            recs = st.recorded.clone()
+        })
+        recs
+    }
+
+    fn open_count() -> u64 {
+        let count: u64 = 0u64
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            count = st.streams.len()
+        })
+        count
+    }
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            let keep_next_id = st.next_id
+            st = empty_memory_state(keep_next_id)
+        })
+    }
+
+    fn open(dir: Direction, config: StreamConfig) -> OpenedStream fails { Error } {
+        validate_config(config)?
+        let err_out: Option<Error> = .None
+        let opened = OpenedStream {
+            id: StreamId.from_raw(0u64)
+            format: Format { sample_rate: 0u32, channels: 0u16 }
+            capacity_frames: 0u64
+        }
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            if take_next_error(mut st) is .Some(err) {
+                err_out = .Some(move err)
+                return
+            }
+            if st.next_id == 0u64 || st.next_id == std.u64.MAX {
+                err_out = .Some(.Busy)
+                return
+            }
+            let override_fmt = match dir {
+                .Output => st.negotiated_output
+                .Input => st.negotiated_input
+            }
+            let default_ch = if dir is .Output { 2u16 } else { 1u16 }
+            let format = match override_fmt {
+                .Some(f) => f
+                .None => Format {
+                    sample_rate: config.sample_rate ?? audio.SR
+                    channels: config.channels ?? default_ch
+                }
+            }
+            let cap_res = try { checked_ring_capacity(format, config.buffer_ms)? }
+            let cap_frames = match cap_res {
+                .Ok(c) => c
+                .Err(e) => {
+                    err_out = .Some(move e)
+                    return
+                }
+            }
+            let id = StreamId.from_raw(st.next_id)
+            st.next_id += 1u64
+            let ch = format.channels.to_u64()
+            let record_index: u64 = if dir is .Output {
+                let ri = st.recorded.len()
+                st.recorded.push(RecordedStream {
+                    id
+                    format
+                    samples: []
+                    drained: false
+                    closed: false
+                })
+                ri
+            } else {
+                0u64
+            }
+            let stream = LiveStream {
+                id
+                dir
+                format
+                capacity_frames: cap_frames
+                mode: st.output_mode
+                ring: audio.Ring.new(cap_frames * ch)
+                dropped_frames: 0u64
+                xruns: 0u64
+                paused: false
+                disconnected: false
+                record_index
+            }
+            if dir is .Input && !st.initial_input.is_empty() {
+                let queued = std.mem.take(mut st.initial_input)
+                enqueue_input_frames(mut stream, queued.view_of())
+            }
+            st.streams.push(move stream)
+            opened = OpenedStream { id, format, capacity_frames: cap_frames }
+        })
+        if err_out is .Some(err) { fail err }
+        opened
+    }
+
+    fn write_within(id: StreamId, samples: [f32], _timeout: std.time.Duration) -> u64 fails { Error } {
+        let err_out: Option<Error> = .None
+        let wrote: u64 = 0u64
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            let .Some(idx) = find_stream_index(st.streams, id) else {
+                err_out = .Some(.Closed)
+                return
+            }
+            if !(st.streams[idx].dir is .Output) {
+                err_out = .Some(invalid_input("cannot write to an input stream"))
+                return
+            }
+            let ch = st.streams[idx].format.channels.to_u64()
+            if samples.len() % ch != 0u64 {
+                err_out = .Some(invalid_input("sample slice length must be divisible by channels"))
+                return
+            }
+            let in_frames = samples.len() / ch
+            if in_frames == 0u64 {
+                return
+            }
+            if st.streams[idx].disconnected {
+                err_out = .Some(.DeviceDisconnected)
+                return
+            }
+            if take_next_error(mut st) is .Some(err) {
+                if !(err is .Timeout) {
+                    err_out = .Some(move err)
+                }
+                return
+            }
+            let ri = st.streams[idx].record_index
+            if st.streams[idx].mode is .AutoDrain && !st.streams[idx].paused {
+                st.recorded[ri].samples.reserve(samples.len())
+                for i in 0..samples.len() {
+                    st.recorded[ri].samples.push(sanitize_sample(samples[i]))
+                }
+                st.recorded[ri].drained = false
+                wrote = in_frames
+            } else {
+                let buffered = st.streams[idx].ring.len() / ch
+                let cap = st.streams[idx].capacity_frames
+                let free = if buffered >= cap { 0u64 } else { cap - buffered }
+                let take = std.num.min(in_frames, free)
+                if take > 0u64 {
+                    let take_samples = take * ch
+                    push_sanitized_to_ring(mut st.streams[idx].ring, samples, take_samples)
+                    st.recorded[ri].samples.reserve(take_samples)
+                    for i in 0..take_samples {
+                        st.recorded[ri].samples.push(sanitize_sample(samples[i]))
+                    }
+                    st.recorded[ri].drained = false
+                }
+                wrote = take
+            }
+        })
+        if err_out is .Some(err) { fail err }
+        wrote
+    }
+
+    fn read_within(id: StreamId, mut out: [f32], _timeout: std.time.Duration) -> u64 fails { Error } {
+        let out_len = out.len()
+        let err_out: Option<Error> = .None
+        let got: u64 = 0u64
+        let staging: Vec<f32> = []
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            let .Some(idx) = find_stream_index(st.streams, id) else {
+                err_out = .Some(.Closed)
+                return
+            }
+            if !(st.streams[idx].dir is .Input) {
+                err_out = .Some(invalid_input("cannot read from an output stream"))
+                return
+            }
+            let ch = st.streams[idx].format.channels.to_u64()
+            if out_len % ch != 0u64 {
+                err_out = .Some(invalid_input("sample slice length must be divisible by channels"))
+                return
+            }
+            let want_frames = out_len / ch
+            if want_frames == 0u64 {
+                return
+            }
+            if st.streams[idx].disconnected {
+                err_out = .Some(.DeviceDisconnected)
+                return
+            }
+            if take_next_error(mut st) is .Some(err) {
+                if !(err is .Timeout) {
+                    err_out = .Some(move err)
+                }
+                return
+            }
+            let buffered = st.streams[idx].ring.len() / ch
+            let take = std.num.min(want_frames, buffered)
+            if take > 0u64 {
+                let take_samples = take * ch
+                let tmp = Vec.filled(take_samples, 0.0f32)
+                let _ = st.streams[idx].ring.drain_into(mut tmp.items.slice_mut(0u64, take_samples))
+                staging = move tmp
+            }
+            got = take
+        })
+        if err_out is .Some(err) { fail err }
+        for i in 0..staging.len() {
+            out[i] = staging[i]
+        }
+        got
+    }
+
+    fn drain_within(id: StreamId, _timeout: std.time.Duration) fails { Error } {
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            let .Some(idx) = find_stream_index(st.streams, id) else {
+                err_out = .Some(.Closed)
+                return
+            }
+            if !(st.streams[idx].dir is .Output) {
+                err_out = .Some(invalid_input("cannot drain an input stream"))
+                return
+            }
+            if st.streams[idx].disconnected {
+                err_out = .Some(.DeviceDisconnected)
+                return
+            }
+            if st.streams[idx].paused {
+                err_out = .Some(invalid_input("cannot drain a paused output stream"))
+                return
+            }
+            if take_next_error(mut st) is .Some(err) {
+                err_out = .Some(move err)
+                return
+            }
+            let ch = st.streams[idx].format.channels.to_u64()
+            if st.streams[idx].ring.len() / ch > 0u64 {
+                err_out = .Some(.Timeout)
+                return
+            }
+            let ri = st.streams[idx].record_index
+            st.recorded[ri].drained = true
+        })
+        if err_out is .Some(err) { fail err }
+    }
+
+    fn set_paused(id: StreamId, paused: bool) fails { Error } {
+        let err_out: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            let .Some(idx) = find_stream_index(st.streams, id) else {
+                err_out = .Some(.Closed)
+                return
+            }
+            if !(st.streams[idx].dir is .Output) {
+                err_out = .Some(invalid_input("cannot pause an input stream"))
+                return
+            }
+            if st.streams[idx].disconnected {
+                err_out = .Some(.DeviceDisconnected)
+                return
+            }
+            if take_next_error(mut st) is .Some(err) {
+                err_out = .Some(move err)
+                return
+            }
+            st.streams[idx].paused = paused
+            if !paused && st.streams[idx].mode is .AutoDrain {
+                st.streams[idx].ring.clear()
+            }
+        })
+        if err_out is .Some(err) { fail err }
+    }
+
+    fn stats(id: StreamId) -> StreamStats fails { Error } {
+        let err_out: Option<Error> = .None
+        let snap = StreamStats {
+            buffered_frames: 0u64
+            capacity_frames: 0u64
+            dropped_frames: 0u64
+            xruns: 0u64
+            paused: false
+        }
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            let .Some(idx) = find_stream_index(st.streams, id) else {
+                err_out = .Some(.Closed)
+                return
+            }
+            if st.streams[idx].disconnected {
+                err_out = .Some(.DeviceDisconnected)
+                return
+            }
+            if take_next_error(mut st) is .Some(err) {
+                err_out = .Some(move err)
+                return
+            }
+            let ch = st.streams[idx].format.channels.to_u64()
+            snap = StreamStats {
+                buffered_frames: st.streams[idx].ring.len() / ch
+                capacity_frames: st.streams[idx].capacity_frames
+                dropped_frames: st.streams[idx].dropped_frames
+                xruns: st.streams[idx].xruns
+                paused: st.streams[idx].paused
+            }
+        })
+        if err_out is .Some(err) { fail err }
+        snap
+    }
+
+    fn close(id: StreamId) {
+        std.sync.Shared.with_mutex<MemoryState, ()>(state, |mut st: MemoryState| {
+            if find_stream_index(st.streams, id) is .Some(idx) {
+                if st.streams[idx].dir is .Output {
+                    let ri = st.streams[idx].record_index
+                    st.recorded[ri].closed = true
+                }
+                let _ = st.streams.try_remove(idx)
+            }
+        })
+    }
+}
+
+@derive(Copy)
+priv struct NullStreamMeta {
+    priv dir: Direction
+    priv channels: u16
+    priv capacity_frames: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn null_encode_id(dir: Direction, channels: u16, capacity_frames: u64) -> StreamId {
+    let dir_bit: u64 = if dir is .Output { 0u64 } else { 1u64 }
+    let raw = 1u64 | (dir_bit << 1u64) | (channels.to_u64() << 2u64) | (capacity_frames << 18u64)
+    StreamId.from_raw(raw)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn null_decode_id(id: StreamId) -> Option<NullStreamMeta> {
+    let raw = id.raw()
+    if (raw & 1u64) == 0u64 || (raw >> 43u64) != 0u64 {
+        return .None
+    }
+    let dir = if ((raw >> 1u64) & 1u64) == 0u64 { Direction.Output } else { Direction.Input }
+    let channels = ((raw >> 2u64) & 0xFFFFu64).to_u16()
+    let capacity_frames = (raw >> 18u64) & 0x1FF_FFFFu64
+    if channels == 0u16 || channels > MAX_CHANNELS || capacity_frames == 0u64 {
+        return .None
+    }
+    if (capacity_frames & (capacity_frames - 1u64)) != 0u64 {
+        return .None
+    }
+    let bytes = capacity_frames * channels.to_u64() * 4u64
+    if bytes > MAX_RING_BYTES {
+        return .None
+    }
+    .Some(NullStreamMeta { dir, channels, capacity_frames })
+}
+
+/// Stateless, zero-allocation `Host` layer acting as a `/dev/null` output sink and silent input
+/// source. Encodes direction, channels, and power-of-two capacity into the returned `StreamId`.
+///
+/// Stateless exemption: because `Host.Null` holds no mutable state, it does not record samples,
+/// `set_paused` is a no-op (`stats().paused` is always `false`), `drain_within` succeeds immediately
+/// even after `set_paused(true)`, and stale `StreamId`s are not rejected after `close`.
+pub layer Host.Null: Host {
+    fn open(dir: Direction, config: StreamConfig) -> OpenedStream fails { Error } {
+        validate_config(config)?
+        let default_ch = if dir is .Output { 2u16 } else { 1u16 }
+        let format = Format {
+            sample_rate: config.sample_rate ?? audio.SR
+            channels: config.channels ?? default_ch
+        }
+        let capacity_frames = checked_ring_capacity(format, config.buffer_ms)?
+        OpenedStream {
+            id: null_encode_id(dir, format.channels, capacity_frames)
+            format
+            capacity_frames
+        }
+    }
+
+    fn write_within(id: StreamId, samples: [f32], _timeout: std.time.Duration) -> u64 fails { Error } {
+        let .Some(meta) = null_decode_id(id) else { fail .Closed }
+        if !(meta.dir is .Output) {
+            fail invalid_input("cannot write to an input stream")
+        }
+        validate_frame_slice(samples.len(), meta.channels)?
+    }
+
+    fn read_within(id: StreamId, mut out: [f32], _timeout: std.time.Duration) -> u64 fails { Error } {
+        let .Some(meta) = null_decode_id(id) else { fail .Closed }
+        if !(meta.dir is .Input) {
+            fail invalid_input("cannot read from an output stream")
+        }
+        let frames = validate_frame_slice(out.len(), meta.channels)?
+        for elem in mut out {
+            elem = 0.0f32
+        }
+        frames
+    }
+
+    fn drain_within(id: StreamId, _timeout: std.time.Duration) fails { Error } {
+        let .Some(meta) = null_decode_id(id) else { fail .Closed }
+        if !(meta.dir is .Output) {
+            fail invalid_input("cannot drain an input stream")
+        }
+    }
+
+    fn set_paused(id: StreamId, _paused: bool) fails { Error } {
+        let .Some(meta) = null_decode_id(id) else { fail .Closed }
+        if !(meta.dir is .Output) {
+            fail invalid_input("cannot pause an input stream")
+        }
+    }
+
+    fn stats(id: StreamId) -> StreamStats fails { Error } {
+        let .Some(meta) = null_decode_id(id) else { fail .Closed }
+        StreamStats {
+            buffered_frames: 0u64
+            capacity_frames: meta.capacity_frames
+            dropped_frames: 0u64
+            xruns: 0u64
+            paused: false
+        }
+    }
+
+    fn close(_id: StreamId) { () }
+}

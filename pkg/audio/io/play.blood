@@ -1,0 +1,206 @@
+/// Zero-allocation channel remixing and blocking one-shot playback helpers (`play_buffer`, `play_wav`).
+namespace audio.io
+
+priv const PLAY_CHUNK_FRAMES: u64 = 1024u64
+priv const PLAY_MIN_WRITE_TIMEOUT_MS: u64 = 250u64
+priv const PLAY_MAX_WRITE_TIMEOUT_MS: u64 = 5_000u64
+priv const PLAY_MIN_DRAIN_TIMEOUT_MS: u64 = 1_000u64
+priv const PLAY_MAX_DRAIN_TIMEOUT_MS: u64 = 30_000u64
+
+/// Remixes interleaved `f32` PCM frames from `src` (`src_channels`) into `dst` (`dst_channels`)
+/// without heap allocation, returning the number of whole frames written (`min(src_frames, dst_frames)`).
+///
+/// Channel mapping: `1 -> 2` duplicates; `N -> 1` averages in `f64`; matching counts copy;
+/// all other `N -> M` pairs copy `min(N, M)` channels and zero-pad the remainder. Non-finite
+/// source samples (`NaN`, `±Inf`) are treated as `0.0f32` via `sanitize_sample` so a single fault
+/// cannot poison an `N -> 1` downmix. Fails `Error.InvalidInput` when either channel count is `0`
+/// or either slice length is not divisible by its channel count.
+pub fn remix_into(src: [f32], src_channels: u16, dst_channels: u16, mut dst: [f32]) -> u64 fails { Error } {
+    let src_frames = validate_frame_slice(src.len(), src_channels)?
+    let dst_frames = validate_frame_slice(dst.len(), dst_channels)?
+    let frames = std.num.min(src_frames, dst_frames)
+    if frames == 0u64 {
+        return 0u64
+    }
+    let sc = src_channels.to_u64()
+    let dc = dst_channels.to_u64()
+    if src_channels == dst_channels {
+        let total = frames * sc
+        for i in 0..total {
+            dst[i] = sanitize_sample(src[i])
+        }
+        return frames
+    }
+    if src_channels == 1u16 && dst_channels == 2u16 {
+        for f in 0..frames {
+            let v = sanitize_sample(src[f])
+            let di = f * 2u64
+            dst[di] = v
+            dst[di + 1u64] = v
+        }
+        return frames
+    }
+    if dst_channels == 1u16 {
+        let denom = sc.to_f64()
+        for f in 0..frames {
+            let base = f * sc
+            let sum: f64 = 0.0
+            for c in 0..sc {
+                sum = sum + sanitize_sample(src[base + c]).to_f64()
+            }
+            dst[f] = (sum / denom).to_f32()
+        }
+        return frames
+    }
+    let common = std.num.min(sc, dc)
+    for f in 0..frames {
+        let sbase = f * sc
+        let dbase = f * dc
+        for c in 0..common {
+            dst[dbase + c] = sanitize_sample(src[sbase + c])
+        }
+        for c in common..dc {
+            dst[dbase + c] = 0.0f32
+        }
+    }
+    frames
+}
+
+/// Ceiling ring duration in milliseconds, clamped to `PLAY_MAX_DRAIN_TIMEOUT_MS` so callers can
+/// scale and add slack without overflowing `u64`.
+priv fn ring_duration_ms(capacity_frames: u64, sample_rate: u32) -> u64 {
+    if sample_rate == 0u32 || capacity_frames == 0u64 {
+        return 0u64
+    }
+    let sr = sample_rate.to_u64()
+    if capacity_frames > (std.u64.MAX - (sr - 1u64)) / 1000u64 {
+        return PLAY_MAX_DRAIN_TIMEOUT_MS
+    }
+    std.num.min((capacity_frames * 1000u64 + (sr - 1u64)) / sr, PLAY_MAX_DRAIN_TIMEOUT_MS)
+}
+
+priv fn write_all_frames(
+    mut out: OutputStream,
+    samples: [f32],
+    channels: u64,
+    timeout: std.time.Duration,
+) needs { Host } fails { Error } {
+    let total_frames = samples.len() / channels
+    let off: u64 = 0u64
+    while off < total_frames {
+        let slice = samples[(off * channels)..(total_frames * channels)]
+        let wrote = out.write_within(slice, timeout)?
+        if wrote == 0u64 {
+            fail .Timeout
+        }
+        if wrote > total_frames - off {
+            fail invalid_input("host wrote more frames than provided")
+        }
+        off += wrote
+    }
+}
+
+/// Blocking one-shot playback of a stereo `audio.Buffer`.
+///
+/// Resamples via `audio.PolyphaseResampler` when the host negotiates a different sample rate,
+/// and remixes via `remix_into` when the host negotiates a different channel count. A `0`
+/// `buf.sample_rate` defaults to `audio.SR`. Only whole stereo frames (`buf.frames()`) are played;
+/// any trailing odd sample is ignored, matching `audio.Buffer.frames` and `audio.encode_wav_i16`.
+/// Empty buffers return immediately without calling `Host.open`. Fails `Error.Timeout` if the
+/// output stream stalls without draining.
+pub fn play_buffer(buf: audio.Buffer) needs { Host } fails { Error } {
+    let src_frames = buf.frames()
+    if src_frames == 0u64 {
+        return
+    }
+    let src_sr = if buf.sample_rate == 0u32 { audio.SR } else { buf.sample_rate }
+    let req_rate: Option<u32> = if src_sr <= MAX_SAMPLE_RATE { .Some(src_sr) } else { .None }
+    let config = StreamConfig {
+        sample_rate: req_rate
+        channels: .Some(2u16)
+        buffer_ms: DEFAULT_OUTPUT_BUFFER_MS
+        open_timeout_ms: DEFAULT_OPEN_TIMEOUT_MS
+        device_id: .None
+    }
+    let out = OutputStream.open(config)?
+    defer OutputStream.close(move out)
+
+    let fmt = out.format()
+    let dst_sr = fmt.sample_rate
+    let dst_ch = fmt.channels
+    let dc = dst_ch.to_u64()
+    let total_out_frames = if src_sr == dst_sr {
+        src_frames
+    } else {
+        let count = audio.resampled_frames(src_frames, src_sr, dst_sr)
+        if count == std.u64.MAX {
+            fail invalid_input("resampled frame count overflow")
+        }
+        count
+    }
+    if total_out_frames == 0u64 {
+        return
+    }
+
+    let cap_ms = ring_duration_ms(out.capacity_frames(), dst_sr)
+    let write_ms = std.num.clamp(cap_ms * 4u64, PLAY_MIN_WRITE_TIMEOUT_MS, PLAY_MAX_WRITE_TIMEOUT_MS)
+    let drain_ms = std.num.clamp(cap_ms * 4u64 + 500u64, PLAY_MIN_DRAIN_TIMEOUT_MS, PLAY_MAX_DRAIN_TIMEOUT_MS)
+    let write_timeout = std.time.millis(write_ms.to_i64())
+    let drain_timeout = std.time.millis(drain_ms.to_i64())
+
+    let src_view = buf.samples.view_of()[0u64..(src_frames * 2u64)]
+    let need_resample = src_sr != dst_sr
+    let need_remix = dst_ch != 2u16
+
+    if !need_resample && !need_remix {
+        write_all_frames(mut out, src_view, 2u64, write_timeout)?
+        out.drain_within(drain_timeout)?
+        return
+    }
+
+    let resampler = audio.PolyphaseResampler.new(src_sr, dst_sr)
+    let chunk_cap = std.num.min(PLAY_CHUNK_FRAMES, total_out_frames)
+    let stereo_scratch: Vec<f32> = if need_resample {
+        Vec.filled(chunk_cap * 2u64, 0.0f32)
+    } else {
+        []
+    }
+    let out_scratch: Vec<f32> = if need_remix {
+        Vec.filled(chunk_cap * dc, 0.0f32)
+    } else {
+        []
+    }
+
+    let pos: u64 = 0u64
+    while pos < total_out_frames {
+        let chunk = std.num.min(chunk_cap, total_out_frames - pos)
+        if need_resample {
+            for i in 0..chunk {
+                let (left, right) = resampler.sample_stereo(src_view, 0u64, src_frames, pos + i)
+                let di = i * 2u64
+                stereo_scratch[di] = left
+                stereo_scratch[di + 1u64] = right
+            }
+            let stereo_slice = stereo_scratch.view_of()[0u64..(chunk * 2u64)]
+            if need_remix {
+                let _ = remix_into(stereo_slice, 2u16, dst_ch, mut out_scratch.items.slice_mut(0u64, chunk * dc))?
+                write_all_frames(mut out, out_scratch.view_of()[0u64..(chunk * dc)], dc, write_timeout)?
+            } else {
+                write_all_frames(mut out, stereo_slice, 2u64, write_timeout)?
+            }
+        } else {
+            let stereo_slice = src_view[(pos * 2u64)..((pos + chunk) * 2u64)]
+            let _ = remix_into(stereo_slice, 2u16, dst_ch, mut out_scratch.items.slice_mut(0u64, chunk * dc))?
+            write_all_frames(mut out, out_scratch.view_of()[0u64..(chunk * dc)], dc, write_timeout)?
+        }
+        pos += chunk
+    }
+    out.drain_within(drain_timeout)?
+}
+
+/// Decodes a RIFF/WAVE byte slice via `audio.decode_wav` and plays it via `play_buffer`.
+/// Malformed WAV data fails `audio.Error` without opening a device.
+pub fn play_wav(data: [u8]) needs { Host } fails { Error, audio.Error } {
+    let buf = audio.decode_wav(data)?
+    play_buffer(buf)?
+}

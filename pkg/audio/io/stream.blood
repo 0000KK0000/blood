@@ -1,0 +1,279 @@
+/// Shared configuration/slice validators, timeout conversion, and uniquely owned `linear`
+/// `OutputStream` / `InputStream` handles over `Host`.
+namespace audio.io
+
+/// Rounds `n` up to a power of two (minimum `1`), returning `.None` when `n > 2^63`.
+@budget(max_heap_allocs: 0)
+priv fn next_pow2_checked(n: u64) -> Option<u64> {
+    if n <= 1u64 {
+        return .Some(1u64)
+    }
+    if n > 0x8000_0000_0000_0000u64 {
+        return .None
+    }
+    let p: u64 = 1u64
+    while p < n {
+        p = p << 1u64
+    }
+    .Some(p)
+}
+
+/// Validates a concrete `format` and `buffer_ms` and returns the power-of-two ring capacity in
+/// frames, rejecting invalid dimensions, overflow, or byte sizes above `MAX_RING_BYTES`.
+priv fn checked_ring_capacity(format: Format, buffer_ms: u32) -> u64 fails { Error } {
+    if format.sample_rate == 0u32 || format.sample_rate > MAX_SAMPLE_RATE {
+        fail invalid_input("sample_rate must be in 1..=MAX_SAMPLE_RATE")
+    }
+    if format.channels == 0u16 || format.channels > MAX_CHANNELS {
+        fail invalid_input("channels must be in 1..=MAX_CHANNELS")
+    }
+    if buffer_ms == 0u32 || buffer_ms > MAX_BUFFER_MS {
+        fail invalid_input("buffer_ms must be in 1..=MAX_BUFFER_MS")
+    }
+    let min_frames = format.frames_for_ms(buffer_ms)
+    let .Some(cap_frames) = next_pow2_checked(min_frames) else {
+        fail invalid_input("ring frame capacity overflow")
+    }
+    let .Some(samples) = format.samples_for_frames(cap_frames) else {
+        fail invalid_input("ring sample capacity overflow")
+    }
+    if samples > std.u64.MAX / 4u64 || samples * 4u64 > MAX_RING_BYTES {
+        fail invalid_input("ring buffer exceeds MAX_RING_BYTES")
+    }
+    cap_frames
+}
+
+/// Validates `config` bounds, `device_id`, and (when both `sample_rate` and `channels` are
+/// specified) the power-of-two ring byte limit against `MAX_RING_BYTES`.
+///
+/// When `sample_rate` or `channels` is `.None`, that dimension and the combined ring-byte check
+/// are deferred until `Host.open` negotiates the device's concrete format.
+pub fn validate_config(config: StreamConfig) fails { Error } {
+    if config.sample_rate is .Some(sr) {
+        if sr == 0u32 || sr > MAX_SAMPLE_RATE {
+            fail invalid_input("sample_rate must be in 1..=MAX_SAMPLE_RATE")
+        }
+    }
+    if config.channels is .Some(ch) {
+        if ch == 0u16 || ch > MAX_CHANNELS {
+            fail invalid_input("channels must be in 1..=MAX_CHANNELS")
+        }
+    }
+    if config.buffer_ms == 0u32 || config.buffer_ms > MAX_BUFFER_MS {
+        fail invalid_input("buffer_ms must be in 1..=MAX_BUFFER_MS")
+    }
+    if config.open_timeout_ms == 0u32 || config.open_timeout_ms > MAX_OPEN_TIMEOUT_MS {
+        fail invalid_input("open_timeout_ms must be in 1..=MAX_OPEN_TIMEOUT_MS")
+    }
+    if config.device_id is .Some(dev) {
+        if dev.is_empty() || dev.len() > MAX_DEVICE_ID_BYTES {
+            fail invalid_input("device_id must be 1..=MAX_DEVICE_ID_BYTES bytes")
+        }
+        let bytes: [u8] = dev
+        if std.bytes.find_byte_opt(bytes, 0u8) is .Some(_) {
+            fail invalid_input("device_id must not contain NUL bytes")
+        }
+    }
+    if config.sample_rate is .Some(sr) {
+        if config.channels is .Some(ch) {
+            let _ = checked_ring_capacity(Format { sample_rate: sr, channels: ch }, config.buffer_ms)?
+        }
+    }
+}
+
+/// Validates that `channels > 0` and `sample_len` is an exact multiple of `channels`,
+/// returning the number of whole frames (`sample_len / channels`).
+pub fn validate_frame_slice(sample_len: u64, channels: u16) -> u64 fails { Error } {
+    if channels == 0u16 {
+        fail invalid_input("channels must be greater than 0")
+    }
+    let ch = channels.to_u64()
+    if sample_len % ch != 0u64 {
+        fail invalid_input("sample slice length must be divisible by channels")
+    }
+    sample_len / ch
+}
+
+/// Converts a relative `std.time.Duration` to whole milliseconds: `<= 0` yields `0`, and any
+/// positive duration rounds up to at least `1` without overflowing `u64`.
+@budget(max_heap_allocs: 0)
+pub fn duration_to_timeout_ms(d: std.time.Duration) -> u64 {
+    if d.ns <= 0i64 {
+        return 0u64
+    }
+    let ns = d.ns.to_u64()
+    (ns + 999_999u64) / 1_000_000u64
+}
+
+priv fn validate_opened(opened: OpenedStream) fails { Error } {
+    if opened.id.raw() == 0u64 {
+        fail invalid_input("host negotiated invalid zero StreamId")
+    }
+    if opened.format.sample_rate == 0u32 || opened.format.sample_rate > MAX_SAMPLE_RATE {
+        fail invalid_input("host negotiated invalid sample_rate")
+    }
+    if opened.format.channels == 0u16 || opened.format.channels > MAX_CHANNELS {
+        fail invalid_input("host negotiated invalid channels")
+    }
+    if opened.capacity_frames == 0u64 {
+        fail invalid_input("host negotiated zero capacity_frames")
+    }
+    let .Some(samples) = opened.format.samples_for_frames(opened.capacity_frames) else {
+        fail invalid_input("host negotiated overflowing capacity_frames")
+    }
+    if samples > MAX_RING_BYTES / 4u64 {
+        fail invalid_input("host negotiated capacity exceeds MAX_RING_BYTES")
+    }
+}
+
+/// Uniquely owned playback handle; must be consumed by `OutputStream.close(move s)`.
+pub linear struct OutputStream {
+    priv id: StreamId
+    priv format: Format
+    priv capacity_frames: u64
+}
+
+/// Opens a playback stream after validating `config` and the host's negotiated metadata.
+pub fn OutputStream.open(config: StreamConfig) -> OutputStream needs { Host } fails { Error } {
+    validate_config(config)?
+    let opened = Host.open(.Output, config)?
+    errdefer Host.close(opened.id)
+    validate_opened(opened)?
+    OutputStream {
+        id: opened.id
+        format: opened.format
+        capacity_frames: opened.capacity_frames
+    }
+}
+
+/// Returns this stream's underlying `StreamId`.
+@budget(max_heap_allocs: 0)
+pub fn OutputStream.id(s: OutputStream) -> StreamId { s.id }
+
+/// Returns the stream's negotiated PCM `Format`.
+@budget(max_heap_allocs: 0)
+pub fn OutputStream.format(s: OutputStream) -> Format { s.format }
+
+/// Returns the stream's ring buffer capacity in whole frames.
+@budget(max_heap_allocs: 0)
+pub fn OutputStream.capacity_frames(s: OutputStream) -> u64 { s.capacity_frames }
+
+/// Non-blocking write of interleaved `f32` frames; returns `0` when full or when `samples` is empty.
+pub fn OutputStream.try_write(mut s: OutputStream, samples: [f32]) -> u64 needs { Host } fails { Error } {
+    OutputStream.write_within(mut s, samples, std.time.Duration { ns: 0i64 })?
+}
+
+/// Writes interleaved `f32` frames, waiting up to `timeout`. Validates slice alignment first and
+/// returns `0` on an empty slice or timeout without failing `Error.Timeout`.
+pub fn OutputStream.write_within(mut s: OutputStream, samples: [f32], timeout: std.time.Duration) -> u64 needs { Host } fails { Error } {
+    let frames = validate_frame_slice(samples.len(), s.format.channels)?
+    if frames == 0u64 {
+        return 0u64
+    }
+    Host.write_within(s.id, samples, timeout)?
+}
+
+/// Waits up to `timeout` for all queued frames to drain. Fails `Error.Timeout` if frames remain
+/// or `Error.InvalidInput` when the stream is paused.
+pub fn OutputStream.drain_within(mut s: OutputStream, timeout: std.time.Duration) needs { Host } fails { Error } {
+    Host.drain_within(s.id, timeout)?
+}
+
+/// Pauses or resumes playback idempotently.
+pub fn OutputStream.set_paused(mut s: OutputStream, paused: bool) needs { Host } fails { Error } {
+    Host.set_paused(s.id, paused)?
+}
+
+/// Returns a coherent snapshot of the stream's counters and occupancy.
+pub fn OutputStream.stats(s: OutputStream) -> StreamStats needs { Host } fails { Error } {
+    Host.stats(s.id)?
+}
+
+/// Returns the number of free frame slots currently available for writing (`capacity - buffered`, saturating).
+pub fn OutputStream.available(s: OutputStream) -> u64 needs { Host } fails { Error } {
+    let st = Host.stats(s.id)?
+    if st.buffered_frames >= st.capacity_frames {
+        0u64
+    } else {
+        st.capacity_frames - st.buffered_frames
+    }
+}
+
+/// Returns the cumulative number of underrun events (`stats().xruns`).
+pub fn OutputStream.underruns(s: OutputStream) -> u64 needs { Host } fails { Error } {
+    Host.stats(s.id)?.xruns
+}
+
+/// Stops and closes the playback stream immediately without draining.
+pub fn OutputStream.close(move s: OutputStream) needs { Host } {
+    let OutputStream { id, format: _, capacity_frames: _ } = move s
+    Host.close(id)
+}
+
+/// Uniquely owned capture handle; must be consumed by `InputStream.close(move s)`.
+pub linear struct InputStream {
+    priv id: StreamId
+    priv format: Format
+    priv capacity_frames: u64
+}
+
+/// Opens a capture stream after validating `config` and the host's negotiated metadata.
+pub fn InputStream.open(config: StreamConfig) -> InputStream needs { Host } fails { Error } {
+    validate_config(config)?
+    let opened = Host.open(.Input, config)?
+    errdefer Host.close(opened.id)
+    validate_opened(opened)?
+    InputStream {
+        id: opened.id
+        format: opened.format
+        capacity_frames: opened.capacity_frames
+    }
+}
+
+/// Returns this stream's underlying `StreamId`.
+@budget(max_heap_allocs: 0)
+pub fn InputStream.id(s: InputStream) -> StreamId { s.id }
+
+/// Returns the stream's negotiated PCM `Format`.
+@budget(max_heap_allocs: 0)
+pub fn InputStream.format(s: InputStream) -> Format { s.format }
+
+/// Returns the stream's ring buffer capacity in whole frames.
+@budget(max_heap_allocs: 0)
+pub fn InputStream.capacity_frames(s: InputStream) -> u64 { s.capacity_frames }
+
+/// Non-blocking read of interleaved `f32` frames; returns `0` when empty or when `out` is empty.
+pub fn InputStream.try_read(mut s: InputStream, mut out: [f32]) -> u64 needs { Host } fails { Error } {
+    InputStream.read_within(mut s, mut out, std.time.Duration { ns: 0i64 })?
+}
+
+/// Reads interleaved `f32` frames into `out`, waiting up to `timeout`. Validates slice alignment
+/// first and returns `0` on an empty slice or timeout without failing `Error.Timeout`.
+pub fn InputStream.read_within(mut s: InputStream, mut out: [f32], timeout: std.time.Duration) -> u64 needs { Host } fails { Error } {
+    let frames = validate_frame_slice(out.len(), s.format.channels)?
+    if frames == 0u64 {
+        return 0u64
+    }
+    Host.read_within(s.id, mut out, timeout)?
+}
+
+/// Returns a coherent snapshot of the stream's counters and occupancy.
+pub fn InputStream.stats(s: InputStream) -> StreamStats needs { Host } fails { Error } {
+    Host.stats(s.id)?
+}
+
+/// Returns the number of captured frames currently awaiting read (`stats().buffered_frames`).
+pub fn InputStream.available(s: InputStream) -> u64 needs { Host } fails { Error } {
+    Host.stats(s.id)?.buffered_frames
+}
+
+/// Returns the cumulative number of overrun events (`stats().xruns`).
+pub fn InputStream.overruns(s: InputStream) -> u64 needs { Host } fails { Error } {
+    Host.stats(s.id)?.xruns
+}
+
+/// Stops and closes the capture stream immediately.
+pub fn InputStream.close(move s: InputStream) needs { Host } {
+    let InputStream { id, format: _, capacity_frames: _ } = move s
+    Host.close(id)
+}
