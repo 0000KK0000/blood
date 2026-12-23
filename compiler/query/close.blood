@@ -945,9 +945,9 @@ fn close_append_memo_edges(mut out: Map<blood.Hash, Vec<blood.Hash>>, from_id: b
     }
 }
 
-/// Extra `@c_symbol` memo edges for `linked_fibers*` -> `fiber_case`.
+/// Extra `@c_symbol` memo edges for `linked_vm_flags*` -> `vm_case_flags`.
 /// `rt_extra` edges on `target.runtime[ri]` are omitted because all callers pass `.Test` roots
-/// and `fiber_case` skips every child in `target.runtime`.
+/// and `vm_case_flags` skips every child in `target.runtime`.
 fn close_extra_memo_edges(anchors: Vec<blood_core.DefId>, anchor_extra: Vec<Vec<blood_core.DefId>>) -> Map<blood.Hash, Vec<blood.Hash>> {
     let any = for xs in anchor_extra { if xs.len() != 0 { break true } } else { false }
     let out = Map.new<blood.Hash, Vec<blood.Hash>>()
@@ -1492,13 +1492,262 @@ fn cohort_ensure_dev_rows<R: blood_core.Reads + FrontReads>(mut ctx: R, reach: R
     }
 }
 
-fn linked_fibers_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, target: CloseTarget, roots: Vec<blood.Hash>, extra: Map<blood.Hash, Vec<blood.Hash>>) -> Vec<bool> fails { blood_core.ReadFault } {
-    if !(for row in units { if fiber_hook(row.id) { break true } } else { false }) {
-        return Vec.filled(roots.len(), false)
+/// Whether a bound `target.runtime` root requires host execution when called directly by a
+/// taped test. Reuses `is_vm_safe_boundary`, which covers only the VM-safe entries of
+/// `RT_PROCESS_BOUNDARIES` (excluding fiber-only boundaries such as `park_u32_timeout`,
+/// `pool_scope_link`, and `scope_unlink_linked`), so only VM-intercepted runtime helpers (such as
+/// `std.rt.rt_alloc` and `std.rt.rt_free` among `RT_HELPERS`) pass; normal Blood syntax lowers
+/// to BIR ops rather than direct helper calls, so every other explicit `target.runtime` edge
+/// (clocks, argv, `print_*`, direct `str_*`/`buf_*`/`arena_*`, or unknown helpers) fails closed
+/// for `vm_safe` while leaving `uses_fibers` / `fiber_case` unchanged.
+priv fn is_host_runtime_root(name: str) -> bool {
+    !is_vm_safe_boundary(compiler.symbol_hash(compiler.public_symbol(name)))
+}
+
+/// Whether a single BIR instruction inside a `UNIT_FLAG_PROCESS` body cannot run safely in the
+/// BIR VM (`blood.eval`): direct `CCall` (including unrewritten `RT_MARKERS` such as `blood_arg`
+/// whose `UNIT_FLAG_CCALL` is skipped in `stage_unit` before `rt_args` rewrites them),
+/// `PerfCounter.NowNs` (rewritten to `std.rt.monotonic_ns` by `rt_args`), `PerfCounter.HeapBytes`
+/// (unconditional VM `Gap`), and every `BirOpFamily.Gap` instruction outside the explicit
+/// VM-supported allowlist (`LaneGet`, the four `clk.rt.program`-backed 64-bit `rt_*` ops,
+/// `RtTrap`, and `RtBindBorrow`). Matching `PerfCounter` exhaustively and defaulting on
+/// `BirOpFamily.Gap` keeps future host ops fail-closed (and rejects `MonotonicNs`, `WallNs`,
+/// `HostIo`, `RtStateGet`/`RtStateSet`, and all 11 unsupported `rt_raw` ops including
+/// `RtStrFromParts` / `RtMemmove` / `RtAtomicAddI64` / `RtStrParts` / `RtSliceFromParts` /
+/// `RtJobParts` / `RtLoadU8` / `RtStoreU8` / `RtMemcpy` / `RtMemcmp` / `RtSlicePtr`).
+priv fn bir_op_blocks_vm_safe(op: compiler.BirOp) -> bool {
+    match op {
+        compiler.BirOp.CCall { .. } => true
+        compiler.BirOp.PerfCounter { counter, .. } => match counter {
+            compiler.PerfCounter.Steps | compiler.PerfCounter.HeapAllocs | compiler.PerfCounter.BufferCopies => false
+            compiler.PerfCounter.NowNs | compiler.PerfCounter.HeapBytes => true
+        }
+        compiler.BirOp.LaneGet { .. }
+        | compiler.BirOp.RtLoadU64 { .. } | compiler.BirOp.RtStoreU64 { .. }
+        | compiler.BirOp.RtAtomicLoadU64 { .. } | compiler.BirOp.RtAtomicStoreU64 { .. }
+        | compiler.BirOp.RtTrap { .. } | compiler.BirOp.RtBindBorrow { .. } => false
+        _ => compiler.bir_op_family(op) is compiler.BirOpFamily.Gap
+    }
+}
+
+priv fn bump_u8(mut m: Map<u32, u8>, k: u32) {
+    let prev = match m.get_cloned(k) {
+        Option.Some(count) => count
+        Option.None => 0u8
+    }
+    let next = if prev >= 2u8 { 2u8 } else { prev + 1u8 }
+    m.insert(k, next)
+}
+
+/// Mirrors `eval_rt_trap`: a trap code is VM-safe when its fatal flag masks to a 1-based index
+/// into `compiler.TRAPS` with a `BirTrapKind`.
+priv fn rt_trap_code_safe(raw: u64) -> bool {
+    let mask = (0xFFu8 ^ std.rt.TRAP_FLAG_FATAL).to_u64()
+    let code = if raw <= 0xFFu64 { raw & mask } else { raw }
+    code >= 1u64 && code <= compiler.TRAPS.len() && compiler.TRAPS[code - 1u64].kind is Option.Some
+}
+
+/// Whether a `UNIT_FLAG_PROCESS` unit's checked body holds an op the BIR VM cannot run safely.
+/// Besides the op allowlist in `bir_op_blocks_vm_safe`, this checks intra-procedural provenance:
+/// each 64-bit `rt_*` memory op's base must come from a single-definition `RtCellAddr`/`RtAlloc`
+/// (possibly forwarded through single-def `Copy` or a single-write unaliased `Local`/`Temp` slot),
+/// and each `RtTrap`'s `kind` must be a single-definition `Const` naming a `compiler.TRAPS` entry
+/// with a VM `BirTrapKind` (matching `eval_rt_trap`).
+priv fn unit_has_vm_host_op<R: blood_core.Reads>(mut ctx: R, memo: blood.Hash, key: DevKey) -> bool fails { blood_core.ReadFault } {
+    let body = decode_answer<InstanceBody>(required(mut ctx, .Output(output_key(key.instance(), .CheckedUnit)))?)?
+    if body.id != memo { fail blood_core.ReadFault.Inconsistent }
+    if body.unit.body.len() == 0 { return true }
+    let lu = blood.link.LinkUnit { id: memo, unit: move body.unit, refs: move body.refs }
+    let f = try { blood.link.decode_unit_body(lu)? } catch {
+        blood.Unsupported { .. } | std.Malformed { .. } => return true
+    }
+    let has_rt_u64 = false
+    let has_rt_trap = false
+    for blk in f.blocks {
+        for inst in blk.insts {
+            if bir_op_blocks_vm_safe(inst.op) { return true }
+            match inst.op {
+                compiler.BirOp.RtLoadU64 { .. } | compiler.BirOp.RtStoreU64 { .. }
+                | compiler.BirOp.RtAtomicLoadU64 { .. } | compiler.BirOp.RtAtomicStoreU64 { .. } => { has_rt_u64 = true }
+                compiler.BirOp.RtTrap { .. } => { has_rt_trap = true }
+                _ => ()
+            }
+        }
+    }
+    if !has_rt_u64 && !has_rt_trap { return false }
+    let def_count = Map.new<u32, u8>()
+    for blk in f.blocks {
+        for inst in blk.insts {
+            let (d0, d1) = compiler.op_defs(inst.op)
+            if d0 is Option.Some(d) { bump_u8(mut def_count, d) }
+            if d1 is Option.Some(d) { bump_u8(mut def_count, d) }
+        }
+    }
+    if has_rt_trap {
+        let const_u64 = Map.new<u32, u64>()
+        for blk in f.blocks {
+            for inst in blk.insts {
+                if inst.op is compiler.BirOp.Const { dst, value } {
+                    if value is compiler.BirLiteral.Scalar { bits, .. } {
+                        if def_count.get_cloned(dst) == Option.Some(1u8) { const_u64.insert(dst, bits) }
+                    }
+                }
+            }
+        }
+        for blk in f.blocks {
+            for inst in blk.insts {
+                if inst.op is compiler.BirOp.RtTrap { kind, .. } {
+                    let .Some(raw) = const_u64.get_cloned(kind) else { return true }
+                    if !rt_trap_code_safe(raw) { return true }
+                }
+            }
+        }
+    }
+    if has_rt_u64 {
+        let local_slots = Set.new<u32>()
+        for slot in f.slots {
+            match slot.kind {
+                compiler.BirSlotKind.Local | compiler.BirSlotKind.Temp => { let _ = local_slots.insert(slot.id) }
+                _ => ()
+            }
+        }
+        let safe_regs = Set.new<u32>()
+        let tainted_slots = Set.new<u32>()
+        let slot_writes = Map.new<u32, u8>()
+        let stores: Vec<(u32, u32)> = []
+        let loads: Vec<(u32, u32)> = []
+        let copies: Vec<(u32, u32)> = []
+        let writes: Vec<u32> = []
+        let loc = compiler.LocalOperands { defs: Vec.new(), reads: Vec.new(), slots: Vec.new(), writes: Vec.new(), places: Vec.new() }
+        for blk in f.blocks {
+            for inst in blk.insts {
+                writes.clear()
+                compiler.op_push_writes(inst.op, mut writes)
+                for w in writes {
+                    if local_slots.contains(w) { bump_u8(mut slot_writes, w) }
+                }
+                loc.defs.clear()
+                loc.reads.clear()
+                loc.slots.clear()
+                loc.writes.clear()
+                compiler.BirIds.push_locals(inst.op, mut loc)
+                let whole_slot = match inst.op {
+                    compiler.BirOp.LoadPlace { place, .. } => place.projections.len() == 0
+                    compiler.BirOp.StorePlace { place, .. } => place.projections.len() == 0
+                    compiler.BirOp.DropSlot { .. } => true
+                    _ => false
+                }
+                if !whole_slot {
+                    for s in loc.slots {
+                        if local_slots.contains(s) { let _ = tainted_slots.insert(s) }
+                    }
+                }
+                match inst.op {
+                    compiler.BirOp.Copy { dst, src } => {
+                        if def_count.get_cloned(dst) == Option.Some(1u8) { copies.push((dst, src)) }
+                    }
+                    compiler.BirOp.StorePlace { place, src } => {
+                        if place.projections.len() == 0 { stores.push((place.root, src)) }
+                    }
+                    compiler.BirOp.LoadPlace { dst, place } => {
+                        if place.projections.len() == 0 && def_count.get_cloned(dst) == Option.Some(1u8) {
+                            loads.push((dst, place.root))
+                        }
+                    }
+                    compiler.BirOp.RtCellAddr { dst, .. } => {
+                        if def_count.get_cloned(dst) == Option.Some(1u8) { let _ = safe_regs.insert(dst) }
+                    }
+                    compiler.BirOp.RtAlloc { dst, .. } => {
+                        if def_count.get_cloned(dst) == Option.Some(1u8) { let _ = safe_regs.insert(dst) }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        let slot_src = Map.new<u32, u32>()
+        for i in 0..stores.len() {
+            let (slot, src) = stores[i]
+            if local_slots.contains(slot) && !tainted_slots.contains(slot) && slot_writes.get_cloned(slot) == Option.Some(1u8) {
+                slot_src.insert(slot, src)
+            }
+        }
+        for i in 0..loads.len() {
+            let (dst, root) = loads[i]
+            if slot_src.get_cloned(root) is Option.Some(src) { copies.push((dst, src)) }
+        }
+        let changed = true
+        while changed {
+            changed = false
+            for i in 0..copies.len() {
+                let (dst, src) = copies[i]
+                if safe_regs.contains(src) && !safe_regs.contains(dst) {
+                    let _ = safe_regs.insert(dst)
+                    changed = true
+                }
+            }
+        }
+        for blk in f.blocks {
+            for inst in blk.insts {
+                match inst.op {
+                    compiler.BirOp.RtLoadU64 { base, .. } | compiler.BirOp.RtStoreU64 { base, .. }
+                    | compiler.BirOp.RtAtomicLoadU64 { base, .. } | compiler.BirOp.RtAtomicStoreU64 { base, .. } => {
+                        if !safe_regs.contains(base) { return true }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether any reachable non-runtime unit from `root` holds a host-only op the VM cannot run.
+priv fn root_reaches_vm_host_op<R: blood_core.Reads>(mut ctx: R, root: blood.Hash, nodes: Map<blood.Hash, FiberNode>, runtime: Set<blood.Hash>, host_op_keys: Map<blood.Hash, DevKey>, mut cache: Map<blood.Hash, bool>) -> bool fails { blood_core.ReadFault } {
+    let seen = Set.new<blood.Hash>()
+    let work: Vec<blood.Hash> = [root]
+    loop {
+        let hash = work.pop() ?? break
+        if !seen.insert(hash) { continue }
+        let node = nodes.get_view(hash) ?? return true
+        if node.id is .Symbol { sym } {
+            if is_vm_safe_boundary(sym) { continue }
+        }
+        if host_op_keys.get_cloned(hash) is .Some(key) {
+            let hit = if cache.get_cloned(hash) is .Some(cached) { cached } else {
+                let computed = unit_has_vm_host_op(mut ctx, hash, key)?
+                cache.insert(hash, computed)
+                computed
+            }
+            if hit { return true }
+        }
+        for child in node.callees {
+            if !runtime.contains(child) && !is_guarded_park_timeout_edge(node.id, child, nodes) { work.push(child) }
+        }
+    }
+    false
+}
+
+/// Per-root VM and fiber flags for linked test cases. `host_op_keys` holds only
+/// `UNIT_FLAG_PROCESS` units, so trusted `std` `UNIT_FLAG_RUN_DEPENDENT` helpers such as
+/// `std.sort` and `std.slice` that guard raw pointer ops behind `std.perf.steps() == 0` are never
+/// rejected here. Audited `AUDITED_VM_HOST_OP_SYMS` (`is_audited_vm_host_op_helper`) bypass the
+/// intra-procedural body check while their callees remain traversed.
+fn linked_vm_flags_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, target: CloseTarget, roots: Vec<blood.Hash>, want_vm_safe: Vec<bool>, extra: Map<blood.Hash, Vec<blood.Hash>>) -> Vec<VmCaseFlags> fails { blood_core.ReadFault } {
+    if want_vm_safe.len() != roots.len() { fail blood_core.ReadFault.Inconsistent }
+    let has_fiber = for row in units { if fiber_hook(row.id) { break true } } else { false }
+    let has_tape = for w in want_vm_safe { if w { break true } } else { false }
+    if !has_fiber && !has_tape {
+        return Vec.filled(roots.len(), VmCaseFlags {})
     }
     let runtime = Set.with_capacity<blood.Hash>(target.runtime.len())
-    for rt in target.runtime { let _ = runtime.insert(close_identity(rt.id)) }
+    let host_runtime = Set.new<blood.Hash>()
+    for rt in target.runtime {
+        let h = close_identity(rt.id)
+        let _ = runtime.insert(h)
+        if is_host_runtime_root(rt.name) { let _ = host_runtime.insert(h) }
+    }
     let nodes = Map.with_capacity<blood.Hash, FiberNode>(units.len())
+    let host_op_keys = Map.new<blood.Hash, DevKey>()
     for row in units {
         let summary = summaries.get_view(close_node(row.key)) ?? fail blood_core.ReadFault.Inconsistent
         let ccall = summary.flags.bits & UNIT_FLAG_CCALL != 0
@@ -1511,13 +1760,31 @@ fn linked_fibers_many<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, summa
             for h in extra.values[ei] { callees.push(h) }
         }
         nodes.insert(row.memo, FiberNode { id: row.id, ccall, callees })
+        if has_tape && !ccall && (summary.flags.bits & UNIT_FLAG_PROCESS) != 0u8 &&
+            !runtime.contains(row.memo) && !(row.id is .Symbol { sym } && (is_vm_safe_boundary(sym) || is_audited_vm_host_op_helper(sym))) {
+            host_op_keys.insert(row.memo, row.key)
+        }
     }
-    [fiber_case(memo, nodes, runtime) for memo in roots]
+    let out: Vec<VmCaseFlags> = Vec.with_capacity(roots.len())
+    let host_op_cache = Map.new<blood.Hash, bool>()
+    for k in 0..roots.len() {
+        if has_fiber || want_vm_safe[k] {
+            let flags = vm_case_flags(roots[k], nodes, runtime, host_runtime)
+            if want_vm_safe[k] && flags.vm_safe && !host_op_keys.is_empty() && root_reaches_vm_host_op(mut ctx, roots[k], nodes, runtime, host_op_keys, mut host_op_cache)? {
+                flags.vm_safe = false
+            }
+            out.push(flags)
+        } else {
+            out.push(VmCaseFlags {})
+        }
+    }
+    out
 }
 
-fn linked_fibers<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, target: CloseTarget, extra: Map<blood.Hash, Vec<blood.Hash>>) -> bool fails { blood_core.ReadFault } {
-    let flags = linked_fibers_many(mut ctx, units, summaries, target, [units[0].memo], extra)?
-    flags.len() > 0 && flags[0]
+fn linked_vm_flags<R: blood_core.Reads>(mut ctx: R, units: Vec<DevRow>, summaries: Map<CloseNode, UnitSummary>, target: CloseTarget, has_tape: bool, extra: Map<blood.Hash, Vec<blood.Hash>>) -> VmCaseFlags fails { blood_core.ReadFault } {
+    if units.len() == 0 { return VmCaseFlags {} }
+    let flags = linked_vm_flags_many(mut ctx, units, summaries, target, [units[0].memo], [has_tape], extra)?
+    if flags.len() > 0 { flags[0] } else { VmCaseFlags {} }
 }
 
 /// Per-test `process` bit matching singleton `link_reads_process` over `graph` (which already
@@ -1783,7 +2050,12 @@ fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core.DefI
     }
     let rt_digest = test_cone_digest(rt_keys, [])
     let memos: Vec<blood.Hash> = [close_identity(id) for id in g_ids]
-    let fibers = linked_fibers_many(mut ctx, units, summaries, target, memos, extra_edges)?
+    let want_vm_safe: Vec<bool> = Vec.with_capacity(g_ids.len())
+    for id in g_ids {
+        let p = plans.get_view(id) ?? fail blood_core.ReadFault.Inconsistent
+        want_vm_safe.push(p.has_tape)
+    }
+    let vm_flags = linked_vm_flags_many(mut ctx, units, summaries, target, memos, want_vm_safe, extra_edges)?
     let cones: Vec<TestConeSpec> = Vec.with_capacity(g_ids.len())
     let cases: Vec<TestCasePlanRow> = Vec.with_capacity(g_ids.len())
     let rows: Vec<TestManifestRow> = Vec.with_capacity(g_ids.len())
@@ -1792,7 +2064,8 @@ fn cohort_eval_group<R: blood_core.Reads>(mut ctx: R, g_ids: Vec<blood_core.DefI
         let lin = g_lins[k]
         if raw_cones[k].test_def != lin { fail blood_core.ReadFault.Inconsistent }
         let plan = plans.get_cloned(id) ?? fail blood_core.ReadFault.Inconsistent
-        plan.uses_fibers = fibers[k]
+        plan.uses_fibers = vm_flags[k].uses_fibers
+        plan.vm_safe = plan.has_tape && vm_flags[k].vm_safe
         let k_rt_digest = if g_split_rt[k].len() == 0 { rt_digest } else {
             let k_nodes = rt_nodes.clone()
             k_nodes.reserve(g_split_rt[k].len())
@@ -2292,7 +2565,9 @@ fn stage_link_with_budget<R: blood_core.Reads + FrontReads>(mut ctx: R, product:
         if cases.len() != 1 || cones.len() != 1 { fail blood_core.ReadFault.Inconsistent }
         let anchors: Vec<blood_core.DefId> = if primary_member is .Some(m) { [m] } else { [] }
         let extra_edges = close_extra_memo_edges(anchors, [user_extra])
-        cases[0].plan.uses_fibers = linked_fibers(mut ctx, units, summaries, target, extra_edges)?
+        let vm_flags = linked_vm_flags(mut ctx, units, summaries, target, cases[0].plan.has_tape, extra_edges)?
+        cases[0].plan.uses_fibers = vm_flags.uses_fibers
+        cases[0].plan.vm_safe = cases[0].plan.has_tape && vm_flags.vm_safe
         // Include private helpers and constants, even for an implicit runtime call.
         let runtime: Vec<CloseNode> = [.Member { def: as_lineage(rt.id) } for rt in target.runtime]
         let runtime_reach = close_reach(runtime, summaries)
