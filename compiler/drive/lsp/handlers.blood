@@ -47,6 +47,7 @@ priv fn lsp_clear_index(mut be: LspBackend) {
     be.defs = []
     be.defs_by_path = Map.new()
     be.snapshots = blood.lsp.SnapshotStore.new()
+    be.nav_by_uri = Map.new()
     be.uri_by_rel = Map.new()
     be.has_indexed = false
 }
@@ -400,6 +401,139 @@ priv fn lsp_def_location(
     .Some(blood.lsp.Location { uri, range })
 }
 
+/// Maps a half-open `ByteSpan` recorded in `snap_text` forward into `live_text` using their
+/// longest common byte prefix and suffix (preserving unchanged prefix spans and shifting
+/// unchanged suffix spans by the edit delta).
+priv fn lsp_map_span_to_live(snap_text: str, live_text: str, span: blood.lsp.ByteSpan) -> blood.lsp.ByteSpan {
+    let snap_len = snap_text.len()
+    let live_len = live_text.len()
+    let min_len = if snap_len < live_len { snap_len } else { live_len }
+    let pref: u64 = 0u64
+    while pref < min_len && snap_text.byte(pref) == live_text.byte(pref) {
+        pref += 1u64
+    }
+    let rem_snap = snap_len - pref
+    let rem_live = live_len - pref
+    let max_suff = if rem_snap < rem_live { rem_snap } else { rem_live }
+    let suff: u64 = 0u64
+    while suff < max_suff && snap_text.byte(snap_len - 1u64 - suff) == live_text.byte(live_len - 1u64 - suff) {
+        suff += 1u64
+    }
+    let suff_start = snap_len - suff
+    if span.hi <= pref {
+        return span
+    }
+    if suff > 0u64 && span.lo >= suff_start {
+        let new_lo = live_text.floor_char_boundary(live_len - (snap_len - span.lo))
+        let new_hi = live_text.floor_char_boundary(live_len - (snap_len - span.hi))
+        return blood.lsp.ByteSpan.new(new_lo, if new_hi >= new_lo { new_hi } else { new_lo })
+    }
+    let new_lo = blood.lsp.map_offset_to_old(live_text, snap_text, span.lo)
+    let new_hi = blood.lsp.map_offset_to_old(live_text, snap_text, span.hi)
+    blood.lsp.ByteSpan.new(new_lo, if new_hi >= new_lo { new_hi } else { new_lo })
+}
+
+/// Converts a same-document `snap`-relative `ByteSpan` to a `Location`, mapping it forward to
+/// `doc` when serving from a last-good fallback snapshot after an unindexed edit.
+priv fn lsp_same_doc_location(
+    encoding: blood.lsp.PositionEncoding,
+    snap: blood.lsp.DocSnapshot,
+    doc: blood.lsp.OpenDoc,
+    span: blood.lsp.ByteSpan,
+) -> blood.lsp.Location {
+    let range = if snap.text == doc.text {
+        span.to_range(snap.line_index, snap.text, encoding)
+    } else {
+        let live_span = lsp_map_span_to_live(snap.text, doc.text, span)
+        live_span.to_range(doc.index, doc.text, encoding)
+    }
+    blood.lsp.Location { uri: snap.uri.clone(), range }
+}
+
+priv fn lsp_def_location_for_doc(
+    be: LspBackend,
+    snap: blood.lsp.DocSnapshot,
+    doc: blood.lsp.OpenDoc,
+    target: LspDefInfo,
+    mut cache: Map<str, (str, blood.lsp.LineIndex)>,
+) -> Option<blood.lsp.Location> needs { std.sys.Fs } {
+    if target.is_upstream_std || !target.has_span || target.path.len() == 0u64 { return .None }
+    let uri = lsp_uri_for_rel(be, be.uri_by_rel, target.path) ?? return .None
+    if uri == snap.uri {
+        return .Some(lsp_same_doc_location(be.encoding, snap, doc, target.selection_span))
+    }
+    lsp_def_location(be, target, mut cache)
+}
+
+priv fn lsp_nav_location(
+    be: LspBackend,
+    snap: blood.lsp.DocSnapshot,
+    doc: blood.lsp.OpenDoc,
+    target: LspNavTarget,
+    mut cache: Map<str, (str, blood.lsp.LineIndex)>,
+) -> Option<blood.lsp.Location> needs { std.sys.Fs } {
+    match target {
+        .Def { def_index } => if def_index < be.defs.len() {
+            lsp_def_location_for_doc(be, snap, doc, be.defs[def_index], mut cache)
+        } else {
+            .None
+        }
+        .Local { span } => .Some(lsp_same_doc_location(be.encoding, snap, doc, span))
+    }
+}
+
+priv fn lsp_resolve_definition(
+    be: LspBackend,
+    doc: blood.lsp.OpenDoc,
+    byte_offset: u64,
+) -> Option<blood.lsp.Location> needs { std.sys.Fs } {
+    let snap = be.snapshots.get_cloned(doc.uri) ?? return .None
+    let query_off = if snap.text == doc.text {
+        byte_offset
+    } else {
+        blood.lsp.map_offset_to_old(snap.text, doc.text, byte_offset)
+    }
+    let expr_hit: Option<(blood.lsp.ByteSpan, u64)> = match snap.index.lookup(query_off) {
+        .Some(hit) => if hit.def_index < be.defs.len() {
+            match lsp_resolve_target(be, hit, false) {
+                .Some(ti) => .Some((hit.span, ti))
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        .None => .None
+    }
+    let nav_hit: Option<LspNavSpan> = match be.nav_by_uri.get_view_str(doc.uri) {
+        .Some(nav) => lsp_doc_nav_lookup(nav, query_off)
+        .None => .None
+    }
+    let mut_cache: Map<str, (str, blood.lsp.LineIndex)> = Map.new()
+    match (expr_hit, nav_hit) {
+        (.Some((esp, ti)), .Some(nh)) => {
+            // Prefer the tighter navigation span (for example `Item` inside `foo<Item>(x)` or
+            // `Option<Item>.Some(x)`, or a lexical local inside a larger expression), falling back
+            // to the other candidate when the primary target has no navigable file location.
+            let prefer_nav = nh.span.len() < esp.len()
+                || (nh.span.len() == esp.len() && nh.target is .Local)
+            if prefer_nav {
+                match lsp_nav_location(be, snap, doc, nh.target, mut mut_cache) {
+                    .Some(loc) => .Some(loc)
+                    .None => lsp_def_location_for_doc(be, snap, doc, be.defs[ti], mut mut_cache)
+                }
+            } else {
+                match lsp_def_location_for_doc(be, snap, doc, be.defs[ti], mut mut_cache) {
+                    .Some(loc) => .Some(loc)
+                    .None => lsp_nav_location(be, snap, doc, nh.target, mut mut_cache)
+                }
+            }
+        }
+        (.None, .Some(nh)) => lsp_nav_location(be, snap, doc, nh.target, mut mut_cache)
+        (.Some((_, ti)), .None) => lsp_def_location_for_doc(be, snap, doc, be.defs[ti], mut mut_cache)
+        (.None, .None) => .None
+    }
+}
+
 priv fn lsp_handle_initialize(mut be: LspBackend, root_uri: Option<str>, root_path: Option<str>, encoding: blood.lsp.PositionEncoding) needs { std.os.Libc, std.sys.Fs } {
     be.encoding = encoding
     let cwd = blood.drive_core.call_cwd() ?? "/"
@@ -449,6 +583,7 @@ priv fn lsp_backend_handle(
         .DidClose { uri } => {
             let _ = be.open_docs.remove(uri)
             let _ = be.snapshots.remove(uri)
+            let _ = be.nav_by_uri.remove(uri)
             if lsp_rel_path(be.cfg.root, uri) is .Some(rel) {
                 if be.uri_by_rel.get_view_str(rel) is .Some(mapped) && mapped == uri {
                     let _ = be.uri_by_rel.remove(rel)
@@ -488,16 +623,7 @@ priv fn lsp_backend_handle(
             let result: Option<blood.lsp.Location> = if !be.has_indexed {
                 .None
             } else {
-                match lsp_lookup_doc(be, doc, byte_offset) {
-                    .Some((_, hit)) => match lsp_resolve_target(be, hit, false) {
-                        .Some(ti) => {
-                            let mut_cache: Map<str, (str, blood.lsp.LineIndex)> = Map.new()
-                            lsp_def_location(be, be.defs[ti], mut mut_cache)
-                        }
-                        .None => .None
-                    }
-                    .None => .None
-                }
+                lsp_resolve_definition(be, doc, byte_offset)
             }
             .Definition { id, result, token }
         }
