@@ -99,9 +99,10 @@ streams, non-keyframe packets carry forward per-slice adaptive range-coder or
 Golomb-Rice VLC states across frames (RFC 9043 §§4.5–4.8), with aggregate
 retained state capped at 64 MiB (checked before allocation; larger streams
 return `Error.Unsupported`, and keyframes release mismatched slot buffers before
-allocating replacements so rotating large tables cannot exceed the cap). Non-keyframes before the first keyframe, with a
-changed slice count, changed slice geometry (RFC 9043 §5), or larger
-quantization table context count, or after `reset()` return `Error.Malformed`.
+allocating replacements so rotating large tables cannot exceed the cap).
+Non-keyframes before the first keyframe, with a changed slice count, changed
+slice geometry (RFC 9043 §5), or larger quantization table context count, or
+after `reset()` return `Error.Malformed`.
 `Error.InvalidBuffer` leaves `pixels` and retained state untouched; any other
 packet error on an `intra = 0` stream clears `pixels` and invalidates retained
 state until the next valid keyframe so dropping a damaged packet cannot decode
