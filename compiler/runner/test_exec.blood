@@ -425,7 +425,8 @@ pub fn test_child_env(tier: blood.query.TestTier, case_dir: str) -> Vec<str> nee
 /// the real CLI; a cacheable tier's scrubbed env never carries it, so its verdict stays hermetic.
 priv fn test_host_env() -> Vec<str> needs { std.os.Libc } {
     let inherited = provide { std.sys.ProcSys } { std.sys.inherited_env() }
-    let env: Vec<str> = [e.clone() for e in inherited if !e.starts_with("BLOOD_DEV_TEST_HOST=")]
+    let os = host_child_env_os()
+    let env: Vec<str> = [e.clone() for e in inherited if !e.starts_with("BLOOD_DEV_TEST_HOST=") && env_entry_match_eq(e, compiler.TEST_DONE_ENV, os) is .None]
     let own = std.os.self_path() ?? return env
     env.push("BLOOD_DEV_TEST_HOST=$own")
     env
@@ -636,19 +637,191 @@ priv fn test_run_capture_leased(cmds: Vec<std.sys.Command>, jobs: u64) -> Vec<st
     provide { std.sys.SystemProcess } { std.sys.run_capture_batch(cmds, held.width)? }
 }
 
+/// Whether a native test child emitted its per-invocation completion record before exiting.
+@derive(Copy, Eq)
+pub enum TestCompletion { Returned, Missing }
+
+/// Diagnostic emitted when a native test child exits with status `0` without returning from `main`.
+pub const TEST_EARLY_EXIT_MSG: str = "test process exited with status 0 before returning"
+
+priv struct CapturedCase {
+    output: std.sys.Output
+    completion: TestCompletion
+}
+
+priv fn fresh_test_done_token(slot: u64) -> str {
+    let raw: [u8; 40] = [0u8; 40]
+    std.bytes.store_u64_le_slice(mut raw, 0u64, slot)
+    std.bytes.store_u64_le_slice(mut raw, 8u64, std.rt.monotonic_ns())
+    std.bytes.store_u64_le_slice(mut raw, 16u64, std.rt.wall_ns().to_u64())
+    std.bytes.store_u64_le_slice(mut raw, 24u64, std.rt.temp_nonce(0i32, "test-done-0"))
+    std.bytes.store_u64_le_slice(mut raw, 32u64, std.rt.temp_nonce(0i32, "test-done-1"))
+    let hasher = std.hash.Blake3.derive_key("blood.runner.test-done.v1")
+    hasher.update(raw)
+    let digest = hasher.finish()
+    let half: [u8] = digest[0u64..16u64]
+    std.enc.hex_str(half)
+}
+
+priv fn path_has_dot_or_nul(path: str) -> bool {
+    let n = path.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (path.byte(i) == '/' || path.byte(i) == '\\') { i += 1u64 }
+        let start = i
+        while i < n && path.byte(i) != '/' && path.byte(i) != '\\' {
+            if path.byte(i) == 0u8 { return true }
+            i += 1u64
+        }
+        let seg_len = i - start
+        if seg_len == 1u64 && path.byte(start) == '.' { return true }
+        if seg_len == 2u64 && path.byte(start) == '.' && path.byte(start + 1u64) == '.' { return true }
+    }
+    false
+}
+
+/// Normalize `raw_batch_dir` into the child-facing `done` directory path for `os`.
+/// On Windows, anchors relative paths against `cwd`, folds `.`/`..` and separators via
+/// `std.path.normalize_in(.Windows, ...)`, requires a fully qualified drive or UNC path
+/// (or verbatim drive/UNC without `/` or `.`/`..` segments), rejects embedded NULs and device
+/// paths, and formats via `blood.dev.win_verbatim_path` so child `CreateFileW` handles paths
+/// at or past `MAX_PATH` (`>= 248`/`260` UTF-16 units) and UNC shares identically to `std.sys.Fs`.
+priv fn test_done_dir_for(raw_batch_dir: str, cwd: str, os: ChildEnvOs) -> Option<str> {
+    if raw_batch_dir == "" { return .None }
+    match os {
+        ChildEnvOs.Posix => {
+            let abs = abs_against(raw_batch_dir, cwd)
+            if abs.len() == 0u64 || abs.byte(0u64) != '/' || std.text.find_byte_in(abs, 0u64, abs.len(), 0u8) < abs.len() {
+                return .None
+            }
+            .Some(if abs.ends_with("/") { "${abs}done" } else { "${abs}/done" })
+        }
+        ChildEnvOs.Windows => {
+            if std.text.find_byte_in(raw_batch_dir, 0u64, raw_batch_dir.len(), 0u8) < raw_batch_dir.len() {
+                return .None
+            }
+            let raw_wp = std.path.parse_win_prefix(raw_batch_dir)
+            let anchored = match raw_wp.kind {
+                .Relative => if cwd == "" { return .None } else { std.path.join_in(std.path.PathFlavor.Windows, cwd, raw_batch_dir) }
+                .Rooted | .DriveRel => return .None
+                _ => raw_batch_dir.clone()
+            }
+            let norm = std.path.normalize_in(std.path.PathFlavor.Windows, anchored)
+            let wp = std.path.parse_win_prefix(norm)
+            let kind_ok = match wp.kind {
+                .DriveAbs | .Unc | .VerbatimDrive | .VerbatimUnc => std.path.is_fully_qualified_win(norm)
+                .Relative | .Rooted | .DriveRel | .Verbatim | .Device => false
+            }
+            if !kind_ok { return .None }
+            if std.path.win_kind_seps_literal(wp.kind) && std.text.find_byte_in(norm, 0u64, norm.len(), '/') < norm.len() {
+                return .None
+            }
+            if path_has_dot_or_nul(norm) { return .None }
+            let verb = blood.dev.win_verbatim_path(norm)
+            .Some(if verb.ends_with("\\") { "${verb}done" } else { "${verb}\\done" })
+        }
+    }
+}
+
+priv fn ensure_test_done_dir(cwd: str, scratch_prefix: str, mut batch_dir: str) -> Option<str> needs { std.os.Libc } {
+    if batch_dir == "" {
+        let created = (try blood.drive_core.scratch_work_dir(scratch_prefix)).ok() ?? return .None
+        batch_dir = abs_against(created, cwd)
+    } else if !blood.drive_core.path_is_abs(batch_dir) {
+        batch_dir = abs_against(batch_dir, cwd)
+    }
+    let done_dir = test_done_dir_for(batch_dir, cwd, host_child_env_os()) ?? return .None
+    let mk_ok = try { std.os.mkdir(done_dir, 448u32)?; true } catch {
+        std.os.Errno { code } => if code == std.os.EEXIST {
+            let st = (try std.os.lstat(done_dir)).ok() ?? return .None
+            std.sys.stat_meta(st).kind is std.sys.FileKind.Dir
+        } else { false }
+    }
+    if !mk_ok { return .None }
+    .Some(done_dir)
+}
+
+/// Remove every non-empty sentinel path in `paths`, ignoring missing entries.
+pub fn cleanup_test_done_paths(paths: Vec<str>) needs { std.os.Libc } {
+    for p in paths {
+        if p != "" { std.os.unlink_quiet(p) }
+    }
+}
+
+/// Attach a fresh per-invocation out-of-band sentinel path (`compiler.TEST_DONE_ENV`) inside the
+/// private scratch directory `batch_dir/done` (lazily created under `scratch_prefix` if empty) to
+/// every command in `cmds`, stripping any inherited entry first. Returns the sentinel paths in
+/// command order, or `.None` if the private directory cannot be prepared (fail closed).
+pub fn arm_native_test_cmds(mut cmds: Vec<std.sys.Command>, cwd: str, scratch_prefix: str, mut batch_dir: str) -> Option<Vec<str>> needs { std.os.Libc } {
+    if cmds.len() == 0u64 { return .Some([]) }
+    let done_dir = ensure_test_done_dir(cwd, scratch_prefix, mut batch_dir) ?? return .None
+    let os = host_child_env_os()
+    let sep = if os is .Windows { "\\" } else { "/" }
+    let paths: Vec<str> = Vec.with_capacity(cmds.len())
+    for i in 0u64..cmds.len() {
+        let token = fresh_test_done_token(i)
+        let path = "${done_dir}${sep}${token}"
+        std.os.unlink_quiet(path)
+        let env: Vec<str> = match cmds[i].env {
+            .Some(existing) => existing.clone()
+            .None => provide { std.sys.ProcSys } { std.sys.inherited_env() }
+        }
+        env.retain(|e: str| -> bool { env_entry_match_eq(e, compiler.TEST_DONE_ENV, os) is .None })
+        env.push("${compiler.TEST_DONE_ENV}=${path}")
+        cmds[i].env = .Some(env)
+        paths.push(path)
+    }
+    .Some(paths)
+}
+
+/// Verify and remove the exclusive completion sentinel file at `path`. Returns `.Returned` iff
+/// `path` is a regular non-symlink file holding the exact `compiler.TEST_DONE_MAGIC` payload.
+/// Always unlinks `path` before returning.
+pub fn consume_test_done_file(path: str) -> TestCompletion needs { std.os.Libc } {
+    if path == "" { return .Missing }
+    defer std.os.unlink_quiet(path)
+    let want = std.bytes.of_str(compiler.TEST_DONE_MAGIC)
+    let raw = provide { std.sys.SystemFs } {
+        (try std.sys.Fs.read_regular_bounded_nofollow(path, want.len() + 1u64)).ok()
+    } ?? return .Missing
+    if std.bytes.eq(raw.view_of(), want.view_of()) { .Returned } else { .Missing }
+}
+
+priv fn consume_test_done_paths(paths: Vec<str>) -> Vec<TestCompletion> needs { std.os.Libc } {
+    let out: Vec<TestCompletion> = Vec.with_capacity(paths.len())
+    for p in paths { out.push(consume_test_done_file(p)) }
+    out
+}
+
+priv fn captured_cases_from(outputs: Vec<std.sys.Output>, completions: Vec<TestCompletion>) -> Vec<CapturedCase> {
+    let out: Vec<CapturedCase> = Vec.with_capacity(outputs.len())
+    for i in 0u64..outputs.len() {
+        let completion = if i < completions.len() { completions[i] } else { TestCompletion.Missing }
+        out.push(CapturedCase { output: outputs[i].clone(), completion })
+    }
+    out
+}
+
 /// Run `cmds` through an optional JIT worker or `run_capture_batch` with explicit per-case JIT
 /// requirement (`require`): a host/FFI signed snapshot is not a JIT decline, so it passes `false`.
-priv fn native_window_req(names: Vec<str>, plans: Vec<NativeSpecExecPlan>, cmds: Vec<std.sys.Command>, jobs: u64, jit: Option<TestJit>, require: bool) -> Vec<std.sys.Output> needs { std.os.Libc } {
+priv fn native_window_req(names: Vec<str>, plans: Vec<NativeSpecExecPlan>, cmds: Vec<std.sys.Command>, jobs: u64, jit: Option<TestJit>, require: bool, cwd: str, mut batch_dir: str) -> Vec<CapturedCase> needs { std.os.Libc } {
     if cmds.len() == 0 { return [] }
+    if require && jit is .None {
+        let _ = try std.os.eprint("ARM64 test worker unavailable before execution\n")
+        return []
+    }
+    let armed = cmds.clone()
+    let done_paths = arm_native_test_cmds(mut armed, cwd, "b2-test", mut batch_dir) ?? return []
+    defer cleanup_test_done_paths(done_paths)
     let raw: Vec<std.sys.BytesOutput> = []
     let worker = false
     let entered: Vec<bool> = []
     let t0 = std.rt.monotonic_ns()
     if jit is .Some(.X64(image)) {
         let seen = {
-            let held = test_acquire_jobserver_lease(test_clamped_width(cmds.len(), jobs))
+            let held = test_acquire_jobserver_lease(test_clamped_width(armed.len(), jobs))
             defer test_lease_release(mut held)
-            try { blood.dev_x64.run_worker(image, cmds, held.width)? } catch {
+            try { blood.dev_x64.run_worker(image, armed, held.width)? } catch {
                 blood.dev.Fallback { reason } => { let _ = try std.os.eprint("x64 test worker: $reason\n"); return [] }
             }
         }
@@ -665,17 +838,17 @@ priv fn native_window_req(names: Vec<str>, plans: Vec<NativeSpecExecPlan>, cmds:
         }
         raw = reply.outputs
     } else if jit is .Some(.Arm64(image)) {
-        let any_host = batch_has_host(cmds)
+        let any_host = batch_has_host(armed)
         if any_host && require {
             let _ = try std.os.eprint("ARM64 worker requires isolated cases; host cases need signed execution\n")
             return []
         }
-        let isolated: Vec<std.sys.Command> = if any_host { [c.clone() for c in cmds if case_isolated(c)] } else { [] }
+        let isolated: Vec<std.sys.Command> = if any_host { [c.clone() for c in armed if case_isolated(c)] } else { [] }
         let answer = try {
             if !any_host {
-                let held = test_acquire_jobserver_lease(test_clamped_width(cmds.len(), jobs))
+                let held = test_acquire_jobserver_lease(test_clamped_width(armed.len(), jobs))
                 defer test_lease_release(mut held)
-                blood.dev_arm64.run_worker(image, cmds, held.width)?
+                blood.dev_arm64.run_worker(image, armed, held.width)?
             } else if isolated.len() > 0 {
                 let held = test_acquire_jobserver_lease(test_clamped_width(isolated.len(), jobs))
                 defer test_lease_release(mut held)
@@ -694,9 +867,9 @@ priv fn native_window_req(names: Vec<str>, plans: Vec<NativeSpecExecPlan>, cmds:
                 let _ = blood.drive_core.dev_stats_write_runner(path, line, false)
             }
             if any_host {
-                let host = [c.clone() for c in cmds if !case_isolated(c)]
+                let host = [c.clone() for c in armed if !case_isolated(c)]
                 let results = test_run_capture_leased(host, jobs) ?? return []
-                raw = merge_native_rows(cmds, reply.outputs.clone(), move results)
+                raw = merge_native_rows(armed, reply.outputs.clone(), move results)
             } else { raw = reply.outputs.clone() }
         }
     }
@@ -705,10 +878,11 @@ priv fn native_window_req(names: Vec<str>, plans: Vec<NativeSpecExecPlan>, cmds:
             let _ = try std.os.eprint("ARM64 test worker unavailable before execution\n")
             return []
         }
-        raw = test_run_capture_leased(cmds, jobs) ?? return []
+        raw = test_run_capture_leased(armed, jobs) ?? return []
     }
     if raw.len() != cmds.len() || !capture_native_rows(names, plans, cmds, raw, worker, entered) { return [] }
-    outputs_from_capture(raw) ?? []
+    let outputs = outputs_from_capture(raw) ?? return []
+    captured_cases_from(outputs, consume_test_done_paths(done_paths))
 }
 
 priv fn outputs_from_capture(raw: Vec<std.sys.BytesOutput>) -> Option<Vec<std.sys.Output>> {
@@ -869,10 +1043,28 @@ fn native_output_text(bytes: [u8]) -> str {
     }
 }
 
-pub fn c3_exit_outcome(o: std.sys.Output, bytes: [u8], elapsed_ms: u64, limit_ms: u64) -> blood.drive_core.TestOutcome {
+priv const TEST_EARLY_EXIT_MAX_BYTES: u64 = 512u64
+priv const TEST_EARLY_EXIT_KEEP_BYTES: u64 = 480u64
+
+priv fn bound_early_exit_message(bytes: [u8]) -> str {
+    if bytes.len == 0u64 { return TEST_EARLY_EXIT_MSG.clone() }
+    let sample_len = if bytes.len > TEST_EARLY_EXIT_MAX_BYTES { TEST_EARLY_EXIT_MAX_BYTES } else { bytes.len }
+    let text = native_output_text(bytes[0u64..sample_len])
+    if bytes.len <= TEST_EARLY_EXIT_MAX_BYTES && text.len <= TEST_EARLY_EXIT_MAX_BYTES {
+        return "${TEST_EARLY_EXIT_MSG}\n${text}"
+    }
+    let cut = if text.len > TEST_EARLY_EXIT_KEEP_BYTES { TEST_EARLY_EXIT_KEEP_BYTES } else { text.len }
+    while cut < text.len && cut > 0u64 && (text.byte(cut) & 192u8) == 128u8 { cut -= 1u64 }
+    "${TEST_EARLY_EXIT_MSG}\n${text[0u64..cut]}… (len ${bytes.len})"
+}
+
+pub fn c3_exit_outcome(o: std.sys.Output, bytes: [u8], elapsed_ms: u64, limit_ms: u64, completion: TestCompletion = TestCompletion.Missing) -> blood.drive_core.TestOutcome {
     if o.timed_out { return blood.drive_core.TestOutcome.Timeout { elapsed_ms: limit_ms, limit_ms } }
     let exit_code = match o.status {
-        .Code { code: 0 } => return blood.drive_core.TestOutcome.Pass { elapsed_ms, stdout: o.stdout.clone(), stderr: o.stderr.clone() }
+        .Code { code: 0 } => match completion {
+            .Returned => return blood.drive_core.TestOutcome.Pass { elapsed_ms, stdout: o.stdout.clone(), stderr: o.stderr.clone() }
+            .Missing => return blood.drive_core.TestOutcome.Fail { exit_code: 0u32, site: blood.drive_core.NO_TEST_SITE, elapsed_ms, message: bound_early_exit_message(bytes) }
+        }
         .Code { code } => code.to_u32()
         .Signal { number } => return blood.drive_core.TestOutcome.Crash { signal: number, message: native_output_text(bytes), elapsed_ms }
         .Unknown => 255u32
