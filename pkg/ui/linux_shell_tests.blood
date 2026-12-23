@@ -701,7 +701,7 @@ int main(void) {
     assert(blood_ui_poll(h, 0, &ev, 1) == 1 && ev.kind == 99);
     assert(blood_ui_unwatch_fd(w) && !blood_ui_unwatch_fd(w));
 
-    // Read a compositor callback even with queued input and persistent fd backlog.
+    // Queued input and a persistent fd backlog delay a compositor callback but never starve it.
     s.w_pt = s.h_pt = 100;
     s.frame_cb = wl_display_sync(s.wl_dpy);
     assert(s.frame_cb && wl_callback_add_listener(s.frame_cb, &frame_l, &s) == 0);
@@ -714,14 +714,14 @@ int main(void) {
     assert(blood_ui_post_event(h, 90, 0, 0, 0));
     bool repaint = false;
     for (int i = 0; i < 12; i++) {
-        assert(blood_ui_poll(h, 0, &ev, 1) == 1 && !s.frame_cb);
+        assert(blood_ui_poll(h, 0, &ev, 1) == 1);
         if (ev.kind == EV_RESIZE) repaint = true;
         if (ev.kind == 91 || ev.kind == 92) {
             assert(blood_ui_rearm_fd(ev.kind == 91 ? a : b));
             if (i < 5) assert(blood_ui_post_event(h, 90, 0, 0, 0));
         }
     }
-    assert(repaint && blood_ui_unwatch_fd(a) && blood_ui_unwatch_fd(b));
+    assert(repaint && !s.frame_cb && blood_ui_unwatch_fd(a) && blood_ui_unwatch_fd(b));
 
     // A wake-only watch consumes no event and stays disarmed with unread input.
     s.kind = UI_SURFACE_HEADLESS;
@@ -802,6 +802,205 @@ int main(void) {
     close(sv[1]);
     close(s.wake_fds[0]);
     close(s.wake_fds[1]);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "a Linux Wayland poll hands over a nearly full inbox before reading, so no compositor event is dropped" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
+#include <assert.h>
+#include <sys/socket.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
+
+static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .mu = PTHREAD_MUTEX_INITIALIZER };
+
+static void text_done(void *d, struct wl_callback *cb, uint32_t ch) {
+    (void)d;
+    wl_callback_destroy(cb);
+    push(&s, (HostEvent){ .kind = EV_TEXT, .b = (int32_t)ch, .t_ns = mono_ns() });
+}
+static const struct wl_callback_listener text_l = { .done = text_done };
+
+int main(void) {
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    s.wl_dpy = wl_display_connect_to_fd(sv[0]);
+    assert(s.wl_dpy && pipe(s.wake_fds) == 0 && fcntl(s.wake_fds[0], F_SETFL, O_NONBLOCK) == 0);
+    ui_shell_core_init(&s.core, true);
+    uint64_t h = ui_host_table_alloc(&g_shells, &s);
+    assert(h);
+
+    const uint64_t caps[] = { 1, 8, 254, 255, 256 };
+    for (unsigned c = 0; c < sizeof(caps) / sizeof(caps[0]); c++) {
+        for (int i = 0; i < 254; i++) assert(blood_ui_post_event(h, 90, 0, i, 0));
+        // Two text events arrive in one compositor batch while one slot is free.
+        uint32_t batch[6];
+        for (uint32_t i = 0; i < 2; i++) {
+            struct wl_callback *cb = wl_display_sync(s.wl_dpy);
+            assert(cb && wl_callback_add_listener(cb, &text_l, NULL) == 0);
+            batch[i * 3] = wl_proxy_get_id((struct wl_proxy *)cb);
+            batch[i * 3 + 1] = 12u << 16;
+            batch[i * 3 + 2] = 'a' + i;
+        }
+        assert(write(sv[1], batch, sizeof(batch)) == sizeof(batch));
+        HostEvent ev[256];
+        uint64_t got = 0;
+        for (int turn = 0; turn < 300 && got < 256; turn++) {
+            uint64_t n = blood_ui_poll(h, 0, ev, caps[c]);
+            assert(n <= caps[c]);
+            for (uint64_t i = 0; i < n; i++, got++) {
+                if (got < 254) assert(ev[i].kind == 90 && ev[i].a == (int32_t)got);
+                else assert(ev[i].kind == EV_TEXT && ev[i].b == (int32_t)('a' + got - 254));
+            }
+        }
+        assert(got == 256 && !blood_ui_poll(h, 0, ev, 256));
+    }
+
+    assert(ui_host_table_release(&g_shells, h, NULL) == &s);
+    wl_display_disconnect(s.wl_dpy);
+    close(sv[1]);
+    close(s.wake_fds[0]);
+    close(s.wake_fds[1]);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "Linux fd watches can be registered, rearmed and cancelled while a poll is blocked, even when the fd number is reused" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <poll.h>
+#include <semaphore.h>
+#include <stdatomic.h>
+
+// Holds a finished poll before the shell looks at its result, while another thread swaps the watch.
+static sem_t poll_done, poll_resume;
+static atomic_bool hold;
+static int probe_poll(struct pollfd *fds, nfds_t n, int timeout) {
+    int rc = poll(fds, n, timeout);
+    if (atomic_exchange(&hold, false)) {
+        sem_post(&poll_done);
+        while (sem_wait(&poll_resume) != 0) {}
+    }
+    return rc;
+}
+#define poll(fds, n, timeout) probe_poll(fds, n, timeout)
+#include "pkg/ui/linux/shell_linux.c"
+#include <sys/socket.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
+
+static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .mu = PTHREAD_MUTEX_INITIALIZER };
+static uint64_t h, watch, changed_ns;
+static int p[2], q[2];
+
+static void await_blocked_poll(void) {
+    struct timespec tick = { .tv_nsec = 1000000 };
+    for (;;) {
+        pthread_mutex_lock(&g_fd_mu);
+        bool waiting = s.fd_waiting;
+        pthread_mutex_unlock(&g_fd_mu);
+        if (waiting) break;
+        nanosleep(&tick, NULL);
+    }
+    tick.tv_nsec = 20000000;
+    nanosleep(&tick, NULL);
+}
+
+static void *do_register(void *arg) {
+    (void)arg;
+    await_blocked_poll();
+    changed_ns = mono_ns();
+    watch = blood_ui_watch_fd(h, p[0], 91);
+    assert(watch);
+    return NULL;
+}
+
+static void *do_rearm(void *arg) {
+    (void)arg;
+    await_blocked_poll();
+    changed_ns = mono_ns();
+    assert(blood_ui_rearm_fd(watch));
+    return NULL;
+}
+
+static void *do_replace(void *arg) {
+    (void)arg;
+    await_blocked_poll();
+    assert(write(p[1], "b", 1) == 1);
+    while (sem_wait(&poll_done) != 0) {}
+    uint64_t old = watch;
+    int copy = g_fd_watches[(old & 0xffffu) - 1u].fd;
+    assert(blood_ui_unwatch_fd(old));
+    watch = blood_ui_watch_fd(h, q[0], 92);
+    assert(watch && watch != old && (watch & 0xffffu) == (old & 0xffffu));
+    assert(g_fd_watches[(watch & 0xffffu) - 1u].fd == copy);
+    assert(!blood_ui_rearm_fd(old) && !blood_ui_unwatch_fd(old));
+    sem_post(&poll_resume);
+    return NULL;
+}
+
+// The change itself wakes the poll, which may return empty before the next turn delivers.
+static HostEvent next_event(void *(*change)(void *)) {
+    HostEvent ev = { 0 };
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, change, NULL) == 0);
+    while (!blood_ui_poll(h, 2000, &ev, 1)) {}
+    uint64_t end = mono_ns();
+    pthread_join(thread, NULL);
+    assert(end < changed_ns + 1000000000u);
+    return ev;
+}
+
+int main(void) {
+    int sv[2];
+    char byte;
+    HostEvent ev;
+    assert(sem_init(&poll_done, 0, 0) == 0 && sem_init(&poll_resume, 0, 0) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(p) == 0 && pipe(q) == 0);
+    s.wl_dpy = wl_display_connect_to_fd(sv[0]);
+    assert(s.wl_dpy && pipe(s.wake_fds) == 0 && fcntl(s.wake_fds[0], F_SETFL, O_NONBLOCK) == 0);
+    ui_shell_core_init(&s.core, true);
+    h = ui_host_table_alloc(&g_shells, &s);
+    assert(h && write(p[1], "a", 1) == 1);
+
+    ev = next_event(do_register);
+    assert(ev.kind == 91 && ev.a == p[0]);
+    ev = next_event(do_rearm);
+    assert(ev.kind == 91 && ev.a == p[0]);
+
+    // The old fd is readable in the held snapshot; its replacement is empty and must stay armed.
+    assert(read(p[0], &byte, 1) == 1 && blood_ui_rearm_fd(watch));
+    pthread_t thread;
+    atomic_store(&hold, true);
+    assert(pthread_create(&thread, NULL, do_replace, NULL) == 0);
+    assert(!blood_ui_poll(h, 2000, &ev, 1));
+    pthread_join(thread, NULL);
+    assert(!blood_ui_poll(h, 0, &ev, 1));
+    assert(write(q[1], "c", 1) == 1);
+    assert(blood_ui_poll(h, 0, &ev, 1) == 1 && ev.kind == 92 && ev.a == q[0]);
+
+    assert(blood_ui_unwatch_fd(watch));
+    assert(ui_host_table_release(&g_shells, h, NULL) == &s);
+    wl_display_disconnect(s.wl_dpy);
+    close(sv[1]);
+    for (int i = 0; i < 2; i++) { close(p[i]); close(q[i]); close(s.wake_fds[i]); }
+    sem_destroy(&poll_done);
+    sem_destroy(&poll_resume);
     pthread_mutex_destroy(&s.mu);
     return 0;
 }

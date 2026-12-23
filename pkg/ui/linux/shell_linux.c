@@ -1018,12 +1018,19 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     bool is_dead = atomic_load_explicit(&s->dead, memory_order_acquire);
     bool repaint_ready = s->repaint_pending && !is_dead && ui_shell_core_is_visible(&s->core) && s->w_pt > 0u && s->h_pt > 0u;
     bool empty = s->head == s->tail && !s->quit_pending && !repaint_ready;
-    // With mixed FD and posted events the queue may never empty. Read the
-    // compositor without waiting whenever the inbox has room for input.
-    bool read_wayland = s->kind == UI_SURFACE_WAYLAND && (s->tail + 1u) % INBOX_CAP != s->head;
     bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead);
     pthread_mutex_unlock(&s->mu);
     if (drive_ticks && s->next_tick_ns == 0uLL) s->next_tick_ns = now;
+    // One compositor read can carry many events, and a full inbox drops them. Hand over
+    // queued input first, and leave the compositor alone until the inbox is empty.
+    uint64_t written = 0;
+    bool read_wayland = s->kind == UI_SURFACE_WAYLAND && empty;
+    if (s->kind == UI_SURFACE_WAYLAND && !empty) {
+        written = drain_events(s, host, ev_buf, ev_cap);
+        pthread_mutex_lock(&s->mu);
+        read_wayland = s->head == s->tail && !s->quit_pending;
+        pthread_mutex_unlock(&s->mu);
+    }
     if ((empty || read_wayland) && !ui_shell_core_is_closing(&s->core)) {
         int timeout = !empty ? 0 : (wait_ms > 2000u ? 2000 : (int)wait_ms);
         if (drive_ticks) {
@@ -1047,7 +1054,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     }
     if (!s->dead) {
         if (s->kind == UI_SURFACE_WAYLAND) {
-            wayland_dispatch_pending(s);
+            if (read_wayland) wayland_dispatch_pending(s);
         } else {
             pump_x11(s);
             if (xcb_connection_has_error(s->xcb)) shell_die(s);
@@ -1066,7 +1073,8 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         push(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
         s->next_tick_ns = now + TICK_NS;
     }
-    return drain_events(s, host, ev_buf, ev_cap);
+    if (written < ev_cap) written += drain_events(s, host, ev_buf + written, ev_cap - written);
+    return written;
 }
 
 // Lower `IconRun` entries into centered `TextRun`s (face 0) reusing per-shell scratch buffers.
