@@ -1,0 +1,685 @@
+/// Structural marker-trait satisfaction (`Copy`, `Clone`, `Discard`, `Storable`, `Portable`,
+/// `Shareable`) over reflected schema types and `World` definitions.
+namespace blood.eval;
+
+/// Maximum nominal nesting depth during structural marker-trait evaluation (matching `type_rule.blood`).
+priv const SCHEMA_MARKER_MAX_DEPTH: u64 = 128
+
+@derive(Eq, std.Hash, Copy)
+priv struct MarkerClearKey {
+    priv ty_id: u64,
+    priv tag: u8,
+}
+
+@derive(Copy)
+priv struct MarkerActiveFrame {
+    priv ty_id: u64,
+    priv tag: u8,
+    priv guards: u32,
+}
+
+priv struct MarkerScratch {
+    priv defs: Vec<blood.Hash>,
+    priv indices: Map<blood.Hash, u64>,
+    priv types: Vec<std.meta.TyNode>,
+    priv type_keys: Map<str, u64>,
+}
+
+priv struct MarkerWalk {
+    priv sc: MarkerScratch,
+    priv active: Vec<MarkerActiveFrame> = [],
+    priv cleared: Set<MarkerClearKey> = Set.new(),
+    priv has_closure_memo: Map<u64, bool> = Map.new(),
+    priv cycles: u64 = 0,
+    priv shared_cells: u64 = 0,
+}
+
+priv fn schema_origin_of(origin: [u8; 16]) -> blood.NominalOrigin {
+    let a: u64 = 0u64
+    let b: u64 = 0u64
+    for i in 0..8 {
+        a = a | (origin[i].to_u64() << (8 * i))
+        b = b | (origin[i + 8].to_u64() << (8 * i))
+    }
+    blood.NominalOrigin { a, b }
+}
+
+priv fn schema_trait_marker(w: World, trait_h: blood.Hash) -> Option<blood.MarkerTrait> {
+    let .Some(ti) = w.defs.index_of_opt(trait_h) else { return Option.None }
+    let blood.DefKind.Trait { origin, .. } = w.defs.values[ti].kind else { return Option.None }
+    blood.marker_trait_origin(schema_origin_of(origin))
+}
+
+priv fn schema_marker_tag(m: blood.MarkerTrait) -> u8 {
+    match m {
+        blood.MarkerTrait.Copy => 0u8
+        blood.MarkerTrait.Clone => 1u8
+        blood.MarkerTrait.Discard => 2u8
+        blood.MarkerTrait.Storable => 3u8
+        blood.MarkerTrait.Portable => 4u8
+        blood.MarkerTrait.Shareable => 5u8
+    }
+}
+
+/// Record declared bounds for foreign data-definition type parameters (`param@<hash>:<k>`)
+/// present in `s.types`, without granting implicit `Discard` (data headers allow linear types
+/// unless explicitly bounded) and with `own: false` so bare foreign parameters never enter
+/// the root `Schema.implemented` set.
+priv fn schema_collect_foreign_param_tys(w: World, s: SchemaBuild, mut ptys: Vec<ParamTy>, mut work: u64) fails { Gap } {
+    for h in s.defs {
+        if h == s.target { continue }
+        let .Some(di) = w.defs.index_of_opt(h) else { continue }
+        let d = w.defs.values[di]
+        let type_params: Vec<blood.TypeParam> = match d.kind {
+            blood.DefKind.Struct { type_params: tp, .. } => tp
+            blood.DefKind.Enum { type_params: tp, .. } => tp
+            _ => continue
+        }
+        if type_params.len() == 0 { continue }
+        let hex = hash_hex(h)
+        for k in 0..type_params.len() {
+            schema_impl_charge(mut work, 1u64)?
+            let .Some(ty) = s.type_keys.get_cloned("param@${hex}:$k") else { continue }
+            schema_impl_charge(mut work, type_params[k].bounds.len())?
+            let traits: Vec<blood.Hash> = []
+            for b in type_params[k].bounds {
+                if b.args.len() == 0 {
+                    let bh = world_ref(d, h, b.target)?
+                    if !traits.contains(bh) { traits.push(bh) }
+                }
+            }
+            ptys.push(ParamTy { ty, traits, discard: false, own: false })
+        }
+    }
+}
+
+priv fn schema_param_meets_marker(w: World, ptys: Vec<ParamTy>, ty_id: u64, need: blood.MarkerTrait, mut work: u64) -> bool fails { Gap } {
+    schema_impl_charge(mut work, ptys.len())?
+    for p in ptys {
+        if p.ty != ty_id { continue }
+        if need is blood.MarkerTrait.Discard && p.discard { return true }
+        schema_impl_charge(mut work, p.traits.len())?
+        for bh in p.traits {
+            if schema_trait_marker(w, bh) is Option.Some { value: m } && m.implies(need) {
+                return true
+            }
+        }
+        return false
+    }
+    false
+}
+
+priv fn schema_marker_scratch_new(s: SchemaBuild, stable: u64, mut work: u64) -> MarkerScratch fails { Gap } {
+    let defs = s.defs.clone()
+    let indices = s.indices.clone()
+    if indices.len() < defs.len() {
+        schema_impl_charge(mut work, defs.len())?
+        for i in 0..defs.len() {
+            if !indices.contains(defs[i]) { indices.insert(defs[i], i) }
+        }
+    }
+    let types = s.types.clone()
+    let type_keys = s.type_keys.clone()
+    schema_impl_charge(mut work, stable)?
+    for i in 0..stable {
+        if i >= types.len() { break }
+        let key: Option<str> = match types[i] {
+            std.meta.TyNode.Unit => Option.Some("unit")
+            std.meta.TyNode.Bool => Option.Some("bool")
+            std.meta.TyNode.Str => Option.Some("str")
+            std.meta.TyNode.Scalar { kind } => Option.Some("scalar:${blood.codec.WireOrdinal_for_scalar_tag(kind)}")
+            std.meta.TyNode.Simd { lane, width } => Option.Some("simd:${blood.codec.WireOrdinal_for_scalar_tag(lane)}:$width")
+            std.meta.TyNode.Text { form } => Option.Some("text:${blood.codec.WireOrdinal_for_text_form_tag(form)}")
+            std.meta.TyNode.Named { def, args } => {
+                schema_impl_charge(mut work, args.len())?
+                let k: str = "named:${def.id}"
+                for a in args { k.push(":${a.id}") }
+                Option.Some(k)
+            }
+            _ => Option.None
+        }
+        if key is Option.Some { value: k } && !type_keys.contains(k) {
+            type_keys.insert(k, i)
+        }
+    }
+    MarkerScratch { defs, indices, types, type_keys }
+}
+
+priv fn schema_marker_intern_def(mut sc: MarkerScratch, h: blood.Hash) -> std.meta.Def {
+    let id = sc.indices.get(h) ?? sc.defs.len()
+    if id == sc.defs.len() {
+        sc.defs.push(h)
+        sc.indices.insert(h, id)
+    }
+    std.meta.Def { id }
+}
+
+priv fn schema_marker_push_ty(mut sc: MarkerScratch, key: str, move node: std.meta.TyNode, mut work: u64) -> std.meta.Ty fails { Gap } {
+    schema_key_charge(key, mut work)?
+    if sc.type_keys.get_cloned(key) is Option.Some { value: id } {
+        return std.meta.Ty { id }
+    }
+    let id = sc.types.len()
+    sc.types.push(node)
+    sc.type_keys.insert(key.clone(), id)
+    std.meta.Ty { id }
+}
+
+/// Instantiate `t` from `d.types` (owned by `owner`) with `args` into `sc`, collapsing callable
+/// nodes whose parameter/return types never affect marker-trait satisfaction.
+priv fn schema_marker_inst(owner: blood.Hash, d: blood.Def, t: std.meta.Ty, args: Vec<std.meta.Ty>, mut sc: MarkerScratch, mut work: u64) -> Option<std.meta.Ty> fails { Gap } {
+    let active = Set.new<u64>()
+    let memo = Map.new<u64, std.meta.Ty>()
+    schema_marker_inst_at(owner, d, t, args, 0u64, mut active, mut memo, mut sc, mut work)?
+}
+
+priv fn schema_marker_inst_at(owner: blood.Hash, d: blood.Def, t: std.meta.Ty, args: Vec<std.meta.Ty>, depth: u64, mut active: Set<u64>, mut memo: Map<u64, std.meta.Ty>, mut sc: MarkerScratch, mut work: u64) -> Option<std.meta.Ty> fails { Gap } {
+    schema_impl_charge(mut work, 1u64)?
+    if depth >= SCHEMA_MARKER_MAX_DEPTH || t.id >= d.types.len() { return Option.None }
+    if memo.get_cloned(t.id) is Option.Some { value: hit } { return Option.Some(hit) }
+    if !active.insert(t.id) { return Option.None }
+    let next_d = depth + 1u64
+    let res: Option<std.meta.Ty> = match d.types[t.id] {
+        std.meta.TyNode.Param { index } => {
+            let k = index.to_u64()
+            if k < args.len() { Option.Some(args[k]) } else { Option.None }
+        }
+        std.meta.TyNode.Unit => Option.Some(schema_marker_push_ty(mut sc, "unit", std.meta.TyNode.Unit, mut work)?)
+        std.meta.TyNode.Bool => Option.Some(schema_marker_push_ty(mut sc, "bool", std.meta.TyNode.Bool, mut work)?)
+        std.meta.TyNode.Str => Option.Some(schema_marker_push_ty(mut sc, "str", std.meta.TyNode.Str, mut work)?)
+        std.meta.TyNode.Scalar { kind } => Option.Some(schema_marker_push_ty(mut sc, "scalar:${blood.codec.WireOrdinal_for_scalar_tag(kind)}", std.meta.TyNode.Scalar { kind }, mut work)?)
+        std.meta.TyNode.Simd { lane, width } => Option.Some(schema_marker_push_ty(mut sc, "simd:${blood.codec.WireOrdinal_for_scalar_tag(lane)}:$width", std.meta.TyNode.Simd { lane, width }, mut work)?)
+        std.meta.TyNode.Text { form } => Option.Some(schema_marker_push_ty(mut sc, "text:${blood.codec.WireOrdinal_for_text_form_tag(form)}", std.meta.TyNode.Text { form }, mut work)?)
+        std.meta.TyNode.Fn { .. } => {
+            let ft = std.meta.FnType { from: std.meta.FromClause { rows: [] }, params: [], ret: std.meta.Ty { id: 0 } }
+            Option.Some(schema_marker_push_ty(mut sc, "marker:fn", std.meta.TyNode.Fn { ty: ft }, mut work)?)
+        }
+        std.meta.TyNode.Closure { .. } | std.meta.TyNode.ClosureFrom { .. } => {
+            let ct = std.meta.ClosureType { params: [], ret: std.meta.Ty { id: 0 }, forwards_fails: false }
+            Option.Some(schema_marker_push_ty(mut sc, "marker:closure", std.meta.TyNode.Closure { ty: ct }, mut work)?)
+        }
+        std.meta.TyNode.Slice { elem } => match schema_marker_inst_at(owner, d, elem, args, next_d, mut active, mut memo, mut sc, mut work)? {
+            Option.Some { value: e } => Option.Some(schema_marker_push_ty(mut sc, "slice:${e.id}", std.meta.TyNode.Slice { elem: e }, mut work)?)
+            Option.None => Option.None
+        }
+        std.meta.TyNode.Array { len, elem } => match schema_marker_inst_at(owner, d, elem, args, next_d, mut active, mut memo, mut sc, mut work)? {
+            Option.Some { value: e } => Option.Some(schema_marker_push_ty(mut sc, "array:${len.to_u64()}:${e.id}", std.meta.TyNode.Array { len, elem: e }, mut work)?)
+            Option.None => Option.None
+        }
+        std.meta.TyNode.Buf { elem } => match schema_marker_inst_at(owner, d, elem, args, next_d, mut active, mut memo, mut sc, mut work)? {
+            Option.Some { value: e } => Option.Some(schema_marker_push_ty(mut sc, "buf:${e.id}", std.meta.TyNode.Buf { elem: e }, mut work)?)
+            Option.None => Option.None
+        }
+        std.meta.TyNode.View { elem } => match schema_marker_inst_at(owner, d, elem, args, next_d, mut active, mut memo, mut sc, mut work)? {
+            Option.Some { value: e } => Option.Some(schema_marker_push_ty(mut sc, "view:${e.id}", std.meta.TyNode.View { elem: e }, mut work)?)
+            Option.None => Option.None
+        }
+        std.meta.TyNode.Mut { elem } => match schema_marker_inst_at(owner, d, elem, args, next_d, mut active, mut memo, mut sc, mut work)? {
+            Option.Some { value: e } => Option.Some(schema_marker_push_ty(mut sc, "mut:${e.id}", std.meta.TyNode.Mut { elem: e }, mut work)?)
+            Option.None => Option.None
+        }
+        std.meta.TyNode.Tuple { items } => {
+            if items.len() == 0 {
+                Option.Some(schema_marker_push_ty(mut sc, "tuple", std.meta.TyNode.Tuple { items: [] }, mut work)?)
+            } else {
+                schema_impl_charge(mut work, items.len())?
+                let out: Vec<std.meta.Ty> = []
+                let key: str = "tuple"
+                let ok: bool = for it in items {
+                    match schema_marker_inst_at(owner, d, it, args, next_d, mut active, mut memo, mut sc, mut work)? {
+                        Option.Some { value: c } => { key.push(":${c.id}"); out.push(c) }
+                        Option.None => break false
+                    }
+                } else { true }
+                if ok { Option.Some(schema_marker_push_ty(mut sc, key, std.meta.TyNode.Tuple { items: out }, mut work)?) } else { Option.None }
+            }
+        }
+        std.meta.TyNode.Named { def, args: inner } => {
+            let generic = world_ref(d, owner, def)?
+            let handle = schema_marker_intern_def(mut sc, generic)
+            schema_impl_charge(mut work, inner.len())?
+            let out: Vec<std.meta.Ty> = []
+            let key: str = "named:${handle.id}"
+            let ok: bool = for a in inner {
+                match schema_marker_inst_at(owner, d, a, args, next_d, mut active, mut memo, mut sc, mut work)? {
+                    Option.Some { value: c } => { key.push(":${c.id}"); out.push(c) }
+                    Option.None => break false
+                }
+            } else { true }
+            if ok { Option.Some(schema_marker_push_ty(mut sc, key, std.meta.TyNode.Named { def: handle, args: out }, mut work)?) } else { Option.None }
+        }
+        std.meta.TyNode.Variant { target, variant } => {
+            let generic = world_ref(d, owner, target)?
+            let handle = schema_marker_intern_def(mut sc, generic)
+            let key: str = "variant:${handle.id}:${variant.len}:${variant}"
+            Option.Some(schema_marker_push_ty(mut sc, key, std.meta.TyNode.Variant { target: handle, variant: variant.clone() }, mut work)?)
+        }
+        _ => Option.Some(schema_marker_push_ty(mut sc, "other", std.meta.TyNode.Other, mut work)?)
+    }
+    let _ = active.remove(t.id)
+    if res is Option.Some { value: ty } { memo.insert(t.id, ty) }
+    res
+}
+
+/// Whether `t` inside `d.types` (owned by `owner`) syntactically contains a closure type, ignoring
+/// `Param` nodes (whose instantiated arguments are checked by the caller).
+priv fn schema_def_ty_has_closure(w: World, owner: blood.Hash, d: blood.Def, t: std.meta.Ty, depth: u64, mut seen_defs: Set<blood.Hash>, mut visited_tys: Set<u64>, mut work: u64) -> bool fails { Gap } {
+    schema_impl_charge(mut work, 1u64)?
+    if depth >= SCHEMA_MARKER_MAX_DEPTH || t.id >= d.types.len() { return true }
+    if !visited_tys.insert(t.id) { return false }
+    match d.types[t.id] {
+        std.meta.TyNode.Closure { .. } | std.meta.TyNode.ClosureFrom { .. } => true
+        std.meta.TyNode.Unit | std.meta.TyNode.Bool | std.meta.TyNode.Scalar { .. } | std.meta.TyNode.Str
+        | std.meta.TyNode.Simd { .. } | std.meta.TyNode.Text { .. } | std.meta.TyNode.Fn { .. }
+        | std.meta.TyNode.Param { .. } => false
+        std.meta.TyNode.View { elem } | std.meta.TyNode.Mut { elem } | std.meta.TyNode.Slice { elem }
+        | std.meta.TyNode.Array { elem, .. } | std.meta.TyNode.Buf { elem } =>
+            schema_def_ty_has_closure(w, owner, d, elem, depth + 1u64, mut seen_defs, mut visited_tys, mut work)?
+        std.meta.TyNode.Tuple { items } => {
+            schema_impl_charge(mut work, items.len())?
+            for it in items {
+                if schema_def_ty_has_closure(w, owner, d, it, depth + 1u64, mut seen_defs, mut visited_tys, mut work)? { return true }
+            }
+            false
+        }
+        std.meta.TyNode.Named { def, args } => {
+            schema_impl_charge(mut work, args.len())?
+            for a in args {
+                if schema_def_ty_has_closure(w, owner, d, a, depth + 1u64, mut seen_defs, mut visited_tys, mut work)? { return true }
+            }
+            let target_h = world_ref(d, owner, def)?
+            schema_nominal_has_closure(w, target_h, depth + 1u64, mut seen_defs, mut work)?
+        }
+        std.meta.TyNode.Variant { target, .. } => {
+            let target_h = world_ref(d, owner, target)?
+            schema_nominal_has_closure(w, target_h, depth + 1u64, mut seen_defs, mut work)?
+        }
+        _ => true
+    }
+}
+
+priv fn schema_nominal_has_closure(w: World, def_h: blood.Hash, depth: u64, mut seen_defs: Set<blood.Hash>, mut work: u64) -> bool fails { Gap } {
+    schema_impl_charge(mut work, 1u64)?
+    if depth >= SCHEMA_MARKER_MAX_DEPTH { return true }
+    if !seen_defs.insert(def_h) { return false }
+    let .Some(di) = w.defs.index_of_opt(def_h) else { return false }
+    let nd = w.defs.values[di]
+    let visited = Set.new<u64>()
+    match nd.kind {
+        blood.DefKind.Struct { fields, .. } => {
+            schema_impl_charge(mut work, fields.len())?
+            for f in fields {
+                if schema_def_ty_has_closure(w, def_h, nd, f.ty, depth + 1u64, mut seen_defs, mut visited, mut work)? { return true }
+            }
+            false
+        }
+        blood.DefKind.Enum { variants, .. } => {
+            schema_impl_charge(mut work, variants.len())?
+            for v in variants {
+                schema_impl_charge(mut work, v.fields.len())?
+                for f in v.fields {
+                    if schema_def_ty_has_closure(w, def_h, nd, f.ty, depth + 1u64, mut seen_defs, mut visited, mut work)? { return true }
+                }
+            }
+            false
+        }
+        blood.DefKind.Refined { base, .. } => schema_def_ty_has_closure(w, def_h, nd, base, depth + 1u64, mut seen_defs, mut visited, mut work)?
+        _ => false
+    }
+}
+
+priv fn schema_marker_has_closure(w: World, mut mw: MarkerWalk, ty_id: u64, depth: u64, mut seen_defs: Set<blood.Hash>, mut work: u64) -> bool fails { Gap } {
+    schema_impl_charge(mut work, 1u64)?
+    if depth >= SCHEMA_MARKER_MAX_DEPTH || ty_id >= mw.sc.types.len() { return true }
+    let top = seen_defs.len() == 0
+    if top && mw.has_closure_memo.get_cloned(ty_id) is Option.Some { value: cached } { return cached }
+    let node = mw.sc.types[ty_id].clone()
+    let ans: bool = match node {
+        std.meta.TyNode.Closure { .. } | std.meta.TyNode.ClosureFrom { .. } => true
+        std.meta.TyNode.Unit | std.meta.TyNode.Bool | std.meta.TyNode.Scalar { .. } | std.meta.TyNode.Str
+        | std.meta.TyNode.Simd { .. } | std.meta.TyNode.Text { .. } | std.meta.TyNode.Fn { .. }
+        | std.meta.TyNode.Param { .. } => false
+        std.meta.TyNode.View { elem } | std.meta.TyNode.Mut { elem } | std.meta.TyNode.Slice { elem }
+        | std.meta.TyNode.Array { elem, .. } | std.meta.TyNode.Buf { elem } =>
+            schema_marker_has_closure(w, mut mw, elem.id, depth + 1u64, mut seen_defs, mut work)?
+        std.meta.TyNode.Tuple { items } => {
+            schema_impl_charge(mut work, items.len())?
+            for it in items {
+                if schema_marker_has_closure(w, mut mw, it.id, depth + 1u64, mut seen_defs, mut work)? { break true }
+            } else { false }
+        }
+        std.meta.TyNode.Named { def, args } => {
+            schema_impl_charge(mut work, args.len())?
+            let hit: bool = for a in args {
+                if schema_marker_has_closure(w, mut mw, a.id, depth + 1u64, mut seen_defs, mut work)? { break true }
+            } else { false }
+            if !hit && def.id < mw.sc.defs.len() {
+                let def_h = mw.sc.defs[def.id]
+                hit = schema_nominal_has_closure(w, def_h, depth + 1u64, mut seen_defs, mut work)?
+            }
+            hit
+        }
+        std.meta.TyNode.Variant { target, .. } => {
+            if target.id < mw.sc.defs.len() {
+                let def_h = mw.sc.defs[target.id]
+                schema_nominal_has_closure(w, def_h, depth + 1u64, mut seen_defs, mut work)?
+            } else {
+                true
+            }
+        }
+        _ => true
+    }
+    if top { mw.has_closure_memo.insert(ty_id, ans) }
+    ans
+}
+
+priv fn schema_marker_active_index(active: Vec<MarkerActiveFrame>, ty_id: u64, tag: u8) -> Option<u64> {
+    for i in 0..active.len() {
+        if active[i].ty_id == ty_id && active[i].tag == tag { return Option.Some(i) }
+    }
+    Option.None
+}
+
+priv fn schema_marker_decl_ok(need: blood.MarkerTrait, ownership: blood.DeclOwnership, interior_mut: bool) -> bool {
+    if ownership.is_linear() && !(need is blood.MarkerTrait.Storable) { return false }
+    if interior_mut && (need is blood.MarkerTrait.Copy || need is blood.MarkerTrait.Clone) { return false }
+    if need is blood.MarkerTrait.Copy && !(ownership is blood.DeclOwnership.Copy) { return false }
+    true
+}
+
+priv fn schema_marker_type_rule_fields(w: World, ptys: Vec<ParamTy>, mut mw: MarkerWalk, owner: blood.Hash, d: blood.Def, fields: Vec<blood.DefField>, args: Vec<std.meta.Ty>, need: blood.MarkerTrait, depth: u64, mut work: u64) -> bool fails { Gap } {
+    schema_impl_charge(mut work, fields.len())?
+    for f in fields {
+        let .Some(inst) = schema_marker_inst(owner, d, f.ty, args, mut mw.sc, mut work)? else { return false }
+        if !schema_marker_type_rule(w, ptys, mut mw, inst.id, need, depth + 1u64, mut work)? { return false }
+    }
+    true
+}
+
+priv fn schema_marker_type_rule_nominal(w: World, ptys: Vec<ParamTy>, mut mw: MarkerWalk, ty_id: u64, def: std.meta.Def, args: Vec<std.meta.Ty>, only_variant: Option<str>, need: blood.MarkerTrait, depth: u64, mut work: u64) -> bool fails { Gap } {
+    if def.id >= mw.sc.defs.len() { return false }
+    let def_h = mw.sc.defs[def.id]
+    let tag = schema_marker_tag(need)
+    let ckey = MarkerClearKey { ty_id, tag }
+    if mw.cleared.contains(ckey) { return true }
+    if schema_marker_active_index(mw.active, ty_id, tag) is Option.Some {
+        mw.cycles = mw.cycles + 1u64
+        return !(need is blood.MarkerTrait.Copy)
+    }
+    if mw.active.len() >= SCHEMA_MARKER_MAX_DEPTH { return false }
+    let .Some(di) = w.defs.index_of_opt(def_h) else { return false }
+    let d = w.defs.values[di]
+    let cyc0 = mw.cycles
+    match d.kind {
+        blood.DefKind.Struct { origin, type_params, ownership, fields, interior_mut, .. } => {
+            if only_variant is Option.Some || args.len() != type_params.len() { return false }
+            if !schema_marker_decl_ok(need, ownership, interior_mut) { return false }
+            if need is blood.MarkerTrait.Storable && blood.own.is_scope_ref_origin(schema_origin_of(origin)) { return false }
+            let saved = mw.active.len()
+            mw.active.push(MarkerActiveFrame { ty_id, tag, guards: 0u32 })
+            let ok = schema_marker_type_rule_fields(w, ptys, mut mw, def_h, d, fields, args, need, depth, mut work)?
+            mw.active.truncate(saved)
+            if ok && mw.cycles == cyc0 { let _ = mw.cleared.insert(ckey) }
+            ok
+        }
+        blood.DefKind.Enum { type_params, ownership, variants, .. } => {
+            if args.len() != type_params.len() { return false }
+            if only_variant is Option.Some && type_params.len() != 0 { return false }
+            if !schema_marker_decl_ok(need, ownership, false) { return false }
+            let saved = mw.active.len()
+            mw.active.push(MarkerActiveFrame { ty_id, tag, guards: 0u32 })
+            schema_impl_charge(mut work, variants.len())?
+            let ok = true
+            if only_variant is Option.Some { value: vname } {
+                let matched = false
+                for v in variants {
+                    if v.name == vname {
+                        matched = true
+                        ok = schema_marker_type_rule_fields(w, ptys, mut mw, def_h, d, v.fields, args, need, depth, mut work)?
+                        break
+                    }
+                }
+                if !matched { ok = false }
+            } else {
+                for v in variants {
+                    if !schema_marker_type_rule_fields(w, ptys, mut mw, def_h, d, v.fields, args, need, depth, mut work)? {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            mw.active.truncate(saved)
+            if ok && mw.cycles == cyc0 { let _ = mw.cleared.insert(ckey) }
+            ok
+        }
+        blood.DefKind.Refined { base, .. } => {
+            if only_variant is Option.Some || args.len() != 0 { return false }
+            let saved = mw.active.len()
+            mw.active.push(MarkerActiveFrame { ty_id, tag, guards: 0u32 })
+            let ok = match schema_marker_inst(def_h, d, base, [], mut mw.sc, mut work)? {
+                Option.Some { value: inst } => schema_marker_type_rule(w, ptys, mut mw, inst.id, need, depth + 1u64, mut work)?
+                Option.None => false
+            }
+            mw.active.truncate(saved)
+            if ok && mw.cycles == cyc0 { let _ = mw.cleared.insert(ckey) }
+            ok
+        }
+        _ => false
+    }
+}
+
+priv fn schema_marker_type_rule(w: World, ptys: Vec<ParamTy>, mut mw: MarkerWalk, ty_id: u64, need: blood.MarkerTrait, depth: u64, mut work: u64) -> bool fails { Gap } {
+    schema_impl_charge(mut work, 1u64)?
+    if depth >= SCHEMA_MARKER_MAX_DEPTH || ty_id >= mw.sc.types.len() { return false }
+    let bitwise = need is blood.MarkerTrait.Copy
+    let node = mw.sc.types[ty_id].clone()
+    match node {
+        std.meta.TyNode.Unit | std.meta.TyNode.Bool | std.meta.TyNode.Scalar { .. } | std.meta.TyNode.Simd { .. } => true
+        std.meta.TyNode.Str => !bitwise
+        std.meta.TyNode.Text { form } => match form {
+            std.meta.TextForm.String => !bitwise
+            std.meta.TextForm.Substring => !(need is blood.MarkerTrait.Storable)
+        }
+        std.meta.TyNode.Fn { .. } => !(need is blood.MarkerTrait.Copy || need is blood.MarkerTrait.Storable)
+        std.meta.TyNode.Closure { .. } | std.meta.TyNode.ClosureFrom { .. } => need is blood.MarkerTrait.Discard
+        std.meta.TyNode.View { elem } | std.meta.TyNode.Slice { elem } => {
+            if need is blood.MarkerTrait.Storable { false }
+            else if need is blood.MarkerTrait.Discard { true }
+            else {
+                let seen = Set.new<blood.Hash>()
+                !schema_marker_has_closure(w, mut mw, elem.id, 0u64, mut seen, mut work)?
+            }
+        }
+        std.meta.TyNode.Mut { .. } => need is blood.MarkerTrait.Discard
+        std.meta.TyNode.Param { .. } => schema_param_meets_marker(w, ptys, ty_id, need, mut work)?
+        std.meta.TyNode.Buf { elem } => {
+            if bitwise { false }
+            else { schema_marker_type_rule(w, ptys, mut mw, elem.id, need, depth + 1u64, mut work)? }
+        }
+        std.meta.TyNode.Array { elem, .. } => schema_marker_type_rule(w, ptys, mut mw, elem.id, need, depth + 1u64, mut work)?
+        std.meta.TyNode.Tuple { items } => {
+            schema_impl_charge(mut work, items.len())?
+            for it in items {
+                if !schema_marker_type_rule(w, ptys, mut mw, it.id, need, depth + 1u64, mut work)? { return false }
+            }
+            true
+        }
+        std.meta.TyNode.Named { def, args } => schema_marker_type_rule_nominal(w, ptys, mut mw, ty_id, def, args, Option.None, need, depth, mut work)?
+        std.meta.TyNode.Variant { target, variant } => schema_marker_type_rule_nominal(w, ptys, mut mw, ty_id, target, [], Option.Some(variant), need, depth, mut work)?
+        _ => false
+    }
+}
+
+priv fn schema_marker_crossing_fields(w: World, ptys: Vec<ParamTy>, mut mw: MarkerWalk, owner: blood.Hash, d: blood.Def, fields: Vec<blood.DefField>, args: Vec<std.meta.Ty>, is_portable: bool, guards: u32, depth: u64, mut work: u64) -> bool fails { Gap } {
+    schema_impl_charge(mut work, fields.len())?
+    for f in fields {
+        let .Some(inst) = schema_marker_inst(owner, d, f.ty, args, mut mw.sc, mut work)? else { return false }
+        if !schema_marker_crossing(w, ptys, mut mw, inst.id, is_portable, guards, depth + 1u64, mut work)? { return false }
+    }
+    true
+}
+
+priv fn schema_marker_crossing_nominal(w: World, ptys: Vec<ParamTy>, mut mw: MarkerWalk, ty_id: u64, def: std.meta.Def, args: Vec<std.meta.Ty>, only_variant: Option<str>, is_portable: bool, guards: u32, depth: u64, mut work: u64) -> bool fails { Gap } {
+    if def.id >= mw.sc.defs.len() { return false }
+    let def_h = mw.sc.defs[def.id]
+    let need = if is_portable { blood.MarkerTrait.Portable } else { blood.MarkerTrait.Shareable }
+    let tag = schema_marker_tag(need)
+    let ckey = MarkerClearKey { ty_id, tag }
+    if mw.cleared.contains(ckey) { return true }
+    let .Some(di) = w.defs.index_of_opt(def_h) else { return false }
+    let d = w.defs.values[di]
+    let (orig, interior_mut, is_linear): (blood.NominalOrigin, bool, bool) = match d.kind {
+        blood.DefKind.Struct { origin, type_params, ownership, interior_mut: im, .. } => {
+            if only_variant is Option.Some || args.len() != type_params.len() { return false }
+            (schema_origin_of(origin), im, ownership.is_linear())
+        }
+        blood.DefKind.Enum { origin, type_params, ownership, .. } => {
+            if args.len() != type_params.len() { return false }
+            if only_variant is Option.Some && type_params.len() != 0 { return false }
+            (schema_origin_of(origin), false, ownership.is_linear())
+        }
+        blood.DefKind.Refined { origin, .. } => {
+            if only_variant is Option.Some || args.len() != 0 { return false }
+            (schema_origin_of(origin), false, false)
+        }
+        _ => return false
+    }
+    let rule = match blood.own.nominal_crossing(orig) {
+        blood.own.NominalCrossing.Structural => {
+            if interior_mut { blood.own.NominalCrossing.InteriorMut }
+            else if is_linear { blood.own.NominalCrossing.Linear }
+            else { blood.own.NominalCrossing.Structural }
+        }
+        other => other
+    }
+    match rule {
+        blood.own.NominalCrossing.AlwaysShared => true
+        blood.own.NominalCrossing.Pinned => false
+        blood.own.NominalCrossing.ScopeBound => !is_portable
+        blood.own.NominalCrossing.Guard => {
+            if args.len() != 1 { return false }
+            if schema_marker_active_index(mw.active, ty_id, tag) is Option.Some { value: si } {
+                mw.cycles = mw.cycles + 1u64
+                return guards > mw.active[si].guards
+            }
+            if mw.active.len() >= SCHEMA_MARKER_MAX_DEPTH { return false }
+            let cyc0 = mw.cycles
+            let sc0 = mw.shared_cells
+            let saved = mw.active.len()
+            mw.active.push(MarkerActiveFrame { ty_id, tag, guards })
+            let ok = schema_marker_crossing(w, ptys, mut mw, args[0].id, true, guards, depth + 1u64, mut work)?
+            mw.active.truncate(saved)
+            if ok && mw.cycles == cyc0 && mw.shared_cells == sc0 { let _ = mw.cleared.insert(ckey) }
+            ok
+        }
+        blood.own.NominalCrossing.SharedCell => {
+            mw.shared_cells = mw.shared_cells + 1u64
+            if args.len() != 1 { return false }
+            if schema_marker_active_index(mw.active, ty_id, tag) is Option.Some {
+                mw.cycles = mw.cycles + 1u64
+                return false
+            }
+            if mw.active.len() >= SCHEMA_MARKER_MAX_DEPTH { return false }
+            let saved = mw.active.len()
+            mw.active.push(MarkerActiveFrame { ty_id, tag, guards })
+            let p_ok = schema_marker_crossing(w, ptys, mut mw, args[0].id, true, guards, depth + 1u64, mut work)?
+            let ok = if p_ok { schema_marker_crossing(w, ptys, mut mw, args[0].id, false, guards, depth + 1u64, mut work)? } else { false }
+            mw.active.truncate(saved)
+            ok
+        }
+        blood.own.NominalCrossing.Structural | blood.own.NominalCrossing.Linear | blood.own.NominalCrossing.InteriorMut => {
+            if rule is blood.own.NominalCrossing.InteriorMut && !is_portable { return false }
+            if rule is blood.own.NominalCrossing.Linear && !is_portable { return false }
+            if schema_marker_active_index(mw.active, ty_id, tag) is Option.Some { value: si } {
+                mw.cycles = mw.cycles + 1u64
+                return guards > mw.active[si].guards
+            }
+            if mw.active.len() >= SCHEMA_MARKER_MAX_DEPTH { return false }
+            let cyc0 = mw.cycles
+            let sc0 = mw.shared_cells
+            let saved = mw.active.len()
+            mw.active.push(MarkerActiveFrame { ty_id, tag, guards })
+            let ok = match d.kind {
+                blood.DefKind.Struct { fields, .. } => schema_marker_crossing_fields(w, ptys, mut mw, def_h, d, fields, args, is_portable, guards, depth, mut work)?
+                blood.DefKind.Enum { variants, .. } => {
+                    schema_impl_charge(mut work, variants.len())?
+                    let og = guards + 1u32
+                    let vok = true
+                    if only_variant is Option.Some { value: vname } {
+                        let matched = false
+                        for v in variants {
+                            if v.name == vname {
+                                matched = true
+                                vok = schema_marker_crossing_fields(w, ptys, mut mw, def_h, d, v.fields, args, is_portable, og, depth, mut work)?
+                                break
+                            }
+                        }
+                        if !matched { vok = false }
+                    } else {
+                        for v in variants {
+                            if !schema_marker_crossing_fields(w, ptys, mut mw, def_h, d, v.fields, args, is_portable, og, depth, mut work)? {
+                                vok = false
+                                break
+                            }
+                        }
+                    }
+                    vok
+                }
+                blood.DefKind.Refined { base, .. } => match schema_marker_inst(def_h, d, base, [], mut mw.sc, mut work)? {
+                    Option.Some { value: inst } => schema_marker_crossing(w, ptys, mut mw, inst.id, is_portable, guards, depth + 1u64, mut work)?
+                    Option.None => false
+                }
+                _ => false
+            }
+            mw.active.truncate(saved)
+            if ok && mw.cycles == cyc0 && mw.shared_cells == sc0 { let _ = mw.cleared.insert(ckey) }
+            ok
+        }
+    }
+}
+
+priv fn schema_marker_crossing(w: World, ptys: Vec<ParamTy>, mut mw: MarkerWalk, ty_id: u64, is_portable: bool, guards: u32, depth: u64, mut work: u64) -> bool fails { Gap } {
+    schema_impl_charge(mut work, 1u64)?
+    if depth >= SCHEMA_MARKER_MAX_DEPTH || ty_id >= mw.sc.types.len() { return false }
+    let need = if is_portable { blood.MarkerTrait.Portable } else { blood.MarkerTrait.Shareable }
+    let node = mw.sc.types[ty_id].clone()
+    match node {
+        std.meta.TyNode.Unit | std.meta.TyNode.Bool | std.meta.TyNode.Scalar { .. } | std.meta.TyNode.Simd { .. } | std.meta.TyNode.Str => true
+        std.meta.TyNode.Text { form } => match form {
+            std.meta.TextForm.String => true
+            std.meta.TextForm.Substring => !is_portable
+        }
+        std.meta.TyNode.Mut { .. } | std.meta.TyNode.Fn { .. } | std.meta.TyNode.Closure { .. } | std.meta.TyNode.ClosureFrom { .. } => false
+        std.meta.TyNode.View { elem } | std.meta.TyNode.Slice { elem } => {
+            if is_portable { false }
+            else { schema_marker_crossing(w, ptys, mut mw, elem.id, false, guards, depth + 1u64, mut work)? }
+        }
+        std.meta.TyNode.Buf { elem } => schema_marker_crossing(w, ptys, mut mw, elem.id, is_portable, guards + 1u32, depth + 1u64, mut work)?
+        std.meta.TyNode.Array { elem, .. } => schema_marker_crossing(w, ptys, mut mw, elem.id, is_portable, guards, depth + 1u64, mut work)?
+        std.meta.TyNode.Tuple { items } => {
+            schema_impl_charge(mut work, items.len())?
+            for it in items {
+                if !schema_marker_crossing(w, ptys, mut mw, it.id, is_portable, guards, depth + 1u64, mut work)? { return false }
+            }
+            true
+        }
+        std.meta.TyNode.Param { .. } => schema_param_meets_marker(w, ptys, ty_id, need, mut work)?
+        std.meta.TyNode.Named { def, args } => schema_marker_crossing_nominal(w, ptys, mut mw, ty_id, def, args, Option.None, is_portable, guards, depth, mut work)?
+        std.meta.TyNode.Variant { target, variant } => schema_marker_crossing_nominal(w, ptys, mut mw, ty_id, target, [], Option.Some(variant), is_portable, guards, depth, mut work)?
+        _ => false
+    }
+}
+
+priv fn schema_marker_fill(w: World, s: SchemaBuild, stable: u64, ptys: Vec<ParamTy>, marker: blood.MarkerTrait, mut has: Vec<bool>, mut work: u64) fails { Gap } {
+    if stable == 0 { return }
+    let mw = MarkerWalk { sc: schema_marker_scratch_new(s, stable, mut work)? }
+    let is_crossing = marker is blood.MarkerTrait.Portable || marker is blood.MarkerTrait.Shareable
+    let is_portable = marker is blood.MarkerTrait.Portable
+    for ty_id in 0..stable {
+        if is_crossing {
+            has[ty_id] = schema_marker_crossing(w, ptys, mut mw, ty_id, is_portable, 0u32, 0u64, mut work)?
+        } else {
+            has[ty_id] = schema_marker_type_rule(w, ptys, mut mw, ty_id, marker, 0u64, mut work)?
+        }
+    }
+}
