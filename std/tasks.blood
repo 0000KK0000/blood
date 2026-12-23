@@ -760,13 +760,14 @@ priv fn pool_task_cancel_key(f: ScopeFrame) -> u64 {
 /// inherits a hub lock a trap left held by this thread ([[std.rt.recover_hub_slot]]); every lock is
 /// released on the way out. Every hub lock here is taken with the non-allocating, non-spawning
 /// `mutex_lock_no_hint_at`.
-priv fn cancel_hub_detach_tree(hub_a: u64, recovering_tid: u64, acc: u64, keep_poll: bool) -> u64 {
-    if hub_a == 0u64 { return acc }
+priv fn cancel_hub_detach_tree(hub_a: u64, recovering_tid: u64, acc: u64, keep_poll: bool) -> (u64, bool) {
+    if hub_a == 0u64 { return (acc, false) }
     let ha = cancel_hub_addrs(hub_a)
     let inherited = cancel_hub_held_by(ha, recovering_tid)
     // Always the no-hint runtime lock: a contended `mutex_lock_at` enters the scheduler (it may
     // wake or spawn a carrier, which can trap) while this walk's detached nodes live only in `acc`,
     // unreachable from any hub, so a trap there would strand their waiters forever.
+    let woke_cont = false
     if !inherited { std.rt.mutex_lock_no_hint_at(ha.lock_a, ha.owner_a) }
     defer std.rt.mutex_unlock_at(ha.lock_a, ha.owner_a)
     if inherited { cancel_hub_rollback_half_link(ha) }
@@ -777,7 +778,7 @@ priv fn cancel_hub_detach_tree(hub_a: u64, recovering_tid: u64, acc: u64, keep_p
     // a recoverable step trap cannot split detach from fire (ha.fired_a is already 1 and every
     // detached arm carries WAIT_ARM_DETACHED_BIT, so unregister skips the hub lock).
     if std.rt.atomic_load_at<u64>(ha.coop_waiters_a, std.sync.Ordering.Relaxed) != 0u64 {
-        std.rt.wait_line_drain_and_fire_uc(ha.coop_waiters_a, true)
+        woke_cont = std.rt.wait_line_drain_and_fire_uc(ha.coop_waiters_a, true)
     }
     let chain = loop (cur: u64 = head, kept: u64 = 0u64, out: u64 = acc) {
         if cur == 0u64 { break out }
@@ -799,10 +800,11 @@ priv fn cancel_hub_detach_tree(hub_a: u64, recovering_tid: u64, acc: u64, keep_p
         std.rt.atomic_store_at<u64>(wn.linked_hub_a, hub_a | CANCEL_WAIT_DETACHED_BIT, std.sync.Ordering.Release)
         continue(next, kept, cur)
     }
-    loop (cur_c: u64 = std.rt.atomic_load_at<u64>(ha.children_a, std.sync.Ordering.Acquire), out: u64 = chain) {
-        if cur_c == 0u64 { break out }
+    loop (cur_c: u64 = std.rt.atomic_load_at<u64>(ha.children_a, std.sync.Ordering.Acquire), out: u64 = chain, wc: bool = woke_cont) {
+        if cur_c == 0u64 { break (out, wc) }
         let next_c = std.rt.atomic_load_at<u64>(cancel_hub_addrs(cur_c).sibling_next_a, std.sync.Ordering.Acquire)
-        continue(next_c, cancel_hub_detach_tree(cur_c, recovering_tid, out, keep_poll))
+        let (out2, wc2) = cancel_hub_detach_tree(cur_c, recovering_tid, out, keep_poll)
+        continue(next_c, out2, wc || wc2)
     }
 }
 
@@ -852,10 +854,12 @@ priv fn cancel_wait_wake_native_chain(head: u64) {
 /// [[std.sys.Poll.Live]] waits promptly (with zero extra calls when no poll node is present).
 priv fn det_cancel_hub_fire_at(hub_a: u64) {
     if std.perf.steps() != 0u64 {
-        cancel_wait_wake_futex_chain(cancel_hub_detach_tree(hub_a, 0u64, 0u64, true))
+        let (head_vm, _) = cancel_hub_detach_tree(hub_a, 0u64, 0u64, true)
+        cancel_wait_wake_futex_chain(head_vm)
         return
     }
-    loop (node_a: u64 = cancel_hub_detach_tree(hub_a, 0u64, 0u64, false)) {
+    let (head_det, woke_cont) = cancel_hub_detach_tree(hub_a, 0u64, 0u64, false)
+    loop (node_a: u64 = head_det) {
         if node_a == 0u64 { break }
         let wn = cancel_wait_node_addrs(node_a)
         let next = std.rt.atomic_load_at<u64>(wn.next_a, std.sync.Ordering.Relaxed)
@@ -870,6 +874,7 @@ priv fn det_cancel_hub_fire_at(hub_a: u64) {
         std.rt.atomic_store_at<u32>(wn.firing_a, 0u32, std.sync.Ordering.Release)
         continue(next)
     }
+    if woke_cont { std.rt.pool_cont_wake() }
 }
 
 /// Fires all futex and poll waiters on `hub_a` and its active child scopes.
@@ -879,7 +884,9 @@ priv fn native_cancel_hub_fire_at(hub_a: u64) { std.rt.fire_native_tree(hub_a, 0
 /// its locks rather than recursively acquiring them, then release on the way out.
 /// Waiters are detached under the locks and woken after all of them are released.
 pub fn std.rt.fire_native_tree(hub_a: u64, recovering_tid: u64) {
-    cancel_wait_wake_native_chain(cancel_hub_detach_tree(hub_a, recovering_tid, 0u64, false))
+    let (head, woke_cont) = cancel_hub_detach_tree(hub_a, recovering_tid, 0u64, false)
+    cancel_wait_wake_native_chain(head)
+    if woke_cont { std.rt.pool_cont_wake(true) }
 }
 
 /// Recovering a trap skips every normal defer in the jumped-over stack. Signal the
@@ -1706,8 +1713,13 @@ priv fn det_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
             }
         }
         let _ = std.rt.interrupt_save_clear()
+        let ext512_d: bool = std.os.target_os() != 3u8 && std.perf.steps() == 0u64 && std.rt.rt_tls_has_ext512()
+        let prev_cctx_d: u64 = if ext512_d { std.rt.tls_get(std.rt.TLS_CONT_CTX) } else { 0u64 }
+        let prev_cend_d: u64 = if ext512_d { std.rt.tls_get(std.rt.TLS_CONT_END) } else { 0u64 }
+        if ext512_d && (prev_cctx_d != 0u64 || prev_cend_d != 0u64) { std.rt.tls_set(std.rt.TLS_CONT_CTX, 0u64); std.rt.tls_set(std.rt.TLS_CONT_END, 0u64) }
         let _ = std.rt.job_id_enter(true)
         let fib = fiber_spawn(job)
+        if ext512_d { std.rt.tls_set(std.rt.TLS_CONT_CTX, prev_cctx_d); std.rt.tls_set(std.rt.TLS_CONT_END, prev_cend_d) }
         std.rt.interrupt_restore(prev_mask, prev_cont)
         std.rt.job_id_restore(prev_job_id)
         fib

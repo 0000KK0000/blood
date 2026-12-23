@@ -33,7 +33,7 @@
 ///   its pin. When no native waiter, publication sleeper, or [[ResumeToken]] transfer needs the pin,
 ///   publication and unpin fuse into one atomic CAS (final memory access to the round).
 /// - One-shot continuation resume: [[wait_notify_resume]] (and [[wait_arm_fire_detached_chain_with]])
-///   returns a `linear` [[ResumeToken]] iff a [[WAIT_BACKEND_CONT]] round crosses `PARKED -> READY`,
+///   returns a `linear` [[ResumeToken]] iff a `WAIT_BACKEND_CONT` round crosses `PARKED -> READY`,
 ///   transferring the `firing_ref` pin into the token until the scheduler calls
 ///   [[resume_token_consume]] after enqueuing the target. [[wait_notify]] and
 ///   [[wait_arm_fire_detached_chain]] fail closed on unconsumed continuation resumes.
@@ -1415,12 +1415,18 @@ pub fn wait_line_detach_all_uc(line_a: u64, is_cancel: bool, acc: u64) -> u64 {
 }
 
 /// Step-uncounted (`@cold`, zero counted callees) companion to [[wait_arm_fire_detached_chain]].
-/// Traps fatally if any non-native arm crosses `PARKED -> READY` without a scheduler sink.
+/// Batch-splices any `WAIT_BACKEND_CONT` frame crossing `PARKED -> READY` onto the live global
+/// pool's `POOL_CONT_READY_OFF` queue in one `SeqCst` CAS (and flags handoff/rescue wake inside
+/// the uncounted boundary so a step trap cannot strand the batch); traps fatally if no real pool
+/// page is installed. Returns `(fired, cont_woken)`.
 @cold
 @overflow(wrap)
-pub fn wait_line_fire_chain_uc(head: u64) -> u64 {
+pub fn wait_line_fire_chain_uc(head: u64) -> (u64, bool) {
     let cur: u64 = head
     let fired: u64 = 0u64
+    let c_head: u64 = 0u64
+    let c_tail: u64 = 0u64
+    let c_count: u64 = 0u64
     while cur != 0u64 {
         let next: u64 = atomic_load_at<u64>(cur + WAIT_ARM_NEXT, std.sync.Ordering.Relaxed)
         let meta: u64 = atomic_load_at<u64>(cur + WAIT_ARM_META, std.sync.Ordering.Relaxed)
@@ -1468,7 +1474,30 @@ pub fn wait_line_fire_chain_uc(head: u64) -> u64 {
                     }
                 }
             }
-            if !native && parked {
+            if backend == WAIT_BACKEND_CONT.to_u64() && parked {
+                let hdr: u64 = raw_target & WAIT_TARGET_ADDR_MASK
+                if hdr == 0u64 || round_a != hdr + CONT_HDR_BYTES {
+                    rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+                    break
+                }
+                let (_, qok): (u64, bool) = atomic_cas_at<u64>(
+                    hdr + CONT_SCHED_STATE, CONT_SCHED_PARKED, CONT_SCHED_QUEUED_PINNED,
+                    std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+                )
+                if !qok {
+                    rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+                    break
+                }
+                atomic_store_at<u64>(hdr + CONT_QUEUE_NEXT, 0u64, std.sync.Ordering.Relaxed)
+                if c_head == 0u64 {
+                    c_head = hdr
+                    c_tail = hdr
+                } else {
+                    atomic_store_at<u64>(c_tail + CONT_QUEUE_NEXT, hdr, std.sync.Ordering.Relaxed)
+                    c_tail = hdr
+                }
+                c_count = c_count + 1u64
+            } else if !native && parked {
                 rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
             }
             break
@@ -1476,15 +1505,42 @@ pub fn wait_line_fire_chain_uc(head: u64) -> u64 {
         fired = fired + 1u64
         cur = next
     }
-    fired
+    if c_head != 0u64 {
+        let page: u64 = atomic_load_at<u64>(rt_root_addr<RtRoot>() + ROOT_POOL_PAGE, std.sync.Ordering.Acquire)
+        if page == 0u64 || atomic_load_at<u64>(page + POOL_PAGE_GEN_OFF, std.sync.Ordering.Acquire) == 0u64 {
+            rt_trap(TRAP_REQUIRES_VIOLATION | TRAP_FLAG_FATAL, 0u64)
+            return (fired, false)
+        }
+        let _ = atomic_fetch_add_at<u64>(page + POOL_CONT_COUNT_OFF, c_count, std.sync.Ordering.SeqCst)
+        let q_a: u64 = page + POOL_CONT_READY_OFF
+        loop (old: u64 = atomic_load_at<u64>(q_a, std.sync.Ordering.Acquire)) {
+            atomic_store_at<u64>(c_tail + CONT_QUEUE_NEXT, old, std.sync.Ordering.Relaxed)
+            let (prev, won): (u64, bool) = atomic_cas_at<u64>(
+                q_a, old, c_head, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed,
+            )
+            if won { break }
+            continue(prev)
+        }
+        // Arm handoff/rescue wake before returning to a potentially step-counted caller so a
+        // recoverable step trap before `pool_cont_wake` cannot strand the spliced batch.
+        atomic_store_at<u32>(page + POOL_HANDOFF_PENDING_OFF, 1u32, std.sync.Ordering.SeqCst)
+        if atomic_load_at<u32>(page + POOL_CLOTMON_ARMED_OFF, std.sync.Ordering.SeqCst) >= 2u32 {
+            atomic_store_at<u32>(page + POOL_RESCUE_NEEDED_OFF, 1u32, std.sync.Ordering.SeqCst)
+            let _ = atomic_fetch_add_at<u32>(page + POOL_RESCUE_GEN_OFF, 1u32, std.sync.Ordering.SeqCst)
+            wake_one_u32_raw(page + POOL_RESCUE_GEN_OFF)
+        }
+        (fired, true)
+    } else {
+        (fired, false)
+    }
 }
 
 /// Step-uncounted (`@cold`, zero counted callees) detach-and-fire while the caller holds `line_a`'s
 /// lock, used by `CancelHub` so a recoverable step trap cannot split detach from fire.
 @cold
-pub fn wait_line_drain_and_fire_uc(line_a: u64, is_cancel: bool) {
+pub fn wait_line_drain_and_fire_uc(line_a: u64, is_cancel: bool) -> bool {
     let head: u64 = wait_line_detach_all_uc(line_a, is_cancel, 0u64)
-    if head != 0u64 { let _ = wait_line_fire_chain_uc(head) }
+    if head != 0u64 { wait_line_fire_chain_uc(head).1 } else { false }
 }
 
 /// `std.sync.WaitFlag.state` bit shared with `std.sync.WaitFlag` (internal to `std.rt`).
@@ -1500,15 +1556,15 @@ pub const WAIT_FLAG_STATE_HAS_LINE: u32 = 4u32
 /// `line_a`, unlocks, and fires every pinned waiter without releasing to a step-counted caller.
 @cold
 @overflow(wrap)
-pub fn wait_flag_notify_commit_uc(state_a: u64, wake_a: u64, line_a: u64, lock_a: u64) {
+pub fn wait_flag_notify_commit_uc(state_a: u64, wake_a: u64, line_a: u64, lock_a: u64) -> bool {
     let prev: u32 = atomic_fetch_or_at<u32>(state_a, WAIT_FLAG_STATE_SET, std.sync.Ordering.SeqCst)
-    if (prev & WAIT_FLAG_STATE_SET) != 0u32 { return }
+    if (prev & WAIT_FLAG_STATE_SET) != 0u32 { return false }
     wake_all_u32_raw(state_a)
     if (prev & WAIT_FLAG_STATE_HAS_WAKE) != 0u32 {
         let _ = atomic_fetch_add_at<u32>(wake_a, 1u32, std.sync.Ordering.SeqCst)
         wake_all_u32_raw(wake_a)
     }
-    if (prev & WAIT_FLAG_STATE_HAS_LINE) == 0u32 { return }
+    if (prev & WAIT_FLAG_STATE_HAS_LINE) == 0u32 { return false }
     let (lc0, lwon0): (u32, bool) = atomic_cas_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, std.sync.MUTEX_LOCKED, std.sync.Ordering.Acquire, std.sync.Ordering.Relaxed)
     if !lwon0 {
         let lc: u32 = lc0
@@ -1538,5 +1594,5 @@ pub fn wait_flag_notify_commit_uc(state_a: u64, wake_a: u64, line_a: u64, lock_a
     let head: u64 = wait_line_detach_all_uc(line_a, false, 0u64)
     let uprev: u32 = atomic_swap_at<u32>(lock_a, std.sync.MUTEX_UNLOCKED, std.sync.Ordering.Release)
     if uprev == std.sync.MUTEX_LOCKED_CONTENDED { wake_one_u32_raw(lock_a) }
-    if head != 0u64 { let _ = wait_line_fire_chain_uc(head) }
+    if head != 0u64 { wait_line_fire_chain_uc(head).1 } else { false }
 }
