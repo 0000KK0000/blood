@@ -240,7 +240,7 @@ test "clicking Add counts up" {
 - `v.on_click` does nothing on a scroll container or a text field.
 - Reading `v.width()` or `v.height()`, or using `v.list`, rebuilds the whole frame on every resize. `v.vp()` reads the size without that.
 - The heights passed to `ui.VList.from` and the offset passed to `scroll_to` use 1/64-point units. Convert with `ui.engine.units(pt)`. `push`, `prepend` and `resize` take points.
-- `v.canvas` draws at most 256 strokes and 128 triangles. It drops the rest. Use `v.tris` for larger triangle meshes.
+- `v.canvas` draws at most 256 strokes and 128 triangles; extras are counted in `Rec.dropped` and reported by `ui.lint_layout`. Use `v.tris` for larger triangle meshes.
 - A `v.key` shortcut takes its key before a focused text field's own editing and before Tab and Enter handling.
 - `v.key` matches modifiers exactly. On Linux and Windows, Ctrl maps to `cmd` and Super or the Windows key maps to `ctrl`.
 - On the desktop, only the left mouse button reaches your app. Right and middle clicks are not delivered.
