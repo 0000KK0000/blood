@@ -7,6 +7,69 @@ priv struct Quant {
     contexts: u64
 }
 
+/// Entropy coder mode declared in FFV1 Parameters (RFC 9043 §4.2.3).
+priv enum Coder {
+    Rice,
+    RangeDefault,
+    /// 512-byte transition table: `zero_state[0..256]` followed by `one_state[0..256]`.
+    RangeCustom(Vec<u8>),
+}
+
+priv struct Config {
+    cols: u64
+    rows: u64
+    crc: bool
+    intra_only: bool
+    coder: Coder
+    max_bits_per_byte: u64
+    tables: Vec<Quant>
+}
+
+/// Validate that every state reachable from initial state `128` transitions only
+/// to states in `1..=255`, and return an upper bound on bits decoded per input byte
+/// across those reachable states (starting `min_p = 127` to cover sentinel `129`).
+priv fn validate_and_bound_transition(tab: [u8]) -> u64 fails { Error } {
+    if tab.len() != 512 { fail .InvalidBuffer }
+    let seen: [bool; 256] = [false; 256]
+    let queue: [u8; 256] = [0; 256]
+    seen[128] = true
+    queue[0] = 128u8
+    let head = 0u64
+    let tail = 1u64
+    let min_p = 127u32
+    while head < tail {
+        let s = queue[head].to_u64()
+        head += 1
+        let p = s.to_u32()
+        let edge = if p < 256 - p { p } else { 256 - p }
+        if edge < min_p { min_p = edge }
+        let z = tab[s].to_u64()
+        let o = tab[256 + s].to_u64()
+        if z == 0 || o == 0 { fail .Malformed }
+        if !seen[z] {
+            seen[z] = true
+            queue[tail] = z.to_u8()
+            tail += 1
+        }
+        if !seen[o] {
+            seen[o] = true
+            queue[tail] = o.to_u8()
+            tail += 1
+        }
+    }
+    let span = 65280u32
+    let steps = 0u64
+    while span >= 256 {
+        let drop = (span * min_p) >> 8
+        span -= if drop == 0 { 1 } else { drop }
+        steps += 1
+    }
+    steps
+}
+
+priv const MAX_SLICES: u64 = 256
+/// RFC 9043 §5: frames above 352x288 (101,376 px) cap each slice to a quarter of the raster.
+priv const RFC9043_MIN_MULTI_SLICE_PIXELS: u64 = 101_376
 priv const MAX_CONTEXTS: u64 = 32768
 priv const STATE_SIZE: u64 = 32
 priv const TABLE_SIZE: u64 = 5 * 256
@@ -94,7 +157,7 @@ priv fn read_quant(mut r: RangeReader, data: [u8]) -> Quant fails { Error } {
     Quant { values, contexts: (scale + 1) / 2 }
 }
 
-priv fn parse_config(record: [u8]) -> Vec<Quant> fails { Error } {
+priv fn parse_config(record: [u8]) -> Config fails { Error } {
     if record.len() < 6 { fail .Truncated }
     if parity(record) != 0 { fail .ChecksumMismatch }
     let data = record[..record.len() - 4]
@@ -103,8 +166,27 @@ priv fn parse_config(record: [u8]) -> Vec<Quant> fails { Error } {
     let version = read_symbol(mut r, data, mut states, .Unsigned)?
     if version != 3 { fail .Unsupported }
     let micro = read_symbol(mut r, data, mut states, .Unsigned)?
-    let coder = read_symbol(mut r, data, mut states, .Unsigned)?
-    if micro < 4 || coder != 1 { fail .Unsupported }
+    let coder_id = read_symbol(mut r, data, mut states, .Unsigned)?
+    if micro < 4 || (coder_id != 0 && coder_id != 1 && coder_id != 2) { fail .Unsupported }
+    let max_bits = MAX_BITS_PER_SLICE_BYTE
+    let coder = if coder_id == 0 {
+        Coder.Rice
+    } else if coder_id == 1 {
+        Coder.RangeDefault
+    } else {
+        let tab = Vec.zeroed_u8(512)
+        for i in 1..256u64 {
+            let delta = read_symbol(mut r, data, mut states, .Signed)?
+            // Guard before adding ONE_STATE[i] so a near-i32::MAX symbol cannot trap.
+            if delta < -256 || delta > 256 { fail .Malformed }
+            let st = ONE_STATE[i].to_i32() + delta
+            if st < 0 || st > 255 { fail .Malformed }
+            tab[256 + i] = st.to_u8()
+            tab[256 - i] = if st == 0 { 0u8 } else { (256 - st).to_u8() }
+        }
+        max_bits = validate_and_bound_transition(tab.view_of())?
+        Coder.RangeCustom(tab)
+    }
     let colorspace = read_symbol(mut r, data, mut states, .Unsigned)?
     let bits = read_symbol(mut r, data, mut states, .Unsigned)?
     let chroma = read_bit(mut r, data, mut states[0])?
@@ -115,7 +197,13 @@ priv fn parse_config(record: [u8]) -> Vec<Quant> fails { Error } {
     if horizontal != 1 || vertical != 1 || extra != 0 { fail .Unsupported }
     let columns_minus_one = read_symbol(mut r, data, mut states, .Unsigned)?
     let rows_minus_one = read_symbol(mut r, data, mut states, .Unsigned)?
-    if columns_minus_one != 1 || rows_minus_one != 1 { fail .Unsupported }
+    if columns_minus_one < 0 || rows_minus_one < 0 { fail .Malformed }
+    if columns_minus_one >= MAX_SLICES.to_i32() || rows_minus_one >= MAX_SLICES.to_i32() {
+        fail .Unsupported
+    }
+    let cols = columns_minus_one.to_u64() + 1
+    let rows = rows_minus_one.to_u64() + 1
+    if cols * rows > MAX_SLICES { fail .Unsupported }
     let count = read_symbol(mut r, data, mut states, .Unsigned)?.to_u64()
     if count < 1 || count > 8 { fail .Malformed }
     let tables: Vec<Quant> = Vec.with_capacity(count)
@@ -125,9 +213,9 @@ priv fn parse_config(record: [u8]) -> Vec<Quant> fails { Error } {
     }
     let crc = read_symbol(mut r, data, mut states, .Unsigned)?
     let intra = read_symbol(mut r, data, mut states, .Unsigned)?
-    if crc != 1 || intra != 1 { fail .Unsupported }
+    if (crc != 0 && crc != 1) || (intra != 0 && intra != 1) { fail .Unsupported }
     // RFC 9043 §4.3.1 requires readers to ignore future fields here.
-    tables
+    Config { cols, rows, crc: crc == 1, intra_only: intra == 1, coder, max_bits_per_byte: max_bits, tables }
 }
 
 /// RFC 9043 §4.9.3, MSB-first parity with initial remainder zero.
