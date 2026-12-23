@@ -6,7 +6,7 @@ Add `Dep { name: "flac" }` to a workspace package. The caller owns file I/O.
 ```blood
 fn transcode(file: [u8], byte_limit: u64) -> Vec<u8> fails { flac.Error } {
     let audio = flac.decode(file, byte_limit)?
-    flac.encode(audio.format, audio.pcm_le)? // returns Unsupported for 32-bit input
+    flac.encode(audio.format, audio.pcm_le)?
 }
 ```
 
@@ -32,7 +32,7 @@ mut pcm)` reuses a `Vec<u8>` and returns the format. The vector is empty on erro
   (including 33-bit side subframes for 32-bit stereo).
   It checks frame numbering, block and frame sizes, header and frame CRCs, and
   the STREAMINFO sample count and MD5 when present.
-- **Output:** supply one or more complete signed 8-, 16-, or 24-bit PCM frames
+- **Output:** supply one or more complete signed 8-, 16-, 24-, or 32-bit PCM frames
   across one to eight channels (in standard FLAC channel order; 8-bit is signed
   `[-128, 127]`, and stereo uses decorrelation while 3–8 channels code
   independently). The encoder writes STREAMINFO
@@ -57,7 +57,7 @@ mut pcm)` reuses a `Vec<u8>` and returns the format. The vector is empty on erro
   that divide the block and leave at least 16 samples per partition. It falls
   back to one partition when none qualifies and may choose a coarser partition
   from that search. The full 20-bit sample rate is available through
-  STREAMINFO. Some rates are outside the FLAC streamable subset. Re-encoding supported 8-, 16-, or 24-bit
+  STREAMINFO. Some sample rates are outside the FLAC streamable subset (RFC 9639 §7); 32-bit streams emit explicit frame-header depth code `0b111`. Re-encoding supported 8-, 16-, 24-, or 32-bit
   streams (1–8 channels) preserves the samples; tags and artwork are
   omitted.
 
@@ -89,5 +89,5 @@ without modifying encoder state. `streaminfo()` (34 bytes), `stream_header()`
 frame) without mutating the encoder. Prepending `stream_header()` (after encoding the final frame) to the
 concatenated frames matches `flac.encode` byte-for-byte.
 
-Container parsing, seeking, sample-rate conversion, 32-bit encoding, and other
-bit depths (such as 12- or 20-bit) are outside this API.
+Container parsing, seeking, sample-rate conversion, and other bit depths (such
+as 12- or 20-bit) are outside this API.
