@@ -57,6 +57,17 @@ priv const GCM_ZERO80: [u8; 80] = [0u8; 80]
 /// followed by 16 Gueron-Kounavis reflected powers `H^1..H^16` in `16..272`.
 priv const GCM_GHASH_TABLE_LEN: u64 = 272u64
 
+/// Byte length of a framed hardware GHASH slice: `y || pre || suf0 || suf1 || flags` (public flags).
+priv const GCM_GHASH_FRAMED_LEN: u64 = 65u64
+
+/// Public compiler-lowering capability bits probed once on [[AesGcmKey]] initialization using only
+/// all-zero / identity constants (so seed compilers without these extensions stay compatible and
+/// neither `ctgrind` nor BINSEC observes secret-dependent control flow).
+priv const GCM_CAP_CTR_J0: u8 = 1u8
+priv const GCM_CAP_GHASH_FRAMED: u8 = 2u8
+
+priv const GCM_ZERO176: [u8; 176] = [0u8; 176]
+
 /// Typed container for `AesGcmKey`'s GHASH subkey `H` (`bytes[0..16]`) and optional precomputed
 /// hardware powers `H^1..H^16` (`bytes[16..272]`, each two little-endian `u64` lanes matching
 /// `try_crypto_ghash_blocks`'s 272-byte layout). Intentionally non-`Copy`; zeroed by
@@ -209,6 +220,36 @@ priv fn gcm_precompute_ghash_table(mut tbl: [u8; 272]) -> bool {
         gcm_store_reflected_h(cur, mut tbl, k << 4)
     }
     true
+}
+
+/// Probes whether the active compiler lowering encrypts `iv_ctr[16..32]` into
+/// `dst[src.len..src.len + 16]` when `iv_ctr.len == 32` (and handles partial tails inline).
+/// Uses strictly public zero constants.
+priv fn gcm_probe_ctr_j0() -> bool {
+    let iv: [u8; 32] = [0; 32]
+    let dst: [u8; 32] = [0; 32]
+    if !gcm_hw_ctr(mut dst, GCM_ZERO176, iv, GCM_ZERO80[0..16]) { return false }
+    std.bytes.eq(dst[16..32], dst[0..16]) && !std.bytes.eq(dst[16..32], GCM_ZERO80[0..16])
+}
+
+/// Probes whether the active compiler lowering folds the framed 65-byte `tag` prefix/suffix
+/// blocks when `h.len == 272`. Uses strictly public GHASH identity `0x80 || 0^120`.
+priv fn gcm_probe_ghash_framed() -> bool {
+    let id: [u8; 16] = [0x80u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let h: [u8; 272] = [0; 272]
+    let _ = std.slice.copy_bytes(mut h[0..16], id)
+    gcm_store_reflected_h(id, mut h, 16)
+    let y: [u8; 65] = [0; 65]
+    y[48] = 0x5au8
+    y[64] = 4u8
+    if !gcm_hw_ghash(mut y, h, b"") { return false }
+    y[0] == 0x5au8 && std.bytes.eq(y[1..16], GCM_ZERO80[0..15])
+}
+
+priv fn gcm_probe_hw_caps(ghash_ready: u8) -> u8 {
+    let caps: u8 = if gcm_probe_ctr_j0() { GCM_CAP_CTR_J0 } else { 0u8 }
+    if ghash_ready != 0u8 && gcm_probe_ghash_framed() { caps = caps | GCM_CAP_GHASH_FRAMED }
+    caps
 }
 
 /// Active slice length of [[GhashTable.bytes]] passed to hardware GHASH (`272` when precomputed
@@ -572,15 +613,62 @@ priv fn gcm_auth_sw(ghash_h: [u8], j0: [u8; 16], aad: [u8], cipher: [u8], mut ta
     }
 }
 
+/// Copies `src` (`0..=16` bytes, strictly public length) into `dst[0..src.len]` using overlapping
+/// fixed-width moves so short AAD and ciphertext tails avoid out-of-line `memcpy` calls.
+@inline(always)
+priv fn gcm_copy_le16(mut dst: [u8], src: [u8]) requires src.len <= 16 && dst.len >= 16 {
+    let n: u64 = src.len
+    if n == 16 {
+        std.simd.u8x16.store(std.simd.u8x16.load(src, 0), mut dst, 0)
+    } else if n >= 8 {
+        std.bytes.store_u64_le_slice(mut dst, 0, std.bytes.load_u64_le(src, 0))
+        std.bytes.store_u64_le_slice(mut dst, n - 8, std.bytes.load_u64_le(src, n - 8))
+    } else if n >= 4 {
+        std.bytes.store_u32_le_slice(mut dst, 0, std.bytes.load_u32_le(src, 0))
+        std.bytes.store_u32_le_slice(mut dst, n - 4, std.bytes.load_u32_le(src, n - 4))
+    } else if n >= 2 {
+        std.bytes.store_u16_le_slice(mut dst, 0, std.bytes.load_u16_le(src, 0))
+        dst[n - 1] = src[n - 1]
+    } else if n == 1 {
+        dst[0] = src[0]
+    }
+}
+
+/// XORs `src` with `ks[ks_off..ks_off + src.len]` into `dst[0..src.len]` with 16-byte SIMD steps
+/// and an overlapping fixed-width tail (strictly public length).
+@inline(always)
+priv fn gcm_xor_short(src: [u8], ks: [u8], ks_off: u64, mut dst: [u8])
+    requires dst.len >= src.len && ks_off <= ks.len && ks.len - ks_off >= src.len {
+    let n: u64 = src.len
+    let at: u64 = 0
+    while n - at >= 16 {
+        std.simd.u8x16.store(std.simd.u8x16.load(src, at) ^ std.simd.u8x16.load(ks, ks_off + at), mut dst, at)
+        at += 16
+    }
+    let rem: u64 = n - at
+    if rem >= 8 {
+        let a = std.bytes.load_u64_le(src, at) ^ std.bytes.load_u64_le(ks, ks_off + at)
+        let b = std.bytes.load_u64_le(src, n - 8) ^ std.bytes.load_u64_le(ks, ks_off + n - 8)
+        std.bytes.store_u64_le_slice(mut dst, at, a)
+        std.bytes.store_u64_le_slice(mut dst, n - 8, b)
+    } else if rem >= 4 {
+        let a = std.bytes.load_u32_le(src, at) ^ std.bytes.load_u32_le(ks, ks_off + at)
+        let b = std.bytes.load_u32_le(src, n - 4) ^ std.bytes.load_u32_le(ks, ks_off + n - 4)
+        std.bytes.store_u32_le_slice(mut dst, at, a)
+        std.bytes.store_u32_le_slice(mut dst, n - 4, b)
+    } else if rem >= 2 {
+        std.bytes.store_u16_le_slice(mut dst, at, std.bytes.load_u16_le(src, at) ^ std.bytes.load_u16_le(ks, ks_off + at))
+        dst[n - 1] = src[n - 1] ^ ks[ks_off + n - 1]
+    } else if rem == 1 {
+        dst[at] = src[at] ^ ks[ks_off + at]
+    }
+}
+
 /// Copies up to 16 bytes of `aad` into the start of zeroed `blk` and returns the aligned block offset (`0` or `16`).
 @inline(always)
 priv fn gcm_pack_aad16(mut blk: [u8], aad: [u8]) -> u64 requires aad.len <= 16 && blk.len >= 16 {
     if aad.len == 0 { return 0 }
-    if aad.len == 16 {
-        std.simd.u8x16.store(std.simd.u8x16.load(aad, 0), mut blk, 0)
-    } else {
-        let _ = std.slice.copy_bytes(mut blk[0..16], aad)
-    }
+    gcm_copy_le16(mut blk, aad)
     16
 }
 
@@ -648,7 +736,7 @@ priv fn gcm_auth_sw_slice(ghash_h: [u8], j0: [u8], aad: [u8], cipher: [u8], mut 
 /// Writes the SP 800-38D tag `GHASH_H(aad, cipher) ^ E_K(J0)` into `tag`: hardware GHASH through
 /// [[gcm_auth_hw]] when present, else nibble tables sized to the longer input.
 priv fn gcm_auth_from_h(ghash_h: [u8], j0: [u8; 16], aad: [u8], cipher: [u8], mut tag: [u8; 16]) requires ghash_h.len >= 16 {
-    if !gcm_auth_hw(ghash_h, j0, aad, cipher, mut tag) {
+    if !gcm_auth_hw(ghash_h, j0, aad, cipher, false, mut tag) {
         gcm_auth_sw(ghash_h, j0, aad, cipher, mut tag)
     }
 }
@@ -663,6 +751,8 @@ priv fn gcm_grow_u8(mut b: buf<u8>, used: u64, new_cap: u64) = @intrinsic("buf_g
 /// `16 * (rounds + 1)` bytes (176, 208, or 240); `ctr` is the 16-byte counter block, read only, whose
 /// big-endian `u32` at `12..16` steps mod 2^32 per block (SP 800-38D `inc32`). Answers `false`
 /// without writing `dst` when the target has no AES instructions (and always in the BIR VM).
+/// When `ctr.len == 32` on a lowering with [[GCM_CAP_CTR_J0]], also encrypts `ctr[16..32]` into
+/// `dst[src.len..src.len + 16]` in the same call (requiring `dst.len >= src.len + 16`).
 /// Traps unless `rk.len` is 176, 208, or 240, `ctr.len >= 16` and `dst.len >= src.len`. Wrapped so
 /// callers can pass stack arrays through array-to-slice coercion.
 @inline
@@ -674,7 +764,9 @@ priv fn gcm_hw_ctr(mut dst: [u8], rk: [u8], ctr: [u8], src: [u8]) -> bool {
 /// SP 800-38D big-endian accumulator `y` under subkey `h` (`y = (y ^ X_i) * H`) and answers
 /// `true`, ignoring trailing bytes. When `h.len == 272` (`h[0..16]` raw `H`, `h[16..272]`
 /// reflected `H^1..H^16`), the LLVM lowering loads the precomputed powers directly; any other
-/// `h.len >= 16` reads raw `h[0..16]`. Answers `false` without writing `y` when the target has no
+/// `h.len >= 16` reads raw `h[0..16]`. When `h.len == 272` and `y.len == 65` on a lowering with
+/// [[GCM_CAP_GHASH_FRAMED]], `y[64]` is a public bitmask selecting optional prefix/suffix blocks
+/// (`bit 0`: `y[16..32]`, `bit 1`: `y[32..48]`, `bit 2`: `y[48..64]`). Answers `false` without writing `y` when the target has no
 /// carry-less multiply (and always in the BIR VM). Traps unless `y` and `h` hold at least 16 bytes.
 @inline
 priv fn gcm_hw_ghash(mut y: [u8], h: [u8], blocks: [u8]) -> bool {
@@ -751,18 +843,20 @@ priv fn gcm_hw_ctr_span(rk: [u8], nonce: [u8; 12], pos: u64, src: [u8], mut dst:
 }
 
 /// Writes the SP 800-38D tag `GHASH_H(aad, cipher) ^ E_K(J0)` into `tag` with hardware GHASH.
-/// When `aad.len <= 16`, packs `aad || cipher || lens` into a single GHASH call (`48`-byte inline
-/// buffer for `cipher.len < 16`, out-of-line `80`-byte buffer via [[gcm_auth_hw_48]] for
-/// `16..=48`); otherwise fuses `cipher_tail || lens` into one 2-block call and avoids out-of-line
-/// `memcpy@plt` and `memset@plt`. Wipes accumulator and staging scratch before return.
+/// When `aad.len <= 16` and `cipher.len <= 128`, packs `aad || cipher || lens` into a single GHASH
+/// call; when `framed` is true and `ghash_h` holds the 272-byte precomputed table, folds the
+/// padded AAD block (or tail), full `cipher` blocks, padded ciphertext tail, and length block in
+/// one framed 65-byte `try_crypto_ghash_blocks` call with zero copy of `cipher`; otherwise uses
+/// the unframed sequence and fuses `cipher_tail || lens` into one 2-block call. Wipes accumulator
+/// and staging scratch before return.
 @inline(always)
-priv fn gcm_auth_hw(ghash_h: [u8], j0: [u8], aad: [u8], cipher: [u8], mut tag: [u8; 16]) -> bool requires ghash_h.len >= 16 && j0.len == 16 {
+priv fn gcm_auth_hw(ghash_h: [u8], j0: [u8], aad: [u8], cipher: [u8], framed: bool, mut tag: [u8; 16]) -> bool requires ghash_h.len >= 16 && j0.len == 16 {
     if aad.len <= 16 {
         if cipher.len < 16 {
             let blk: [u8; 48] = [0; 48]
             let off: u64 = gcm_pack_aad16(mut blk, aad)
             if cipher.len > 0 {
-                let _ = std.slice.copy_bytes(mut blk[off..off + 16], cipher)
+                gcm_copy_le16(mut blk[off..off + 16], cipher)
                 off = off + 16
             }
             let ok: bool = gcm_auth_hw_finish_packed(ghash_h, j0, aad.len, cipher.len, mut blk, off, mut tag)
@@ -772,6 +866,40 @@ priv fn gcm_auth_hw(ghash_h: [u8], j0: [u8], aad: [u8], cipher: [u8], mut tag: [
         if cipher.len <= 48 { return gcm_auth_hw_48(ghash_h, j0, aad, cipher, mut tag) }
         if cipher.len <= 128 && aad.len > 0 { return gcm_auth_hw_160(ghash_h, j0, aad, cipher, mut tag) }
     }
+    if framed && ghash_h.len == GCM_GHASH_TABLE_LEN {
+        let y: [u8; 65] = [0; 65]
+        let ok: bool = true
+        let flags: u8 = 4u8
+        if aad.len > 0 {
+            if aad.len <= 16 {
+                gcm_copy_le16(mut y[16..32], aad)
+                flags = flags | 1u8
+            } else {
+                ok = gcm_hw_ghash(mut y[0..16], ghash_h, aad)
+                let arem: u64 = aad.len & 15
+                if ok && arem != 0 {
+                    gcm_copy_le16(mut y[16..32], aad[aad.len - arem..aad.len])
+                    flags = flags | 1u8
+                }
+            }
+        }
+        if ok {
+            let crem: u64 = cipher.len & 15
+            if crem != 0 {
+                gcm_copy_le16(mut y[32..48], cipher[cipher.len - crem..cipher.len])
+                flags = flags | 2u8
+            }
+            std.bytes.store_u64_be_slice(mut y, 48, aad.len << 3)
+            std.bytes.store_u64_be_slice(mut y, 56, cipher.len << 3)
+            y[64] = flags
+            ok = gcm_hw_ghash(mut y, ghash_h, cipher)
+        }
+        if ok {
+            std.simd.u8x16.store(std.simd.u8x16.load(y, 0) ^ std.simd.u8x16.load(j0, 0), mut tag, 0)
+        }
+        std.mem.volatile_zero(mut y)
+        return ok
+    }
     let y: [u8; 16] = [0; 16]
     let fin: [u8; 32] = [0; 32]
     let ok: bool = true
@@ -779,7 +907,7 @@ priv fn gcm_auth_hw(ghash_h: [u8], j0: [u8], aad: [u8], cipher: [u8], mut tag: [
         let arem: u64 = aad.len & 15
         if aad.len >= 16 { ok = gcm_hw_ghash(mut y, ghash_h, aad) }
         if ok && arem != 0 {
-            let _ = std.slice.copy_bytes(mut fin[0..16], aad[aad.len - arem..aad.len])
+            gcm_copy_le16(mut fin[0..16], aad[aad.len - arem..aad.len])
             ok = gcm_hw_ghash(mut y, ghash_h, fin[0..16])
             std.simd.u8x16.store(std.simd.u8x16.splat(0u8), mut fin, 0)
         }
@@ -788,7 +916,7 @@ priv fn gcm_auth_hw(ghash_h: [u8], j0: [u8], aad: [u8], cipher: [u8], mut tag: [
     if ok {
         let crem: u64 = cipher.len & 15
         let loff: u64 = if crem != 0 {
-            let _ = std.slice.copy_bytes(mut fin[0..16], cipher[cipher.len - crem..cipher.len])
+            gcm_copy_le16(mut fin[0..16], cipher[cipher.len - crem..cipher.len])
             16
         } else {
             0
@@ -862,8 +990,29 @@ priv fn gcm_hw_seal_body(
     n_hi: u32,
     aad: [u8],
     plain: [u8],
+    hw_caps: u8,
     mut dst: [u8],
 ) -> bool requires ghash_h.len >= 16 && dst.len == plain.len + AEAD_TAG_LEN {
+    let framed: bool = (hw_caps & GCM_CAP_GHASH_FRAMED) != 0u8
+    if (hw_caps & GCM_CAP_CTR_J0) != 0u8 {
+        let ctr2: [u8; 32] = [0; 32]
+        std.bytes.store_u64_le_slice(mut ctr2, 0, n_lo)
+        std.bytes.store_u32_le_slice(mut ctr2, 8, n_hi)
+        std.bytes.store_u32_be_slice(mut ctr2, 12, 2u32)
+        std.bytes.store_u64_le_slice(mut ctr2, 16, n_lo)
+        std.bytes.store_u32_le_slice(mut ctr2, 24, n_hi)
+        std.bytes.store_u32_be_slice(mut ctr2, 28, 1u32)
+        if !gcm_hw_ctr(mut dst, rkv, ctr2, plain) { return false }
+        let n: u64 = plain.len
+        let tag: [u8; 16] = [0; 16]
+        if !gcm_auth_hw(ghash_h, dst[n..n + AEAD_TAG_LEN], aad, dst[0..n], framed, mut tag) {
+            gcm_auth_sw_slice(ghash_h, dst[n..n + AEAD_TAG_LEN], aad, dst[0..n], mut tag)
+        }
+        // `dst` is exclusively borrowed and no exit sits between `gcm_hw_ctr` and this store, so
+        // the caller-visible public tag store unconditionally overwrites the transient `E_K(J0)`.
+        std.simd.u8x16.store(std.simd.u8x16.load(tag, 0), mut dst, n)
+        return true
+    }
     let ctr: [u8; 16] = [0; 16]
     gcm_ctr_words(n_lo, n_hi, 1u32, mut ctr)
     if plain.len > 0 && plain.len <= 64 {
@@ -871,15 +1020,9 @@ priv fn gcm_hw_seal_body(
         let klen: u64 = if plain.len <= 48 { 64u64 } else { 80u64 }
         if !gcm_hw_ctr(mut ks[0..klen], rkv, ctr, GCM_ZERO80[0..klen]) { std.mem.volatile_zero(mut ks); return false }
         let n: u64 = plain.len
-        let at: u64 = 0
-        while n - at >= 16 { std.simd.u8x16.store(std.simd.u8x16.load(plain, at) ^ std.simd.u8x16.load(ks, 16 + at), mut dst, at); at += 16 }
-        let rem: u64 = n - at
-        if rem >= 8 { let a = std.bytes.load_u64_le(plain, at) ^ std.bytes.load_u64_le(ks, 16 + at); let b = std.bytes.load_u64_le(plain, n - 8) ^ std.bytes.load_u64_le(ks, 16 + n - 8); std.bytes.store_u64_le_slice(mut dst, at, a); std.bytes.store_u64_le_slice(mut dst, n - 8, b) }
-        else if rem >= 4 { let a = std.bytes.load_u32_le(plain, at) ^ std.bytes.load_u32_le(ks, 16 + at); let b = std.bytes.load_u32_le(plain, n - 4) ^ std.bytes.load_u32_le(ks, 16 + n - 4); std.bytes.store_u32_le_slice(mut dst, at, a); std.bytes.store_u32_le_slice(mut dst, n - 4, b) }
-        else if rem >= 2 { std.bytes.store_u16_le_slice(mut dst, at, std.bytes.load_u16_le(plain, at) ^ std.bytes.load_u16_le(ks, 16 + at)); dst[n - 1] = plain[n - 1] ^ ks[16 + n - 1] }
-        else if rem == 1 { dst[at] = plain[at] ^ ks[16 + at] }
+        gcm_xor_short(plain, ks, 16u64, mut dst)
         let tag: [u8; 16] = [0; 16]
-        if !gcm_auth_hw(ghash_h, ks[0..16], aad, dst[0..n], mut tag) { gcm_auth_sw_slice(ghash_h, ks[0..16], aad, dst[0..n], mut tag) }
+        if !gcm_auth_hw(ghash_h, ks[0..16], aad, dst[0..n], framed, mut tag) { gcm_auth_sw_slice(ghash_h, ks[0..16], aad, dst[0..n], mut tag) }
         std.simd.u8x16.store(std.simd.u8x16.load(tag, 0), mut dst, n)
         std.mem.volatile_zero(mut ks)
         return true
@@ -895,7 +1038,7 @@ priv fn gcm_hw_seal_body(
         }
     }
     let tag: [u8; 16] = [0; 16]
-    if !gcm_auth_hw(ghash_h, j0, aad, dst[0..plain.len], mut tag) {
+    if !gcm_auth_hw(ghash_h, j0, aad, dst[0..plain.len], framed, mut tag) {
         gcm_auth_sw(ghash_h, j0, aad, dst[0..plain.len], mut tag)
     }
     std.simd.u8x16.store(std.simd.u8x16.load(tag, 0), mut dst, plain.len)
@@ -914,6 +1057,7 @@ priv fn gcm_seal_single_hw(
     n_hi: u32,
     aad: [u8],
     plain: [u8],
+    hw_caps: u8,
     mut out: std.bytes.Bytes,
 ) -> bool requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 {
     let rkv: [u8] = rk[0..16 * (rounds + 1)]
@@ -926,7 +1070,7 @@ priv fn gcm_seal_single_hw(
     gcm_grow_u8(mut raw, mark, saved_cap)
     let ok: bool = {
         let dst: [u8] = std.buf.slice_u8_mut(mut raw, mark, need)
-        gcm_hw_seal_body(rkv, ghash_h, n_lo, n_hi, aad, plain, mut dst)
+        gcm_hw_seal_body(rkv, ghash_h, n_lo, n_hi, aad, plain, hw_caps, mut dst)
     }
     out = std.bytes.Bytes.from_vec(Vec<u8> { items: move raw })
     out.truncate(if ok { need } else { mark })
@@ -962,7 +1106,7 @@ priv fn gcm_hw_seal_suffix(
         else if rem == 1 { dst[at] = plain[at] ^ ks[16 + at] }
         dst[plen] = suffix[0] ^ ks[16 + plen]
         let tag: [u8; 16] = [0; 16]
-        if !gcm_auth_hw(ghash_h, ks[0..16], aad, dst[0..n], mut tag) { gcm_auth_sw_slice(ghash_h, ks[0..16], aad, dst[0..n], mut tag) }
+        if !gcm_auth_hw(ghash_h, ks[0..16], aad, dst[0..n], false, mut tag) { gcm_auth_sw_slice(ghash_h, ks[0..16], aad, dst[0..n], mut tag) }
         std.simd.u8x16.store(std.simd.u8x16.load(tag, 0), mut dst, n)
         std.mem.volatile_zero(mut ks)
         return true
@@ -988,7 +1132,7 @@ priv fn gcm_hw_seal_suffix(
     }
     if ok {
         let tag: [u8; 16] = [0; 16]
-        if !gcm_auth_hw(ghash_h, j0, aad, dst[0..n], mut tag) {
+        if !gcm_auth_hw(ghash_h, j0, aad, dst[0..n], false, mut tag) {
             gcm_auth_sw(ghash_h, j0, aad, dst[0..n], mut tag)
         }
         std.simd.u8x16.store(std.simd.u8x16.load(tag, 0), mut dst, n)
@@ -1011,12 +1155,13 @@ priv fn gcm_seal_spans_hw(
     s0: [u8],
     s1: [u8],
     s2: [u8],
+    hw_caps: u8,
     mut out: std.bytes.Bytes,
 ) -> bool requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 {
     let n_lo: u64 = std.bytes.load_u64_le(nonce, 0)
     let n_hi: u32 = std.bytes.load_u32_le(nonce, 8)
     if s1.len == 0 && s2.len == 0 {
-        return gcm_seal_single_hw(rk, rounds, ghash_h, n_lo, n_hi, aad, s0, mut out)
+        return gcm_seal_single_hw(rk, rounds, ghash_h, n_lo, n_hi, aad, s0, hw_caps, mut out)
     }
     let rkv: [u8] = rk[0..16 * (rounds + 1)]
     let at1: u64 = s0.len
@@ -1073,9 +1218,11 @@ priv fn gcm_open_hw(
     aad: [u8],
     cipher: [u8],
     want: [u8],
+    hw_caps: u8,
     mut out: std.bytes.Bytes,
 ) -> bool fails { AeadError } requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 && want.len == AEAD_TAG_LEN {
     let rkv: [u8] = rk[0..16 * (rounds + 1)]
+    let framed: bool = (hw_caps & GCM_CAP_GHASH_FRAMED) != 0u8
     let ctr: [u8; 16] = [0; 16]
     gcm_ctr_words(n_lo, n_hi, 1u32, mut ctr)
     let tag: [u8; 16] = [0; 16]
@@ -1083,7 +1230,7 @@ priv fn gcm_open_hw(
         let ks: [u8; 80] = [0; 80]
         let klen: u64 = if cipher.len <= 48 { 64u64 } else { 80u64 }
         if !gcm_hw_ctr(mut ks[0..klen], rkv, ctr, GCM_ZERO80[0..klen]) { std.mem.volatile_zero(mut ks); return false }
-        if !gcm_auth_hw(ghash_h, ks[0..16], aad, cipher, mut tag) {
+        if !gcm_auth_hw(ghash_h, ks[0..16], aad, cipher, framed, mut tag) {
             gcm_auth_sw_slice(ghash_h, ks[0..16], aad, cipher, mut tag)
         }
         let valid = ct_eq16(tag, want)
@@ -1101,13 +1248,7 @@ priv fn gcm_open_hw(
         gcm_grow_u8(mut raw, mark, saved_cap)
         {
             let dst: [u8] = std.buf.slice_u8_mut(mut raw, mark, need)
-            let at: u64 = 0
-            while n - at >= 16 { std.simd.u8x16.store(std.simd.u8x16.load(cipher, at) ^ std.simd.u8x16.load(ks, 16 + at), mut dst, at); at += 16 }
-            let rem: u64 = n - at
-            if rem >= 8 { let a = std.bytes.load_u64_le(cipher, at) ^ std.bytes.load_u64_le(ks, 16 + at); let b = std.bytes.load_u64_le(cipher, n - 8) ^ std.bytes.load_u64_le(ks, 16 + n - 8); std.bytes.store_u64_le_slice(mut dst, at, a); std.bytes.store_u64_le_slice(mut dst, n - 8, b) }
-            else if rem >= 4 { let a = std.bytes.load_u32_le(cipher, at) ^ std.bytes.load_u32_le(ks, 16 + at); let b = std.bytes.load_u32_le(cipher, n - 4) ^ std.bytes.load_u32_le(ks, 16 + n - 4); std.bytes.store_u32_le_slice(mut dst, at, a); std.bytes.store_u32_le_slice(mut dst, n - 4, b) }
-            else if rem >= 2 { std.bytes.store_u16_le_slice(mut dst, at, std.bytes.load_u16_le(cipher, at) ^ std.bytes.load_u16_le(ks, 16 + at)); dst[n - 1] = cipher[n - 1] ^ ks[16 + n - 1] }
-            else if rem == 1 { dst[at] = cipher[at] ^ ks[16 + at] }
+            gcm_xor_short(cipher, ks, 16u64, mut dst)
         }
         std.mem.volatile_zero(mut ks)
         out = std.bytes.Bytes.from_vec(Vec<u8> { items: move raw })
@@ -1116,7 +1257,7 @@ priv fn gcm_open_hw(
     }
     let j0: [u8; 16] = [0; 16]
     if !gcm_hw_ctr(mut j0, rkv, ctr, GCM_ZERO80[0..16]) { return false }
-    if !gcm_auth_hw(ghash_h, j0, aad, cipher, mut tag) {
+    if !gcm_auth_hw(ghash_h, j0, aad, cipher, framed, mut tag) {
         gcm_auth_sw(ghash_h, j0, aad, cipher, mut tag)
     }
     std.mem.volatile_zero(mut j0)
@@ -1133,13 +1274,103 @@ priv fn gcm_open_hw(
     std.bytes.store_u32_be_slice(mut ctr, 12, 2u32)
     let ok: bool = {
         let dst: [u8] = std.buf.slice_u8_mut(mut raw, mark, need)
-        let opened = gcm_hw_ctr_single(rkv, mut ctr, 2u32, cipher, mut dst)
+        let opened = if (hw_caps & GCM_CAP_CTR_J0) != 0u8 {
+            gcm_hw_ctr(mut dst, rkv, ctr, cipher)
+        } else {
+            gcm_hw_ctr_single(rkv, mut ctr, 2u32, cipher, mut dst)
+        }
         if !opened { std.mem.volatile_zero(mut dst) }
         opened
     }
     out = std.bytes.Bytes.from_vec(Vec<u8> { items: move raw })
     out.truncate(if ok { need } else { mark })
     ok
+}
+
+/// Hardware single-span open into caller-provided `out[0..cipher.len]`: verifies `want` in
+/// constant time before touching a single byte of `out`. Returns `false` with `out` untouched
+/// when hardware AES is absent; fails [[AeadError.BadTag]] on mismatch with `out` untouched.
+@inline(always)
+priv fn gcm_open_into_hw(
+    rkv: [u8],
+    ghash_h: [u8],
+    n_lo: u64,
+    n_hi: u32,
+    aad: [u8],
+    cipher: [u8],
+    want: [u8],
+    hw_caps: u8,
+    mut out: [u8],
+) -> bool fails { AeadError } requires ghash_h.len >= 16 && want.len == AEAD_TAG_LEN && out.len == cipher.len {
+    let framed: bool = (hw_caps & GCM_CAP_GHASH_FRAMED) != 0u8
+    let ctr: [u8; 16] = [0; 16]
+    gcm_ctr_words(n_lo, n_hi, 1u32, mut ctr)
+    let tag: [u8; 16] = [0; 16]
+    if cipher.len > 0 && cipher.len <= 64 {
+        let ks: [u8; 80] = [0; 80]
+        let klen: u64 = if cipher.len <= 48 { 64u64 } else { 80u64 }
+        if !gcm_hw_ctr(mut ks[0..klen], rkv, ctr, GCM_ZERO80[0..klen]) { std.mem.volatile_zero(mut ks); return false }
+        if !gcm_auth_hw(ghash_h, ks[0..16], aad, cipher, framed, mut tag) {
+            gcm_auth_sw_slice(ghash_h, ks[0..16], aad, cipher, mut tag)
+        }
+        let valid = ct_eq16(tag, want)
+        std.mem.volatile_zero(mut tag)
+        if !valid {
+            std.mem.volatile_zero(mut ks)
+            fail AeadError.BadTag
+        }
+        gcm_xor_short(cipher, ks, 16u64, mut out)
+        std.mem.volatile_zero(mut ks)
+        return true
+    }
+    let j0: [u8; 16] = [0; 16]
+    if !gcm_hw_ctr(mut j0, rkv, ctr, GCM_ZERO80[0..16]) { return false }
+    if !gcm_auth_hw(ghash_h, j0, aad, cipher, framed, mut tag) {
+        gcm_auth_sw(ghash_h, j0, aad, cipher, mut tag)
+    }
+    std.mem.volatile_zero(mut j0)
+    let valid = ct_eq16(tag, want)
+    std.mem.volatile_zero(mut tag)
+    if !valid { fail AeadError.BadTag }
+    if cipher.len == 0 { return true }
+    std.bytes.store_u32_be_slice(mut ctr, 12, 2u32)
+    let opened = if (hw_caps & GCM_CAP_CTR_J0) != 0u8 {
+        gcm_hw_ctr(mut out, rkv, ctr, cipher)
+    } else {
+        gcm_hw_ctr_single(rkv, mut ctr, 2u32, cipher, mut out)
+    }
+    if !opened { std.mem.volatile_zero(mut out) }
+    opened
+}
+
+priv fn gcm_open_into_sw(
+    rk: [u8; 240],
+    rounds: u64,
+    ghash_h: [u8],
+    nonce: [u8; 12],
+    aad: [u8],
+    cipher: [u8],
+    want: [u8],
+    mut out: [u8],
+) fails { AeadError } requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 && want.len == AEAD_TAG_LEN && out.len == cipher.len {
+    let planes_len: u64 = 256 * (rounds + 1)
+    let planes: [u8; 3840] = [0; 3840]
+    defer gcm_zero_prefix(mut planes, planes_len)
+    let batch: [u8; 256] = [0; 256]
+    defer std.mem.volatile_zero(mut batch)
+    let j0: [u8; 16] = [0; 16]
+    defer std.mem.volatile_zero(mut j0)
+    aes_rk_to_planes(rk, rounds, mut planes)
+    gcm_batch_ctr(planes, rounds, nonce, 1, mut batch)
+    let _ = std.slice.copy_bytes(mut j0, batch[0..16])
+    let tag: [u8; 16] = [0; 16]
+    gcm_auth_from_h(ghash_h, j0, aad, cipher, mut tag)
+    let valid = ct_eq16(tag, want)
+    std.mem.volatile_zero(mut tag)
+    if !valid { fail AeadError.BadTag }
+    if cipher.len > 0 {
+        let (_b, _p) = gcm_ctr_xor_slice(planes, rounds, nonce, mut batch, 16, 0, cipher, mut out)
+    }
 }
 
 /// With `H = E_K(0)` precomputed on key installation, the first batch starts at `first = 1`,
@@ -1294,10 +1525,11 @@ priv fn gcm_seal_spans_precomputed(
     s0: [u8],
     s1: [u8],
     s2: [u8],
+    hw_caps: u8,
     mut out: std.bytes.Bytes,
 ) fails { AeadError } requires (rounds == 10 || rounds == 14) && ghash_h.len >= 16 {
     if gcm_spans_too_long(aad, s0, s1, s2) { fail AeadError.InputTooLong }
-    if gcm_seal_spans_hw(rk, rounds, ghash_h, nonce, aad, s0, s1, s2, mut out) { return }
+    if gcm_seal_spans_hw(rk, rounds, ghash_h, nonce, aad, s0, s1, s2, hw_caps, mut out) { return }
     gcm_seal_spans_sw(rk, rounds, ghash_h, nonce, aad, s0, s1, s2, mut out)?
 }
 
@@ -1309,6 +1541,7 @@ priv fn gcm_open_precomputed(
     n_hi: u32,
     aad: [u8],
     sealed: [u8],
+    hw_caps: u8,
     mut out: std.bytes.Bytes,
 ) fails { AeadError } requires ghash_h.len >= 16 {
     if aad.len > AES_GCM_MAX_AAD { fail AeadError.InputTooLong }
@@ -1316,7 +1549,7 @@ priv fn gcm_open_precomputed(
     let n: u64 = sealed.len - AEAD_TAG_LEN
     if n > AES_GCM_MAX_LEN { fail AeadError.InputTooLong }
     if rounds != 10 && rounds != 14 { fail AeadError.BadTag }
-    let opened = gcm_open_hw(rk, rounds, ghash_h, n_lo, n_hi, aad, sealed[0..n], sealed[n..sealed.len], mut out)?
+    let opened = gcm_open_hw(rk, rounds, ghash_h, n_lo, n_hi, aad, sealed[0..n], sealed[n..sealed.len], hw_caps, mut out)?
     if opened { return }
     let nonce: [u8; 12] = [0; 12]
     std.bytes.store_u64_le_slice(mut nonce, 0, n_lo)
@@ -1356,11 +1589,12 @@ pub struct AesGcmKey {
     priv ghash: GhashTable
     priv rounds: u8
     priv ghash_ready: u8
+    priv hw_caps: u8
 }
 
 @inline
 priv fn AesGcmKey.blank() -> AesGcmKey {
-    AesGcmKey { rk: [0u8; 240], ghash: GhashTable { bytes: [0u8; 272] }, rounds: 0u8, ghash_ready: 0u8 }
+    AesGcmKey { rk: [0u8; 240], ghash: GhashTable { bytes: [0u8; 272] }, rounds: 0u8, ghash_ready: 0u8, hw_caps: 0u8 }
 }
 
 /// Expands a 16-byte (AES-128) or 32-byte (AES-256) `key` into a new [[AesGcmKey]].
@@ -1370,6 +1604,7 @@ pub fn AesGcmKey.new(key: [u8]) -> AesGcmKey fails { AeadError } {
     let k = AesGcmKey.blank()
     k.rounds = gcm_precompute_key(key, mut k.rk, mut k.ghash.bytes)
     k.ghash_ready = if gcm_precompute_ghash_table(mut k.ghash.bytes) { 1u8 } else { 0u8 }
+    k.hw_caps = gcm_probe_hw_caps(k.ghash_ready)
     k
 }
 
@@ -1381,6 +1616,7 @@ pub fn AesGcmKey.init_in_place(mut k: AesGcmKey, key: [u8]) fails { AeadError } 
     if key.len != AES128_KEY_LEN && key.len != AES256_KEY_LEN { fail AeadError.InvalidKeyLength }
     k.rounds = gcm_precompute_key(key, mut k.rk, mut k.ghash.bytes)
     k.ghash_ready = if gcm_precompute_ghash_table(mut k.ghash.bytes) { 1u8 } else { 0u8 }
+    k.hw_caps = gcm_probe_hw_caps(k.ghash_ready)
 }
 
 /// Overwrites `k`'s round keys, GHASH subkey, and cached GHASH powers in place via
@@ -1391,13 +1627,14 @@ pub fn AesGcmKey.wipe(mut k: AesGcmKey) {
     std.mem.volatile_zero(mut k.ghash.bytes)
     k.rounds = 0u8
     k.ghash_ready = 0u8
+    k.hw_caps = 0u8
 }
 
-/// Whether `k` is wiped: `rounds`, `ghash_ready`, and every byte of the round keys and GHASH table
-/// are zero, so clearing `rounds` alone never reads as wiped while key material remains.
+/// Whether `k` is wiped: `rounds`, `ghash_ready`, `hw_caps`, and every byte of the round keys
+/// and GHASH table are zero, so clearing `rounds` alone never reads as wiped while key material remains.
 @inline
 pub fn AesGcmKey.is_wiped(k: AesGcmKey) -> bool {
-    let acc: u8 = k.rounds | k.ghash_ready
+    let acc: u8 = k.rounds | k.ghash_ready | k.hw_caps
     for i in 0..240 { acc = acc | k.rk[i] }
     for i in 0..GCM_GHASH_TABLE_LEN { acc = acc | k.ghash.bytes[i] }
     acc == 0u8
@@ -1470,6 +1707,7 @@ priv fn gcm_hoist_fill(k: AesGcmKey, mut h: AesGcmHoisted, powers: u64)
     let _ = std.slice.copy_bytes(mut h.key.ghash.bytes, k.ghash.bytes)
     h.key.rounds = k.rounds
     h.key.ghash_ready = k.ghash_ready
+    h.key.hw_caps = k.hw_caps
     h.powers = powers
     // Hardware AES-CTR in `seal_spans` ignores `planes` and `tbl`; skip building them.
     if k.has_hw() { return }
@@ -1494,7 +1732,7 @@ pub fn AesGcmHoisted.seal_spans(
     requires (h.key.rounds == 10u8 || h.key.rounds == 14u8) && (h.powers == 1 || h.powers == 4 || h.powers == 8) {
     if gcm_spans_too_long(aad, s0, s1, s2) { fail AeadError.InputTooLong }
     let rounds = h.key.rounds.to_u64()
-    if gcm_seal_spans_hw(h.key.rk, rounds, h.key.ghash.bytes[0..gcm_ghash_len(h.key.ghash_ready)], nonce, aad, s0, s1, s2, mut out) { return }
+    if gcm_seal_spans_hw(h.key.rk, rounds, h.key.ghash.bytes[0..gcm_ghash_len(h.key.ghash_ready)], nonce, aad, s0, s1, s2, h.key.hw_caps, mut out) { return }
     gcm_seal_spans_hoisted(h.planes, rounds, h.tbl, h.powers, nonce, aad, s0, s1, s2, mut out)?
 }
 
@@ -1511,7 +1749,7 @@ pub fn AesGcmKey.seal_spans(
     s2: [u8],
     mut out: std.bytes.Bytes,
 ) fails { AeadError } requires k.rounds == 10u8 || k.rounds == 14u8 {
-    gcm_seal_spans_precomputed(k.rk, k.rounds.to_u64(), k.ghash.bytes[0..gcm_ghash_len(k.ghash_ready)], nonce, aad, s0, s1, s2, mut out)?
+    gcm_seal_spans_precomputed(k.rk, k.rounds.to_u64(), k.ghash.bytes[0..gcm_ghash_len(k.ghash_ready)], nonce, aad, s0, s1, s2, k.hw_caps, mut out)?
 }
 
 /// Seals `plain` under `k`, appending ciphertext followed by the 16-byte tag.
@@ -1531,7 +1769,7 @@ pub fn AesGcmKey.seal(
     let n_lo: u64 = std.bytes.load_u64_le(nonce, 0)
     let n_hi: u32 = std.bytes.load_u32_le(nonce, 8)
     let rounds: u64 = k.rounds.to_u64()
-    if gcm_seal_single_hw(k.rk, rounds, k.ghash.bytes[0..gcm_ghash_len(k.ghash_ready)], n_lo, n_hi, aad, plain, mut out) { return }
+    if gcm_seal_single_hw(k.rk, rounds, k.ghash.bytes[0..gcm_ghash_len(k.ghash_ready)], n_lo, n_hi, aad, plain, k.hw_caps, mut out) { return }
     let n12 = aead_nonce_from_slice(nonce)?
     gcm_seal_spans_sw(k.rk, rounds, k.ghash.bytes[0..16], n12, aad, plain, "", "", mut out)?
 }
@@ -1555,7 +1793,7 @@ pub fn AesGcmKey.seal_into(
     let n_lo: u64 = std.bytes.load_u64_le(nonce, 0)
     let n_hi: u32 = std.bytes.load_u32_le(nonce, 8)
     let gh: [u8] = k.ghash.bytes[0..gcm_ghash_len(k.ghash_ready)]
-    if gcm_hw_seal_body(rkv, gh, n_lo, n_hi, aad, plain, mut out) { return }
+    if gcm_hw_seal_body(rkv, gh, n_lo, n_hi, aad, plain, k.hw_caps, mut out) { return }
     gcm_seal_into_sw(k.rk, rounds, gh, nonce, aad, plain, mut out)
 }
 
@@ -1586,7 +1824,45 @@ pub fn AesGcmKey.open(
     mut out: std.bytes.Bytes,
 ) fails { AeadError } {
     if nonce.len != AEAD_NONCE_LEN { fail AeadError.InvalidNonceLength }
-    gcm_open_precomputed(k.rk, k.rounds.to_u64(), k.ghash.bytes[0..gcm_ghash_len(k.ghash_ready)], std.bytes.load_u64_le(nonce, 0), std.bytes.load_u32_le(nonce, 8), aad, sealed, mut out)?
+    gcm_open_precomputed(k.rk, k.rounds.to_u64(), k.ghash.bytes[0..gcm_ghash_len(k.ghash_ready)], std.bytes.load_u64_le(nonce, 0), std.bytes.load_u32_le(nonce, 8), aad, sealed, k.hw_caps, mut out)?
+}
+
+/// Opens `sealed` (ciphertext followed by the 16-byte tag) under `k` into the caller-provided
+/// buffer `out` with zero heap allocation. Slice companion to [[AesGcmKey.seal_into]] and
+/// [[AesGcmKey.open]], mirroring [[chacha20_poly1305_open_into]]: callers must pass
+/// `sealed.len >= 16` ([[AEAD_TAG_LEN]]) and `out.len == sealed.len - 16` (check length first on
+/// untrusted inputs or use [[AesGcmKey.open]]). Strictly verifies the tag in constant time via
+/// [[ct_eq16]] before writing any byte of `out`, so unauthenticated plaintext never touches `out`.
+/// Fails [[AeadError.InputTooLong]] past NIST SP 800-38D limits, or [[AeadError.BadTag]] on tag
+/// mismatch or a wiped key, leaving `out` untouched. Computed tags, `E_K(J0)`, and cipher state
+/// are wiped with `std.mem.volatile_zero` before return on every path.
+pub fn AesGcmKey.open_into(
+    k: AesGcmKey,
+    nonce: [u8; 12],
+    aad: [u8],
+    sealed: [u8],
+    mut out: [u8],
+) fails { AeadError } requires sealed.len >= 16 && out.len == sealed.len - 16 {
+    if aad.len > AES_GCM_MAX_AAD { fail AeadError.InputTooLong }
+    let n: u64 = sealed.len - AEAD_TAG_LEN
+    if n > AES_GCM_MAX_LEN { fail AeadError.InputTooLong }
+    let rounds: u64 = k.rounds.to_u64()
+    if rounds != 10 && rounds != 14 { fail AeadError.BadTag }
+    let rkv: [u8] = k.rk[0..16 * (rounds + 1)]
+    let gh: [u8] = k.ghash.bytes[0..gcm_ghash_len(k.ghash_ready)]
+    let opened = gcm_open_into_hw(
+        rkv,
+        gh,
+        std.bytes.load_u64_le(nonce, 0),
+        std.bytes.load_u32_le(nonce, 8),
+        aad,
+        sealed[0..n],
+        sealed[n..sealed.len],
+        k.hw_caps,
+        mut out,
+    )?
+    if opened { return }
+    gcm_open_into_sw(k.rk, rounds, gh, nonce, aad, sealed[0..n], sealed[n..sealed.len], mut out)?
 }
 
 impl Wipe for AesGcmKey {
@@ -1598,6 +1874,7 @@ impl Wipe for AesGcmKey {
         let _ = std.slice.copy_bytes(mut dst.ghash.bytes, src.ghash.bytes)
         dst.rounds = src.rounds
         dst.ghash_ready = src.ghash_ready
+        dst.hw_caps = src.hw_caps
         src.wipe()
     }
 }
@@ -1622,7 +1899,7 @@ pub fn aes_gcm_seal(
     let ghash_h: [u8; 16] = [0; 16]
     defer std.mem.volatile_zero(mut ghash_h)
     let rounds = gcm_precompute_key(key, mut rk, mut ghash_h).to_u64()
-    if !gcm_seal_single_hw(rk, rounds, ghash_h, std.bytes.load_u64_le(n12, 0), std.bytes.load_u32_le(n12, 8), aad, plain, mut out) {
+    if !gcm_seal_single_hw(rk, rounds, ghash_h, std.bytes.load_u64_le(n12, 0), std.bytes.load_u32_le(n12, 8), aad, plain, 0u8, mut out) {
         gcm_seal_spans_sw(rk, rounds, ghash_h, n12, aad, plain, "", "", mut out)?
     }
 }
@@ -1648,5 +1925,5 @@ pub fn aes_gcm_open(
     let ghash_h: [u8; 16] = [0; 16]
     defer std.mem.volatile_zero(mut ghash_h)
     let rounds = gcm_precompute_key(key, mut rk, mut ghash_h).to_u64()
-    gcm_open_precomputed(rk, rounds, ghash_h, std.bytes.load_u64_le(n12, 0), std.bytes.load_u32_le(n12, 8), aad, sealed, mut out)?
+    gcm_open_precomputed(rk, rounds, ghash_h, std.bytes.load_u64_le(n12, 0), std.bytes.load_u32_le(n12, 8), aad, sealed, 0u8, mut out)?
 }
