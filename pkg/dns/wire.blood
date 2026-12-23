@@ -1,0 +1,854 @@
+/// Pure sans-I/O RFC 1035/2782/3596/6891 DNS wire codec and typed `Response` extractors.
+namespace dns
+
+priv const HEADER_LEN: u64 = 12
+priv const QUESTION_TAIL_LEN: u64 = 4
+priv const RR_FIXED_LEN: u64 = 10
+priv const MAX_MESSAGE_LEN: u64 = 65_535
+priv const MIN_QUESTION_LEN: u64 = 5
+priv const MIN_RR_LEN: u64 = 11
+priv const MAX_POINTER_JUMPS: u64 = 64
+priv const TYPE_OPT: u16 = 41
+priv const EDNS_MIN_UDP_PAYLOAD: u16 = 512
+priv const EDNS_MAX_UDP_PAYLOAD: u16 = 4096
+priv const EDNS_OPT_LEN: u64 = 11
+priv const FLAG_QR: u16 = 0x8000
+priv const FLAG_OPCODE_MASK: u16 = 0x7800
+priv const FLAG_AA: u16 = 0x0400
+priv const FLAG_TC: u16 = 0x0200
+priv const FLAG_RD: u16 = 0x0100
+priv const FLAG_RA: u16 = 0x0080
+priv const FLAG_RCODE_MASK: u16 = 0x000f
+priv const PTR_TAG_MASK: u8 = 0xc0
+priv const PTR_TAG_BITS: u8 = 0xc0
+
+@derive(std.Eq, Copy)
+priv enum Section {
+    Answer
+    Authority
+    Additional
+}
+
+@inline
+priv fn is_label_byte(b: u8) -> bool {
+    b >= 0x21 && b <= 0x7e && b != '.'
+}
+
+@inline
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+@inline
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// Validates `bs[start..end]` as a DNS name and returns `(effective_len, wire_len)` where
+/// `effective_len` drops at most one trailing `.`.
+///
+/// The root domain `"."` returns `(0, 1)`. Rejects empty input, leading `.`, duplicate or empty
+/// interior labels (`".."`, `"a..b"`, `"a.."`), labels longer than 63 bytes, bytes outside
+/// printable ASCII `0x21..=0x7e`, and total wire lengths above 255 bytes.
+priv fn validate_name_bounds(bs: [u8], start: u64, end: u64) -> Option<(u64, u64)> {
+    if start >= end { return .None }
+    let raw_len = end - start
+    if raw_len == 1 && bs[start] == '.' { return .Some((0, 1)) }
+    if bs[start] == '.' { return .None }
+    let eff_len = if bs[end - 1] == '.' { raw_len - 1 } else { raw_len }
+    if eff_len == 0 || eff_len > MAX_NAME_WIRE_LEN - 2 { return .None }
+    let label_len: u64 = 0
+    let wire_len: u64 = 0
+    let i: u64 = 0
+    while i < eff_len {
+        let b = bs[start + i]
+        if b == '.' {
+            if label_len == 0 { return .None }
+            wire_len += 1 + label_len
+            if wire_len + 1 > MAX_NAME_WIRE_LEN { return .None }
+            label_len = 0
+        } else {
+            if !is_label_byte(b) { return .None }
+            label_len += 1
+            if label_len > MAX_LABEL_LEN { return .None }
+        }
+        i += 1
+    }
+    if label_len == 0 { return .None }
+    wire_len += 1 + label_len + 1
+    if wire_len > MAX_NAME_WIRE_LEN { return .None }
+    .Some((eff_len, wire_len))
+}
+
+priv fn validate_name_or_fail(name: str) -> (u64, u64) fails { Error } {
+    let .Some(bounds) = validate_name_bounds(name, 0, name.len()) else {
+        fail .InvalidName { name: name.clone() }
+    }
+    bounds
+}
+
+/// Encodes a single-question DNS query message and appends it to `out`.
+///
+/// Validates `name` completely before mutating or reserving on `out`, so a failing call leaves
+/// `out` unchanged. When `udp_payload_size > 512`, appends an 11-byte RFC 6891 EDNS0 `OPT`
+/// record with the advertised payload size clamped to `4096`.
+pub fn encode_query_into(
+    id: u16,
+    name: str,
+    qtype: RecordType,
+    rd: bool,
+    udp_payload_size: u16,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let (eff_len, wire_len) = validate_name_or_fail(name)?
+    let has_edns = udp_payload_size > EDNS_MIN_UDP_PAYLOAD
+    let extra: u64 = if has_edns { EDNS_OPT_LEN } else { 0 }
+    out.reserve(HEADER_LEN + wire_len + QUESTION_TAIL_LEN + extra)
+    let flags: u16 = if rd { FLAG_RD } else { 0 }
+    out.push_u16_be(id)
+    out.push_u16_be(flags)
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u16_be(0)
+    out.push_u16_be(if has_edns { 1 } else { 0 })
+    if eff_len > 0 {
+        let label_start: u64 = 0
+        let i: u64 = 0
+        while i < eff_len {
+            if name.byte(i) == '.' {
+                let len = i - label_start
+                out.push_byte(len.to_u8())
+                out.push_str_range(name, label_start, len)
+                label_start = i + 1
+            }
+            i += 1
+        }
+        let last_len = eff_len - label_start
+        out.push_byte(last_len.to_u8())
+        out.push_str_range(name, label_start, last_len)
+    }
+    out.push_byte(0)
+    out.push_u16_be(qtype.wire_code())
+    out.push_u16_be(CLASS_IN)
+    if has_edns {
+        let payload = if udp_payload_size > EDNS_MAX_UDP_PAYLOAD {
+            EDNS_MAX_UDP_PAYLOAD
+        } else {
+            udp_payload_size
+        }
+        out.push_byte(0)
+        out.push_u16_be(TYPE_OPT)
+        out.push_u16_be(payload)
+        out.push_u32_be(0)
+        out.push_u16_be(0)
+    }
+}
+
+/// Encodes a single-question DNS query message into a newly allocated byte vector.
+pub fn encode_query(
+    id: u16,
+    name: str,
+    qtype: RecordType,
+    rd: bool,
+    udp_payload_size: u16,
+) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    encode_query_into(id, name, qtype, rd, udp_payload_size, mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn copy_slice(src: [u8], start: u64, len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(src[start..start + len])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct NameOffsets {
+    priv bits: std.bytes.Bytes
+}
+
+priv fn NameOffsets.new(packet_len: u64) -> NameOffsets {
+    NameOffsets { bits: std.bytes.Bytes.zeroed((packet_len + 7) >> 3) }
+}
+
+@inline
+priv fn NameOffsets.mark(mut o: NameOffsets, at: u64) {
+    let idx = at >> 3
+    let bit: u8 = (1u64 << (at & 7)).to_u8()
+    o.bits.set(idx, o.bits.byte(idx) | bit)
+}
+
+@inline
+priv fn NameOffsets.contains(o: NameOffsets, at: u64) -> bool {
+    let idx = at >> 3
+    let bit: u8 = (1u64 << (at & 7)).to_u8()
+    (o.bits.byte(idx) & bit) != 0
+}
+
+/// Decodes a possibly compressed DNS domain name starting at `start_pos` within `packet`.
+///
+/// The initial contiguous segment is bounded by `first_seg_limit` (the packet length for header
+/// sections, or `rdata_end` for embedded names). Every compression pointer must land at or after
+/// the 12-byte header, on a previously decoded name-component offset, and strictly before the
+/// start of the current segment, and becomes the upper bound of the next segment, making cycles
+/// and overlapping segments impossible. Rejects reserved label tags (`0b01` / `0b10`), more than
+/// 64 pointer jumps, label bytes outside printable ASCII `0x21..=0x7e` (including literal `.` to
+/// prevent dotted-label ambiguity), and expanded wire lengths above 255 bytes. Preserves ASCII case.
+priv fn decode_name(
+    packet: [u8],
+    start_pos: u64,
+    first_seg_limit: u64,
+    mut offsets: NameOffsets,
+) -> (str, u64) fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let pos = start_pos
+    let seg_start = start_pos
+    let seg_limit = first_seg_limit
+    let next_pos: u64 = 0
+    let jumped = false
+    let jumps: u64 = 0
+    let wire_len: u64 = 0
+    loop {
+        if pos >= seg_limit {
+            fail .Malformed { at: pos, detail: "unexpected end of domain name" }
+        }
+        let len_byte = packet[pos]
+        if len_byte == 0 {
+            wire_len += 1
+            if wire_len > MAX_NAME_WIRE_LEN {
+                fail .Malformed { at: pos, detail: "domain name exceeds 255 wire bytes" }
+            }
+            if !jumped { offsets.mark(pos) }
+            let end_pos = if jumped { next_pos } else { pos + 1 }
+            if out.is_empty() { return (".", end_pos) }
+            let text = std.bytes.Bytes.into_str(move out) catch {
+                std.Malformed { .. } => fail .Malformed { at: pos, detail: "invalid UTF-8 in domain name" },
+            }
+            return (move text, end_pos)
+        }
+        let tag = len_byte & PTR_TAG_MASK
+        if tag == PTR_TAG_BITS {
+            if 2 > seg_limit - pos {
+                fail .Malformed { at: pos, detail: "truncated compression pointer" }
+            }
+            let hi = (len_byte & 0x3f).to_u64()
+            let lo = packet[pos + 1].to_u64()
+            let target = (hi << 8) | lo
+            if target < HEADER_LEN || target >= seg_start || target >= packet.len() || !offsets.contains(target) {
+                fail .Malformed { at: pos, detail: "invalid compression pointer target" }
+            }
+            jumps += 1
+            if jumps > MAX_POINTER_JUMPS {
+                fail .Malformed { at: pos, detail: "compression pointer jump limit exceeded" }
+            }
+            if !jumped {
+                offsets.mark(pos)
+                next_pos = pos + 2
+                jumped = true
+            }
+            seg_limit = seg_start
+            seg_start = target
+            pos = target
+            continue
+        }
+        if tag != 0 {
+            fail .Malformed { at: pos, detail: "reserved DNS label tag bits" }
+        }
+        let label_len = len_byte.to_u64()
+        let label_start = pos + 1
+        if label_len > seg_limit - label_start {
+            fail .Malformed { at: pos, detail: "domain label extends past segment bound" }
+        }
+        wire_len += 1 + label_len
+        if wire_len + 1 > MAX_NAME_WIRE_LEN {
+            fail .Malformed { at: pos, detail: "domain name exceeds 255 wire bytes" }
+        }
+        if !out.is_empty() { out.push_byte('.') }
+        let i: u64 = 0
+        while i < label_len {
+            let b = packet[label_start + i]
+            if !is_label_byte(b) {
+                fail .Malformed { at: label_start + i, detail: "invalid byte in domain label" }
+            }
+            i += 1
+        }
+        if !jumped { offsets.mark(pos) }
+        out.push_bytes(packet[label_start..label_start + label_len])
+        pos = label_start + label_len
+    }
+}
+
+/// Validates an entire domain name inside an opaque RR's `RDATA` (including `is_label_byte`,
+/// expanded 255-byte wire length, and compression pointer chain bounds) and appends the
+/// unjumped segment's component offsets to `pending`. Callers commit `pending` only after the
+/// full RR layout validates; on `.None`, callers discard `pending` and keep the RR opaque.
+priv fn scan_name_in_rdata(
+    packet: [u8],
+    start: u64,
+    rdata_end: u64,
+    allow_compression: bool,
+    offsets: NameOffsets,
+    mut pending: Vec<u64>,
+) -> Option<u64> {
+    let pos = start
+    let seg_start = start
+    let seg_limit = rdata_end
+    let next_pos: u64 = 0
+    let jumped = false
+    let jumps: u64 = 0
+    let wire_len: u64 = 0
+    loop {
+        if pos >= seg_limit { return .None }
+        let b = packet[pos]
+        if b == 0 {
+            wire_len += 1
+            if wire_len > MAX_NAME_WIRE_LEN { return .None }
+            if !jumped { pending.push(pos) }
+            return .Some(if jumped { next_pos } else { pos + 1 })
+        }
+        let tag = b & PTR_TAG_MASK
+        if tag == PTR_TAG_BITS {
+            if !allow_compression || 2 > seg_limit - pos { return .None }
+            let target = ((b & 0x3f).to_u64() << 8) | packet[pos + 1].to_u64()
+            if target < HEADER_LEN || target >= seg_start || target >= packet.len() { return .None }
+            if !offsets.contains(target) && !pending.contains(target) { return .None }
+            jumps += 1
+            if jumps > MAX_POINTER_JUMPS { return .None }
+            if !jumped {
+                pending.push(pos)
+                next_pos = pos + 2
+                jumped = true
+            }
+            seg_limit = seg_start
+            seg_start = target
+            pos = target
+            continue
+        }
+        if tag != 0 { return .None }
+        let llen = b.to_u64()
+        let label_start = pos + 1
+        if llen > seg_limit - label_start { return .None }
+        wire_len += 1 + llen
+        if wire_len + 1 > MAX_NAME_WIRE_LEN { return .None }
+        let i: u64 = 0
+        while i < llen {
+            if !is_label_byte(packet[label_start + i]) { return .None }
+            i += 1
+        }
+        if !jumped { pending.push(pos) }
+        pos = label_start + llen
+    }
+}
+
+priv fn skip_char_string(packet: [u8], at: u64, end: u64) -> Option<u64> {
+    if at >= end { return .None }
+    let clen = packet[at].to_u64()
+    let next = at + 1
+    if clen > end - next { return .None }
+    .Some(next + clen)
+}
+
+priv fn is_valid_nsec_bitmap(packet: [u8], start: u64, end: u64) -> bool {
+    if start >= end { return false }
+    let cur = start
+    let has_prev = false
+    let prev_win: u8 = 0
+    while cur < end {
+        if 2 > end - cur { return false }
+        let win = packet[cur]
+        let blen = packet[cur + 1].to_u64()
+        if has_prev && win <= prev_win { return false }
+        if blen == 0 || blen > 32 { return false }
+        let data_start = cur + 2
+        if blen > end - data_start { return false }
+        if packet[data_start + blen - 1] == 0 { return false }
+        has_prev = true
+        prev_win = win
+        cur = data_start + blen
+    }
+    true
+}
+
+priv fn is_valid_svc_params(packet: [u8], start: u64, end: u64) -> bool {
+    let cur = start
+    let has_prev = false
+    let prev_key: u16 = 0
+    while cur < end {
+        if 4 > end - cur { return false }
+        let key = std.bytes.load_u16_be(packet, cur)
+        let vlen = std.bytes.load_u16_be(packet, cur + 2).to_u64()
+        if has_prev && key <= prev_key { return false }
+        let data_start = cur + 4
+        if vlen > end - data_start { return false }
+        has_prev = true
+        prev_key = key
+        cur = data_start + vlen
+    }
+    true
+}
+
+/// Records validated name-component offsets inside known name-bearing RR types preserved as
+/// `RecordData.Unknown` (RFC 1035 / RFC 3597 section 4 types `2, 3, 4, 5, 6, 7, 8, 9, 12, 14,
+/// 15, 17, 18, 21, 24, 26, 30, 33, 35, 36, 39`, plus uncompressed `RRSIG` (46), `NSEC` (47),
+/// `SVCB` (64), and `HTTPS` (65)). Malformed or unmapped opaque RR layouts leave `offsets`
+/// unchanged while keeping the record verbatim in `Unknown`.
+priv fn scan_unknown_name_offsets(
+    packet: [u8],
+    rtype: u16,
+    rdata_start: u64,
+    rdata_end: u64,
+    mut offsets: NameOffsets,
+) {
+    let pending: Vec<u64> = []
+    let rdlen = rdata_end - rdata_start
+    let ok = match rtype {
+        // NS, MD, MF, CNAME, MB, MG, MR, PTR, DNAME
+        2 | 3 | 4 | 5 | 7 | 8 | 9 | 12 | 39 => {
+            scan_name_in_rdata(packet, rdata_start, rdata_end, true, offsets, mut pending) == .Some(rdata_end)
+        },
+        // SOA: mname, rname, 5 x u32 (20 bytes)
+        6 => {
+            let .Some(after_m) = scan_name_in_rdata(packet, rdata_start, rdata_end, true, offsets, mut pending) else { return }
+            let .Some(after_r) = scan_name_in_rdata(packet, after_m, rdata_end, true, offsets, mut pending) else { return }
+            rdata_end - after_r == 20
+        },
+        // MINFO, RP: two names
+        14 | 17 => {
+            let .Some(after_first) = scan_name_in_rdata(packet, rdata_start, rdata_end, true, offsets, mut pending) else { return }
+            scan_name_in_rdata(packet, after_first, rdata_end, true, offsets, mut pending) == .Some(rdata_end)
+        },
+        // MX, AFSDB, RT, KX: u16 + name
+        15 | 18 | 21 | 36 => {
+            if rdlen < 3 { return }
+            scan_name_in_rdata(packet, rdata_start + 2, rdata_end, true, offsets, mut pending) == .Some(rdata_end)
+        },
+        // SRV: 3 x u16 + name
+        33 => {
+            if rdlen < 7 { return }
+            scan_name_in_rdata(packet, rdata_start + 6, rdata_end, true, offsets, mut pending) == .Some(rdata_end)
+        },
+        // SIG: 18-byte fixed header + signer's name + non-empty signature
+        24 => {
+            if rdlen < 20 { return }
+            if scan_name_in_rdata(packet, rdata_start + 18, rdata_end, true, offsets, mut pending) is .Some(after) {
+                after < rdata_end
+            } else {
+                false
+            }
+        },
+        // PX: u16 + two names
+        26 => {
+            if rdlen < 4 { return }
+            let .Some(after_first) = scan_name_in_rdata(packet, rdata_start + 2, rdata_end, true, offsets, mut pending) else { return }
+            scan_name_in_rdata(packet, after_first, rdata_end, true, offsets, mut pending) == .Some(rdata_end)
+        },
+        // NXT: next domain name + 1..=16 byte type bitmap without trailing zero (RFC 2535)
+        30 => {
+            if scan_name_in_rdata(packet, rdata_start, rdata_end, true, offsets, mut pending) is .Some(after) {
+                after < rdata_end && rdata_end - after <= 16 && packet[rdata_end - 1] != 0
+            } else {
+                false
+            }
+        },
+        // NAPTR: u16 order, u16 preference, 3 character-strings, replacement name
+        35 => {
+            if rdlen < 8 { return }
+            let .Some(c1) = skip_char_string(packet, rdata_start + 4, rdata_end) else { return }
+            let .Some(c2) = skip_char_string(packet, c1, rdata_end) else { return }
+            let .Some(c3) = skip_char_string(packet, c2, rdata_end) else { return }
+            scan_name_in_rdata(packet, c3, rdata_end, true, offsets, mut pending) == .Some(rdata_end)
+        },
+        // RRSIG: 18-byte fixed header + uncompressed signer's name + non-empty signature (RFC 4034)
+        46 => {
+            if rdlen < 20 { return }
+            if scan_name_in_rdata(packet, rdata_start + 18, rdata_end, false, offsets, mut pending) is .Some(after) {
+                after < rdata_end
+            } else {
+                false
+            }
+        },
+        // NSEC: uncompressed next domain name + framed type bit maps (RFC 4034 section 4.1.2)
+        47 => {
+            if scan_name_in_rdata(packet, rdata_start, rdata_end, false, offsets, mut pending) is .Some(after) {
+                is_valid_nsec_bitmap(packet, after, rdata_end)
+            } else {
+                false
+            }
+        },
+        // SVCB, HTTPS: u16 priority + uncompressed target name + framed SvcParams (RFC 9460)
+        64 | 65 => {
+            if rdlen < 3 { return }
+            let priority = std.bytes.load_u16_be(packet, rdata_start)
+            if scan_name_in_rdata(packet, rdata_start + 2, rdata_end, false, offsets, mut pending) is .Some(after) {
+                if priority == 0 {
+                    after == rdata_end
+                } else {
+                    is_valid_svc_params(packet, after, rdata_end)
+                }
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+    if ok {
+        for off in pending { offsets.mark(off) }
+    }
+}
+
+priv fn validate_opt_rdata(packet: [u8], rdata_start: u64, rdata_end: u64) fails { Error } {
+    let cur = rdata_start
+    while cur < rdata_end {
+        if 4 > rdata_end - cur {
+            fail .Malformed { at: cur, detail: "truncated EDNS option header" }
+        }
+        let opt_len = std.bytes.load_u16_be(packet, cur + 2).to_u64()
+        let data_start = cur + 4
+        if opt_len > rdata_end - data_start {
+            fail .Malformed { at: cur, detail: "EDNS option data extends past rdata" }
+        }
+        cur = data_start + opt_len
+    }
+}
+
+priv fn decode_ipv4(packet: [u8], at: u64) -> std.sys.Ipv4Addr {
+    std.sys.Ipv4Addr.from_octets([
+        packet[at],
+        packet[at + 1],
+        packet[at + 2],
+        packet[at + 3],
+    ])
+}
+
+priv fn decode_ipv6(packet: [u8], at: u64) -> std.sys.Ipv6Addr {
+    std.sys.Ipv6Addr.from_octets([
+        packet[at],
+        packet[at + 1],
+        packet[at + 2],
+        packet[at + 3],
+        packet[at + 4],
+        packet[at + 5],
+        packet[at + 6],
+        packet[at + 7],
+        packet[at + 8],
+        packet[at + 9],
+        packet[at + 10],
+        packet[at + 11],
+        packet[at + 12],
+        packet[at + 13],
+        packet[at + 14],
+        packet[at + 15],
+    ])
+}
+
+priv fn decode_txt(packet: [u8], rdata_start: u64, rdata_end: u64) -> RecordData fails { Error } {
+    if rdata_start == rdata_end {
+        fail .Malformed { at: rdata_start, detail: "TXT record rdata cannot be empty" }
+    }
+    let chunks: Vec<Vec<u8>> = []
+    let cur = rdata_start
+    while cur < rdata_end {
+        let clen = packet[cur].to_u64()
+        let data_start = cur + 1
+        if clen > rdata_end - data_start {
+            fail .Malformed { at: cur, detail: "TXT character-string extends past rdata" }
+        }
+        chunks.push(copy_slice(packet, data_start, clen))
+        cur = data_start + clen
+    }
+    .Txt { chunks: move chunks }
+}
+
+priv fn decode_rr(
+    packet: [u8],
+    start_pos: u64,
+    section: Section,
+    mut seen_opt: bool,
+    mut offsets: NameOffsets,
+) -> (Record, u64) fails { Error } {
+    let (name, after_name) = decode_name(packet, start_pos, packet.len(), mut offsets)?
+    if RR_FIXED_LEN > packet.len() - after_name {
+        fail .Malformed { at: after_name, detail: "truncated resource record header" }
+    }
+    let rtype = std.bytes.load_u16_be(packet, after_name)
+    let rclass = std.bytes.load_u16_be(packet, after_name + 2)
+    let ttl = std.bytes.load_u32_be(packet, after_name + 4)
+    let rdlength = std.bytes.load_u16_be(packet, after_name + 8).to_u64()
+    let rdata_start = after_name + RR_FIXED_LEN
+    if rdlength > packet.len() - rdata_start {
+        fail .Malformed { at: rdata_start, detail: "resource record rdata extends past packet" }
+    }
+    let rdata_end = rdata_start + rdlength
+    if rtype == TYPE_OPT {
+        if section != .Additional {
+            fail .Malformed { at: start_pos, detail: "OPT record outside additional section" }
+        }
+        if packet[start_pos] != 0 {
+            fail .Malformed { at: start_pos, detail: "OPT record owner name must be uncompressed root byte 0" }
+        }
+        if seen_opt {
+            fail .Malformed { at: start_pos, detail: "duplicate OPT record in message" }
+        }
+        validate_opt_rdata(packet, rdata_start, rdata_end)?
+        seen_opt = true
+        let rdata = copy_slice(packet, rdata_start, rdlength)
+        return (Record { name: move name, ttl, data: .Unknown { qtype: rtype, rdata: move rdata } }, rdata_end)
+    }
+    let data: RecordData = if rclass != CLASS_IN {
+        scan_unknown_name_offsets(packet, rtype, rdata_start, rdata_end, mut offsets)
+        .Unknown { qtype: rtype, rdata: copy_slice(packet, rdata_start, rdlength) }
+    } else {
+        match RecordType.from_wire_code(rtype) {
+            .Some(.A) => {
+                if rdlength != 4 {
+                    fail .Malformed { at: rdata_start, detail: "A record rdata must be 4 bytes" }
+                }
+                .A { addr: decode_ipv4(packet, rdata_start) }
+            },
+            .Some(.Aaaa) => {
+                if rdlength != 16 {
+                    fail .Malformed { at: rdata_start, detail: "AAAA record rdata must be 16 bytes" }
+                }
+                .Aaaa { addr: decode_ipv6(packet, rdata_start) }
+            },
+            .Some(.Cname) => {
+                let (target, end_pos) = decode_name(packet, rdata_start, rdata_end, mut offsets)?
+                if end_pos != rdata_end {
+                    fail .Malformed { at: end_pos, detail: "trailing bytes in CNAME rdata" }
+                }
+                .Cname { target: move target }
+            },
+            .Some(.Ptr) => {
+                let (target, end_pos) = decode_name(packet, rdata_start, rdata_end, mut offsets)?
+                if end_pos != rdata_end {
+                    fail .Malformed { at: end_pos, detail: "trailing bytes in PTR rdata" }
+                }
+                .Ptr { target: move target }
+            },
+            .Some(.Mx) => {
+                if rdlength < 3 {
+                    fail .Malformed { at: rdata_start, detail: "MX record rdata too short" }
+                }
+                let preference = std.bytes.load_u16_be(packet, rdata_start)
+                let (exchange, end_pos) = decode_name(packet, rdata_start + 2, rdata_end, mut offsets)?
+                if end_pos != rdata_end {
+                    fail .Malformed { at: end_pos, detail: "trailing bytes in MX rdata" }
+                }
+                .Mx { preference, exchange: move exchange }
+            },
+            .Some(.Txt) => decode_txt(packet, rdata_start, rdata_end)?,
+            .Some(.Srv) => {
+                if rdlength < 7 {
+                    fail .Malformed { at: rdata_start, detail: "SRV record rdata too short" }
+                }
+                let priority = std.bytes.load_u16_be(packet, rdata_start)
+                let weight = std.bytes.load_u16_be(packet, rdata_start + 2)
+                let port = std.bytes.load_u16_be(packet, rdata_start + 4)
+                let (target, end_pos) = decode_name(packet, rdata_start + 6, rdata_end, mut offsets)?
+                if end_pos != rdata_end {
+                    fail .Malformed { at: end_pos, detail: "trailing bytes in SRV rdata" }
+                }
+                .Srv { priority, weight, port, target: move target }
+            },
+            .None => {
+                scan_unknown_name_offsets(packet, rtype, rdata_start, rdata_end, mut offsets)
+                .Unknown { qtype: rtype, rdata: copy_slice(packet, rdata_start, rdlength) }
+            },
+        }
+    }
+    (Record { name: move name, ttl, data: move data }, rdata_end)
+}
+
+priv fn decode_section(
+    packet: [u8],
+    count: u16,
+    section: Section,
+    mut pos: u64,
+    mut seen_opt: bool,
+    mut offsets: NameOffsets,
+) -> Vec<Record> fails { Error } {
+    let remaining = packet.len() - pos
+    let cap = min_u64(count.to_u64(), remaining / MIN_RR_LEN)
+    let out: Vec<Record> = Vec.with_capacity(cap)
+    let i: u16 = 0
+    while i < count {
+        let (rec, next) = decode_rr(packet, pos, section, mut seen_opt, mut offsets)?
+        out.push(move rec)
+        pos = next
+        i += 1
+    }
+    out
+}
+
+/// Decodes a raw standard-query DNS response packet (`12..=65535` bytes, `QR=1`, `OPCODE=0`).
+///
+/// Enforces bounded section capacity pre-allocation, strictly backward non-overlapping name
+/// compression pointers targeting prior decoded name-component offsets (capped at 64 jumps and
+/// 255 expanded wire bytes as a resource policy beyond RFC 1035), a restricted printable non-dot
+/// ASCII label subset (`0x21..=0x7e` excluding `.`, rather than arbitrary RFC 2181 binary or
+/// UTF-8 DNS-SD instance labels), exact `RDATA` lengths, RFC 6891 placement/uniqueness/raw-zero
+/// owner/option-TLV framing for `OPT` records, and zero trailing bytes after the final section.
+///
+/// Zero-question (`QDCOUNT == 0`) and multi-question (`QDCOUNT > 1`) messages are retained in
+/// `Response.questions` for inspection; callers matching standard queries should call
+/// `Response.matches_query`, which requires `QDCOUNT == 1`. Compression pointers targeting
+/// unmapped RR types outside the known name-bearing set (typed records, RFC 1035 / RFC 3597
+/// section 4 types, and uncompressed `RRSIG`/`NSEC`/`SVCB`/`HTTPS`) are rejected. The wire
+/// `CLASS` field is not stored on `Record` (including an `OPT` record's advertised UDP payload
+/// size).
+pub fn decode_response(packet: [u8]) -> Response fails { Error } {
+    if packet.len() < HEADER_LEN {
+        fail .Malformed { at: packet.len(), detail: "packet shorter than 12-byte header" }
+    }
+    if packet.len() > MAX_MESSAGE_LEN {
+        fail .Malformed { at: MAX_MESSAGE_LEN, detail: "packet exceeds 65535-byte DNS limit" }
+    }
+    let id = std.bytes.load_u16_be(packet, 0)
+    let flags = std.bytes.load_u16_be(packet, 2)
+    if (flags & FLAG_QR) == 0 {
+        fail .Malformed { at: 2, detail: "expected DNS response (QR=1), got query" }
+    }
+    if (flags & FLAG_OPCODE_MASK) != 0 {
+        fail .Malformed { at: 2, detail: "unsupported DNS opcode (expected QUERY)" }
+    }
+    let qdcount = std.bytes.load_u16_be(packet, 4)
+    let ancount = std.bytes.load_u16_be(packet, 6)
+    let nscount = std.bytes.load_u16_be(packet, 8)
+    let arcount = std.bytes.load_u16_be(packet, 10)
+    let pos: u64 = HEADER_LEN
+    let offsets = NameOffsets.new(packet.len())
+    let q_cap = min_u64(qdcount.to_u64(), (packet.len() - pos) / MIN_QUESTION_LEN)
+    let questions: Vec<Question> = Vec.with_capacity(q_cap)
+    let qi: u16 = 0
+    while qi < qdcount {
+        let (qname, next) = decode_name(packet, pos, packet.len(), mut offsets)?
+        pos = next
+        if QUESTION_TAIL_LEN > packet.len() - pos {
+            fail .Malformed { at: pos, detail: "truncated question section" }
+        }
+        let qtype = std.bytes.load_u16_be(packet, pos)
+        let qclass = std.bytes.load_u16_be(packet, pos + 2)
+        pos += QUESTION_TAIL_LEN
+        questions.push(Question { name: move qname, qtype, qclass })
+        qi += 1
+    }
+    let seen_opt = false
+    let answers = decode_section(packet, ancount, .Answer, mut pos, mut seen_opt, mut offsets)?
+    let authorities = decode_section(packet, nscount, .Authority, mut pos, mut seen_opt, mut offsets)?
+    let additionals = decode_section(packet, arcount, .Additional, mut pos, mut seen_opt, mut offsets)?
+    if pos != packet.len() {
+        fail .Malformed { at: pos, detail: "trailing bytes after DNS message" }
+    }
+    Response {
+        id,
+        rcode: (flags & FLAG_RCODE_MASK).to_u8(),
+        authoritative: (flags & FLAG_AA) != 0,
+        truncated: (flags & FLAG_TC) != 0,
+        recursion_available: (flags & FLAG_RA) != 0,
+        questions: move questions,
+        answers: move answers,
+        authorities: move authorities,
+        additionals: move additionals,
+    }
+}
+
+/// Concatenates the `<character-string>` chunks of a single `TXT` record into one byte vector.
+pub fn join_txt(chunks: [Vec<u8>]) -> Vec<u8> {
+    let total: u64 = 0
+    for chunk in chunks {
+        let clen = chunk.len()
+        assert clen <= std.u64.MAX - total
+        total += clen
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    for chunk in chunks {
+        out.push_bytes(chunk)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Returns all `A` and `AAAA` addresses from `r.answers` in wire order.
+pub fn Response.addrs(r: Response) -> Vec<std.sys.IpAddr> {
+    let out: Vec<std.sys.IpAddr> = []
+    for rec in r.answers {
+        match rec.data {
+            .A { addr } => out.push(.V4(addr)),
+            .Aaaa { addr } => out.push(.V6(addr)),
+            _ => (),
+        }
+    }
+    out
+}
+
+/// Returns all `SRV` payloads from `r.answers` in wire order.
+pub fn Response.srv(r: Response) -> Vec<SrvRecord> {
+    let out: Vec<SrvRecord> = []
+    for rec in r.answers {
+        if rec.data is .Srv { priority, weight, port, target } {
+            out.push(SrvRecord { priority, weight, port, target: target.clone() })
+        }
+    }
+    out
+}
+
+/// Returns all `MX` payloads from `r.answers` in wire order.
+pub fn Response.mx(r: Response) -> Vec<MxRecord> {
+    let out: Vec<MxRecord> = []
+    for rec in r.answers {
+        if rec.data is .Mx { preference, exchange } {
+            out.push(MxRecord { preference, exchange: exchange.clone() })
+        }
+    }
+    out
+}
+
+/// Returns one joined byte vector per `TXT` record in `r.answers`, preserving boundaries between
+/// separate `TXT` records while joining intra-record `<character-string>` chunks.
+pub fn Response.txt_bytes(r: Response) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for rec in r.answers {
+        if rec.data is .Txt { chunks } {
+            out.push(join_txt(chunks))
+        }
+    }
+    out
+}
+
+/// Returns one UTF-8 string per `TXT` record in `r.answers`, failing with `std.Malformed` if any
+/// joined record is not valid UTF-8.
+pub fn Response.txt_utf8(r: Response) -> Vec<str> fails { std.Malformed } {
+    let out: Vec<str> = []
+    for rec in r.answers {
+        if rec.data is .Txt { chunks } {
+            let joined = join_txt(chunks)
+            out.push(std.Vec.into_str(move joined)?)
+        }
+    }
+    out
+}
+
+priv fn ascii_eq_ignore_case(a: str, a_len: u64, b: str, b_len: u64) -> bool {
+    if a_len != b_len { return false }
+    let i: u64 = 0
+    while i < a_len {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Checks message-level RFC 5452 correspondence between `r` and a query for `(id, name, qtype)`:
+/// matching transaction ID, exactly one question entry with `CLASS_IN` and `qtype.wire_code()`,
+/// and an ASCII case-insensitive question name match (accepting a single trailing `.` on valid
+/// `name` inputs; invalid `name` values never match).
+///
+/// Callers must additionally validate transport endpoint correspondence (responder IP address and
+/// port) against the outstanding query before accepting the response.
+pub fn Response.matches_query(r: Response, id: u16, name: str, qtype: RecordType) -> bool {
+    if r.id != id || r.questions.len() != 1 { return false }
+    let .Some(q) = r.questions.get_view(0) else { return false }
+    if q.qclass != CLASS_IN || q.qtype != qtype.wire_code() { return false }
+    let .Some((q_eff, _)) = validate_name_bounds(q.name, 0, q.name.len()) else { return false }
+    let .Some((n_eff, _)) = validate_name_bounds(name, 0, name.len()) else { return false }
+    ascii_eq_ignore_case(q.name, q_eff, name, n_eff)
+}
