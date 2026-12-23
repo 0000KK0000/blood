@@ -232,6 +232,9 @@ fn checked(n: u64) -> u64 fails { TooBig } {
 
 A `catch` must cover every failure the body can raise, or end with `_ => ?`/`_ => v`. `|` joins
 alternative patterns within one error type or across distinct error types (with matching bindings).
+A last arm `e => ...` catches what the earlier arms leave. If that's one error type, `"$e"` prints it
+(with `Show`). If it's several, `e` can only be raised again (`fail e`), so give each type its own
+arm: `std.sys.IoError { path, kind } => ...`.
 Prefer naming expected error types and re-propagating the rest with `_ => ?`: `SilentCatch` and
 `EmptyCatchSwallow` warn on catch-alls that drop the failure (and on arms returning `()` or `""`).
 A `main` ends in a `try` that prints a real message; an uncaught failure only prints `blood failure:`.
@@ -392,15 +395,14 @@ A `match` must cover every case (a wildcard can cover the rest); a `@derive(Eq, 
 
 ## Text and bytes
 
-In a string, `$` followed by a letter or `_` interpolates the longest name it can read, so
-`"#@$B#"` reads `B` and `"$_x"` reads `_x`. That name is an identifier like any other: words such
-as `$scope`, `$in`, `$view`, `$self` and `$_x` name their binding (`$self` is `self`, the same
-binding `${self}` names), while a bare `"$if"` or `"$_"` is refused the way `fn` and `_` are as
-names, because an escaped binding and an expression go in a hole instead: `"${r#if}"` names `if`,
-and `${expr}` interpolates an expression and ends the name (`"${a}y"`, not `"$ay"`). `"$r#if"` is
-neither: a bare name stops at `#`, so it reads `$r` and then the text `#if`. A literal dollar is
-`$$`: `"$$name"` is the text `$name`, and `"$$${n}"` is `$` then `n`. `\$` is not an escape. A `$`
-before anything else (`"5$"`, `"$5"`) is already plain text.
+In a string, `$name` inserts a variable and `${expr}` any expression (its type needs `Show`):
+
+- A bare name starts with a letter or `_` and stops at a character no name can have, so `"$user.name"`
+  is `user`, then `.name`: write `"${user.name}"`. Likewise `"${a}y"`, not `"$ay"`.
+- `$scope`, `$in`, `$view`, `$self` and `$_x` name variables. Keywords (`"$if"`) and `"$_"` are refused:
+  for a variable named `if`, write `"${r#if}"` (`"$r#if"` is `$r`, then the text `#if`).
+- `$$` is a dollar: `"$$name"` is the text `$name`, and `"$$${n}"` is `$`, then `n`. `\$` isn't an escape.
+  A `$` before anything else is plain text (`"5$"`, `"$5"`).
 
 `str` is UTF-8 text. Build one in place with `push`, `push_u64`, `push_i64` and format literals
 `"hi $name (${n + 1})"`; raw strings (`r"..."`, `r#"..."#`) are verbatim with no escapes or interpolation, and `"""` block strings require a newline after the opener, strip the closing line's indentation, and still interpolate. There is no `+` on strings and no `$` interpolation in a byte literal
