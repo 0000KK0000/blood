@@ -1,4 +1,4 @@
-# `cbor`
+# cbor
 
 Pure-Blood, zero-`unsafe` RFC 8949 Concise Binary Object Representation (CBOR) encoder, bounded
 decoder, Core Deterministic Encoding (RFC 8949 §4.2) encoder/validator, flat-arena tape DOM

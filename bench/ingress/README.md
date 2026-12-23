@@ -1,4 +1,4 @@
-# Mixed ingress on TCP loopback
+# ingress
 
 [Register and build the benchmarks](../concurrency.md), then run
 `target/ingress 4` from that workspace. The argument counts rounds, including warmup.

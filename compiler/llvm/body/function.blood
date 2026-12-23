@@ -187,6 +187,7 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     let dbg: str = if e.md.debug { " !dbg !$sp" } else { "" }
     let mem: str = fn_effect_attrs(m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps, run.linkage)
     let decl_attrs: str = if steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
+    let allow_noalias_decl = effect_allows_noalias_decl(mem, decl_attrs)
     let head = IrFnDef { cold: f.cold, decl_attrs, ..ir_fn_head(c.abi, llvm_sret_ty(m, mut e.memo, c.abi.ret), fn_sym, run.linkage, "${attrs}${mem}", dbg) }
     let dbg0: u64 = if e.md.debug { debug_location(mut e.md, sp, 0) } else { 0 }
     let strip_blame = e.md.mode is LocateMode.Strip
@@ -230,6 +231,17 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     division_entry(mut e.out, mut run.state, f, m)
     slice_len_assumes(mut e.out, mut run.state, c.abi, e.memo.abi.ptr)
     let cscan = bounded_loop_counters_full(f, m, ops, blocks, c.with_cap_defs)
+    let nofull_pushes = cscan.nofull_pushes
+    mark_straight_line_nofull_pushes(c, m, ops, mut nofull_pushes)
+    let vec_lits = plan_vec_literals(c, m, mut e.memo, ops, run.state.frame, homes.slots, homes.buf_pushes)
+    let tri = if !(run.linkage is IrLinkage.AvailableExternally) && (steps is StepCount.Off) && allow_noalias_decl {
+        plan_triangular_noalias(
+            c, m, ops, run.state.frame, homes.slots, cscan.bits, blocks,
+            mut e.memo.abi, mut e.md,
+        )
+    } else {
+        TriangularNoaliasPlan {}
+    }
     let wide_muls = plan_wide_muls(f, m, c.ownership, ops, run.state.frame, homes.slots)
     let loop_idioms = plan_loop_idioms(c, m, ops, blocks, run.state.frame, homes.slots, homes.lifetimes, steps, e.bounds)
     let cow_hoists = plan_cow_hoists(c, m, mut e.memo.abi, ops, blocks, run.state.frame, homes.lifetimes, cscan.bits, steps, e.bounds, loop_idioms, run.state.union_fn_caps.len() != 0u64)
@@ -240,8 +252,8 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
         saves_copies: run.state.saves_copies,
         has_lifetimes: homes.lifetimes.len() != 0u64,
         has_loop_idioms: has_loop_pre,
-        has_buf_pushes: homes.buf_pushes.len() != 0u64,
-        has_divisions: run.state.divisions.len() != 0u64,
+        has_buf_pushes: homes.buf_pushes.len() != 0u64 || vec_lits.len() != 0u64,
+        has_divisions: run.state.divisions.len() != 0u64 || tri.preheaders.len() != 0u64 || tri.outer_trims.len() != 0u64,
     }
     let tre = plan_checked_add_tre(m, mut e.memo.abi, c, ops, run.state.frame, tre_gates)
     if tre.active { emit_tre_entry(mut e.out, mut run.state, tre, e.memo.abi.ptr) }
@@ -254,7 +266,28 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
             run.state.traps.sites.push(c_decl(name, "declare void @$name(i64 immarg, ptr nocapture)"))
         }
     }
-    run.flow = FnFlow { sp, prof, latch, lifetimes: homes.lifetimes, nowrap_adds: cscan.bits, nofull_pushes: cscan.nofull_pushes, wide_muls, loop_idioms, buf_pushes: homes.buf_pushes, cow_hoists }
+    if tri.preheaders.len() > 0u64 {
+        run.state.traps.sites.push(c_decl("llvm.experimental.noalias.scope.decl", DECL_NOALIAS_SCOPE_DECL))
+    }
+    if tri.outer_trims.len() > 0u64 {
+        run.state.traps.sites.push(c_decl("llvm.usub.sat.i64", DECL_USUB_SAT_I64))
+    }
+    run.flow = FnFlow {
+        sp,
+        prof,
+        latch,
+        lifetimes: homes.lifetimes,
+        nowrap_adds: cscan.bits,
+        nofull_pushes,
+        wide_muls,
+        loop_idioms,
+        buf_pushes: homes.buf_pushes,
+        cow_hoists,
+        vec_lits,
+        tri_preheaders: tri.preheaders,
+        tri_trims: tri.outer_trims,
+        tri_insts: tri.insts,
+    }
     head
 }
 
@@ -273,10 +306,88 @@ priv fn push_lifetimes(mut out: str, fe: FnEmitter, marks: Vec<LifetimeMark>, mu
 
 /// The walk reads the function's facts in place (`run.ctx`, `run.ops`, `run.scan`) beside the one
 /// emitter it writes (`run.state`), so no block, op list or ownership row is copied.
+priv struct ActiveVecLit {
+    priv plan: VecLitPlan,
+    priv tmp: u64,
+    priv slot_ptr: str,
+    priv data_ptr: str,
+    priv cap_ssa: str,
+    priv elem_mem_ty: str,
+    priv elem_owns: bool,
+}
+
+priv fn push_noalias_scope_decl(mut out: str, fe: FnEmitter, list_id: u64) {
+    out.push("  call void @llvm.experimental.noalias.scope.decl(metadata !")
+    out.push_u64(list_id)
+    out.push(")")
+    push_inst_end(mut out, fe)
+}
+
+priv fn emit_vec_lit_step(
+    mut e: Emit, mut run: FnEmit, m: BirModule, vl: ActiveVecLit, next: u64,
+) -> bool fails { BodyGap } {
+    let base = vl.plan.buf_new_inst
+    if next == base {
+        return false
+    }
+    if next == base + 1u64 {
+        let BirOp.StorePlace { place, src } = run.ops[next] else {
+            fail BodyGap { reason: "VecLit expected StorePlace" }
+        }
+        invalidate_union_caps(mut e.out, run.state, place)
+        run.state.moved.push(src)
+        let esa = type_size_align(m, mut e.memo.abi, vl.plan.elem_ty)
+        let site = rt_site(mut e.out, mut run.state)
+        let (sym, wide) = buf_rt_symbol(m, e.memo, "std.rt.buf_grow_val", esa.size, esa.align)?
+        let nid = ir_id("", vl.tmp)
+        let prev_len = ir_id("", vl.plan.count - 1u64)
+        let esz = ir_id("", esa.size)
+        emit_ir4(mut e.out, run.state, "  %vlv_~n = call fastcc { i64, i64 } ~0(i64 0, i64 ~1, i64 0, i64 ~2, ~3", vl.tmp, sym, prev_len, esz, wide)
+        e.out.push("i64 "); e.out.push(site); e.out.push(") noinline"); push_inst_end(mut e.out, run.state)
+        inst_ir1(mut e.out, run.state, "  %vld_~0 = extractvalue { i64, i64 } %vlv_~0, 0", nid)
+        inst_ir1(mut e.out, run.state, "  %vlc_~0 = extractvalue { i64, i64 } %vlv_~0, 1", nid)
+        inst_ir1(mut e.out, run.state, "  %vlp_~0 = inttoptr i64 %vld_~0 to ptr", nid)
+        inst_ir2(mut e.out, run.state, "  %vlok_~0 = icmp uge i64 %vlc_~0, ~1", nid, ir_id("", vl.plan.count))
+        inst_ir1(mut e.out, run.state, "  call void @llvm.assume(i1 %vlok_~0)", nid)
+        inst_ir1(mut e.out, run.state, "  call void @llvm.assume(i1 true) [ \"nonnull\"(ptr %vlp_~0) ]", nid)
+        if place_is_stack_handle(m, run.ctx.f, run.state, place) {
+            inst_ir2(mut e.out, run.state, "  call void @llvm.assume(i1 true) [ \"separate_storage\"(ptr ~0, ptr ~1) ]", vl.data_ptr, vl.slot_ptr)
+        }
+        if vl.elem_owns {
+            let htag = "%vlh0_${vl.tmp}"
+            buf_handle_store(mut e.out, run.state, BufHandleSpec { tag: htag, p: vl.slot_ptr, ptr: vl.data_ptr, len: "0", cap: vl.cap_ssa })
+        }
+        return false
+    }
+    let idx = next - (base + 2u64)
+    let BirOp.BufPush { place, elem } = run.ops[next] else {
+        fail BodyGap { reason: "VecLit expected BufPush" }
+    }
+    invalidate_union_caps(mut e.out, run.state, place)
+    let ep = "%vlep_${vl.tmp}_${idx}"
+    emit_unsigned_gep(mut e.out, run.state, ep, "%vlepi_${vl.tmp}_${idx}", vl.elem_mem_ty, vl.data_ptr, ir_id("", idx))
+    init_value(mut e.out, mut run.state, run.ctx, m, mut e.memo, elem, ep, CopyMode.Move)?
+    let done = idx + 1u64 == vl.plan.count
+    if vl.elem_owns {
+        let lp = "%vllp_${vl.tmp}_${idx}"
+        inst_ir2(mut e.out, run.state, "  ~0 = getelementptr inbounds ~h, ptr ~1, i64 0, i32 1", lp, vl.slot_ptr)
+        inst_ir2(mut e.out, run.state, "  store i64 ~0, ptr ~1, align 8", ir_id("", idx + 1u64), lp)
+    } else if done {
+        let htag = "%vlh_${vl.tmp}"
+        let final_len = ir_id("", vl.plan.count)
+        buf_handle_store(mut e.out, run.state, BufHandleSpec { tag: htag, p: vl.slot_ptr, ptr: vl.data_ptr, len: final_len, cap: vl.cap_ssa })
+    }
+    done
+}
+
 pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { BodyGap } {
     let next: u64 = 0
     let marker: u64 = 0
     let buf_cursor: u64 = 0
+    let veclit_cursor: u64 = 0u64
+    let active_veclit: Option<ActiveVecLit> = Option.None
+    let tri_pre_cursor: u64 = 0u64
+    let tri_inst_cursor: u64 = 0u64
     let active_buf: Option<BufReserve> = Option.None
     let active_push_inst: u64 = std.u64.MAX
     let active_push_elem: u32 = 0u32
@@ -289,14 +400,15 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         seeded_bb = true
     }
     let has_loop_pre = run.flow.loop_idioms.len() != 0u64 || run.flow.cow_hoists.len() != 0u64
+    let has_tri = run.flow.tri_preheaders.len() != 0u64 || run.flow.tri_trims.len() != 0u64
     let tre_gates = TreGates {
         steps: run.state.steps,
         saves_heap: run.state.saves_heap,
         saves_copies: run.state.saves_copies,
         has_lifetimes: run.flow.lifetimes.len() != 0u64,
         has_loop_idioms: has_loop_pre,
-        has_buf_pushes: run.flow.buf_pushes.len() != 0u64,
-        has_divisions: run.state.divisions.len() != 0u64,
+        has_buf_pushes: run.flow.buf_pushes.len() != 0u64 || run.flow.vec_lits.len() != 0u64,
+        has_divisions: run.state.divisions.len() != 0u64 || has_tri,
     }
     let tre = plan_checked_add_tre(m, mut e.memo.abi, run.ctx, run.ops, run.state.frame, tre_gates)
     let tre_ret = tre_ret_of(tre)
@@ -304,16 +416,17 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
     let cm = coerced_merge_plan(run, ret)
     let steps_on = !(run.state.steps is StepCount.Off)
     let batch_steps = steps_on && run.state.monotonic_contracts
-    let tail_fail_disabled = tre.active || has_loop_pre || steps_on || batch_steps || run.flow.buf_pushes.len() > 0u64
+    let tail_fail_disabled = tre.active || has_loop_pre || steps_on || batch_steps || run.flow.buf_pushes.len() > 0u64 || run.flow.vec_lits.len() > 0u64 || has_tri
     let tail_fail = plan_tail_fail_calls(m, mut e.memo.abi, run.ctx, run.ops, ret, tail_fail_disabled)
-    let jt_gate = if tre.active || has_loop_pre || steps_on || batch_steps || tail_fail.active { JtGate.Off } else { JtGate.Enabled }
-    let jt = plan_jump_thread(m, mut e.memo.abi, run.ctx, run.ops, run.state.frame, run.flow.lifetimes, run.flow.buf_pushes, run.flow.latch, jt_gate)
+    let jt_gate = if tre.active || has_loop_pre || steps_on || batch_steps || tail_fail.active || has_tri { JtGate.Off } else { JtGate.Enabled }
+    let jt = plan_jump_thread(m, mut e.memo.abi, run.ctx, run.ops, run.state.frame, run.flow.lifetimes, run.flow.buf_pushes, run.flow.vec_lits, run.flow.latch, jt_gate)
     if run.state.cow_active.len() > 0u64 { run.state.cow_active.clear() }
     let dbg_on = e.md.debug; let last_line: u64 = 18446744073709551615u64; let last_col: u64 = 18446744073709551615u64; let last_loc: u64 = 0
     for b in 0..run.ctx.f.blocks.len() {
         if tail_fail.active && tail_fail.skip_blocks[b] {
             next = next + run.ctx.f.blocks[b].insts.len()
             while marker < run.flow.lifetimes.len() && run.flow.lifetimes[marker].inst < next { marker += 1 }
+            while veclit_cursor < run.flow.vec_lits.len() && run.flow.vec_lits[veclit_cursor].buf_new_inst < next { veclit_cursor += 1u64 }
             continue
         }
         let id = run.ctx.f.blocks[b].id
@@ -334,6 +447,16 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
         }
         if seeded_bb { seeded_bb = false } else { e.out.push("bb_") }; e.out.push_u64(id.to_u64()); e.out.push(":\n")
         for k in 0..run.ctx.ownership.blocks[b].dead_on_entry.len() { drop_reg(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ctx.ownership.blocks[b].dead_on_entry[k])? }
+        while tri_pre_cursor < run.flow.tri_preheaders.len() && run.flow.tri_preheaders[tri_pre_cursor].block_idx < b {
+            tri_pre_cursor += 1u64
+        }
+        while tri_pre_cursor < run.flow.tri_preheaders.len() && run.flow.tri_preheaders[tri_pre_cursor].block_idx == b {
+            if dbg_on { let (ln, col) = profile_block_end_loc(run.source, run.ctx.f.blocks[b]); if ln != last_line || col != last_col { last_line = ln; last_col = col; last_loc = debug_location_col(mut e.md, run.flow.sp, ln, col) }; run.state.debug = DebugInfo.Dwarfd { location: last_loc } }
+            let ph = run.flow.tri_preheaders[tri_pre_cursor]
+            push_noalias_scope_decl(mut e.out, run.state, ph.list_i)
+            push_noalias_scope_decl(mut e.out, run.state, ph.list_j)
+            tri_pre_cursor += 1u64
+        }
         run.state.states.clear()
         let ne = run.ctx.ownership.blocks[b].entry.len()
         for si in 0..ne { run.state.states.push(run.ctx.ownership.blocks[b].entry[si]) }
@@ -411,15 +534,48 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                 active_push_inst = plan.push_inst
                 active_push_elem = elem
             }
-            if active_push_inst == next {
+            if active_veclit is Option.None && veclit_cursor < run.flow.vec_lits.len() && run.flow.vec_lits[veclit_cursor].buf_new_inst == next {
+                let vplan = run.flow.vec_lits[veclit_cursor]
+                veclit_cursor += 1u64
+                let SlotStorage.Ptr { name: sptr } = run.state.frame.slots[vplan.slot.to_u64()] else {
+                    fail BodyGap { reason: "VecLit target slot is not SlotStorage.Ptr" }
+                }
+                let vn = fresh_tmp(mut run.state)
+                let v_owns = owns_buf(m, vplan.elem_ty, mut e.memo.abi)
+                let v_mty = mem_ty(m, mut e.memo, vplan.elem_ty)
+                active_veclit = Option.Some(ActiveVecLit {
+                    plan: vplan,
+                    tmp: vn,
+                    slot_ptr: sptr.clone(),
+                    data_ptr: "%vlp_$vn",
+                    cap_ssa: "%vlc_$vn",
+                    elem_mem_ty: v_mty,
+                    elem_owns: v_owns,
+                })
+            }
+            if active_veclit is Option.Some(vl_now) {
+                let finished = emit_vec_lit_step(mut e, mut run, m, vl_now, next)?
+                if finished { active_veclit = Option.None }
+            } else if active_push_inst == next {
                 let Option.Some(res) = std.mem.replace(mut active_buf, Option<BufReserve>.None) else { fail BodyGap { reason: "missing DestBuf reservation at commit" } }
                 push_buf_commit(mut e.out, mut run.state, run.ctx, m, mut e.memo, res, active_push_elem)?
                 active_push_inst = std.u64.MAX
             } else {
+                while tri_inst_cursor < run.flow.tri_insts.len() && run.flow.tri_insts[tri_inst_cursor].inst < next {
+                    tri_inst_cursor += 1u64
+                }
+                let had_alias = if tri_inst_cursor < run.flow.tri_insts.len() && run.flow.tri_insts[tri_inst_cursor].inst == next {
+                    run.state.active_alias_md = run.flow.tri_insts[tri_inst_cursor].md.clone()
+                    tri_inst_cursor += 1u64
+                    true
+                } else {
+                    false
+                }
                 match run.ctx.f.blocks[b].insts[j].ownership {
                     Option.None => if !(run.ops[next] is BirOp.LoadPlace { dst, .. } && def_elided(run.state, dst)) { push_walk_op(mut e, mut run, m, next)? }
                     Option.Some(value) => if !elided_read(run.state, value) { emit_solved_op(mut e.out, mut run.state, run.ctx, m, mut e.memo, value)? }
                 }
+                if had_alias { run.state.active_alias_md = "" }
             }
             if run.ctx.ownership.blocks[b].insts[j].changes.len() > 0 { step_ownership(mut run.state.states, run.ctx.ownership.blocks[b].insts[j]) }
             if run.ctx.ownership.blocks[b].insts[j].dead_uses.len() > 0 || run.state.moved.len() > 0 || run.ctx.ownership.blocks[b].insts[j].unused_def is Option.Some { post_kills(mut e.out, mut run.state, run.ctx, m, mut e.memo, run.ctx.ownership.blocks[b].insts[j], run.ops[next])? }
@@ -431,6 +587,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
             continue
         }
         if active_buf is Option.Some { fail BodyGap { reason: "uncommitted DestBuf reservation at end of block" } }
+        if active_veclit is Option.Some { fail BodyGap { reason: "uncommitted VecLit plan at end of block" } }
         run.state.at = Option<InstPosition>.None
         if dbg_on { let (ln, col) = profile_block_end_loc(run.source, run.ctx.f.blocks[b]); if ln != last_line || col != last_col { last_line = ln; last_col = col; last_loc = debug_location_col(mut e.md, run.flow.sp, ln, col) }; run.state.debug = DebugInfo.Dwarfd { location: last_loc } }
         if batch_steps {
@@ -522,11 +679,32 @@ priv fn is_pure_scalar_binary(bo: BirBinOp) -> bool {
 
 /// One op the ownership plan left to the core emitters: every op borrows the emitter beside the
 /// function's read-only facts (`run.ctx`, `run.ops`, `run.scan`), so calls borrow `args` in place.
+priv fn find_tri_outer_trim(trims: Vec<TriOuterTrim>, at: u64) -> Option<TriOuterTrim> {
+    for tr in trims {
+        if tr.cmp_flat == at { return Option.Some(tr) }
+        if tr.cmp_flat > at { break }
+    }
+    Option.None
+}
+
 pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails { BodyGap } {
     match run.ops[at] {
         BirOp.Call { dst, callee, args } => push_direct_call(mut e, mut run.state, run.ctx, m, dst, callee, args)?
         BirOp.CallFn { dst, callee, args } => push_call_fn(mut e, mut run.state, run.ctx, m, dst, callee, args)?
         BirOp.BufPush { .. } if is_nofull_push(run.flow.nofull_pushes, at) => push_core_op(mut e, mut run.state, run.ctx, run.scan, m, run.ops[at], true)?
+        BirOp.Binary { dst, operand_ty: _, op: BirBinOp.Lt, lhs, rhs } if run.flow.tri_trims.len() > 0u64 => {
+            if find_tri_outer_trim(run.flow.tri_trims, at) is Option.Some(tr) {
+                if tr.dst != dst || tr.lhs != lhs || tr.rhs != rhs {
+                    fail BodyGap { reason: "TriOuterTrim operand mismatch" }
+                }
+                let n = fresh_tmp(mut run.state)
+                let trm = ir_id("%trm_", n)
+                inst_ir2(mut e.out, run.state, "  ~0 = call i64 @llvm.usub.sat.i64(i64 ~1, i64 1)", trm, reg_ssa(run.state, rhs))
+                inst_ir3(mut e.out, run.state, "  ~0 = icmp ult i64 ~1, ~2", reg_ssa(run.state, dst), reg_ssa(run.state, lhs), trm)
+            } else {
+                push_core_op(mut e, mut run.state, run.ctx, run.scan, m, run.ops[at])?
+            }
+        }
         BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddChecked, lhs, rhs } if is_nowrap_add(run.flow.nowrap_adds, dst) =>
             push_scalar_op(mut e, mut run.state, run.ctx, m, BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddNoWrap, lhs, rhs })?
         BirOp.Binary { dst, operand_ty, op: BirBinOp.IntMulHigh | BirBinOp.IntMulWrap, lhs, rhs } if run.flow.wide_muls.len() > 0 => {

@@ -1,4 +1,4 @@
-# Concurrency Arena
+# concurrency-arena
 
 Self-contained, zero-`unsafe` Blood concurrency benchmark suite (no external language rivals). Every run emits JSONL receipts with completion counts, peak overlap, latency percentiles, 64-bit order-independent checksums, and Linux `/proc` + cgroup v2 telemetry (`rss_kib`, `cpu_ms`, `cgroup_throttled_us`; reported as `0` on non-Linux hosts).
 

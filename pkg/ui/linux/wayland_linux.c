@@ -444,14 +444,46 @@ static const struct wl_keyboard_listener kbd_l = {
     .key = kbd_key, .modifiers = kbd_mods, .repeat_info = kbd_repeat,
 };
 
+// The compositor accepts only the latest enter serial, even for the default arrow.
+static bool apply_cursor(LinuxShell *s, uint32_t kind) {
+    static const uint32_t shapes[] = {
+        [UI_CURSOR_DEFAULT]   = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT,
+        [UI_CURSOR_POINTER]   = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_POINTER,
+        [UI_CURSOR_TEXT]      = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_TEXT,
+        [UI_CURSOR_RESIZE_EW] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_EW_RESIZE,
+        [UI_CURSOR_RESIZE_NS] = WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_NS_RESIZE,
+    };
+    if (!s->cur_mgr || !s->wl_ptr || !s->ptr_inside) return true;
+    if (!s->cur_dev) {
+        s->cur_dev = wp_cursor_shape_manager_v1_get_pointer(s->cur_mgr, s->wl_ptr);
+        if (!s->cur_dev) return false;
+    }
+    wp_cursor_shape_device_v1_set_shape(s->cur_dev, s->ptr_serial, shapes[kind]);
+    if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return false; }
+    return true;
+}
+
+UI_LINUX_INTERNAL uint64_t wayland_set_cursor(LinuxShell *s, uint32_t kind) {
+    if (!s || !s->cur_mgr || !s->wl_dpy || !apply_cursor(s, kind)) return 0uLL;
+    s->cur_kind = kind;
+    return 1uLL;
+}
+
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf, wl_fixed_t x, wl_fixed_t y) {
-    (void)p; (void)ser; (void)sf;
+    (void)p;
     LinuxShell *s = d;
+    if (sf != s->wl_surf || !ui_shell_core_is_visible(&s->core)) return;
+    s->ptr_serial = ser;
+    s->ptr_inside = true;
+    (void)apply_cursor(s, s->cur_kind);
     double us = (double)ui_scale_of(s);
     s->ptr_x = wl_fixed_to_double(x) / us;
     s->ptr_y = wl_fixed_to_double(y) / us;
 }
-static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) { (void)d; (void)p; (void)ser; (void)sf; }
+static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
+    (void)p; (void)ser; (void)sf;
+    ((LinuxShell *)d)->ptr_inside = false;
+}
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
     (void)p; (void)t;
     LinuxShell *s = d;
@@ -496,6 +528,8 @@ static void release_wl_keyboard(LinuxShell *s) {
 }
 
 static void release_wl_pointer(LinuxShell *s) {
+    s->ptr_inside = false;
+    if (s->cur_dev) { wp_cursor_shape_device_v1_destroy(s->cur_dev); s->cur_dev = NULL; }
     if (!s->wl_ptr) return;
     if (s->wl_seat_ver >= 3u) wl_pointer_release(s->wl_ptr);
     else wl_pointer_destroy(s->wl_ptr);
@@ -713,6 +747,8 @@ static void reg_global(void *d, struct wl_registry *reg, uint32_t name, const ch
         if (s->xdg_base) xdg_wm_base_add_listener(s->xdg_base, &wm_l, s);
     } else if (strcmp(iface, zxdg_decoration_manager_v1_interface.name) == 0 && !s->deco_mgr) {
         s->deco_mgr = wl_registry_bind(reg, name, &zxdg_decoration_manager_v1_interface, 1);
+    } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0 && !s->cur_mgr) {
+        s->cur_mgr = wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1);
 #if UI_LINUX_HAS_TEXT_INPUT
     } else if (strcmp(iface, zwp_text_input_manager_v3_interface.name) == 0 && !s->ti_mgr) {
         s->ti_mgr = wl_registry_bind(reg, name, &zwp_text_input_manager_v3_interface, 1);
@@ -772,6 +808,9 @@ UI_LINUX_INTERNAL void teardown_wayland(LinuxShell *s) {
     if (s->wl_surf) { wl_surface_destroy(s->wl_surf); s->wl_surf = NULL; }
     release_wl_keyboard(s);
     release_wl_pointer(s);
+    if (s->cur_mgr) { wp_cursor_shape_manager_v1_destroy(s->cur_mgr); s->cur_mgr = NULL; }
+    s->cur_kind = UI_CURSOR_DEFAULT;
+    s->ptr_serial = 0u;
     if (s->wl_seat) {
         if (s->wl_seat_ver >= 5u) wl_seat_release(s->wl_seat);
         else wl_seat_destroy(s->wl_seat);
@@ -981,6 +1020,7 @@ UI_LINUX_INTERNAL bool wayland_frame_ready(LinuxShell *s) {
 UI_LINUX_INTERNAL uint64_t wayland_set_visible(LinuxShell *s) {
     if (!ui_shell_core_is_visible(&s->core)) {
         wayland_drop_frame(s);
+        s->ptr_inside = false;
         wl_surface_attach(s->wl_surf, NULL, 0, 0);
         wl_surface_commit(s->wl_surf);
         if (wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) { shell_die(s); return 0; }

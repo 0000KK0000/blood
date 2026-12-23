@@ -1,4 +1,4 @@
-# `motion`
+# motion
 
 Pure-Blood, zero-FFI motion primitives reusable across UI, terminal apps, games
 and WASM. `caps: []`, no dependencies and no `unsafe`; every file is namespace `motion`.

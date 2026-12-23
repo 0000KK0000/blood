@@ -1,4 +1,4 @@
-# blood-swift: Blood → Swift bindings and SwiftPM packaging
+# blood-swift
 
 `blood_swift` turns a Blood package's real C ABI into a Swift 6 package: the compiler-emitted C
 header, a `module.modulemap`, an idiomatic Swift wrapper, a SwiftPM manifest, and an XCFramework

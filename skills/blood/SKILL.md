@@ -13,6 +13,8 @@ Store-backed `.blood` language (`.blood/store` else `.blood/store-main`; `--db D
 
 > **Pre-alpha:** No back-compat before 1.0. Crypto (`std.crypto`, `std.hash` BLAKE3, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`) and TLS (`pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited — **not for production**.
 
+The `v0.0.19` snapshot matches the syntax below.
+
 ## Write this
 
 | Write | Not |
@@ -150,15 +152,12 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 - **Linux arm64 (glibc 2.27+):** `install.sh`, `blood update`, and downloads of missing pinned versions use the `linux-arm64` archive when a release has one.
 - **Windows 10/11 x86-64-v3 (experimental in `0.x`):** requires PowerShell 7 (native projects also require Clang 16+, `lld-link`, MSVC C++ Build Tools, and the Windows SDK). If [Releases](https://github.com/anomalyco/blood/releases) has a Windows ZIP, download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1` (`pwsh -File install.ps1 -Version latest`), add `$env:LOCALAPPDATA\Programs\Blood\bin` to `PATH`, and run `blood --version`. Otherwise build from source (`docs/windows-bootstrap.md` in the Blood compiler repo).
 
-**Manual verified archive install (into `~/.local/blood`):** one archive per host plus `SHA256SUMS.txt`; each archive holds `blood` and its precompiled `std-store`, which must stay together in `~/.local/blood`.
-*(Note: `v0.0.18` archives are pending publication on public `anomalyco/blood` Releases; until
-published, the download URLs below return 404 — check
-https://github.com/anomalyco/blood/releases first.)* No GitHub account or `gh` is needed:
+**Manual verified archive install (into `~/.local/blood`):** one archive per host plus `SHA256SUMS.txt`; each archive holds `blood` and its precompiled `std-store`, which must stay together in `~/.local/blood`. No GitHub account or `gh` is needed:
 
 ```sh
 (
   set -eu
-  ver=0.0.18
+  ver=0.0.19
   platform=$(uname -sm) || exit 1
   case "$platform" in
     "Darwin arm64") host=macos-arm64 ;;

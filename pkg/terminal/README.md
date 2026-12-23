@@ -1,4 +1,4 @@
-# `terminal`
+# terminal
 
 Terminal cell model, diff frame encoder, streaming input decoder, and synchronous host layer (`namespace terminal`; depends on `ansi` and `ui.tokens`). On macOS and Linux, host wait/wake/winsize live in `std/rt/term_exit/host.blood` and abnormal-exit cleanup lives in `std/rt/term_exit/` (zero POSIX C); on Windows, `win_console.blood` calls `kernel32` directly and pairs with `std/rt/term_exit/win_exit.blood` for abnormal-exit cleanup (zero Windows C).
 

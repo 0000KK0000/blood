@@ -1,4 +1,4 @@
-# `bench/blood-test`
+# blood-test
 
 End-to-end `blood test` latency, peak RSS, per-phase breakdown, and optional head-to-head rival
 benchmark suite. Strict POSIX `sh` + `awk` + `jq` (zero Python; prefers a single-process `perl` `Time::HiRes` `CLOCK_MONOTONIC` wrapper (also enforcing `--timeout` when `timeout`/`gtimeout` is absent), falling back to `date +%s%N`, failing fast if neither sub-second clock is present).

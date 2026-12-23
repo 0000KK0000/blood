@@ -1,4 +1,4 @@
-# `kmeans`
+# kmeans
 
 k-means clustering over row-major `f32` or `f64` samples, in pure Blood: no capabilities, no FFI,
 no `unsafe`. It covers what the Rust [`kmeans`](https://docs.rs/kmeans/2.0.2/kmeans/) crate

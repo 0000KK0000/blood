@@ -18,7 +18,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cp -R "$repo/std" "$work/std"
 cp -R "$repo/pkg" "$work/pkg"
-mkdir -p "$work/examples"
-cp -R "$here" "$work/examples/easyracer"
+mkdir -p "$work/examples/easyracer"
+cp "$here/package.blood" "$work/examples/easyracer/"
+cp -R "$here/src" "$work/examples/easyracer/src"
 printf 'Workspace { members: ["std", "pkg/**", "examples/easyracer"] }\n' > "$work/workspace.blood"
 (cd "$work" && BLOOD_STD_STORE=0 "$blood" load --stage-only . && BLOOD_STD_STORE=0 "$blood" --frozen build --release easyracer.main -o "$out")

@@ -1,6 +1,47 @@
 /// Refresh, request handlers, and stdio loop for the `blood lsp` backend.
 namespace blood.drive;
 
+/// Read all non-upstream user declarations from an already-authenticated lazy checkout catalog.
+/// Mirrors `compiler/drive/qv2/evidence.blood` so the LSP keeps `std` rows untouched while still
+/// recovering textless synthetic `@derive` companion/forwarded stubs omitted from `sites.names`.
+priv fn lsp_catalog_user_decls(
+    cache_dir: str,
+    slot: CatalogSlot,
+    digest: blood_core.ContentDigest,
+    files: [blood.drive_core.ManifestFile],
+    upstream_paths: Set<str>,
+    upstream_pkgs: Set<str>,
+) -> Option<Vec<V2Decl>> needs { std.sys.Fs } {
+    let try_eager = false
+    let opened = catalog_open_lazy(cache_dir, slot, digest, mut try_eager) ?? return .None
+    let CatalogLazyOpen { cat: lazy_cat, .. } = move opened
+    defer { catalog_lazy_close(lazy_cat) }
+    let idx = catalog_index_open_with_offsets(cache_dir, slot, digest, lazy_cat.decl_count, lazy_cat.decls_start, lazy_cat.body_len) ?? return .None
+    let CatalogIndex { frozen, row_offsets } = move idx
+    defer { blood.ingest.frozen_checkout_index_close(frozen) }
+    // Any pathless declaration would be invisible to the per-file walk below.
+    if frozen.file_entries("").len() != 0u64 || blood.ingest.frozen_checkout_index_is_corrupt(frozen) { return .None }
+    let offsets = row_offsets.view_of()
+    let seen_paths = Set.new<str>()
+    let seen_rows = Set.new<u64>()
+    let out: Vec<V2Decl> = []
+    for f in files {
+        if f.path == "" { return .None }
+        if upstream_paths.contains_str(cli_path_key(f.path)) { continue }
+        if !seen_paths.insert_str_view(f.path) { continue }
+        let entries = frozen.file_entries(f.path)
+        if blood.ingest.frozen_checkout_index_is_corrupt(frozen) { return .None }
+        for entry in move entries {
+            if !seen_rows.insert(entry.row) { return .None }
+            let d = catalog_lazy_read_decl(lazy_cat, offsets, entry.row) ?? return .None
+            if d.path != f.path || d.lineage != entry.lineage || upstream_pkgs.contains_str(d.name.pkg) { return .None }
+            out.push(move d)
+        }
+    }
+    if blood.ingest.frozen_checkout_index_is_corrupt(frozen) || catalog_lazy_is_corrupt(lazy_cat) { return .None }
+    .Some(move out)
+}
+
 priv fn lsp_single_fault_reply(
     be: LspBackend,
     rel: str,
@@ -101,6 +142,16 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     let stats = StatCacheV3 {}
     let capture = query_v2_capture(mut disk, be.cfg.root, program, mut stats, false)
     capture.delta = qv2_substitute(capture.delta, overlays)
+    for i in 0u64..capture.delta.ops.len() {
+        if i < capture.digests.len() {
+            if capture.delta.ops[i] is .Upsert { unit } {
+                if overlays.contains_str(unit.path) {
+                    capture.digests[i] = blood.query.as_digest(blood.ingest.source_digest(unit.text))
+                }
+            }
+        }
+    }
+    let layout_complete = true
     // If an open workspace file failed to read from disk (e.g. invalid UTF-8) and was omitted
     // from `capture.delta.ops`, supply its valid in-memory overlay and drop the stale disk fault.
     let present = Set.new<str>()
@@ -117,6 +168,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
                     unit: blood.ingest.SourceUnit { path: mf.path.clone(), batch: mf.batch.clone(), text: ov_text },
                 })
                 let _ = present.insert(rel)
+                layout_complete = false
             }
         }
     }
@@ -137,13 +189,69 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     if using_scratch {
         request.cache_dir = ""
     }
+    request.scope = qv2_scope(cmd, program, be.std_lib.packages, request.upstream)
     qv2_pkg_parameters(program.names, capture.delta.pkgs, be.std_lib.packages, mut request)
     let workers = ingest_workers()
     request.workers = workers
     let sites = ImportSites {}
     let decls: Vec<V2Decl> = []
-    let patch: Option<Vec<blood_core.EditOp>> = be.std_lib.overlay(mut disk, be.cfg.root, std_cache, cmd, mut owner, capture.delta, workers, program.names, mut decls, mut sites)
-    let overlay_used = patch is .Some(_)
+    let patch: Option<Vec<blood_core.EditOp>> = .None
+    let lazy_catalog_used = false
+    let staged_edit = false
+    if request.mode is .Incremental && !using_scratch && layout_complete && owner.owner().generation.value != 0u64 {
+        if checkout_index(be.std_lib.key, capture.delta, capture.digests, program.files.view_of(), program.names, request, cmd, be.cfg.root) is .Some(ix) {
+            let pre_edit_pin = blood.query.CacheStamp.of(owner)
+            let ce_changed = Set.new<str>()
+            let ce_prof = blood.drive_core.RunProfile.off()
+            let ce_fallback = blood.drive_core.QueryFallback.NoFallback
+            let ce_decls: Vec<V2Decl> = []
+            let ce_sites = ImportSites {}
+            let source_files = qv2_source_map(program, capture.digests)
+            let ce_patch = checkout_edit_with_disk(
+                mut disk, be.cfg.root, mut owner, cmd, request, ix,
+                capture.omitted, capture.delta, .WhenClean,
+                qv2_source_request(cmd, be.cfg.root), be.std_lib, std_cache,
+                .Check, source_files,
+                mut ce_changed, mut ce_prof, mut ce_fallback, mut ce_decls, mut ce_sites,
+            )
+            if ce_patch is .Some(edits) {
+                let restore_ok = true
+                let ce_lazy = false
+                if ce_sites.reuse is .Some((catalog_key, _)) {
+                    let untouched = Set.new<str>()
+                    for mf in program.files {
+                        if !upstream_paths.contains_str(cli_path_key(mf.path)) && !ce_changed.contains_str(mf.path) {
+                            let _ = untouched.insert(mf.path.clone())
+                        }
+                    }
+                    if untouched.len() > 0u64 {
+                        restore_ok = checkout_text_load_paths(request.cache_dir, ix.policy, catalog_key, source_files, untouched, mut ce_sites)
+                    }
+                    if restore_ok && ce_decls.len() == 0u64 {
+                        match lsp_catalog_user_decls(request.cache_dir, ce_sites.reuse_slot, catalog_key, program.files.view_of(), upstream_paths, upstream_pkgs) {
+                            .Some(user_decls) => {
+                                ce_decls = move user_decls
+                                ce_lazy = true
+                            }
+                            .None => restore_ok = false
+                        }
+                    }
+                }
+                if restore_ok {
+                    staged_edit = qv2_edited_from_staged(be.cfg.db, pre_edit_pin, request, ce_sites)
+                    patch = .Some(move edits)
+                    decls = move ce_decls
+                    sites = move ce_sites
+                    lazy_catalog_used = ce_lazy
+                }
+            }
+        }
+    }
+    let overlay_used = false
+    if patch is .None {
+        patch = be.std_lib.overlay(mut disk, be.cfg.root, std_cache, cmd, mut owner, capture.delta, workers, program.names, mut decls, mut sites)
+        overlay_used = patch is .Some(_)
+    }
     let imported: Vec<blood_core.EditOp> = if patch is .Some(edits) { edits } else {
         let kept_delta = qv2_capture_copy(capture.delta)
         let load_err: Option<str> = try {
@@ -202,6 +310,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
             return .None
         }
     }
+    let lazy_decls = overlay_used || lazy_catalog_used
     // `std_text` is `false`, so `k2_read_open_with` never touches `prep.lib`; omit `std_lib.files`
     // to avoid deep-cloning the mounted sysroot on every refresh.
     let prep = Qv2Prepared {
@@ -225,7 +334,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
         }
     }
     let idx_err: Option<blood.query.QueryFault> = try {
-        lsp_index_from_read(mut be, mut read, uri_by_rel, open_rels, upstream_pkgs, overlay_used)?
+        lsp_index_from_read(mut be, mut read, uri_by_rel, open_rels, upstream_pkgs, lazy_decls)?
         .None
     } catch {
         qf => .Some(qf)
@@ -250,7 +359,7 @@ priv fn lsp_refresh(mut be: LspBackend) -> blood.lsp.LspReply needs { std.os.Lib
     // Attach frozen std proofs strictly after setting `.Roots(open_products)` (`std_question`
     // requires `.Roots(_)` here) and before `inspect_resident` so gen-0 / scratch-store refreshes
     // seed from the mounted sysroot instead of recomputing reachable std cold.
-    if read.sites.library.catalog is .Some(_) {
+    if qv2_wants_std_proofs(read.sites, request.upstream is .Some(_), staged_edit) {
         be.std_lib.proofs(disk, std_cache, read.sites.library.prefetch.clone(), mut request)
     }
     let cs = match (try blood.query.QuerySession.inspect_resident(mut be.resident, move owner, request)) {

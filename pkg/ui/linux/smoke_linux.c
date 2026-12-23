@@ -356,7 +356,42 @@ static void count_pass(void *ctx, void *device, void *encoder, void *target, uin
     if (device && encoder && target && w && h) ++*(unsigned *)ctx;
 }
 
+static bool expect_origin(uint64_t host, int x, int y) {
+    // A managed panel's ConfigureRequest is asynchronous.
+    float xy[2] = {0};
+    for (unsigned i = 0; i < 100; ++i) {
+        HostEvent events[8];
+        blood_linux_poll(host, 10, events, 8);
+        if (blood_ui_panel_origin(host, xy, 2) && xy[0] == x && xy[1] == y) return true;
+    }
+    fprintf(stderr, "expected (%d,%d), got (%g,%g)\n", x, y, xy[0], xy[1]);
+    return false;
+}
+
+// Run with --x11-origin on a dedicated X11 display (e.g. Xvfb with Openbox).
+static int smoke_x11_origin(void) {
+    if (!(blood_ui_capabilities() & UI_CAP_PANEL_ORIGIN)) return 1;
+    for (unsigned kind = UI_WINDOW_FLOATING_PANEL; kind <= UI_WINDOW_OVERLAY_HUD; ++kind) {
+        uint64_t host = blood_linux_open_kind(160, 80, NULL, 0, kind | UI_WINDOW_START_HIDDEN);
+        if (!host) return 2;
+        float xy[2];
+        bool ok = !blood_ui_panel_origin(host, xy, 1) && !blood_ui_panel_origin(host, NULL, 2)
+            && !blood_ui_set_panel_origin(host, NAN, 0) && !blood_ui_set_panel_origin(host, 0, INFINITY)
+            && blood_ui_set_panel_origin(host, 101, 82) && blood_ui_set_min_size(host, 100, 40)
+            && blood_linux_set_visible(host, 1) && expect_origin(host, 101, 82)
+            && blood_ui_set_panel_origin(host, 310, 142) && expect_origin(host, 310, 142);
+        if (ok && kind == UI_WINDOW_OVERLAY_HUD) {
+            ok = blood_ui_set_panel_origin(host, -10, 42) && expect_origin(host, -10, 42);
+        }
+        blood_linux_close(host);
+        if (!ok || blood_ui_panel_origin(host, xy, 2) || blood_ui_set_panel_origin(host, 0, 0)) return 3;
+    }
+    puts("X11 panel and HUD: initial origin, move, readback and invalid inputs -> ok");
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--x11-origin")) return smoke_x11_origin();
     const char *png = NULL;
     for (int i = 1; i + 1 < argc; i++) if (strcmp(argv[i], "--headless-render") == 0) png = argv[i + 1];
     if (!png) { fprintf(stderr, "usage: smoke_linux --headless-render out.png [--frames N]\n"); return 2; }

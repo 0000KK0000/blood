@@ -1,4 +1,4 @@
-# `ui.android`
+# ui.android
 
 Pure-Blood Android surface driver (`namespace ui.android`; `caps: []`) pairing `ui.Scene<Msg>` and `ui.Window` with the C23 `AndroidApp.h` ABI contract for `ANativeActivity` hosts. Mirrors `pkg/ui/ios/surface.blood` without adding native sources to `package.blood` or touching `pkg/ui/`.
 

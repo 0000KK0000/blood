@@ -1,4 +1,4 @@
-# `pkg/bsqlite/compat` — Partial `libsqlite3` C ABI Shim
+# bsqlite.compat
 
 Pure-C11, ThinLTO-linked `libsqlite3` shared library backed by `pkg/bsqlite`. Exports 194 symbols: 125 implemented (63 Tier 0/introspection + 62 Tier 1) and 69 Tier 2 unsupported no-op stubs (see the Tier 2 list below; UDFs, virtual tables, shared cache, loadable extensions, and `ATTACH` are unsupported). Reports SQLite version `3.55.0` (`3055000`) with `sqlite3_sourceid()` returning `"bsqlite-compat 3.55.0"` (note: `pkg/bsqlite`'s pinned ACID oracle currently runs against SQLite `3.54.0`).
 

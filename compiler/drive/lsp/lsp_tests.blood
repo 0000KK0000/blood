@@ -811,3 +811,190 @@ test "lsp_is_derive_stub gates loaded unexpanded derive impl stubs only" {
     assert !lsp_is_derive_stub(lt_k2_stub(true, attached2, blood.codec.empty_def()))
     assert !lsp_is_derive_stub(lt_k2_stub(true, Option<blood_core.DefId>.None, blood.codec.empty_def()))
 }
+
+test "lsp_backend: warm store with mounted std-store uses checkout_edit without loading std rows" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-warm-std")?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let std_src = "$dir/std_src"
+        std.os.mkdir_all("$std_src/std")?
+        lt_put("$std_src/workspace.blood", "Workspace { members: [\"std\"] }\n")?
+        lt_put("$std_src/std/package.blood", "Package { name: \"std\", trust: .Std, batches: [Batch { name: \"std\", include: [\"std/lib.blood\"] }] }\n")?
+        lt_put("$std_src/std/lib.blood", "namespace std;\n\n/// Doubles a number.\npub fn dbl(x: u64) -> u64 { x + x }\n\npub struct Counter { n: u64 }\n\n/// Increments a counter by one.\npub fn Counter.inc(c: Counter) -> u64 { c.n + 1 }\n")?
+
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 17, b: 29, c: 41, d: 53 }, "")?
+        let env = CliEnv { branch: "main", fmt: .Compact, identity: id.clone() }
+        let sysroot = "$dir/sysroot"
+        let built = build_query_std_in(mut disk, std_src, sysroot, env)?
+        assert built.code == 0u8
+        let sysroot_before = lt_tree_snapshot(sysroot)?
+
+        let app = "$dir/app"
+        let db = "$dir/db"
+        std.os.mkdir_all("$app/src")?
+        lt_put("$app/package.blood", "Package { name: \"app\" }\n")?
+        let helper_src = "namespace app;\n\n/// Adds one.\npub fn helper(x: u64) -> u64 { x + 1 }\n"
+        lt_put("$app/src/helper.blood", helper_src)?
+        let main_src = "namespace app;\n\npub fn main() -> u64 {\n    let c = std.Counter { n: 2 }\n    std.dbl(helper(3)) + c.inc()\n}\n"
+        lt_put("$app/src/main.blood", main_src)?
+
+        // Warm the store (gen 1 + accepted catalog + presentation pages) with mounted `sysroot`.
+        let ds = daemon_state_new()
+        defer daemon_state_close(mut ds)
+        let lib = query_std(mut disk, sysroot, id.image)?
+        let prof = blood.drive_core.RunProfile.off()
+        let inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Check { names: [] } }
+        let chk = qv2_run_resident(mut ds, inv, app, mut lib, id, mut prof)?
+        assert chk.code == 0u8
+        let db_before = lt_tree_snapshot(db)?
+
+        let be = lsp_backend_new(LspBackendConfig { root: app.clone(), db: db.clone(), std_store: .Some(sysroot.clone()), identity: id })
+        defer lsp_backend_close(mut be)
+        let main_uri = blood.lsp.path_to_uri("$app/src/main.blood")?
+        let helper_uri = blood.lsp.path_to_uri("$app/src/helper.blood")?
+        let id_rpc = blood.lsp.RpcId.Int { value: 1i64 }
+
+        // 1. Zero-edit didOpen on warm store reuses checkout_edit without calling `QueryStd.load`.
+        let r0 = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(main_uri.clone(), 1i64, main_src.clone()) })
+        match lt_diags_for(r0, main_uri) {
+            .Some((_, diags)) => assert diags.len() == 0u64
+            .None => assert false
+        }
+        assert be.scratch_db is .None
+        assert be.std_lib.files is .None
+        let s0 = blood.query.ResidentState.stats(be.resident)
+        assert s0.session_hits == 0u64 && s0.session_misses == 1u64
+
+        // Hover on mounted std direct call and dot call, plus cross-file definition into untouched helper.blood.
+        let dbl_off = lt_find_byte(main_src, "std.dbl") + 4u64
+        match lsp_backend_handle(mut be, .Hover { id: id_rpc.clone(), doc: lt_doc(main_uri.clone(), 1i64, main_src.clone()), byte_offset: dbl_off, token: 1u64 }) {
+            .Hover { result: .Some(h), .. } => assert h.contents.value.contains("dbl") && h.contents.value.contains("Doubles a number")
+            _ => assert false
+        }
+        let inc_off = lt_find_byte(main_src, "c.inc") + 2u64
+        match lsp_backend_handle(mut be, .Hover { id: id_rpc.clone(), doc: lt_doc(main_uri.clone(), 1i64, main_src.clone()), byte_offset: inc_off, token: 2u64 }) {
+            .Hover { result: .Some(h), .. } => assert h.contents.value.contains("inc") && h.contents.value.contains("Increments a counter")
+            _ => assert false
+        }
+        let helper_off = lt_find_byte(main_src, "helper(3)") + 2u64
+        match lsp_backend_handle(mut be, .Definition { id: id_rpc.clone(), doc: lt_doc(main_uri.clone(), 1i64, main_src.clone()), byte_offset: helper_off, token: 3u64 }) {
+            .Definition { result: .Some(loc), .. } => assert loc.uri == helper_uri
+            _ => assert false
+        }
+
+        // 2. Unsaved didChange with a type error hits the parked session and emits a diagnostic without loading std rows.
+        // Because the unsaved edit diverges the checkout cursor, `into_resident` does not retain it.
+        let bad_src = "namespace app;\n\npub fn main() -> u64 { \"bad\" }\n"
+        let r1 = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(main_uri.clone(), 2i64, bad_src) })
+        match lt_diags_for(r1, main_uri) {
+            .Some((_, diags)) => assert diags.len() >= 1u64
+            .None => assert false
+        }
+        assert be.std_lib.files is .None
+        let s1 = blood.query.ResidentState.stats(be.resident)
+        assert s1.session_hits == 1u64 && s1.session_misses == 1u64
+
+        // 3. Unsaved didChange fixing the error (without dot calls) clears diagnostics, keeps std
+        // unloaded, and resolves direct std hover + cross-file definition from lazy catalog rows.
+        let fixed_src = "namespace app;\n\npub fn main() -> u64 { helper(9) + std.dbl(1) }\n"
+        let r2 = lsp_backend_handle(mut be, .DidChange { doc: lt_doc(main_uri.clone(), 3i64, fixed_src.clone()) })
+        match lt_diags_for(r2, main_uri) {
+            .Some((_, diags)) => assert diags.len() == 0u64
+            .None => assert false
+        }
+        assert be.std_lib.files is .None
+        let s2 = blood.query.ResidentState.stats(be.resident)
+        assert s2.session_hits == 1u64 && s2.session_misses == 2u64
+        let fixed_dbl = lt_find_byte(fixed_src, "std.dbl") + 4u64
+        match lsp_backend_handle(mut be, .Hover { id: id_rpc.clone(), doc: lt_doc(main_uri.clone(), 3i64, fixed_src.clone()), byte_offset: fixed_dbl, token: 4u64 }) {
+            .Hover { result: .Some(h), .. } => assert h.contents.value.contains("dbl") && h.contents.value.contains("Doubles a number")
+            _ => assert false
+        }
+        let fixed_helper = lt_find_byte(fixed_src, "helper(9)") + 2u64
+        match lsp_backend_handle(mut be, .Definition { id: id_rpc, doc: lt_doc(main_uri, 3i64, fixed_src), byte_offset: fixed_helper, token: 5u64 }) {
+            .Definition { result: .Some(loc), .. } => assert loc.uri == helper_uri
+            _ => assert false
+        }
+        assert lt_tree_eq(lt_tree_snapshot(db)?.view_of(), db_before.view_of())
+        assert lt_tree_eq(lt_tree_snapshot(sysroot)?.view_of(), sysroot_before.view_of())
+    }
+}
+
+test "lsp_backend: staged warm store preserves diagnostics on textless synthetic derive companion" {
+    if std.os.target_os() > 1u8 { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        blood.dev_x64.enable_test_host_override()
+        let dir = std.os.temp_dir(sse_tmp(), "b2-lsp-staged-derive")?
+        defer { lc_chmod_tree("u+w", dir); std.os.remove_all(dir) ?? () }
+        let std_src = "$dir/std_src"
+        std.os.mkdir_all("$std_src/std")?
+        lt_put("$std_src/workspace.blood", "Workspace { members: [\"std\"] }\n")?
+        lt_put("$std_src/std/package.blood", "Package { name: \"std\", trust: .Std, batches: [Batch { name: \"std\", include: [\"std/probe.blood\"] }] }\n")?
+        lt_put("$std_src/std/probe.blood", blood.query.LIVE_DERIVER_STD_SRC)?
+
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 61, b: 67, c: 71, d: 73 }, "")?
+        let env = CliEnv { branch: "main", fmt: .Compact, identity: id.clone() }
+        let sysroot = "$dir/sysroot"
+        let built = build_query_std_in(mut disk, std_src, sysroot, env)?
+        assert built.code == 0u8
+        let sysroot_before = lt_tree_snapshot(sysroot)?
+
+        let app = "$dir/app"
+        let db = "$dir/db"
+        std.os.mkdir_all("$app/src")?
+        lt_put("$app/package.blood", "Package { name: \"app\", batches: [Batch { name: \"app\", include: [\"src/\"] }] }\n")?
+        lt_put("$app/src/schema.blood", DDT_SCHEMA)?
+        let derive_src = """
+namespace d;
+pub fn bad_comp(sc: Sch) -> Plan {
+    let _ = sc
+    let ts: buf<TNode> = std.test_probe.bnew()
+    std.test_probe.bpush(mut ts, TNode.Scalar { kind: Sc.U64 })
+    let es: buf<ENode> = std.test_probe.bnew()
+    std.test_probe.bpush(mut es, ENode.Lit { lit: Lit.Bool { value: true } })
+    let items: buf<Itm> = std.test_probe.bnew()
+    std.test_probe.bpush(mut items, Itm.Fn {
+        name: "Row.total", params: V<u8> { items: std.test_probe.bnew() },
+        return_type: TId { id: 0u64 }, needs: V<TId> { items: std.test_probe.bnew() },
+        overflow: Ovf.Default, body: EId { id: 0u64 },
+    })
+    Plan.Items {
+        types: V<TNode> { items: ts }, pats: V<u8> { items: std.test_probe.bnew() },
+        exprs: V<ENode> { items: es }, items: V<Itm> { items },
+    }
+}
+@deriver(bad_comp, outputs: ["fn {T}.total"])
+pub trait Sum {}
+
+@derive(Sum)
+pub struct Row { a: u64 = 1u64 }
+"""
+        lt_put("$app/src/derive.blood", derive_src)?
+
+        // Stage-only warm store (no BranchGreen seal yet; `staged-catalog` carries textless `d.Row.total`).
+        let lib = query_std(mut disk, sysroot, id.image)?
+        let prof = blood.drive_core.RunProfile.off()
+        let inv = CliInvocation { db: db.clone(), branch: "main", format: .Compact, cmd: .Load { dir: app.clone(), mode: .StageOnly } }
+        let staged = qv2_run(inv, app, mut lib, id, mut prof)?
+        assert staged.code == 0u8
+        assert read_staged_catalog(k2_cache_dir(db)) is .Some(_)
+        let db_before = lt_tree_snapshot(db)?
+
+        let be = lsp_backend_new(LspBackendConfig { root: app.clone(), db: db.clone(), std_store: .Some(sysroot.clone()), identity: id })
+        defer lsp_backend_close(mut be)
+        let uri = blood.lsp.path_to_uri("$app/src/derive.blood")?
+        let r0 = lsp_backend_handle(mut be, .DidOpen { doc: lt_doc(uri.clone(), 1i64, derive_src) })
+        match lt_diags_for(r0, uri) {
+            .Some((_, diags)) => assert diags.len() >= 1u64
+            .None => assert false
+        }
+        assert be.scratch_db is .None
+        assert be.std_lib.files is .None
+        assert lt_tree_eq(lt_tree_snapshot(db)?.view_of(), db_before.view_of())
+        assert lt_tree_eq(lt_tree_snapshot(sysroot)?.view_of(), sysroot_before.view_of())
+    }
+}

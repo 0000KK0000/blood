@@ -14,6 +14,11 @@
 - Same-length literal and single-byte pivot-swap replacements patch in place, and character-class
   and literal paths use `u8x32` SIMD scans with reusable scratch output buffers.
 
+### Fixed
+
+- `-f w` and `\bword\b` on the fast fixed-string path now agree with the regex engine about stray UTF-8
+  continuation bytes (`\x80` to `\xbf`): the `s` in a Windows-1252 `it\x92s` is no longer a word of its own.
+
 ### Removed
 
 - Removed `--self-update` (along with `--check` and `--allow-downgrade`, shipped in 0.1.0); self-updates remain on

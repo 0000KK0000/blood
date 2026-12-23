@@ -1,4 +1,4 @@
-# BINSEC/Rel constant-time verification (`tools/binsec`)
+# binsec
 
 Automated, binary-level relational symbolic execution (`binsec -sse -checkct`) over Blood's
 `std.crypto` and `pkg/tls` release machine code (x86-64 ELF, compiled from the current checkout's

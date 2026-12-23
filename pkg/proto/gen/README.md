@@ -32,6 +32,11 @@ no file I/O: CLI handling, import loading from disk, and output writes live in
   `generate_grpc_file`, `generate_all_grpc`, `generate_selected_grpc`. `render_diagnostics`
   (`model.blood`) formats `SchemaResult.diagnostics`.
 
+## Limits
+
+A schema holds at most `MAX_SCHEMA_FILES` (8,192) files and nests messages at most
+`MAX_NESTING_DEPTH` (100) levels. Larger inputs return a diagnostic and no schema.
+
 ## See also
 
 - CLI flags, exit codes, and path/manifest safety: [`apps/bproto/README.md`](../../../apps/bproto/README.md)

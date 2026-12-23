@@ -1,4 +1,4 @@
-# `yaml`
+# yaml
 
 Pure-Blood, zero-`unsafe` YAML 1.2.2 parser and emitter (`namespace yaml`, no capabilities required,
 no FFI).

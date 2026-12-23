@@ -1,4 +1,4 @@
-# `log.otlp`
+# log.otlp
 
 Async-batched OTLP/HTTP Protobuf exporter layer for `std.Log`. It encodes log events and
 complete spans (not streaming start/end marks) into OTLP v1 requests and never opens sockets

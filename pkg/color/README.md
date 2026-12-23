@@ -1,4 +1,4 @@
-# `color`
+# color
 
 Pure-Blood, zero-FFI color science (`caps: []`, no `unsafe`, no dependencies outside `std`). All
 per-pixel operations run with `@budget(max_heap_allocs: 0)`, evaluate curves and matrices in `f64`,

@@ -1,4 +1,4 @@
-# `bdu`
+# bdu
 
 Fast, pure-Blood interactive and scriptable disk usage analyzer (`0` `unsafe`, `0` `.copy()`, `0` C files in `apps/bdu/`).
 

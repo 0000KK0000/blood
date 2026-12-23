@@ -5,8 +5,19 @@ namespace bsqlite
 @derive(Copy)
 priv struct CteId { priv raw: u64 }
 priv struct CteBody { priv head: CteId, priv sql: str, priv base: Option<u64>, priv columns: Vec<str> }
-priv enum CteState { Pending(CteBody), Described(CteBody), Resolving, Ready }
-priv struct CteBinding { priv name: str, priv next: Option<CteId>, priv table: u64, priv state: CteState, priv used_outer: bool = false }
+priv enum CteState { Pending(CteBody), Described(CteBody), Resolving, Ready, ReadyOuter(CteBody) }
+
+priv fn restore_cte_state(mut b: CteBinding, was_ready_outer: bool, move body: CteBody) {
+    if was_ready_outer {
+        b.state = .ReadyOuter(move body)
+    } else {
+        b.used_outer = false
+        b.min_non_trig_depth = std.u32.MAX
+        b.min_outer_depth = std.u32.MAX
+        b.state = .Pending(move body)
+    }
+}
+priv struct CteBinding { priv name: str, priv next: Option<CteId>, priv table: u64, priv state: CteState, priv used_outer: bool = false, priv min_non_trig_depth: u32 = std.u32.MAX, priv min_outer_depth: u32 = std.u32.MAX }
 
 priv fn declare_ctes(mut q: Query, mut env: Scope) fails { Error } {
     if q.ctes.len() == 0 { return }
@@ -39,50 +50,133 @@ priv fn enter_cte(mut binding: CteBinding) -> CteBody fails { Error } {
     binding.state = .Resolving
     // Re-entering a definition is a cycle, never a reference to a disk table.
     match move state {
-        .Pending(body) | .Described(body) => move body,
+        .Pending(body) | .Described(body) | .ReadyOuter(body) => move body,
         _ => fail Error.Unsupported,
     }
 }
 
 priv fn materialize_cte(mut p: Pager, s: Schema, mut env: Scope, id: CteId, depth: u64) -> u64 needs { std.sys.Fs } fails { Error } {
     let table = env.bindings[id.raw].table
-    if env.bindings[id.raw].state is .Ready {
-        if env.bindings[id.raw].used_outer { env.used_outer = true }
+    let no_cache: bool = env.no_cte_cache || id.raw < env.cte_cache_floor
+    let was_ready_outer: bool = env.bindings[id.raw].state is .ReadyOuter
+    let was_described: bool = env.bindings[id.raw].state is .Described
+    let td_uncached: bool = id.raw < env.temp_desc.len() && env.temp_desc[id.raw] is .Uncached(_)
+    let td_had_outer: bool = id.raw < env.temp_desc.len() && (match env.temp_desc[id.raw] { .Uncached(ho) => ho, _ => false })
+    let td_cached: bool = id.raw < env.temp_desc.len() && env.temp_desc[id.raw] is .Cached
+    if env.bindings[id.raw].state is .Ready || (was_ready_outer && (!no_cache || (!env.no_cte_cache && td_cached))) {
+        if env.bindings[id.raw].used_outer {
+            env.used_outer = true
+            env.min_non_trig_depth = std.num.min(env.min_non_trig_depth, env.bindings[id.raw].min_non_trig_depth)
+            env.min_outer_depth = std.num.min(env.min_outer_depth, env.bindings[id.raw].min_outer_depth)
+        }
         return table
     }
+    let prev_used: bool = env.bindings[id.raw].used_outer
+    let prev_min_nt: u32 = env.bindings[id.raw].min_non_trig_depth
+    let prev_min_d: u32 = env.bindings[id.raw].min_outer_depth
     let body = enter_cte(mut env.bindings[id.raw])?
     let caller = env.visible
     let saved_used: bool = env.used_outer
+    let saved_nondet: bool = env.used_nondet
+    let saved_min_nt: u32 = env.min_non_trig_depth
+    let saved_min_d: u32 = env.min_outer_depth
     env.visible = .Some(body.head)
     env.used_outer = false
+    env.used_nondet = false
+    env.min_non_trig_depth = std.u32.MAX
+    env.min_outer_depth = std.u32.MAX
     let res = try {
         let child = child_query(mut env, body.sql, body.base)?
         let outer_charge: u64 = 0
         defer { env.retained -= outer_charge }
-        if child.outer is .None && charge_clone_outer(mut env.retained, env.outer, depth)? is .Some((oc, ob)) {
-            child.outer = .Some(move oc)
+        if child.outer is .None {
+            let (co, ce, ob) = charge_clone_outer_pair(mut env.retained, env.outer, env.outer_extra.view_of(), depth)?
+            child.outer = move co
+            child.outer_extra = move ce
             outer_charge = ob
         }
         let rel = child_result(mut p, s, mut env, depth, move child)?
         env.retained -= outer_charge
         outer_charge = 0
         name_relation(mut rel, body.columns.view_of(), env.hash_key)?
-        charge(mut env.retained, rel.retained)?
         rel
     }
     let cte_used: bool = env.used_outer
+    let cte_nondet: bool = env.used_nondet
+    let cte_min_nt: u32 = env.min_non_trig_depth
+    let cte_min_d: u32 = env.min_outer_depth
     env.visible = caller
     env.used_outer = saved_used || cte_used
+    // An uncorrelated CTE cached as .Ready freezes its rows across reuses, so
+    // only an uncached outer-dependent volatile CTE propagates nondeterminism.
+    env.used_nondet = saved_nondet || (cte_nondet && cte_used)
+    env.min_non_trig_depth = std.num.min(saved_min_nt, cte_min_nt)
+    env.min_outer_depth = std.num.min(saved_min_d, cte_min_d)
+    let saved_ready_outer: bool = td_had_outer || (td_cached && (match env.temp_desc[id.raw] { .Cached(sv) => (sv.kind is .ReadyOuter) || sv.charged > 0 || sv.had_outer, _ => false }))
+    let can_temp: bool = !env.no_cte_cache && id.raw < env.cte_cache_floor && (td_uncached || (td_cached && was_described))
     match move res {
         .Ok(rel) => {
+            if (was_ready_outer || saved_ready_outer || (cte_used && no_cache)) && can_temp && !cte_nondet {
+                let rel_ret: u64 = rel.retained
+                if (try charge(mut env.retained, rel_ret)) is .Err(e) {
+                    if was_described && !was_ready_outer {
+                        env.bindings[id.raw].state = .Described(move body)
+                    } else {
+                        restore_cte_state(mut env.bindings[id.raw], was_ready_outer, move body)
+                    }
+                    fail e
+                }
+                if td_uncached {
+                    let prior_kind: SavedCteKind = if was_ready_outer { .ReadyOuter } else if was_described { .Described } else { .Pending }
+                    let prev_rel: Relation = std.mem.replace(mut env.tables[table], move rel)
+                    env.temp_desc[id.raw] = .Cached(SavedCte {
+                        kind: prior_kind, table_rel: move prev_rel, charged: rel_ret, had_outer: td_had_outer,
+                        used_outer: prev_used, min_non_trig_depth: prev_min_nt, min_outer_depth: prev_min_d,
+                    })
+                } else {
+                    env.tables[table] = move rel
+                    let prev_entry = std.mem.replace(mut env.temp_desc[id.raw], .Off)
+                    if prev_entry is .Cached(sv) {
+                        sv.charged += rel_ret
+                        env.temp_desc[id.raw] = .Cached(move sv)
+                    }
+                }
+                env.bindings[id.raw].used_outer = cte_used
+                env.bindings[id.raw].min_non_trig_depth = cte_min_nt
+                env.bindings[id.raw].min_outer_depth = cte_min_d
+                env.bindings[id.raw].state = .ReadyOuter(move body)
+                return table
+            }
+            if was_ready_outer || saved_ready_outer || (cte_used && (no_cache || cte_nondet)) {
+                if was_described && !was_ready_outer {
+                    env.bindings[id.raw].state = .Described(move body)
+                } else {
+                    restore_cte_state(mut env.bindings[id.raw], was_ready_outer, move body)
+                }
+                return store_table(mut env, move rel)?
+            }
+            if (try charge(mut env.retained, rel.retained)) is .Err(e) {
+                if was_described {
+                    env.bindings[id.raw].state = .Described(move body)
+                } else {
+                    restore_cte_state(mut env.bindings[id.raw], false, move body)
+                }
+                fail e
+            }
+            if td_cached || td_uncached { env.temp_desc[id.raw] = .Off }
             env.tables[table] = move rel
             env.bindings[id.raw].used_outer = cte_used
-            env.bindings[id.raw].state = .Ready
+            env.bindings[id.raw].min_non_trig_depth = cte_min_nt
+            env.bindings[id.raw].min_outer_depth = cte_min_d
+            env.bindings[id.raw].state = if cte_used { .ReadyOuter(move body) } else { .Ready }
             table
         }
         .Err(e) => {
-            env.bindings[id.raw].used_outer = false
-            env.bindings[id.raw].state = .Pending(move body)
+            if was_described && !was_ready_outer {
+                env.bindings[id.raw].state = .Described(move body)
+            } else {
+                restore_cte_state(mut env.bindings[id.raw], was_ready_outer, move body)
+            }
             fail e
         }
     }

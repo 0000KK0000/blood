@@ -65,8 +65,8 @@ Three switches help find memory bugs. The `BLOOD_RT_` prefix is part of the name
 Set `BLOOD_CPU` to change it for a build:
 
 - `BLOOD_CPU=generic` omits the optional CPU flag on every target, including `-msimd128` on WebAssembly
-  (keeping the four other base WebAssembly features above). Use `BLOOD_CPU=no-simd128` to pass
-  `-mno-simd128` and disable WebAssembly SIMD explicitly in both LLVM and SIMD target selection.
+  (keeping the four other base WebAssembly features above and lowering SIMD without `simd128`). Use
+  `BLOOD_CPU=no-simd128` to also pass `-mno-simd128` explicitly to LLVM.
 - `BLOOD_CPU=x86-64-v4` names another CPU; this one turns on AVX-512.
 - A value that starts with `-`, such as `-march=armv8-a+crypto`, goes to Clang as it is.
 

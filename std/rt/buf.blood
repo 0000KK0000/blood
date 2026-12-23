@@ -277,11 +277,11 @@ pub fn alloc_size(k: u64) -> u64 {
 }
 
 /// Only in-block links are encoded, including the null tail. TLS and slab heads stay raw.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn cache_encode_link(slot_addr: u64, next: u64) -> u64 { next ^ (slot_addr >> 12u64) }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn cache_decode_link(slot_addr: u64, raw: u64) -> u64 { raw ^ (slot_addr >> 12u64) }
 
@@ -462,17 +462,17 @@ priv fn scrub_intact(addr: u64, from: u64, end: u64) -> bool {
     }
 }
 
-/// Depths top out at 256. In scrub mode use the spare 55 bits to check the encoded
-/// link *before* following it: decoding a clobbered word can still yield an aligned address.
-priv const CACHE_DEPTH_MASK: u64 = 511u64;
+/// Depths top out at 4096 ([[BOX_CACHE_DEPTH]]). In scrub mode use the spare 51 bits to check the
+/// encoded link *before* following it: decoding a clobbered word can still yield an aligned address.
+priv const CACHE_DEPTH_MASK: u64 = 8191u64;
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn cache_link_depth(addr: u64) -> u64 { rt_load_u64(addr, 8u64) & CACHE_DEPTH_MASK }
 
 @inline
 @overflow(wrap)
-priv fn cache_link_tag(raw: u64) -> u64 { (raw ^ (raw >> 55u64)) << 9u64 }
+priv fn cache_link_tag(raw: u64) -> u64 { (raw ^ (raw >> 51u64)) << 13u64 }
 
 @overflow(wrap)
 priv fn cache_links_intact(addr: u64) -> bool {
@@ -1760,15 +1760,772 @@ priv fn buf_free_sanitized(addr: u64, bytes: u64, k: u64) {
     }
 }
 
+/// Max free blocks kept in [[TLS_BOX_HEAD_16]] per non-worker thread (`4096 * 16 B = 64 KiB`).
+pub const BOX_CACHE_DEPTH: u64 = 4096u64;
+/// Max free blocks kept in [[TLS_BOX_HEAD_16]] on a persistent pool worker (`256 * 16 B = 4 KiB`).
+pub const BOX_CACHE_DEPTH_WORKER: u64 = 256u64;
+/// Blocks drained from [[TLS_BOX_HEAD_16]] on non-worker overflow (`2048 * 16 B = 32 KiB`).
+priv const BOX_CACHE_DRAIN: u64 = 2048u64;
+/// Blocks drained from [[TLS_BOX_HEAD_16]] on pool-worker overflow (`128 * 16 B = 2 KiB`).
+priv const BOX_CACHE_DRAIN_WORKER: u64 = 128u64;
+/// Maximum pre-linked [[BOX_CACHE_DEPTH]] chains stashed per non-worker thread (`256 * 64 KiB = 16 MiB`).
+priv const BOX_STASH_CAP: u64 = 256u64;
+/// Whether `raw` (`TLS_FLAGS`) has settled plain unprofiled flags and a 512-byte `RtTls` block.
+/// Spelled with a 32-bit mask plus bit-32 test so x86-64 emits `andl`/`cmpl` + `btq $32` with zero
+/// 64-bit `movabs` immediates or extra callee-saved register spills in `Box.new` callers.
+@inline(always)
+@overflow(wrap)
+priv fn box_fast_flags_ok(raw: u64) -> bool {
+    (raw.to_u32() & CACHE_ALLOC_FAST_MASK.to_u32()) == CACHE_SAN_INIT.to_u32()
+        && ((raw >> 32u64) & 1u64) != 0u64
+}
+
+/// Sentinel `cap` (`>= BUF_CAP_LIMIT`) passed to [[buf_free_sized]], [[buf_copy_val_aligned]], and
+/// [[buf_alloc_exact_buf_aligned]] to route `<= 16 B`, `align <= 16` `std.Box<T>` glue through the
+/// 16-byte slab class without adding extra `RT_HELPERS` entries.
+pub const BOX_FREE_16_CAP: u64 = 0x7FFF_424F_5831_3600u64;
+/// Sentinel `cap` (`>= BUF_CAP_LIMIT`) passed to [[buf_free_sized]] by specialized iterative
+/// `Box<T>` tree-drop glue to batch-free `elem_size` (`1..=64`) 16-byte blocks at `addr`.
+pub const BOX_FREE_16_BATCH_CAP: u64 = 0x7FFF_424F_5842_3136u64;
+/// Sentinel `cap` (`>= BUF_CAP_LIMIT`) passed to [[buf_free_sized]] to iteratively drain and free
+/// a live 16-byte binary-tree root `addr` (`{ child0_8B, child1_8B }`) in O(1) C-stack.
+pub const BOX_FREE_16_BINTREE_CAP: u64 = 0x7FFF_424F_5854_3136u64;
+/// Sentinel `cap` (`>= BUF_CAP_LIMIT`) passed to [[buf_free_sized]], [[buf_copy_val_aligned]], and
+/// [[buf_alloc_exact_buf_aligned]] for `> 16 B` or `> 16`-aligned `std.Box<T>` payloads.
+pub const BOX_FREE_CAP: u64 = 0x7FFF_424F_5800_0000u64;
+
+/// Releases a 16-byte box block `addr` back to its owning allocator (vault, 16 B slab, or host).
+@cold
+@overflow(trap)
+priv fn box_release_16(addr: u64, scrub: bool) {
+    if std.os.target_os() == 3u8 { rt_free(addr); return () }
+    if rt_guard_holds(addr) { rt_guard_free(addr); return () }
+    if slab_holds(addr) {
+        slab_give(SLAB_CLASS_BOX16, addr, scrub)
+    } else {
+        if scrub { rt_scrub_fill(addr, 16u64) }
+        rt_host_free(addr)
+    }
+}
+
+/// Whether `addr` already sits on [[TLS_BOX_HEAD_16]] at `head` (up to `max_depth`).
+@cold
+@overflow(trap)
+priv fn box_cache_holds_16(head: u64, addr: u64, max_depth: u64) -> bool {
+    loop (cur: u64 = head, left: u64 = max_depth) {
+        if cur < 16u64 || left == 0u64 { break false }
+        else if cur == addr { break true }
+        else {
+            let next: u64 = rt_load_u64(cur, 0u64)
+            if (next != 0u64 && (next & 15u64) != 0u64) || next == cur { rt_trap(TRAP_USE_AFTER_FREE, 0u64) }
+            continue(next, left - 1u64)
+        }
+    }
+}
+
+/// Drains `drain_n` blocks from a full [[TLS_BOX_HEAD_16]] list in 512-block (`4 KiB` stack)
+/// coalesced Dekker batches and pushes `addr` onto the trimmed head when cacheable.
+@cold
+@overflow(trap)
+priv fn box_drain_and_push_16(addr: u64, head: u64, cur_depth: u64, table: u64, drain_n: u64, checked_cacheable: bool) {
+    if std.os.target_os() == 3u8 {
+        box_release_16(addr, false)
+        return ()
+    }
+    let pop_total: u64 = 0u64
+    let cur: u64 = head
+    while pop_total < drain_n && cur >= 16u64 {
+        if cur == addr { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
+        let nxt: u64 = rt_load_u64(cur, 0u64)
+        if nxt == cur || (nxt != 0u64 && (nxt & 15u64) != 0u64) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
+        cur = nxt
+        pop_total += 1u64
+    }
+    if cur >= 16u64 && cur == addr {
+        rt_trap(TRAP_DOUBLE_FREE, 0u64)
+    }
+    let rem_depth: u64 = if cur >= 16u64 && cur_depth > pop_total { cur_depth - pop_total } else { 0u64 }
+    let push_addr: bool = checked_cacheable || (!rt_guard_holds(addr) && slab_cacheable_small(SLAB_CLASS_BOX16, addr, table))
+    if push_addr {
+        rt_store_u64(addr, 0u64, if cur >= 16u64 { cur } else { 0u64 })
+        tls_set(TLS_BOX_HEAD_16, addr)
+        tls_set(TLS_BOX_DEPTH_16, rem_depth + 1u64)
+    } else {
+        tls_set(TLS_BOX_HEAD_16, cur)
+        tls_set(TLS_BOX_DEPTH_16, rem_depth)
+        box_release_16(addr, false)
+    }
+    let popped: [u64; 512] = [0u64; 512]
+    let rem: u64 = pop_total
+    let walk: u64 = head
+    while rem > 0u64 && walk >= 16u64 {
+        let batch_n: u64 = 0u64
+        let take_n: u64 = if rem > 512u64 { 512u64 } else { rem }
+        while batch_n < take_n && walk >= 16u64 {
+            let nxt: u64 = rt_load_u64(walk, 0u64)
+            popped[batch_n] = walk
+            walk = nxt
+            batch_n += 1u64
+        }
+        rem -= batch_n
+        let own_n: u64 = 0u64
+        let last_chunk: u64 = 1u64
+        let last_chunk_held: bool = false
+        let last_slab: u64 = 1u64
+        let last_slab_ok: bool = false
+        let i: u64 = 0u64
+        while i < batch_n {
+            let blk: u64 = popped[i]
+            i += 1u64
+            if rt_guard_holds(blk) { rt_guard_free(blk); continue }
+            let ch: u64 = blk & SLAB_CHUNK_MASK
+            let held: bool = if ch == last_chunk {
+                last_chunk_held
+            } else {
+                let h: bool = slab_holds(blk)
+                last_chunk = ch
+                last_chunk_held = h
+                h
+            }
+            if !held { rt_host_free(blk); continue }
+            let s: u64 = slab_of(blk)
+            let ok: bool = if s == last_slab {
+                last_slab_ok
+            } else {
+                let o: bool = table >= 8u64 && slab_owned(s, table)
+                last_slab = s
+                last_slab_ok = o
+                o
+            }
+            if !ok || slab_foreign(s, blk, SLAB_CLASS_BOX16) {
+                last_chunk = 1u64
+                last_slab = 1u64
+                slab_give(SLAB_CLASS_BOX16, blk, false)
+                continue
+            }
+            if rt_load_u64(s, SLAB_OUT) == 0u64 || blk - s >= rt_load_u64(s, SLAB_BUMP) {
+                rt_trap(TRAP_DOUBLE_FREE, 0u64)
+            }
+            slab_mark(s, blk, SLAB_CLASS_BOX16, true)
+            popped[own_n] = blk
+            own_n += 1u64
+        }
+        if own_n == 0u64 { continue }
+        std.sync.fence(std.sync.Ordering.SeqCst)
+        let cur_s: u64 = 0u64
+        let cur_free: u64 = 0u64
+        let cur_cnt: u64 = 0u64
+        let j: u64 = 0u64
+        while j < own_n {
+            let blk: u64 = popped[j]
+            j += 1u64
+            let s: u64 = slab_of(blk)
+            if slab_remote_freed(s, blk, SLAB_CLASS_BOX16) { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
+            if s != cur_s {
+                if cur_s != 0u64 { slab_finish_own_run(table, cur_s, SLAB_CLASS_BOX16, cur_free, cur_cnt) }
+                cur_s = s
+                cur_free = rt_load_u64(s, SLAB_FREE)
+                cur_cnt = 0u64
+            }
+            rt_store_u64(blk, 0u64, cache_encode_link(blk, cur_free))
+            cur_free = blk
+            cur_cnt += 1u64
+        }
+        if cur_s != 0u64 { slab_finish_own_run(table, cur_s, SLAB_CLASS_BOX16, cur_free, cur_cnt) }
+    }
+}
+
+/// Multi-threaded / pool-worker unscrubbed arm of [[box_free_16]]: verifies ownership via
+/// [[slab_cacheable_small]] before caching onto [[TLS_BOX_HEAD_16]].
+@cold
+@overflow(wrap)
+priv fn box_give_16_mt(addr: u64, raw_flags: u64) {
+    let head: u64 = tls_get(TLS_BOX_HEAD_16)
+    if addr == head { return buf_trap_double_free() }
+    let table: u64 = tls_get(TLS_BUF_EXT)
+    if !slab_cacheable_small(SLAB_CLASS_BOX16, addr, table) {
+        return box_release_16(addr, false)
+    }
+    let worker: bool = (raw_flags & POOL_WORKER_BIT) != 0u64
+    let max_depth: u64 = if worker { BOX_CACHE_DEPTH_WORKER } else { BOX_CACHE_DEPTH }
+    if head >= 16u64 {
+        let depth: u64 = tls_get(TLS_BOX_DEPTH_16)
+        if depth >= max_depth {
+            let drain_n: u64 = if worker { BOX_CACHE_DRAIN_WORKER } else { BOX_CACHE_DRAIN }
+            return box_drain_and_push_16(addr, head, depth, table, drain_n, true)
+        }
+        rt_store_u64(addr, 0u64, head)
+        tls_set(TLS_BOX_HEAD_16, addr)
+        tls_set(TLS_BOX_DEPTH_16, depth + 1u64)
+    } else {
+        rt_store_u64(addr, 0u64, 0u64)
+        tls_set(TLS_BOX_DEPTH_16, 1u64)
+        if table < 8u64 { tls_set_box16_head_attach(addr) } else { tls_set(TLS_BOX_HEAD_16, addr) }
+    }
+}
+
+/// Sanitized / profiled / legacy-256B-TLS arm of [[box_free_16]]. Under `BLOOD_RT_SCRUB=1`
+/// releases straight to [[box_release_16]] (`slab_give(..., true)` scrubs all 16 bytes with `0xDD`
+/// and checks slab-wide `SLAB_BITS` double-free + `slab_block_intact` UAF), keeping
+/// [[TLS_BOX_HEAD_16]] uniformly raw-linked.
+@cold
+@overflow(trap)
+priv fn box_free_16_sanitized(addr: u64) {
+    if std.os.target_os() == 3u8 { rt_free(addr); return () }
+    if rt_guard_holds(addr) {
+        if std.os.target_os() < 2u8 && (rt_sanitize_flags() & CACHE_PROF_LIVE_ON) != 0u64 { rt_prof_live_free(addr) }
+        rt_guard_free(addr)
+        return ()
+    }
+    let flags: u64 = rt_sanitize_flags()
+    if std.os.target_os() < 2u8 && (flags & CACHE_PROF_LIVE_ON) != 0u64 { rt_prof_live_free(addr) }
+    let scrub: bool = (flags & CACHE_SCRUB_ON) != 0u64
+    let nocache: bool = (flags & CACHE_NOCACHE_ON) != 0u64
+    let ext512: bool = (flags & TLS_FLAG_EXT_512) != 0u64
+    if scrub && ext512 {
+        let head: u64 = tls_get(TLS_BOX_HEAD_16)
+        if addr == head || box_cache_holds_16(head, addr, BOX_CACHE_DEPTH) {
+            rt_trap(TRAP_DOUBLE_FREE, 0u64)
+        }
+    }
+    if scrub || nocache || !ext512 {
+        box_release_16(addr, scrub)
+        return ()
+    }
+    box_give_16_mt(addr, flags)
+}
+
+/// O(1) overflow stash arm for single-owner non-worker [[box_free_16]] when [[TLS_BOX_HEAD_16]]
+/// reaches [[BOX_CACHE_DEPTH]]: moves the pre-linked 4096-block chain into `BOX_STASH_PTR_AT`
+/// without walking its pointers, falling back to [[box_drain_and_push_16]] past [[BOX_STASH_CAP]].
+@cold
+@overflow(trap)
+priv fn box_overflow_16(addr: u64, head: u64) {
+    let table: u64 = cache_ext()
+    let stash_len: u64 = rt_load_u64(table, BOX_STASH_LEN_AT)
+    if stash_len < BOX_STASH_CAP && !rt_guard_holds(addr) && slab_cacheable_small(SLAB_CLASS_BOX16, addr, table) {
+        let buf: u64 = rt_load_u64(table, BOX_STASH_PTR_AT)
+        let ring: u64 = if buf != 0u64 {
+            buf
+        } else {
+            let alloc: u64 = rt_alloc_host(BOX_STASH_CAP << 3u64)
+            if alloc != 0u64 { rt_store_u64(table, BOX_STASH_PTR_AT, alloc) }
+            alloc
+        }
+        if ring != 0u64 {
+            rt_store_u64(ring, stash_len << 3u64, head)
+            rt_store_u64(table, BOX_STASH_LEN_AT, stash_len + 1u64)
+            rt_store_u64(addr, 0u64, 0u64)
+            tls_set(TLS_BOX_HEAD_16, addr)
+            tls_set(TLS_BOX_DEPTH_16, 1u64)
+            return ()
+        }
+    }
+    box_drain_and_push_16(addr, head, BOX_CACHE_DEPTH, table, BOX_CACHE_DRAIN, false)
+}
+
+/// Cold refill arm of [[box_alloc_16]] when [[TLS_BOX_HEAD_16]] is empty in plain unprofiled mode
+/// (after `buf_heap_charge(site)` has already run): adopts a stashed 4096-block chain in O(1)
+/// when available, else pops one 16-byte block from `SLAB_CLASS_BOX16` and batch-prefetches up to
+/// 255 additional blocks from `SLAB_CUR` into [[TLS_BOX_HEAD_16]].
+@cold
+@overflow(trap)
+priv fn box_alloc_16_refill(site: u64) -> u64 {
+    let table: u64 = cache_ext()
+    let stash_len: u64 = rt_load_u64(table, BOX_STASH_LEN_AT)
+    if stash_len > 0u64 {
+        let ring: u64 = rt_load_u64(table, BOX_STASH_PTR_AT)
+        if ring != 0u64 {
+            let next_len: u64 = stash_len - 1u64
+            let chain: u64 = rt_load_u64(ring, next_len << 3u64)
+            rt_store_u64(table, BOX_STASH_LEN_AT, next_len)
+            if chain >= 16u64 {
+                let next_head: u64 = rt_load_u64(chain, 0u64)
+                tls_set(TLS_BOX_HEAD_16, next_head)
+                tls_set(TLS_BOX_DEPTH_16, if next_head >= 16u64 { BOX_CACHE_DEPTH - 1u64 } else { 0u64 })
+                buf_heap_bytes_add(16u64)
+                return chain
+            }
+        } else {
+            rt_store_u64(table, BOX_STASH_LEN_AT, 0u64)
+        }
+    }
+    let cur: u64 = rt_load_u64(table, slab_cell(SLAB_CLASS_BOX16, SLAB_CUR))
+    let got: u64 = if cur != 0u64 { slab_pop(cur, SLAB_CLASS_BOX16, false) } else { 0u64 }
+    let res: u64 = if got != 0u64 {
+        got
+    } else {
+        let r: u64 = slab_take_refill(table, cur, SLAB_CLASS_BOX16, false)
+        if r != 0u64 { r } else { block_fresh_flags(16u64, 16u64, CACHE_SAN_INIT) }
+    }
+    if res == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    let active: u64 = rt_load_u64(table, slab_cell(SLAB_CLASS_BOX16, SLAB_CUR))
+    if active != 0u64 && tls_get(TLS_BOX_HEAD_16) < 16u64 {
+        let head: u64 = 0u64
+        let depth: u64 = 0u64
+        while depth < 255u64 {
+            let extra: u64 = slab_pop(active, SLAB_CLASS_BOX16, false)
+            if extra == 0u64 { break }
+            rt_store_u64(extra, 0u64, head)
+            depth += 1u64
+            head = extra
+        }
+        if head >= 16u64 {
+            tls_set(TLS_BOX_HEAD_16, head)
+            tls_set(TLS_BOX_DEPTH_16, depth)
+        } else {
+            tls_set(TLS_BOX_DEPTH_16, 0u64)
+        }
+    }
+    buf_heap_bytes_add(16u64)
+    res
+}
+
+/// Sanitized / profiled / WASM / legacy-256B-TLS arm of [[box_alloc_16]].
+@cold
+@overflow(trap)
+priv fn box_alloc_16_slow(site: u64) -> u64 {
+    if std.os.target_os() == 3u8 {
+        buf_heap_charge(site)
+        let raw: u64 = block_fresh(16u64, 16u64)
+        if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+        buf_heap_bytes_add(16u64)
+        return raw
+    }
+    let flags: u64 = rt_sanitize_flags()
+    buf_heap_charge(site)
+    if (flags & CACHE_GUARD_ON) != 0u64 {
+        let raw: u64 = block_fresh_guarded(16u64, 16u64)
+        if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+        buf_heap_bytes_add(16u64)
+        if std.os.target_os() < 2u8 && (flags & CACHE_PROF_SITES_ON) != 0u64 {
+            rt_prof_record_alloc(raw, site, 16u64, 16u64, flags)
+        }
+        return raw
+    }
+    let scrub: bool = (flags & CACHE_SCRUB_ON) != 0u64
+    let nocache: bool = (flags & CACHE_NOCACHE_ON) != 0u64
+    let ext512: bool = (flags & TLS_FLAG_EXT_512) != 0u64
+    let raw: u64 = if !scrub && !nocache && ext512 {
+        let head: u64 = tls_get(TLS_BOX_HEAD_16)
+        if head >= 16u64 {
+            let next: u64 = rt_load_u64(head, 0u64)
+            tls_set(TLS_BOX_HEAD_16, next)
+            let d: u64 = tls_get(TLS_BOX_DEPTH_16)
+            tls_set(TLS_BOX_DEPTH_16, if next >= 16u64 && d > 1u64 { d - 1u64 } else { 0u64 })
+            head
+        } else {
+            let carved: u64 = slab_take(SLAB_CLASS_BOX16, false)
+            if carved != 0u64 { carved } else { block_fresh_flags(16u64, 16u64, flags) }
+        }
+    } else if !nocache {
+        let carved: u64 = slab_take(SLAB_CLASS_BOX16, scrub)
+        if carved != 0u64 { carved } else { block_fresh_flags(16u64, 16u64, flags) }
+    } else {
+        block_fresh_flags(16u64, 16u64, flags)
+    }
+    if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    buf_heap_bytes_add(16u64)
+    if std.os.target_os() < 2u8 && (flags & CACHE_PROF_SITES_ON) != 0u64 {
+        rt_prof_record_alloc(raw, site, 16u64, 16u64, flags)
+    }
+    raw
+}
+
+/// Allocates a 16-byte, 16-aligned block for `std.Box<T>` (`size_of<T>() <= 16`, `align_of<T>() <= 16`).
+@inline(always)
+@overflow(wrap)
+pub fn box_alloc_16(site: u64) -> u64 {
+    if std.os.target_os() == 3u8 { return box_alloc_16_slow(site) }
+    let base: u64 = rt_tls_addr<RtTls>()
+    if !box_fast_flags_ok(rt_load_u64(base, TLS_FLAGS)) {
+        return box_alloc_16_slow(site)
+    }
+    buf_heap_charge(site)
+    let head: u64 = rt_load_u64(base, TLS_BOX_HEAD_16)
+    if head >= 16u64 {
+        rt_store_u64(base, TLS_BOX_HEAD_16, rt_load_u64(head, 0u64))
+        rt_store_u64(base, TLS_BOX_DEPTH_16, rt_load_u64(base, TLS_BOX_DEPTH_16) - 1u64)
+        buf_heap_bytes_add(16u64)
+        return head
+    }
+    box_alloc_16_refill(site)
+}
+
+/// Frees a 16-byte block returned by [[box_alloc_16]].
+@inline(always)
+@overflow(wrap)
+pub fn box_free_16(addr: u64) {
+    if addr == 0u64 { return () }
+    if (addr & 15u64) != 0u64 { return buf_trap_double_free() }
+    if std.os.target_os() == 3u8 { return rt_free(addr) }
+    let base: u64 = rt_tls_addr<RtTls>()
+    let raw: u64 = rt_load_u64(base, TLS_FLAGS)
+    if !box_fast_flags_ok(raw) {
+        return box_free_16_sanitized(addr)
+    }
+    if (raw & POOL_WORKER_BIT) != 0u64
+        || std.rt.atomic_load_at<u32>(root_at(ROOT_SAN_ONCE), std.sync.Ordering.Acquire) != CACHE_SAN_INIT.to_u32() {
+        return box_give_16_mt(addr, raw)
+    }
+    let head: u64 = rt_load_u64(base, TLS_BOX_HEAD_16)
+    if addr == head { return buf_trap_double_free() }
+    let depth: u64 = if head >= 16u64 { rt_load_u64(base, TLS_BOX_DEPTH_16) } else { 0u64 }
+    if depth >= BOX_CACHE_DEPTH {
+        box_overflow_16(addr, head)
+    } else {
+        rt_store_u64(addr, 0u64, if head >= 16u64 { head } else { 0u64 })
+        rt_store_u64(base, TLS_BOX_HEAD_16, addr)
+        rt_store_u64(base, TLS_BOX_DEPTH_16, depth + 1u64)
+    }
+}
+
+/// Cold dynamic workstack push when [[box_drop_bin_tree_16]] exceeds 64 pending right subtrees.
+@cold
+@overflow(trap)
+priv fn box_tree_spill_push(ext_ptr: u64, ext_len: u64, ext_cap: u64, node: u64) -> (u64, u64, u64) {
+    let p: u64 = ext_ptr
+    let c: u64 = ext_cap
+    if ext_len >= c {
+        let new_cap: u64 = if c == 0u64 { 256u64 } else { c << 1u64 }
+        let new_buf: u64 = rt_alloc_host(new_cap << 3u64)
+        if new_buf == 0u64 {
+            if p != 0u64 { rt_free_host(p) }
+            rt_trap(TRAP_ARENA_OUT_OF_MEMORY, 0u64)
+        }
+        if ext_len > 0u64 { rt_memcpy(new_buf, 0u64, p, 0u64, ext_len << 3u64) }
+        if p != 0u64 { rt_free_host(p) }
+        p = new_buf
+        c = new_cap
+    }
+    rt_store_u64(p, ext_len << 3u64, node)
+    (p, ext_len + 1u64, c)
+}
+
+/// Cold arm freeing any emptied (`take()`-tagged, `bit 0 == 1`) child blocks of one binary-tree node
+/// during [[box_drop_bin_tree_16]] and returning cleaned `(l_live, r_live, h_cur, depth)`.
+@cold
+@overflow(wrap)
+priv fn box_drop_taken_children_16(c0: u64, c1: u64, h_in: u64, d_in: u64) -> (u64, u64, u64, u64) {
+    tls_set(TLS_BOX_HEAD_16, h_in)
+    tls_set(TLS_BOX_DEPTH_16, d_in)
+    let l: u64 = if c0 >= 16u64 {
+        if (c0 & 1u64) != 0u64 { box_free_16(c0 & (1u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)); 0u64 } else { c0 }
+    } else { 0u64 }
+    let r: u64 = if c1 >= 16u64 {
+        if (c1 & 1u64) != 0u64 { box_free_16(c1 & (1u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)); 0u64 } else { c1 }
+    } else { 0u64 }
+    let nh: u64 = tls_get(TLS_BOX_HEAD_16)
+    let h: u64 = if nh >= 16u64 { nh } else { 0u64 }
+    let d: u64 = if h >= 16u64 { tls_get(TLS_BOX_DEPTH_16) } else { 0u64 }
+    (l, r, h, d)
+}
+
+/// Sanitized / profiled / multi-threaded / WASM fallback arm of [[box_drop_bin_tree_16]].
+@cold
+@overflow(wrap)
+priv fn box_drop_bin_tree_16_slow(root: u64, scratch: u64) {
+    let sp: u64 = 0u64
+    let ext_ptr: u64 = 0u64
+    let ext_len: u64 = 0u64
+    let ext_cap: u64 = 0u64
+    let cur: u64 = root
+    while cur >= 16u64 {
+        let c0: u64 = rt_load_u64(cur, 0u64)
+        let c1: u64 = rt_load_u64(cur, 8u64)
+        box_free_16(cur)
+        let l_live: u64 = if c0 >= 16u64 {
+            if (c0 & 1u64) != 0u64 { box_free_16(c0 & (1u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)); 0u64 } else { c0 }
+        } else { 0u64 }
+        let r_live: u64 = if c1 >= 16u64 {
+            if (c1 & 1u64) != 0u64 { box_free_16(c1 & (1u64 ^ 0xFFFF_FFFF_FFFF_FFFFu64)); 0u64 } else { c1 }
+        } else { 0u64 }
+        if l_live >= 16u64 {
+            if r_live >= 16u64 {
+                if scratch != 0u64 && sp < 64u64 && ext_len == 0u64 {
+                    rt_store_u64(scratch, sp << 3u64, r_live)
+                    sp += 1u64
+                } else {
+                    let (np, nl, nc) = box_tree_spill_push(ext_ptr, ext_len, ext_cap, r_live)
+                    ext_ptr = np; ext_len = nl; ext_cap = nc
+                }
+            }
+            cur = l_live
+        } else if r_live >= 16u64 {
+            cur = r_live
+        } else if ext_len > 0u64 {
+            ext_len -= 1u64
+            cur = rt_load_u64(ext_ptr, ext_len << 3u64)
+        } else if sp > 0u64 {
+            sp -= 1u64
+            cur = rt_load_u64(scratch, sp << 3u64)
+        } else {
+            cur = 0u64
+        }
+    }
+    if ext_ptr != 0u64 { rt_free_host(ext_ptr) }
+}
+
+/// Iteratively drains and frees a live 16-byte binary-tree node `root` (`{ child0_8B, child1_8B }`,
+/// each an 8-byte tagged `Box` or `[0..16)` niche enum over `Box`) in O(1) C-stack using the
+/// caller's uninitialized 64-word `scratch` stack buffer, keeping `TLS_BOX_HEAD_16` and its
+/// free-list depth in registers across the entire traversal with a single word-0 store per node.
+@overflow(wrap)
+pub fn box_drop_bin_tree_16(root: u64, scratch: u64) {
+    if root < 16u64 { return () }
+    if std.os.target_os() == 3u8 || scratch == 0u64 {
+        box_drop_bin_tree_16_slow(root, scratch)
+        return ()
+    }
+    let base: u64 = rt_tls_addr<RtTls>()
+    let raw: u64 = rt_load_u64(base, TLS_FLAGS)
+    if !box_fast_flags_ok(raw)
+        || (raw & POOL_WORKER_BIT) != 0u64
+        || std.rt.atomic_load_at<u32>(root_at(ROOT_SAN_ONCE), std.sync.Ordering.Acquire) != CACHE_SAN_INIT.to_u32() {
+        box_drop_bin_tree_16_slow(root, scratch)
+        return ()
+    }
+    let head0: u64 = rt_load_u64(base, TLS_BOX_HEAD_16)
+    let h_cur: u64 = if head0 >= 16u64 { head0 } else { 0u64 }
+    let depth: u64 = if h_cur >= 16u64 { rt_load_u64(base, TLS_BOX_DEPTH_16) } else { 0u64 }
+    let sp: u64 = 0u64
+    let ext_ptr: u64 = 0u64
+    let ext_len: u64 = 0u64
+    let ext_cap: u64 = 0u64
+    let cur: u64 = root
+    loop {
+        if (cur & 15u64) != 0u64 || cur == h_cur {
+            rt_store_u64(base, TLS_BOX_HEAD_16, h_cur)
+            rt_store_u64(base, TLS_BOX_DEPTH_16, depth)
+            if ext_ptr != 0u64 { rt_free_host(ext_ptr) }
+            buf_trap_double_free()
+            return ()
+        }
+        let c0: u64 = rt_load_u64(cur, 0u64)
+        let c1: u64 = rt_load_u64(cur, 8u64)
+        if depth >= BOX_CACHE_DEPTH {
+            rt_store_u64(base, TLS_BOX_HEAD_16, h_cur)
+            rt_store_u64(base, TLS_BOX_DEPTH_16, depth)
+            box_overflow_16(cur, h_cur)
+            let nh: u64 = rt_load_u64(base, TLS_BOX_HEAD_16)
+            h_cur = if nh >= 16u64 { nh } else { 0u64 }
+            depth = if h_cur >= 16u64 { rt_load_u64(base, TLS_BOX_DEPTH_16) } else { 0u64 }
+        } else {
+            rt_store_u64(cur, 0u64, h_cur)
+            depth += 1u64
+            h_cur = cur
+        }
+        if ((c0 | c1) & 1u64) != 0u64 {
+            let (cl, cr, nh, nd) = box_drop_taken_children_16(c0, c1, h_cur, depth)
+            c0 = cl; c1 = cr; h_cur = nh; depth = nd
+        }
+        if c0 >= 16u64 {
+            if c1 >= 16u64 {
+                if sp < 64u64 && ext_len == 0u64 {
+                    rt_store_u64(scratch, sp << 3u64, c1)
+                    sp += 1u64
+                } else {
+                    let (np, nl, nc) = box_tree_spill_push(ext_ptr, ext_len, ext_cap, c1)
+                    ext_ptr = np; ext_len = nl; ext_cap = nc
+                }
+            }
+            cur = c0
+        } else if c1 >= 16u64 {
+            cur = c1
+        } else if ext_len == 0u64 {
+            if sp == 0u64 { break }
+            sp -= 1u64
+            cur = rt_load_u64(scratch, sp << 3u64)
+        } else {
+            ext_len -= 1u64
+            cur = rt_load_u64(ext_ptr, ext_len << 3u64)
+        }
+    }
+    rt_store_u64(base, TLS_BOX_HEAD_16, h_cur)
+    rt_store_u64(base, TLS_BOX_DEPTH_16, depth)
+    if ext_ptr != 0u64 { rt_free_host(ext_ptr) }
+}
+
+/// Frees `count` 16-byte blocks stored consecutively as `u64` addresses at `buf_addr`, keeping
+/// `TLS_BOX_HEAD_16` and `TLS_BOX_DEPTH_16` in registers across the batch in plain single-owner mode.
+@overflow(wrap)
+pub fn box_free_16_batch(buf_addr: u64, count: u64) {
+    if count == 0u64 || buf_addr == 0u64 { return () }
+    if std.os.target_os() == 3u8 {
+        let i: u64 = 0u64
+        while i < count {
+            let addr: u64 = rt_load_u64(buf_addr, i << 3u64)
+            if addr != 0u64 {
+                if (addr & 15u64) != 0u64 { buf_trap_double_free(); return () }
+                rt_free(addr)
+            }
+            i += 1u64
+        }
+        return ()
+    }
+    let base: u64 = rt_tls_addr<RtTls>()
+    let raw: u64 = rt_load_u64(base, TLS_FLAGS)
+    if !box_fast_flags_ok(raw)
+        || (raw & POOL_WORKER_BIT) != 0u64
+        || std.rt.atomic_load_at<u32>(root_at(ROOT_SAN_ONCE), std.sync.Ordering.Acquire) != CACHE_SAN_INIT.to_u32() {
+        let i: u64 = 0u64
+        while i < count {
+            box_free_16(rt_load_u64(buf_addr, i << 3u64))
+            i += 1u64
+        }
+        return ()
+    }
+    let head0: u64 = rt_load_u64(base, TLS_BOX_HEAD_16)
+    let h_cur: u64 = if head0 >= 16u64 { head0 } else { 0u64 }
+    let depth: u64 = if h_cur >= 16u64 { rt_load_u64(base, TLS_BOX_DEPTH_16) } else { 0u64 }
+    let i: u64 = 0u64
+    while i < count {
+        let addr: u64 = rt_load_u64(buf_addr, i << 3u64)
+        i += 1u64
+        if addr == 0u64 { continue }
+        if (addr & 15u64) != 0u64 || addr == h_cur {
+            rt_store_u64(base, TLS_BOX_HEAD_16, h_cur)
+            rt_store_u64(base, TLS_BOX_DEPTH_16, depth)
+            buf_trap_double_free()
+            return ()
+        }
+        if depth >= BOX_CACHE_DEPTH {
+            rt_store_u64(base, TLS_BOX_HEAD_16, h_cur)
+            rt_store_u64(base, TLS_BOX_DEPTH_16, depth)
+            box_overflow_16(addr, h_cur)
+            let nh: u64 = rt_load_u64(base, TLS_BOX_HEAD_16)
+            h_cur = if nh >= 16u64 { nh } else { 0u64 }
+            depth = if h_cur >= 16u64 { rt_load_u64(base, TLS_BOX_DEPTH_16) } else { 0u64 }
+        } else {
+            rt_store_u64(addr, 0u64, h_cur)
+            depth += 1u64
+            h_cur = addr
+        }
+    }
+    rt_store_u64(base, TLS_BOX_HEAD_16, h_cur)
+    rt_store_u64(base, TLS_BOX_DEPTH_16, depth)
+}
+
+/// Allocates a `>= 16`-aligned block for `std.Box<T>` when `bytes > 16` or `align > 16`
+/// (e.g. `Box<Vec<u64>>` = 24 B -> 32 B class 0, charging `BUF_CACHE_MIN`).
+@overflow(trap)
+pub fn box_alloc(bytes: u64, align: u64, site: u64) -> u64 {
+    let eff_bytes: u64 = if bytes == 0u64 { 1u64 } else { bytes }
+    let eff_align: u64 = if align <= 16u64 { 16u64 } else { align }
+    if (eff_align & (eff_align - 1u64)) != 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    if std.os.target_os() == 3u8 {
+        buf_heap_charge(site)
+        let raw: u64 = block_fresh(eff_bytes, eff_align)
+        if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+        buf_heap_bytes_add(eff_bytes)
+        return raw
+    }
+    let flags: u64 = rt_sanitize_flags()
+    buf_heap_charge(site)
+    let k: u64 = class_of(eff_bytes)
+    let charged: u64 = if k < BUF_CACHE_CLASSES { alloc_size(k) } else { eff_bytes }
+    if (flags & CACHE_GUARD_ON) != 0u64 {
+        let raw: u64 = block_fresh_guarded(eff_bytes, eff_align)
+        if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+        buf_heap_bytes_add(charged)
+        if std.os.target_os() < 2u8 && (flags & CACHE_PROF_SITES_ON) != 0u64 {
+            rt_prof_record_alloc(raw, site, bytes, charged, flags)
+        }
+        return raw
+    }
+    let raw: u64 = if k >= BUF_CACHE_CLASSES {
+        maybe_tune_glibc_mmap(eff_bytes, flags)
+        rt_host_alloc_aligned(eff_bytes, eff_align)
+    } else {
+        cache_take(k, eff_align, flags)
+    }
+    if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
+    buf_heap_bytes_add(charged)
+    if std.os.target_os() < 2u8 && (flags & CACHE_PROF_SITES_ON) != 0u64 {
+        rt_prof_record_alloc(raw, site, bytes, charged, flags)
+    }
+    raw
+}
+
+/// Frees a block returned by [[box_alloc]].
+@inline(always)
+@overflow(wrap)
+pub fn box_free_bytes(addr: u64, bytes: u64) {
+    if addr == 0u64 { return () }
+    let eff_bytes: u64 = if bytes == 0u64 { 1u64 } else { bytes }
+    buf_free_bytes(addr, eff_bytes)
+}
+
+/// Releases a single raw-linked 16-byte chain starting at `start` back to its slab or host allocator.
+@overflow(trap)
+priv fn box_release_chain_16(start: u64, scrub: bool) {
+    loop (cur: u64 = start) {
+        if cur < 16u64 { break }
+        let next: u64 = rt_load_u64(cur, 0u64)
+        if (next != 0u64 && (next & 15u64) != 0u64) || next == cur { rt_trap(TRAP_USE_AFTER_FREE, 0u64) }
+        box_release_16(cur, scrub)
+        continue(next)
+    }
+}
+
+/// Flushes and frees any stashed 16-byte chains in `table` (`%BufCacheExt`), zeroing both words.
+@overflow(trap)
+priv fn box_flush_stash_16(table: u64, scrub: bool) {
+    if std.os.target_os() == 3u8 || table < 8u64 { return () }
+    let ring: u64 = rt_load_u64(table, BOX_STASH_PTR_AT)
+    let len: u64 = rt_load_u64(table, BOX_STASH_LEN_AT)
+    rt_store_u64(table, BOX_STASH_PTR_AT, 0u64)
+    rt_store_u64(table, BOX_STASH_LEN_AT, 0u64)
+    if ring != 0u64 {
+        let i: u64 = 0u64
+        while i < len {
+            let chain: u64 = rt_load_u64(ring, i << 3u64)
+            if chain >= 16u64 { box_release_chain_16(chain, scrub) }
+            i += 1u64
+        }
+        rt_free_host(ring)
+    }
+}
+
+/// Flushes every block cached in [[TLS_BOX_HEAD_16]] and this thread's 16-byte chain magazine.
+@overflow(trap)
+priv fn box_flush_16(scrub: bool) {
+    if std.os.target_os() == 3u8 || !rt_tls_has_ext512() { return () }
+    let start: u64 = tls_get(TLS_BOX_HEAD_16)
+    tls_set(TLS_BOX_DEPTH_16, 0u64)
+    if start >= 16u64 {
+        tls_set(TLS_BOX_HEAD_16, 0u64)
+        box_release_chain_16(start, scrub)
+    }
+    let table: u64 = tls_get(TLS_BUF_EXT)
+    if table >= 8u64 { box_flush_stash_16(table, scrub) }
+}
 /// Sentinel `buf<u8>` capacity carried by `CStrFrameGuard` so `@__blood_arena_restore` retires
 /// and `PROT_NONE`-protects an `Arena`-backed `std.ffi.CStr` slot immediately on scope exit.
 pub const FFI_CSTR_RETIRE_CAP: u64 = 0x7FFF_5354_5200_0000u64;
 
+@inline(always)
 @overflow(trap)
 pub fn buf_free_sized(addr: u64, cap: u64, elem_size: u64) {
     if (addr & 7u64) != 0u64 { rt_trap(TRAP_DOUBLE_FREE, 0u64) }
     if std.os.target_os() == 3u8 {
         if addr != 0u64 { rt_free(addr) }
+        return ()
+    }
+    if cap == BOX_FREE_16_CAP {
+        box_free_16(addr);
+        return ()
+    }
+    if cap == BOX_FREE_16_BATCH_CAP {
+        box_free_16_batch(addr, elem_size);
+        return ()
+    }
+    if cap == BOX_FREE_16_BINTREE_CAP {
+        box_drop_bin_tree_16(addr, elem_size);
+        return ()
+    }
+    if cap == BOX_FREE_CAP {
+        box_free_bytes(addr, elem_size);
         return ()
     }
     if cap == FFI_CSTR_RETIRE_CAP && elem_size == 1u64 {
@@ -1819,13 +2576,15 @@ pub fn buf_flush() {
     // Slab heads live in the extension. With no extension and no inline
     // free list there is nothing to drain or validate. In particular an
     // allocation-free thread need not initialize sanitizer flags at exit.
-    if table == 0u64 {
+    let box16_empty: bool = !rt_tls_has_ext512() || tls_get(TLS_BOX_HEAD_16) == 0u64;
+    if table == 0u64 && box16_empty {
         let empty = for k: u64 in 0..BUF_CACHE_CELL_CLASSES {
             if cache_head(table, k) != 0u64 { break false }
         } else { true }
         if empty { return () }
     }
     let scrub: bool = rt_scrub_enabled();
+    box_flush_16(scrub);
     for k: u64 in 0..BUF_CACHE_CLASSES { buf_flush_class(k, table, scrub) }
     if table >= 8u64 { slab_abandon_all(table) }
     if table >= 8u64 && buf_cache_ext_unused(table) {
@@ -2058,8 +2817,11 @@ pub fn buf_alloc_exact_buf(cap: u64, elem_size: u64, site: u64) -> u64 {
     buf_alloc_exact_buf_aligned(cap, elem_size, item_align(elem_size), site)
 }
 
+@inline(always)
 @overflow(trap)
 pub fn buf_alloc_exact_buf_aligned(cap: u64, elem_size: u64, elem_align: u64, site: u64) -> u64 {
+    if cap == BOX_FREE_16_CAP { return box_alloc_16(site) }
+    if cap == BOX_FREE_CAP { return box_alloc(elem_size, elem_align, site) }
     buf_alloc_checked_aligned(cap, elem_size, elem_align, site)
 }
 
@@ -2518,6 +3280,14 @@ priv fn buf_regrow_u8_val_slow(data: u64, old_len: u64, old_cap: u64, used_or_el
 /// pre-round.
 @overflow(trap)
 pub fn buf_copy_val_aligned(old_data: u64, alloc_len: u64, copy_len: u64, elem_size: u64, elem_align: u64, site: u64) -> (u64, u64, u64) {
+    if alloc_len == BOX_FREE_16_CAP || alloc_len == BOX_FREE_CAP {
+        let fresh: u64 = if alloc_len == BOX_FREE_16_CAP { box_alloc_16(site) } else { box_alloc(elem_size, elem_align, site) };
+        let kept: u64 = if copy_len == 0u64 || (old_data == 0u64 && elem_size != 0u64) { 0u64 } else { 1u64 };
+        if kept > 0u64 && elem_size > 0u64 && old_data != 0u64 {
+            rt_memcpy(fresh, 0u64, old_data, 0u64, elem_size)
+        }
+        return (fresh, kept, 1u64)
+    }
     if site != 0u64 { buf_copy_charge(site) }
     let base_cap: u64 = if alloc_len == 0u64 { 1u64 } else { alloc_len };
     if base_cap >= BUF_CAP_LIMIT { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }

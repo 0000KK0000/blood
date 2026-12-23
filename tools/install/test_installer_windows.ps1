@@ -131,11 +131,11 @@ function Find-TestClangExe {
         $cands.Add((Join-Path $env:USERPROFILE "scoop\apps\llvm\current\bin\clang.exe"))
     }
     $cands.Add("C:\Program Files\LLVM\bin\clang.exe")
-    foreach ($year in @("2026", "2022")) {
-        foreach ($ed in @("BuildTools", "Community", "Professional", "Enterprise")) {
-            $cands.Add("C:\Program Files\Microsoft Visual Studio\$year\$ed\VC\Tools\Llvm\$archSub\bin\clang.exe")
+    foreach ($ver in @("18", "2026", "2022")) {
+        foreach ($ed in @("BuildTools", "Community", "Professional", "Enterprise", "Insiders")) {
+            $cands.Add("C:\Program Files\Microsoft Visual Studio\$ver\$ed\VC\Tools\Llvm\$archSub\bin\clang.exe")
         }
-        $cands.Add("C:\Program Files (x86)\Microsoft Visual Studio\$year\BuildTools\VC\Tools\Llvm\$archSub\bin\clang.exe")
+        $cands.Add("C:\Program Files (x86)\Microsoft Visual Studio\$ver\BuildTools\VC\Tools\Llvm\$archSub\bin\clang.exe")
     }
     $cands.Add("C:\Program Files (x86)\LLVM\bin\clang.exe")
     foreach ($c in $cands) {
@@ -880,6 +880,39 @@ try {
     Assert-True ((Resolve-BloodCanonicalArch -ArchName "") -eq $hostCanonArch) "Resolve-BloodCanonicalArch auto-detects host arch ($hostCanonArch) when omitted"
     Assert-True ((Resolve-BloodCanonicalArch -ArchName "arm64") -eq "aarch64") "Resolve-BloodCanonicalArch maps arm64 -> aarch64"
     Assert-True ((Resolve-BloodCanonicalArch -ArchName "x64") -eq "x86_64") "Resolve-BloodCanonicalArch maps x64 -> x86_64"
+
+    # Visual Studio 2026 ("18") toolchain discovery regression tests (#144)
+    $prevProcArch = $env:PROCESSOR_ARCHITECTURE
+    $prevProcArchW64 = $env:PROCESSOR_ARCHITEW6432
+    try {
+        $env:PROCESSOR_ARCHITECTURE = "AMD64"
+        $env:PROCESSOR_ARCHITEW6432 = ""
+        $x64LlvmDirs = @(Get-BloodStandardLlvmDirs)
+        $vs18X64Bt86 = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Tools\Llvm\x64\bin"
+        $vs18X64Comm = "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin"
+        $vs18X64Ins  = "C:\Program Files\Microsoft Visual Studio\18\Insiders\VC\Tools\Llvm\x64\bin"
+        $vs26X64Bt86 = "C:\Program Files (x86)\Microsoft Visual Studio\2026\BuildTools\VC\Tools\Llvm\x64\bin"
+        $vs22X64Bt86 = "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\Llvm\x64\bin"
+        $idx18 = [Array]::IndexOf($x64LlvmDirs, $vs18X64Bt86)
+        $idx26 = [Array]::IndexOf($x64LlvmDirs, $vs26X64Bt86)
+        $idx22 = [Array]::IndexOf($x64LlvmDirs, $vs22X64Bt86)
+        Assert-True (($x64LlvmDirs -contains $vs18X64Comm) -and ($x64LlvmDirs -contains $vs18X64Ins) -and ($idx18 -ge 0) -and ($idx18 -lt $idx26) -and ($idx26 -lt $idx22)) "Get-BloodStandardLlvmDirs (x64) probes Visual Studio 18 before 2026 and 2022"
+
+        $env:PROCESSOR_ARCHITECTURE = "ARM64"
+        $armLlvmDirs = @(Get-BloodStandardLlvmDirs)
+        $vs18ArmBt86 = "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Tools\Llvm\ARM64\bin"
+        Assert-True ($armLlvmDirs -contains $vs18ArmBt86) "Get-BloodStandardLlvmDirs (ARM64) probes Visual Studio 18 BuildTools ARM64 bin"
+    } finally {
+        $env:PROCESSOR_ARCHITECTURE = $prevProcArch
+        $env:PROCESSOR_ARCHITEW6432 = $prevProcArchW64
+    }
+    $vsMockPf64 = Join-Path $WorkDir "vs-mock-pf64"
+    $vsMockPf86 = Join-Path $WorkDir "vs-mock-pf86"
+    $vsMock18Bt = Join-Path $vsMockPf86 "Microsoft Visual Studio\18\BuildTools"
+    $vsMock22Cm = Join-Path $vsMockPf64 "Microsoft Visual Studio\2022\Community"
+    New-Item -ItemType Directory -Force -Path $vsMock18Bt, $vsMock22Cm | Out-Null
+    $vsFallback = @(Get-BloodVisualStudioFallbackRoots -ProgramFilesRoots @($vsMockPf64, $vsMockPf86, $vsMockPf86))
+    Assert-True ($vsFallback.Count -eq 2 -and $vsFallback[0] -eq $vsMock18Bt -and $vsFallback[1] -eq $vsMock22Cm) "Get-BloodVisualStudioFallbackRoots orders Visual Studio 18 (x86 BuildTools) ahead of 2022 (Program Files) without duplicates"
 
     # Verify install.ps1 and uninstall.ps1 NEVER call [Environment]::SetEnvironmentVariable via PowerShell AST
     $instTokens = $null; $instErrs = $null

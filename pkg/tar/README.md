@@ -1,4 +1,4 @@
-# Streaming tar in Blood
+# tar
 
 `tar.Reader` accepts arbitrary chunks of USTAR, GNU or PAX. `tar.Writer` emits those
 formats into a caller-owned batch. Neither needs filesystem or process access

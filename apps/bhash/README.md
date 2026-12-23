@@ -1,4 +1,4 @@
-# `bhash`
+# bhash
 
 > [!WARNING]
 > **`bhash` is early pre-alpha and relies on unaudited pure-Blood `std.hash` / `std.crypto` implementations. Do not use it in security-critical production workflows.** CLI flags and behavior may change before 1.0.

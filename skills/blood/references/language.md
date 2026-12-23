@@ -90,7 +90,7 @@ Every form in the left column checks on `dev`:
 | `provide { std.mem.Arena } { .. }` | `region { .. }` | Arena-allocated slices live inside the block |
 | `s.len()`, `xs.len()`, `v.len()` | `s.len` | The field form still works on text, slices and arrays |
 | `v.get_view(i)`, `m.get_view(k)`, `.get_cloned(..)` | `v.get(i)?` when absence is normal | `Option<view T>` borrows, `Option<T>` clones |
-| `dbg(expr)` | hand-written prints | On native targets, prints to stderr (discarded on Wasm), prefixed with `file:line` when source coordinates are present (omitting the prefix when unlocated); returns the value unchanged without cloning or requiring a service. In external dependencies, calling unshadowed `dbg(expr)` or `std.dbg`, or passing `std.dbg` as a callback/`fn` argument, fails `dbg_in_external` — remove it, or accept `needs { std.Log }` and log through `std.Log` (shadowed `dbg` is unaffected; stored generic `fn` values of `std.dbg` are rejected as unsupported) |
+| `dbg(expr)` | hand-written prints | On native targets, prints to stderr (discarded on Wasm), prefixed with `file:line` when source coordinates are present (omitting the prefix when unlocated); returns the value unchanged without cloning or requiring a service. Release builds (`blood build` without `--dev`, `blood run --release`, `blood test --release`, and `--emit ir` / `--emit-ir`, even with `--dev`) strip `std.dbg` even with `--symbols` (where supported), skipping `std.Show` and stderr output while still evaluating and returning `expr`; release `blood build`, `--emit ir` / `--emit-ir`, and `blood run --release` (when compiling; warm standalone-script cache hits do not replay it) emit `warning[dbg_in_release]`. In external dependencies, calling unshadowed `dbg(expr)` or `std.dbg`, or passing `std.dbg` as a callback/`fn` argument, fails `dbg_in_external` — remove it, or accept `needs { std.Log }` and log through `std.Log` (shadowed `dbg` is unaffected; stored generic `fn` values of `std.dbg` are rejected as unsupported) |
 | `for i in 0..n` / `for x in xs` | `for i: u64 in 0..n` / `for x: T in xs` | Also omit binder types in comprehensions (`[e * 2 for e in v]`) |
 | `[]` / `Map.new()` | `Vec.new<T>()` / `Map.new<K, V>()` | `[]` builds empty typed `Vec`, `Map`, or `Set` (`[:]` is refused) |
 | `return` / `break` | `return ()` / `break ()` | Bare exits return `()` |
@@ -230,8 +230,8 @@ fn checked(n: u64) -> u64 fails { TooBig } {
 }
 ```
 
-A `catch` must cover every failure the body can raise, or end with `_ => ?`/`_ => v`, and one arm
-names one error type: `A | B` across different errors is `unsupported_pattern`; `|` can combine variants of one error type.
+A `catch` must cover every failure the body can raise, or end with `_ => ?`/`_ => v`. `|` joins
+alternative patterns within one error type or across distinct error types (with matching bindings).
 Prefer naming expected error types and re-propagating the rest with `_ => ?`: `SilentCatch` and
 `EmptyCatchSwallow` warn on catch-alls that drop the failure (and on arms returning `()` or `""`).
 A `main` ends in a `try` that prints a real message; an uncaught failure only prints `blood failure:`.

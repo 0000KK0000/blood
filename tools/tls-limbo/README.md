@@ -1,4 +1,4 @@
-# X.509 Limbo verifier (`tools/tls-limbo`)
+# tls-limbo
 
 > [!WARNING]
 > **This is a test harness for `pkg/tls`, which is early pre-alpha and not yet independently audited. Do not use `pkg/tls` in production.** Passing test vectors does not constitute a security audit.

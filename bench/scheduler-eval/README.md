@@ -1,4 +1,4 @@
-# Scheduler evaluation
+# scheduler-eval
 
 Eight workloads that load a task scheduler the way real programs do, written once per language
 with the same work and the same checksum: Blood under `std.tasks.PoolTasks`, Go, Rust (Rayon and

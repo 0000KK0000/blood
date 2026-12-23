@@ -1,4 +1,4 @@
-# `blood-sd`
+# blood-sd
 
 Find-and-replace CLI (`sd` ergonomics) over `std.bytes.find` SIMD search, `pkg/regex`, and atomic
 temp-file rename (`std.sys.Fs.write`).

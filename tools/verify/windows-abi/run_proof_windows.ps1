@@ -98,20 +98,19 @@ function Find-MsvcAndSdk {
     $msvcBaseCandidates = @()
     $vswhere = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe"
     if (Test-Path $vswhere) {
-        $vsInstalls = & $vswhere -latest -products * -requires $VsReq -property installationPath 2>$null
+        $vsInstalls = & $vswhere -latest -prerelease -products * -requires $VsReq -property installationPath 2>$null
         foreach ($inst in $vsInstalls) {
             if (-not [string]::IsNullOrWhiteSpace($inst)) {
                 $msvcBaseCandidates += (Join-Path $inst "VC\Tools\MSVC")
             }
         }
     }
-    $msvcBaseCandidates += @(
-        "C:\Program Files\Microsoft Visual Studio\2026\BuildTools\VC\Tools\MSVC",
-        "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC",
-        "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC",
-        "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC",
-        "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC"
-    )
+    foreach ($ver in @("18", "2026", "2022")) {
+        foreach ($ed in @("Enterprise", "Professional", "Community", "Insiders", "BuildTools")) {
+            $msvcBaseCandidates += "C:\Program Files\Microsoft Visual Studio\$ver\$ed\VC\Tools\MSVC"
+        }
+        $msvcBaseCandidates += "C:\Program Files (x86)\Microsoft Visual Studio\$ver\BuildTools\VC\Tools\MSVC"
+    }
     $msvcDir = $null
     foreach ($cand in $msvcBaseCandidates) {
         if (Test-Path $cand) {

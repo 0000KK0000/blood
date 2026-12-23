@@ -575,7 +575,7 @@ assert_ok "readme trailing newline is preserved" ends_with_newline "$work/readme
 # --- 2. stamp-doc skill ----------------------------------------------------------------------
 cp "$root/skills/blood/SKILL.md" "$work/skill-in.md" || exit 2
 run_ok "--stamp-doc skill stamps a real SKILL copy to 9.8.7" sh "$stage" --stamp-doc skill 9.8.7 "$work/skill-in.md" "$work/skill-out.md"
-assert_ok "skill note line is rewritten" grep -qF '`v9.8.7` archives are pending publication' "$work/skill-out.md"
+assert_ok "skill snapshot line is rewritten" grep -qF 'The `v9.8.7` snapshot matches the syntax below.' "$work/skill-out.md"
 assert_ok "skill ver= line is rewritten" grep -qxF '  ver=9.8.7' "$work/skill-out.md"
 assert_ok "skill non-pinned v0.0.17+ line is untouched" grep -qF '(`v0.0.17`+)' "$work/skill-out.md"
 assert_ok "skill every ver= line equals 9.8.7" install_versions_ok "$work/skill-out.md" 9.8.7
@@ -584,15 +584,17 @@ assert_ok "skill names v9.8.7" grep -qF '`v9.8.7`' "$work/skill-out.md"
 assert_ok "skill only the two pinned lines changed" test "$(changed_lines "$work/skill-in.md" "$work/skill-out.md")" = 2
 assert_ok "skill trailing newline is preserved" ends_with_newline "$work/skill-out.md"
 
-# Exercise the two older forms separately from the current skill.
+# Exercise the other pinned-note forms separately from the current skill.
 cat > "$work/skill-legacy-in.md" <<'EOF' || exit 2
   ver=1.2.3
+*(Note: `v1.2.3` archives are pending publication on public `example/repo` Releases; until
 The `v1.2.3` snapshot matches the syntax below.
 Build from source if no `v1.2.3` archive is published yet.
 Closures (`v0.0.17`+).
 EOF
 cat > "$work/skill-legacy-want.md" <<'EOF' || exit 2
   ver=9.8.7
+*(Note: `v9.8.7` archives are pending publication on public `example/repo` Releases; until
 The `v9.8.7` snapshot matches the syntax below.
 Build from source if no `v9.8.7` archive is published yet.
 Closures (`v0.0.17`+).

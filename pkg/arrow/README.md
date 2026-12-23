@@ -1,4 +1,4 @@
-# `arrow`
+# arrow
 
 Pure-Blood, zero-`unsafe` Apache Arrow columnar arrays, validity bitmaps, O(1) zero-copy slicing,
 schemas, record batches, SIMD/SWAR compute kernels, and interoperable Arrow IPC (Streaming and

@@ -330,6 +330,92 @@ priv fn join_next(mut p: Pager, q: Query, t: TableRef, schema: Schema, env: Scop
                 }
             }
         }
+        .Tvf(kind, args, res) => {
+            // Pass 3a: non-split deterministic bound prefix conjuncts in forward `where.c` order
+            // (WHERE -> own non-LEFT ON -> trailing INNER JOIN ON, forward conjuncts).
+            // Pass 3b: decomposed top-level `=`/`IS` RowListCmp components in reverse clause/conjunct
+            // order (trailing INNER JOIN ON reverse -> own non-LEFT ON -> WHERE, forward components).
+            // Return immediately when WHERE or a trailing INNER JOIN ON (or any non-LEFT ON) rejects
+            // the prefix so LEFT JOIN does not NULL-pad.
+            if !tuple.skip_filter && q.filter is .Some(fe) {
+                if !eval_tvf_pre_guards(q, t, sp.source, fe, tuple, mut acc.tmp)? { return }
+            }
+            let is_left: bool = q.sources[sp.source].join is .Left
+            if !is_left {
+                if q.sources[sp.source].on is .Some(oe) {
+                    if !eval_tvf_pre_guards(q, t, sp.source, oe, tuple, mut acc.tmp)? { return }
+                }
+            }
+            for j in (sp.source + 1)..q.sources.len() {
+                if q.sources[j].join is .Inner && q.sources[j].on is .Some(coe) {
+                    if !eval_tvf_pre_guards(q, t, sp.source, coe, tuple, mut acc.tmp)? { return }
+                }
+            }
+            let rj: u64 = q.sources.len()
+            while rj > sp.source + 1 {
+                rj -= 1
+                if q.sources[rj].join is .Inner && q.sources[rj].on is .Some(coe) {
+                    if !eval_tvf_row_guards(q, t, sp.source, false, coe, tuple, mut acc.tmp)? { return }
+                }
+            }
+            if !is_left {
+                if q.sources[sp.source].on is .Some(oe) {
+                    if !eval_tvf_row_guards(q, t, sp.source, false, oe, tuple, mut acc.tmp)? { return }
+                }
+            }
+            if !tuple.skip_filter && q.filter is .Some(fe) {
+                if !eval_tvf_row_guards(q, t, sp.source, false, fe, tuple, mut acc.tmp)? { return }
+            }
+            let run_tvf: bool = true
+            if run_tvf && args.len() > 0 {
+                let is_lat: bool = q.sources[sp.source].tvf_lateral
+                let cached: Option<Relation> = if !is_lat && sp.source < acc.tvf_cache.len() {
+                    std.mem.replace(mut acc.tvf_cache[sp.source], .None)
+                } else { .None }
+                let from_cache: bool = cached is .Some
+                let trel: Relation = match move cached {
+                    .Some(r) => move r,
+                    .None => {
+                        let rv: RowView = RowView {
+                            table: t, payload: tuple.bytes.view_of(), types: [], offsets: [],
+                            values: tuple.values.view_of(), aggs: [], rowid: 0, sql: tuple.sql,
+                        }
+                        let avals: Vec<OwnedVal> = Vec.with_capacity(args.len())
+                        for ae in args {
+                            acc.tmp.clear()
+                            let v: Val = eval_expr(q, rv, ae, mut acc.tmp)?
+                            let buf: Buf = rv.buf(q, acc.tmp)
+                            avals.push(owned_of(v, buf))
+                        }
+                        acc.tmp.clear()
+                        let used_ret: u64 = if env.retained > std.u64.MAX - acc.tvf_retained { std.u64.MAX } else { env.retained + acc.tvf_retained }
+                        let tvf_budget: u64 = if used_ret >= MAX_RETAINED { 0u64 } else { MAX_RETAINED - used_ret }
+                        let r: Relation = j_tvf_eval(kind, avals.view_of(), q.sources[sp.source].tvf_need_json, q.sources[sp.source].tvf_need_root, tvf_budget)?
+                        acc.tvf_retained += r.retained
+                        move r
+                    }
+                }
+                let trel_bytes: u64 = trel.retained
+                let loop_res = try {
+                    for at in 0..trel.rows.len() {
+                        if acc.stopped { break }
+                        if join_try_row(mut p, q, t, schema, env, ids, scans, steps, k, trel, at, bytes, res, mut tuple, mut probes, mut acc, mut out)? {
+                            matched = true
+                        }
+                    }
+                }
+                if !is_lat {
+                    if !from_cache && acc.tvf_cache.len() <= sp.source {
+                        acc.tvf_cache.reserve(sp.source + 1 - acc.tvf_cache.len())
+                        for _ in acc.tvf_cache.len()..=sp.source { acc.tvf_cache.push(.None) }
+                    }
+                    acc.tvf_cache[sp.source] = .Some(move trel)
+                } else {
+                    acc.tvf_retained -= trel_bytes
+                }
+                loop_res?
+            }
+        }
     }
     if !acc.stopped && !matched && q.sources[sp.source].join is .Left {
         // Unplaced slots are already Val.Null after initialization and backtrack.
@@ -656,7 +742,7 @@ priv fn next_outer_est(outer_est: u64, inner_est: u64, step: JoinStep, is_left: 
         .ProbeInt(_, _) | .Probe(_, _) => {
             std.num.min(outer_est.saturating_mul(2), std.num.max(outer_est, inner_est))
         }
-        .Walk(_) | .WalkRows(_, _) => outer_est.saturating_mul(std.num.max(1u64, inner_est)),
+        .Walk(_) | .WalkRows(_, _) | .Tvf(_, _, _) => outer_est.saturating_mul(std.num.max(1u64, inner_est)),
     }
     let out: u64 = if is_left { std.num.max(outer_est, joined) } else { joined }
     std.num.min(MAX_EST_ROWS, std.num.max(1u64, out))
@@ -739,6 +825,8 @@ priv fn plan_fixed(mut p: Pager, q: Query, t: TableRef, schema: Schema, mut env:
         let packed_locals: Vec<u32> = []
         let step: JoinStep = if i == 0 {
             JoinStep.Walk(.All)
+        } else if !(q.sources[i].tvf_kind is .None) {
+            JoinStep.Tvf(q.sources[i].tvf_kind, q.sources[i].tvf_args.clone(), .All)
         } else {
             let tidx: Option<u64> = env.tables[id].outer
             let hint: IndexHint = q.sources[i].hint

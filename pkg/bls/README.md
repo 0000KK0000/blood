@@ -1,4 +1,4 @@
-# `pkg/bls`
+# bls
 
 > [!WARNING]
 > **The Blood `pkg/bls` bindings are early pre-alpha and unaudited. Do not use them in production.** APIs will change. Upstream `supranational/blst` is maintained separately (see upstream for its review/audit status); these Blood bindings and wrappers have not yet been independently audited.

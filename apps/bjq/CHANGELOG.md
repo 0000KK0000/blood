@@ -1,4 +1,4 @@
-# bjq changelog
+# Changelog
 
 ## Unreleased
 

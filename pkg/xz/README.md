@@ -1,4 +1,4 @@
-# `xz`
+# xz
 
 Pure-Blood, zero-`unsafe` XZ stream codec with no capabilities and no FFI.
 

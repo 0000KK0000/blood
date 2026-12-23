@@ -25,7 +25,19 @@ has_x86_64_v3() {
   ' /proc/cpuinfo
 }
 
-if [ "$OS" = Linux ] && { [ -e /lib/ld-musl-x86_64.so.1 ] || [ -e /lib/ld-musl-aarch64.so.1 ]; }; then
+is_musl() {
+  # A glibc system with the musl package also installed is not musl-only.
+  getconf GNU_LIBC_VERSION >/dev/null 2>&1 && return 1
+  for loader in /lib/ld-linux-*.so.* /lib64/ld-linux-*.so.* /lib/*/ld-linux-*.so.* /usr/lib/ld-linux-*.so.* /usr/lib64/ld-linux-*.so.* /usr/lib/*/ld-linux-*.so.*; do
+    [ -e "$loader" ] && return 1
+  done
+  for loader in /lib/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do
+    [ -e "$loader" ] && return 0
+  done
+  return 1
+}
+
+if [ "$OS" = Linux ] && is_musl; then
   printf 'bawk requires glibc on Linux\n' >&2; exit 2
 fi
 

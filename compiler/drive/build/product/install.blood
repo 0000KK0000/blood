@@ -12,7 +12,10 @@ fn build_product_prepare_save(mut product: BuildProduct, mut cs: blood.query.Que
     if product.effective is .Some(_) && product.closure is .Some(_) { return }
     if !cs.complete_selection() { return }
     if root.path == "" || !(root.product.phase is .Link) { return }
-    let (_, base) = build_product_base(disk, inv, root_dir, lib, identity, request) ?? return
+    let base = match product.base {
+        .Some(saved_base) => saved_base
+        .None => (build_product_base(disk, inv, root_dir, lib, identity, request) ?? return).1
+    }
     if product.effective is .None && !(link.request.roots is .Tests) {
         if !request.parameters.contains(blood.query.close_target_key()) { return }
         let link_digest_opt = (try cs.output_digest(root.product, .LinkInputs)).ok() ?? return
@@ -46,7 +49,7 @@ fn build_link_run(plan: blood.drive_core.LinkPlan, spec: blood.emit.NativeLinkSp
     } catch {
         blood.emit.NativeFault.Cc { at, exit, stderr } => fail HostRefusal { text: "$head\n$at: clang exited $exit\n${std.text.trim(stderr)}" }
         blood.emit.NativeFault.Spawn { at, path } => fail HostRefusal { text: "$head\n$at: could not start $path" }
-        blood.emit.NativeFault.Io { code } => fail HostRefusal { text: "$head\ncould not write a native object (errno $code)" }
+        blood.emit.NativeFault.Io { op, code, path } => fail HostRefusal { text: "$head\n${blood.emit.io_fault_text(op, code, path)}" }
         blood.drive_core.LinkFault.Cc { at, exit, stderr } => fail HostRefusal { text: "$head\n$at: exited $exit\n${std.text.trim(stderr)}" }
         blood.drive_core.LinkFault.Spawn { at, path } => fail HostRefusal { text: "$head\n$at: could not start $path" }
         std.os.Errno { code } => fail HostRefusal { text: "$head\nerrno $code" }
@@ -109,24 +112,52 @@ fn build_product_header(mut product: BuildProduct, path: str, text: str, mut dis
     product.installed = .Some(installed)
 }
 
-/// Stamp `<bin_path>.pgo-vintage` as a companion of the installed output so a warm hit
-/// verifies it and regenerates the stamp if it is deleted or tampered with.
-fn build_product_pgo_vintage(mut product: BuildProduct, bin_path: str, mut disk: blood.drive_core.Disk) needs { std.os.Libc } {
+/// Stamp `<bin_path>.pgo-vintage` as a companion of the installed output when staged link
+/// publication did not already record it, verifying the on-disk bytes match `expected` and hold
+/// across the read (matching [[build_product_header]]).
+fn build_product_pgo_vintage(mut product: BuildProduct, bin_path: str, expected: [u8], mut disk: blood.drive_core.Disk) needs { std.os.Libc } {
     let .Some(installed) = std.mem.take(mut product.installed) else { return }
     let vp = pgo_vintage_path(bin_path)
+    let want_digest = blood.digest(blood.emit.dev_output_file_domain(), expected)
+    if installed.output.companions.any(|c| c.path == vp && c.digest.eq(want_digest)) {
+        product.installed = .Some(installed)
+        return
+    }
     let .Some(stamp) = blood.emit.stamp_output_file(vp, mut disk) else { return }
-    installed.output.companions.push(stamp)
+    let bytes = try { blood.drive_core.disk_read(mut disk, vp)? } catch {
+        NotFound { .. } => return
+        blood.drive_core.IoFailed { .. } => return
+    }
+    if bytes.view_of() != expected { return }
+    let .Some(again) = blood.emit.stamp_output_file(vp, mut disk) else { return }
+    if !(again == stamp) { return }
+    if !installed.output.companions.any(|c| c.path == vp && c == stamp) {
+        installed.output.companions.push(stamp)
+    }
     product.installed = .Some(installed)
 }
 
-/// Remove a stale `<out>.pgo-vintage` stamp when the effective build is not a clang
-/// `--pgo=generate` release image build (no-op when absent).
-fn build_product_retire_pgo_vintage(out: str, dev: bool, target: str, kind: blood.drive_core.LinkKind, pgo: Option<blood.drive_core.PgoMode>, mut disk: blood.drive_core.Disk) needs { std.os.Libc } {
+/// Drop `product.installed` when the sidecar fingerprint loaded during emission disagrees with
+/// the one baked into `product.key`, preventing a concurrent sidecar change from poisoning the
+/// cached `pgo_report` under an old key.
+fn build_product_verify_pgo_sidecar_fp(mut product: BuildProduct, loaded_fp: Option<blood.Hash>) {
+    if product.pgo_sidecar_fp_set && product.pgo_sidecar_fp != loaded_fp {
+        product.installed = .None
+        product.key = .None
+        product.base = .None
+    }
+}
+
+/// Remove a stale compiler-owned `<out>.pgo-vintage` stamp under the publish lock when the
+/// effective build is not a clang `--pgo=generate` release image build. Returns `0` on success,
+/// absence, or an unowned file, or a POSIX errno on failure.
+fn build_product_retire_pgo_vintage(out: str, dev: bool, target: str, kind: blood.drive_core.LinkKind, pgo: Option<blood.drive_core.PgoMode>, mut disk: blood.drive_core.Disk) -> i32 needs { std.os.Libc } {
     let is_gen = !dev && blood.drive_core.link_is_image(kind) && match (try blood.drive_core.Target.parse_or_host(target)).ok() {
         .Some(pt) => blood.emit.cc_pgo_policy_with(blood.drive_core.cc_program_for(pt), target, .Release, kind, pgo) is blood.drive_core.PgoMode.Generate { .. }
         .None => false
     }
-    if !is_gen { pgo_vintage_remove(out, mut disk) }
+    if !is_gen { return pgo_vintage_remove(out, mut disk) }
+    0i32
 }
 
 /// Attach the formatted PGO staleness summary from the build that just linked so verified
@@ -248,18 +279,32 @@ priv fn build_product_link_apple_dsym(
         .Some(dsym_src) => build_product_dsym_stamp_at(dsym_src, out, mut disk)
         .None => .None
     }
+    let has_vp = plan.pgo_vintage is .Some(_)
+    let staged_vp = "${staged_out}.pgo-vintage"
+    let out_vp = "${out}.pgo-vintage"
     let final_output: Option<blood.emit.OutputReceipt> = match raw_output {
         .Some(rec) => match dsym_stamps {
             .Some((plist, dwarf)) => {
+                let comps_ok = if has_vp {
+                    rec.companions.len() == 1u64 && rec.companions[0].path == staged_vp
+                } else {
+                    rec.companions.len() == 0u64
+                }
                 if rec.primary.path == staged_out
-                    && rec.companions.len() == 0u64
+                    && comps_ok
                     && rec.absent.len() == 1u64
                     && rec.absent[0] == "${staged_out}.state-abi.json"
                 {
                     let primary = blood.emit.OutputFileStamp { path: out.clone(), ..rec.primary }
+                    let comps: Vec<blood.emit.OutputFileStamp> = if has_vp {
+                        let vp_stamp = blood.emit.OutputFileStamp { path: out_vp.clone(), ..rec.companions[0].clone() }
+                        [vp_stamp, plist, dwarf]
+                    } else {
+                        [plist, dwarf]
+                    }
                     .Some(blood.emit.OutputReceipt {
                         primary,
-                        companions: [plist, dwarf],
+                        companions: comps,
                         absent: ["${out}.state-abi.json"],
                     })
                 } else {
@@ -275,6 +320,8 @@ priv fn build_product_link_apple_dsym(
         keep_syms,
         retire_dsym: true,
         dsym_stage,
+        pgo_vintage_stage: if has_vp { .Some(staged_vp) } else { .None },
+        retire_pgo_vintage: !has_vp,
     }
     try { blood.drive_core.link_publish_staged(out, staged_out, sidecars)? } catch {
         std.os.Errno { code } => fail HostRefusal { text: "$head\nerrno $code" }

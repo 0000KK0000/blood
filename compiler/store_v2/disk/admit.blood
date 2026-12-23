@@ -1,18 +1,19 @@
 /// Demand resolution and snapshot prepare/admit paths.
 namespace blood.store_v2;
 
+@derive(Copy)
 priv enum SidecarState {
     Inactive
     Active {
         backing_admitted_len: u64
         verified_backing_at: Option<(u64, blood_core.SnapshotId)>
-        saved_versions: Map<blood_core.SnapshotId, blood_core.Snapshot>
     }
 }
 
-/// Opaque token returned by [[Session.lend_sidecar]] and consumed by [[Session.restore_sidecar]]
+/// Opaque token returned by [[Session.lend_sidecar]] and passed to [[Session.restore_sidecar]]
 /// or [[Session.abort_sidecar]] to keep per-session backing bookkeeping scoped to the lifetime
 /// of the disposable sidecar.
+@derive(Copy)
 pub struct SidecarMark {
     priv state: SidecarState = .Inactive
 }
@@ -60,10 +61,8 @@ pub fn Session.lend_sidecar(mut s: Session) -> (Store, SidecarMark) {
         state: .Active {
             backing_admitted_len: s.backing_admitted.len()
             verified_backing_at: s.verified_backing_at
-            saved_versions: std.mem.take(mut s.store.versions)
         }
     }
-    s.store.versions.insert(s.store.tip_id, s.store.tip)
     s.verified_backing_at = .None
     let side = s.store.sidecar()
     let image = s.swap_view(move side)
@@ -79,8 +78,7 @@ pub fn Session.lend_sidecar(mut s: Session) -> (Store, SidecarMark) {
 pub fn Session.restore_sidecar(mut s: Session, move image: Store, move mark: SidecarMark) {
     let prev = move s.store
     s.store = move image
-    if mark.state is .Active { backing_admitted_len, verified_backing_at, saved_versions } {
-        s.store.versions = move saved_versions
+    if mark.state is .Active { backing_admitted_len, verified_backing_at } {
         while s.backing_admitted.len() > backing_admitted_len {
             let _ = s.backing_admitted.pop() ?? break
         }
@@ -94,19 +92,22 @@ pub fn Session.restore_sidecar(mut s: Session, move image: Store, move mark: Sid
     }
 }
 
-/// Clean up sidecar state when the lent `Store` cannot be unwrapped: installs an empty sentinel
-/// whose scope differs from `lent_scope`, the current store scope, and `anchor.fence.scope`,
-/// truncates sidecar-only `backing_admitted` entries, and leaves `verified_backing_at` cleared.
+/// Clean up sidecar state when the lent `Store` cannot be unwrapped: delegates to
+/// [[Session.release_heap]] (dropping any sidecar store synchronously first so abort never
+/// dispatches onto a worker pool) to reset `durable_count = 0`, `history_len`, and all shadow
+/// metadata and backing bookkeeping, then guarantees the replacement empty sentinel's scope
+/// differs from the previous store scope, `lent_scope`, and `anchor.fence.scope`. `mark` is
+/// accepted to pair with [[Session.lend_sidecar]].
 pub fn Session.abort_sidecar(mut s: Session, mark: SidecarMark, lent_scope: blood_core.ContentDigest) {
+    let _ = mark
     let cur_scope = s.store.fence().scope
     let anchor_scope = s.anchor.fence.scope
-    s.store = empty_sentinel(cur_scope, lent_scope, anchor_scope)
-    if mark.state is .Active { backing_admitted_len, .. } {
-        while s.backing_admitted.len() > backing_admitted_len {
-            let _ = s.backing_admitted.pop() ?? break
-        }
+    s.store = Store.new(0, "")
+    s.release_heap()
+    if s.store.scope == cur_scope || s.store.scope == lent_scope || s.store.scope == anchor_scope {
+        s.store = empty_sentinel(cur_scope, lent_scope, anchor_scope)
+        s.history_len = s.store.versions.len()
     }
-    s.verified_backing_at = .None
 }
 
 fn Session.satisfy(mut s: Session, file: std.os.Fd, mut bfd: Option<std.os.Fd>, miss: Demand) needs { std.sys.Fs } fails { DiskFault, std.sys.IoError } {
@@ -653,6 +654,15 @@ test "b2724 Session sidecar scopes backing_admitted, verified_backing_at, mounte
             let a_id = blood_core.DefId { hi: 0, lo: 1 }
             let b_id = blood_core.DefId { hi: 0, lo: 2 }
 
+            // Post-recovery release_heap on a published store also clears durable_count and aligns history_len.
+            let heap_post = recover_tip("/b2724adm")?
+            assert heap_post.durable_count == 2
+            heap_post.release_heap()
+            assert heap_post.durable_count == 0
+            assert heap_post.history_len == heap_post.store.versions.len()
+            assert !heap_post.can_sidecar()
+            assert heap_post.admit_image()
+
             let s = recover_tip("/b2724adm")?
             assert s.durable_count == 2 && s.anchor.fence.generation.value >= 1
             assert s.can_sidecar()
@@ -679,6 +689,18 @@ test "b2724 Session sidecar scopes backing_admitted, verified_backing_at, mounte
             assert s.backing_admitted.len() == 1 && s.backing_admitted[0] == h_keep
             assert s.verified_backing_at == verified
 
+            // Full-history sessions keep all versions on the lent image while the sidecar is tip-only,
+            // and SidecarMark stays Copy.
+            let full = recover("/b2724adm")?
+            assert full.store.versions.len() == 2 && full.can_sidecar()
+            let (img_full, mark_full) = full.lend_sidecar()
+            let mark_copy = mark_full
+            assert mark_full.is_active() && mark_copy.is_active()
+            assert img_full.versions.len() == 2
+            assert full.store.versions.len() == 1
+            full.restore_sidecar(move img_full, move mark_full)
+            assert full.store.versions.len() == 2
+
             // Evicting backing-admitted pages must not drop the sidecar-only digest from objects
             // (it survives on the restored session only because backing_admitted was truncated).
             s.store.pages.objects.insert(h_keep, move keep_bytes)
@@ -694,10 +716,15 @@ test "b2724 Session sidecar scopes backing_admitted, verified_backing_at, mounte
             // disables further sidecar pairing.
             let (img2, mark2) = s.lend_sidecar()
             assert mark2.is_active()
-            s.store.pages.attach([1u8, 2u8], [])
+            let ranges: Map<blood_core.ContentDigest, (u64, u64)> = []
+            ranges.insert(h_side2, (0u64, 2u64))
+            s.store.pages.attach([1u8, 2u8], move ranges)
             s.backing_admitted.push(h_side2)
             s.restore_sidecar(move img2, move mark2)
             assert s.store.pages.mounted()
+            assert s.store.pages.backing == [1u8, 2u8]
+            assert s.store.pages.ranges.len() == 1
+            assert s.store.pages.ranges.get_cloned(h_side2) == .Some((0u64, 2u64))
             assert s.backing_admitted.len() == 0
             assert s.verified_backing_at is .None
             assert !s.can_sidecar()
@@ -709,18 +736,47 @@ test "b2724 Session sidecar scopes backing_admitted, verified_backing_at, mounte
             assert !disabled.can_sidecar()
 
             // Aborting a lent image installs a distinct-scope sentinel and unwinds sidecar state.
-            let aborted = recover_tip("/b2724adm")?
+            let aborted = recover("/b2724adm")?
+            assert aborted.history_len == 2 && aborted.durable_count == 2
             let afence = aborted.view().fence()
+            aborted.backing_admitted = [h_keep]
             aborted.verified_backing_at = .Some((aborted.store.serial, aborted.store.tip_id))
             assert aborted.can_sidecar()
             let (_, mark3) = aborted.lend_sidecar()
             assert mark3.is_active()
             aborted.backing_admitted.push(h_side3)
+            aborted.verified_backing_at = .Some((aborted.store.serial, aborted.store.tip_id))
             aborted.abort_sidecar(mark3, afence.scope)
             assert aborted.view().fence() != afence
             assert aborted.view().fence().scope != afence.scope
             assert aborted.backing_admitted.len() == 0
             assert aborted.verified_backing_at is .None
+            assert aborted.durable_count == 0
+            assert aborted.history_len == aborted.store.versions.len()
+            assert aborted.history_len == 1
+            assert aborted.sparse && !aborted.latest
+            assert !aborted.can_sidecar() && aborted.admit_image()
+            assert aborted.base is .None && aborted.directory.pages.len() == 0 && aborted.frames.len() == 0
+            assert aborted.blocks.len() == 0 && aborted.backing_index is .None
+            let aborted_hist_corrupt = try {
+                aborted.admit_history()?
+                false
+            } catch {
+                DiskFault.Corrupt => true
+                _ => ?
+            }
+            assert aborted_hist_corrupt
+
+            // Exercise the scope-collision branch where release_heap's replacement matches lent_scope.
+            let aborted_col = recover_tip("/b2724adm")?
+            let zero_scope = Store.new(0, "").scope
+            assert aborted_col.anchor.fence.scope == zero_scope
+            let collide_scope = Store.new(1, "").scope
+            let (_, mark_col) = aborted_col.lend_sidecar()
+            aborted_col.abort_sidecar(mark_col, collide_scope)
+            let got_scope = aborted_col.view().fence().scope
+            assert got_scope != afence.scope && got_scope != collide_scope && got_scope != aborted_col.anchor.fence.scope
+            assert aborted_col.history_len == aborted_col.store.versions.len()
 
             // Flip one payload byte of def b on disk: admission stays best-effort (false, no
             // fault), def a still fetches, and def b faults DiskFault.Corrupt on demand.

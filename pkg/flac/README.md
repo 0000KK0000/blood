@@ -1,9 +1,10 @@
-# FLAC
+# flac
 
 Read and write native [FLAC streams](https://www.rfc-editor.org/rfc/rfc9639.html) in memory.
 Add `Dep { name: "flac" }` to a workspace package. The caller owns file I/O.
 
 ```blood
+// Supports mono or stereo 16- or 24-bit inputs (other decoded formats return Unsupported on encode).
 fn transcode(file: [u8], byte_limit: u64) -> Vec<u8> fails { flac.Error } {
     let audio = flac.decode(file, byte_limit)?
     flac.encode(audio.format, audio.pcm_le)?
@@ -15,21 +16,24 @@ channel. A count of zero means unknown. The probe skips optional metadata in pla
 it checks the block directory, padding, seek table length and comment lengths
 without decoding tags or audio.
 
-`flac.decode` returns signed, interleaved little-endian PCM. A mono sample takes two
-or three bytes. A stereo sample frame contains left followed by right and takes four
-or six bytes. `audio.format.frame_bytes()` gives this stride. The byte limit applies
+`flac.decode` returns signed, interleaved little-endian PCM. Each sample takes one
+(signed `i8`, `[-128, 127]`), two (`i16`), or three (`i24`) bytes in standard FLAC
+encoded channel order (RFC 9639 §9.1.3; `WAVEFORMATEXTENSIBLE_CHANNEL_MASK` in
+Vorbis comments is not parsed, §8.6.2). `audio.format.frame_bytes()` gives this
+stride. The byte limit applies
 to decoded PCM, including streams with an unknown sample count. The decoder also
 uses up to one block of scratch per channel. `flac.decode_into(file, byte_limit,
 mut pcm)` reuses a `Vec<u8>` and returns the format. The vector is empty on error.
 
-- **Input:** one `fLaC` stream, 16- or 24-bit mono or stereo, with a constant format
+- **Input:** one `fLaC` stream, 8-, 16-, or 24-bit with one to eight channels and a constant format
   and a nonzero sample rate. Both fixed and variable block sizes work, including
   the earlier sample-number convention in RFC 9639 Appendix B.1. The decoder
   handles constant, verbatim, fixed and LPC subframes, partitioned Rice coding
   with both parameter widths, escape codes, wasted bits and stereo decorrelation.
   It checks frame numbering, block and frame sizes, header and frame CRCs, and
   the STREAMINFO sample count and MD5 when present.
-- **Output:** supply one or more complete PCM frames. The encoder writes STREAMINFO
+- **Output:** supply one or more complete mono or stereo 16- or 24-bit PCM frames
+  (other channel counts and 8-bit input return `Error.Unsupported`). The encoder writes STREAMINFO
   with the sample count and MD5, then blocks of 4,096 samples per channel with
   a possibly shorter final block. It selects constant, verbatim, fixed (orders
   0–4) or linear (orders 8 and 12) subframes. Both linear fits share a
@@ -51,9 +55,24 @@ mut pcm)` reuses a `Vec<u8>` and returns the format. The vector is empty on erro
   that divide the block and leave at least 16 samples per partition. It falls
   back to one partition when none qualifies and may choose a coarser partition
   from that search. The full 20-bit sample rate is available through
-  STREAMINFO. Some rates are outside the FLAC streamable subset. Re-encoding
-  preserves the samples; tags and artwork are omitted.
+  STREAMINFO. Some rates are outside the FLAC streamable subset. Re-encoding supported mono
+  or stereo 16- or 24-bit streams preserves the samples; tags and artwork are
+  omitted.
 
-The package expects the native marker at byte zero. Container extraction, seeking,
-sample-rate conversion, and audio with more channels or other bit depths are
+For standalone frames extracted from a container, construct a reusable `flac.Decoder`
+with `Decoder.from_streaminfo` (raw 34-byte STREAMINFO body),
+`Decoder.from_stream_header` (`fLaC` marker plus metadata blocks with no trailing
+bytes, as in Matroska `A_FLAC` `CodecPrivate`), or `Decoder.from_dfla` (ISO BMFF
+`dfLa` full-box payload: version `0`, zero flags, and metadata blocks with no
+trailing bytes; RFC 9639 §10.3). Call `decode_frame` or `decode_frame_into` (which
+reuses the destination buffer and internal scratch, returning `FrameInfo` with the
+sample count and `FramePosition`). Packets may be decoded in any order after
+seeking; when `STREAMINFO` declares a nonzero total sample count, single-frame
+calls verify that the frame lies within `total` and that a block shorter than
+`min_block` ends at `total` (when total is zero, any block shorter than
+`min_block` is allowed). Single-frame calls reject trailing bytes and do not
+verify the stream-wide MD5.
+
+Container parsing, seeking, sample-rate conversion, encoding of 8-bit or
+multi-channel streams, and other bit depths (such as 12-, 20-, or 32-bit) are
 outside this API.

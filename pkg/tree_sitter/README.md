@@ -1,4 +1,4 @@
-# `tree_sitter` — Incremental GLR Parser Runtime
+# tree_sitter
 
 An incremental GLR parser runtime for Tree-sitter ABI 14/15 `.bstb` v2 tables, building full concrete syntax trees for navigation, folding, structural editing, and syntax highlighting. Complements `pkg/syntax`, which is a lightweight, zero-allocation, line-oriented lexer for fast coloring without a tree.
 
