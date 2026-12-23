@@ -192,7 +192,7 @@ Call `socket.next(deadline)` until streams complete; match replies by stream ID.
 
 ### Incremental full-duplex streaming is opt-in
 
-`H2Config { mode: .Streaming }` (or `H2Config.streaming()`: 4 MiB + 64 KiB stream window, 16 MiB connection window) switches from default `H2Mode.Buffered`. `H2Conn.receive_stream`/`H2Socket.next_stream` emit `H2StreamEvent` values. Both expose `open_stream`, `send_headers`, `send_data`, `send_trailers`, `release_stream_capacity` and `reset`. Connection credit returns on frame acceptance; stream credit waits for `release_stream_capacity` to emit WINDOW_UPDATE. `poll_stream(deadline)` returns `H2Poll.Event`, `.Progress`, `.Timeout` or `.Eof`; a read `.Timeout` is non-terminal, write failures are terminal.
+`H2Config { mode: .Streaming }` (or `H2Config.streaming()`: 4 MiB + 64 KiB stream window, 16 MiB connection window) switches from default `H2Mode.Buffered`. `H2Conn.receive_stream`/`H2Socket.next_stream` emit `H2StreamEvent` values. Both expose `open_stream`, `send_headers`, `send_continue`, `expects_continue`, `send_data`, `send_trailers`, `release_stream_capacity` and `reset`. Streaming servers defer `Expect: 100-continue` until the caller sends `100 Continue`; finishing a final response without doing so appends `RST_STREAM(NO_ERROR)` to close the open request stream. Connection credit returns on frame acceptance; stream credit waits for `release_stream_capacity` to emit WINDOW_UPDATE. `poll_stream(deadline)` returns `H2Poll.Event`, `.Progress`, `.Timeout` or `.Eof`; a read `.Timeout` is non-terminal, write failures are terminal.
 
 ### Bounds and protocol choices
 
