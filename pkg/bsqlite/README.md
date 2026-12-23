@@ -24,13 +24,22 @@ let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(42)]
 let rows: bsqlite.RowSet = db.query_params("SELECT id, name FROM items WHERE id = ?", params.view_of())?
 ```
 
+**Set the clock before using SQL dates.** Until you do, it is stopped at 2026-12-15 16:00:00 UTC, so results repeat exactly. That affects `'now'`, `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP` and columns that default to them. The clock stays at the time you set, so set it before each statement that needs the current time:
+
+```blood
+db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+```
+
+- `'localtime'` is UTC unless you call `db.set_zone_offset_s`.
+- [`sql.sqlite`](../sql/sqlite/README.md), `execute_script_stdio` and the command-line tool set the clock for you, in UTC. A script keeps the time it started.
+- `execute_script` and `execute_script_in` always use the stopped clock.
+- From C, `bsqlite_set_real_clock(db, 1)` turns on the current time, in UTC. `bsqlite_set_clock_ns` sets a fixed time and time-zone offset. Use that one in Wasm, where the clock otherwise stays stopped.
+
 `Database.open` stays a reader. Writers use `open_rw(path)` or `open_writer(path, scratch)`; existing files must pass writer admission. `exec` discards output, returns the final `Outcome`, stops at first error, and does not roll back at end of input (close does). `write_tsv_params` writes bound queries. After a failed publish, close and reopen; never assume the commit is absent. Typed SQL: [pkg/sql](../sql/README.md), [pkg/sql/sqlite](../sql/sqlite/README.md); script helpers: `execute_script`, `execute_script_in`, `execute_script_stdio`.
 
 `prepare` takes one statement (DML/DDL on a reader fails `Transaction`); handle **both** the try result and `bsqlite.Statement.finish(move st, mut db)` (consumes the linear statement even on `Failed(e)`; `WrongOwner(st)` returns it for the right database; if the parent closed first, consume orphans with `Statement.release_closed(move st)`). Many idle statements can coexist; while one yields rows, interleaved/re-entrant calls on the same database return `Busy`. A poisoned pager requires finishing all statements and closing without retry. For `RETURNING` writes, a yielded row is **not** a commit acknowledgment: `Done`, early `reset`, or `finish` completes the write once (and runs autocommit deferred FK checks) — always check its error.
 
 Controls: `BEGIN/COMMIT/ROLLBACK`, `SAVEPOINT/RELEASE/ROLLBACK TO` (up to 64 savepoints). Default `open*` constructors currently retain an all-zero hash key; call `*_with_key(..., key: std.crypto.SipKey)` with a key from `std.sys.Random` when querying untrusted data (HashDoS protection). `open_rw_trusted` / `open_writer_trusted` skip full B-tree/freelist admission and trust secondary indexes: caller-vouched local files only. `PRAGMA integrity_check` checks live B-trees and secondary indexes, not full freelist or page ownership (`prove_free`); use `Database.open_writer` when full verification is required.
-
-**Clock:** Date/time `'now'`, bare `CURRENT_DATE`/`CURRENT_TIME`/`CURRENT_TIMESTAMP`, and missing-column `DEFAULT CURRENT_*` use a frozen deterministic default wall clock (`2026-12-15T16:00:00Z`, UTC offset 0) rather than live host time unless overridden with `Database.set_clock_wall_ns` / `Database.set_zone_offset_s` (or `bsqlite_set_clock_ns` / `bsqlite_set_real_clock` in FFI).
 
 ## File format and SQL support
 
