@@ -169,8 +169,8 @@ priv fn emit_dir_entry_present_nofollow(dir: std.os.BorrowedDirFd, name: str) ->
 
 /// Read regular file `name` relative to pinned `dir` without following symlinks and without
 /// blocking on FIFOs, distinguishing `ENOENT` (`Absent`) from non-regular, symlink, unreadable,
-/// oversized, or short-read failures (`Bad`).
-priv fn emit_dir_read_regular_at(dir: std.os.BorrowedDirFd, name: str, max: u64) -> HostFileRead needs { std.os.Libc } {
+/// wrong-length, oversized, or short-read failures (`Bad`).
+priv fn emit_dir_read_regular_at(dir: std.os.BorrowedDirFd, name: str, max: u64, exact_len: Option<u64>) -> HostFileRead needs { std.os.Libc } {
     let flags: i32 = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
     let fd: std.os.Fd = try {
         dir.open_at_bytes(std.bytes.of_str(name).view_of(), flags, 0u32)?
@@ -183,10 +183,73 @@ priv fn emit_dir_read_regular_at(dir: std.os.BorrowedDirFd, name: str, max: u64)
     let Option.Some { value: st } = st_opt else { return HostFileRead.Bad }
     let held = std.sys.stat_meta(st)
     if !(held.kind is std.sys.FileKind.File) || held.len > max { return HostFileRead.Bad }
+    if exact_len is Option.Some { value: want } && held.len != want { return HostFileRead.Bad }
     match emit_read_fd_exact(raw_fd, held.len) {
         Option.Some { value: raw } => HostFileRead.Ok { raw }
         Option.None => HostFileRead.Bad
     }
+}
+
+priv fn emit_path_is_sep(b: u8, win: bool) -> bool {
+    b == 47u8 || (win && b == 92u8)
+}
+
+priv fn emit_path_is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn emit_path_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn emit_path_is_win_verbatim(pb: [u8], win: bool) -> bool {
+    win && pb.len >= 4u64 && pb[0u64] == 92u8 && pb[1u64] == 92u8
+        && (pb[2u64] == 63u8 || pb[2u64] == 46u8) && pb[3u64] == 92u8
+}
+
+priv fn emit_path_is_win_unc(pb: [u8], win: bool) -> bool {
+    win && pb.len >= 2u64 && emit_path_is_sep(pb[0u64], true) && emit_path_is_sep(pb[1u64], true)
+        && (pb.len == 2u64 || !emit_path_is_sep(pb[2u64], true))
+        && !emit_path_is_win_verbatim(pb, true)
+}
+
+/// Strip trailing path separators and `/.` (or `\.` on Windows) components without collapsing `..`
+/// or altering Windows verbatim (`\\?\` / `\\.\`) paths, so `O_NOFOLLOW` applies to the actual
+/// target directory rather than a trailing `.`.
+priv fn emit_strip_trailing_dots_in(path: str, win: bool) -> str {
+    let pb: [u8] = path
+    if pb.len == 0u64 || emit_path_is_win_verbatim(pb, win) { return path.clone() }
+    let min_len: u64 = if emit_path_is_win_unc(pb, win) {
+        2u64
+    } else if win && pb.len >= 2u64 && emit_path_is_ascii_alpha(pb[0u64]) && pb[1u64] == 58u8 {
+        if pb.len >= 3u64 && emit_path_is_sep(pb[2u64], true) { 3u64 } else { 2u64 }
+    } else if emit_path_is_sep(pb[0u64], win) {
+        1u64
+    } else {
+        0u64
+    }
+    let end: u64 = pb.len
+    while end > min_len {
+        if emit_path_is_sep(pb[end - 1u64], win) {
+            end -= 1u64
+            continue
+        }
+        if pb[end - 1u64] == 46u8 && end >= min_len + 2u64 && emit_path_is_sep(pb[end - 2u64], win) {
+            end -= 2u64
+            continue
+        }
+        if pb[end - 1u64] == 46u8 && end == min_len + 1u64 && min_len > 0u64 && emit_path_is_sep(pb[min_len - 1u64], win) {
+            end -= 1u64
+            continue
+        }
+        break
+    }
+    if end == pb.len { path.clone() } else { path[0u64..end].clone() }
+}
+
+priv fn emit_host_open_real_dir(path: str) -> std.os.DirFd needs { std.os.Libc } fails { EmitFault } {
+    let win = std.path.host_flavor() is std.path.PathFlavor.Windows
+    emit_open_real_dir(emit_strip_trailing_dots_in(path, win))?
 }
 
 /// Whether `name` physically exists under `host_dir` (without following symlinks) or opening
@@ -194,7 +257,7 @@ priv fn emit_dir_read_regular_at(dir: std.os.BorrowedDirFd, name: str, max: u64)
 /// or `EACCES`). Returns `false` only on `ENOENT` eviction.
 priv fn emit_host_obj_present_nofollow(host_dir: str, name: str) -> bool needs { std.os.Libc } {
     let dir: std.os.DirFd = try {
-        emit_open_real_dir(host_dir)?
+        emit_host_open_real_dir(host_dir)?
     } catch {
         err => return !(err is EmitFault.StoreIo { code, .. } && code == std.os.ENOENT)
     }
@@ -202,11 +265,88 @@ priv fn emit_host_obj_present_nofollow(host_dir: str, name: str) -> bool needs {
     emit_dir_entry_present_nofollow(dir.borrow_dir(), name)
 }
 
+@derive(Copy)
+priv enum HostPathKind {
+    Normal,
+    WinUnc,
+    WinVerbatimQ,
+    WinVerbatimDot,
+}
+
+priv fn emit_parse_host_path(p: str, win: bool) -> Option<(HostPathKind, bool, u8, Vec<(u64, u64)>)> {
+    let pb: [u8] = p
+    if pb.len == 0u64 { return Option.None }
+    let kind = HostPathKind.Normal
+    let abs = false
+    let drive: u8 = 0u8
+    let pos: u64 = 0u64
+    if emit_path_is_win_verbatim(pb, win) {
+        kind = if pb[2u64] == 63u8 { HostPathKind.WinVerbatimQ } else { HostPathKind.WinVerbatimDot }
+        abs = true
+        pos = 4u64
+    } else if emit_path_is_win_unc(pb, win) {
+        kind = HostPathKind.WinUnc
+        abs = true
+        pos = 2u64
+    } else if win && pb.len >= 2u64 && emit_path_is_ascii_alpha(pb[0u64]) && pb[1u64] == 58u8 {
+        drive = emit_path_ascii_lower(pb[0u64])
+        pos = 2u64
+        if pos < pb.len && emit_path_is_sep(pb[pos], true) {
+            abs = true
+            pos += 1u64
+        }
+    } else if emit_path_is_sep(pb[0u64], win) {
+        abs = true
+        pos = 1u64
+    }
+    let verbatim = kind is HostPathKind.WinVerbatimQ || kind is HostPathKind.WinVerbatimDot
+    let parts: Vec<(u64, u64)> = []
+    let i = pos
+    while i < pb.len {
+        while i < pb.len && emit_path_is_sep(pb[i], win) { i += 1u64 }
+        let start = i
+        while i < pb.len && !emit_path_is_sep(pb[i], win) { i += 1u64 }
+        if i == start { break }
+        if !verbatim && i == start + 1u64 && pb[start] == 46u8 { continue }
+        parts.push((start, i))
+    }
+    Option.Some((kind, abs, drive, parts))
+}
+
+priv fn emit_host_path_kind_eq(a: HostPathKind, b: HostPathKind) -> bool {
+    match a {
+        HostPathKind.Normal => b is HostPathKind.Normal
+        HostPathKind.WinUnc => b is HostPathKind.WinUnc
+        HostPathKind.WinVerbatimQ => b is HostPathKind.WinVerbatimQ
+        HostPathKind.WinVerbatimDot => b is HostPathKind.WinVerbatimDot
+    }
+}
+
+priv fn emit_host_seg_eq(a: str, b: str, win: bool) -> bool {
+    if win { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
+/// Whether `rcpts_dir` names the direct `OBJ_RECEIPT_LEAF` child of `host_dir`, normalizing only
+/// separators and (outside Windows verbatim paths) `.` components and never folding `..` so
+/// traversal across symlinks or missing components cannot alias a distinct receipt directory.
+priv fn emit_host_rcpt_is_default_child_in(host_dir: str, rcpts_dir: str, win: bool) -> bool {
+    let Option.Some { value: (hk, ha, hd, hp) } = emit_parse_host_path(host_dir, win) else { return false }
+    let Option.Some { value: (rk, ra, rd, rp) } = emit_parse_host_path(rcpts_dir, win) else { return false }
+    if !emit_host_path_kind_eq(hk, rk) || ha != ra || hd != rd { return false }
+    if rp.len() != hp.len() + 1u64 { return false }
+    for i: u64 in 0..hp.len() {
+        let (hs, he) = hp[i]
+        let (rs, re) = rp[i]
+        if !emit_host_seg_eq(host_dir[hs..he], rcpts_dir[rs..re], win) { return false }
+    }
+    let (ls, le) = rp[hp.len()]
+    emit_host_seg_eq(rcpts_dir[ls..le], OBJ_RECEIPT_LEAF, win)
+}
+
 priv fn emit_host_rcpt_is_default_child(host_dir: str, host_rcpts: ObjectReceipts) -> bool {
-    let flavor = std.path.host_flavor()
-    let norm_host = std.path.normalize_in(flavor, host_dir)
-    let norm_want = std.path.normalize_in(flavor, ObjectReceipts.at(norm_host).dir)
-    std.path.normalize_in(flavor, host_rcpts.dir) == norm_want
+    let win = std.path.host_flavor() is std.path.PathFlavor.Windows
+    if !win && host_dir != "" && host_rcpts.dir == ObjectReceipts.at(host_dir).dir { return true }
+    emit_host_rcpt_is_default_child_in(host_dir, host_rcpts.dir, win)
 }
 
 priv fn emit_host_entry_corrupt_in(
@@ -219,7 +359,7 @@ priv fn emit_host_entry_corrupt_in(
     pgo_use: bool,
 ) -> bool needs { std.os.Libc } {
     let key = obj_receipt_key(scope, kind, spec)
-    let raw: Vec<u8> = match emit_dir_read_regular_at(rfd, "${key.hex()}.k2r", OBJ_RECEIPT_MAX_BYTES) {
+    let raw: Vec<u8> = match emit_dir_read_regular_at(rfd, "${key.hex()}.k2r", OBJ_RECEIPT_MAX_BYTES, Option<u64>.None) {
         HostFileRead.Absent => return false
         HostFileRead.Bad => return true
         HostFileRead.Ok { raw } => raw
@@ -230,8 +370,8 @@ priv fn emit_host_entry_corrupt_in(
     if !r.obj_name.starts_with("o") { return true }
     let Option.Some { value: hfd } = host_fd else { return false }
     if verify_obj {
-        let cap = if r.obj_len <= EMIT_MAX_OBJ_BYTES { r.obj_len } else { EMIT_MAX_OBJ_BYTES }
-        match emit_dir_read_regular_at(hfd, r.obj_name, cap) {
+        if r.obj_len > EMIT_MAX_OBJ_BYTES { return emit_dir_entry_present_nofollow(hfd, r.obj_name) }
+        match emit_dir_read_regular_at(hfd, r.obj_name, EMIT_MAX_OBJ_BYTES, Option.Some(r.obj_len)) {
             HostFileRead.Absent => return false
             HostFileRead.Bad => return true
             HostFileRead.Ok { raw: obj_raw } => {
@@ -243,7 +383,7 @@ priv fn emit_host_entry_corrupt_in(
         if pgo_use {
             let Option.Some { value: pk } = emit_pgo_obj_key(r.obj_name) else { return true }
             let pgo_name = blob_name(BlobKind.Pgo, pk)
-            return match emit_dir_read_regular_at(hfd, pgo_name, OBJ_RECEIPT_MAX_BYTES) {
+            return match emit_dir_read_regular_at(hfd, pgo_name, OBJ_RECEIPT_MAX_BYTES, Option<u64>.None) {
                 HostFileRead.Absent => false
                 HostFileRead.Bad => true
                 HostFileRead.Ok { raw: pgo_raw } => emit_pgo_note_unseal(pgo_raw.view_of(), pk) is Option.None
@@ -258,7 +398,8 @@ priv fn emit_host_entry_corrupt_in(
 /// a physically present corrupt, unreadable, symlinked, or header-mismatched host receipt, a valid
 /// receipt with a non-`o*`/`b*` object name, or a valid `o*` receipt whose object (or companion
 /// `.pgo` note under `pgo_use`) physically exists under `host_dir` yet failed verification (not an
-/// `ENOENT` eviction). Opens and verifies pinned `O_NOFOLLOW` directory descriptors before reading
+/// `ENOENT` eviction). Opens and verifies pinned `O_NOFOLLOW` directory descriptors (stripping
+/// trailing `/.` components so `O_NOFOLLOW` inspects the target directory itself) before reading
 /// any file so symlinked or execute-only parent directories cannot be traversed. Legitimate
 /// valid-header `b*` backing receipts return `false` when the directories themselves are valid.
 /// When `verify_obj` is true (for shards not already rejected by `host_rcpts.ask_many`, such as a
@@ -274,7 +415,7 @@ priv fn emit_host_entry_corrupt(
     pgo_use: bool,
 ) -> bool needs { std.os.Libc } {
     let is_default = emit_host_rcpt_is_default_child(host_dir, host_rcpts)
-    match move (try emit_open_real_dir(host_dir)) {
+    match move (try emit_host_open_real_dir(host_dir)) {
         std.Result.Ok { value: host_fd } => {
             defer std.os.DirFd.close_quiet(move host_fd)
             if is_default {
@@ -289,7 +430,7 @@ priv fn emit_host_entry_corrupt(
                 emit_host_entry_corrupt_in(Option.Some(host_fd.borrow_dir()), rfd.borrow_dir(), scope, kind, spec, verify_obj, pgo_use)
             } else {
                 let rfd: std.os.DirFd = try {
-                    emit_open_real_dir(host_rcpts.dir)?
+                    emit_host_open_real_dir(host_rcpts.dir)?
                 } catch {
                     err => return !(err is EmitFault.StoreIo { code, .. } && code == std.os.ENOENT)
                 }
@@ -301,7 +442,7 @@ priv fn emit_host_entry_corrupt(
             if !(error is EmitFault.StoreIo { code, .. } && code == std.os.ENOENT) { return true }
             if is_default { return false }
             let rfd: std.os.DirFd = try {
-                emit_open_real_dir(host_rcpts.dir)?
+                emit_host_open_real_dir(host_rcpts.dir)?
             } catch {
                 err => return !(err is EmitFault.StoreIo { code, .. } && code == std.os.ENOENT)
             }
@@ -318,7 +459,9 @@ priv fn emit_host_entry_corrupt(
 /// by a verified copy), then the glue bundle when named (a missing, symlinked or corrupt host
 /// bundle is a miss with no receipt copied), then the receipt last, best-effort. Objects and glue
 /// are deduplicated across one ask batch. Answers the local object path, or `None` when any
-/// required copy fails; sets `host_corrupt` when the host object itself fails verification.
+/// required copy fails; sets `host_corrupt` when the receipt has an invalid object name or an
+/// unexpected non-`o*`/`b*` prefix or when the host object itself fails verification (`b*` backing
+/// receipts return `None` without raising `host_corrupt`).
 priv fn emit_receipt_materialize_host_hit(
     local: ObjectReceipts,
     objs_dir: str,
