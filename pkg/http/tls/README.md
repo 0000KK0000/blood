@@ -6,7 +6,7 @@
 Pure-Blood client TLS provider (`http.tls.Live`) implementing `pkg/http`'s
 `service http.Tls` over `pkg/tls/io` and `pkg/tls`.
 
-Callers using `service http.Tls` (such as `http.HttpStream`) that provide `http.TlsNone`
+Callers using `service http.Tls` (such as `http.HttpStream`) that provide `http.Tls.None`
 omit the native TLS transport (note: host validation still reuses `tls.ServerName.parse`,
 and `http.ClientFetch`, `http.H2Socket`, and `http.accept_tls` still depend on `pkg/tls` and
 `pkg/tls/io` directly);
