@@ -274,9 +274,13 @@ struct SolveState {
     pass: SolvePass = .Start
     paused: Option<PausedRecorder> = .None
     current: Map<blood_core.Product, Vec<blood_core.Output>> = Map.new()
-    // An ownership group collects one input per completed member.
+    // An ownership group collects one input per completed member; members
+    // already blocked on a refused check or non-ring provider are kept in
+    // ascending `members` slot order as `(index, packed_fault)`.
     recorders: Vec<WaveRecorder> = []
     work: Vec<AccessWork> = []
+    loan_blocked: Vec<(u64, Vec<u8>)> = []
+    loan_survivors: Vec<blood_core.Product> = []
     // Other groups iterate until both answers and ordered peer sites agree.
     sites: Map<blood_core.Product, Vec<blood_core.OutputKey>> = Map.new()
     batch: Vec<blood_core.Proposal> = []
@@ -478,19 +482,40 @@ fn solve_rounds<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut owner: 
         state.pass = if eligible { .Loans } else if access_ring_members(members.view_of()) { .IterateLoans } else { .Iterate }
     }
     if state.pass is .Loans {
-        if access_ring(mut cache, mut owner, mut wave, stage, members, active, mut state, width)? { return }
-        state.recorders.clear()
-        state.work.clear()
-        state.pass = .IterateLoans
+        match access_ring(mut cache, mut owner, mut wave, stage, members, active, mut state, width)? {
+            .Done => return
+            .Fallback => {
+                state.recorders.clear()
+                state.work.clear()
+                state.loan_blocked.clear()
+                state.loan_survivors.clear()
+                state.pass = .IterateLoans
+            }
+            .IterateSurvivors(blocked, survivors) => {
+                state.recorders.clear()
+                state.work.clear()
+                state.loan_blocked = move blocked
+                state.loan_survivors = move survivors
+                state.current.clear()
+                if state.loan_survivors.len() > 1 {
+                    for member in state.loan_survivors { state.current.insert(member, []) }
+                    state.pass = .IterateLoans
+                } else {
+                    state.pass = .Iterate
+                }
+            }
+        }
     }
+    let has_deferred = state.loan_blocked.len() != 0
+    let group_len = if has_deferred { state.loan_survivors.len() } else { members.len() }
     while state.round < SCC_SAFETY_ROUNDS {
-        while state.batch.len() < members.len() {
-            let member = members[state.batch.len()]
+        while state.batch.len() < group_len {
+            let member = if has_deferred { state.loan_survivors[state.batch.len()] } else { members[state.batch.len()] }
             let probe = blood_core.Probe { domain: wave.domains.at(member.phase), product: member }
             let (r, outputs) = attempt_task(mut cache, mut owner, mut wave, stage, probe, active, mut state)?
-            let peers = if members.len() > 1 { r.peers.clone() } else { [] }
+            let peers = if group_len > 1 { r.peers.clone() } else { [] }
             let proposal = try { WaveRecorder.finish(move r, owner.view().fence(), probe, move outputs)? } catch { fault => fail QueryFault.Read(fault) }
-            if members.len() > 1 {
+            if group_len > 1 {
                 if !(state.pass is .VerifyLoans) {
                     let prior = state.current.get_view(member)
                     if !(prior is .Some(rows) && rows == proposal.outputs) { state.moved = true }
@@ -515,7 +540,26 @@ fn solve_rounds<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut owner: 
             state.batch.clear()
             continue
         }
-        if members.len() > 1 {
+        if has_deferred {
+            let fence = owner.view().fence()
+            if fence != cache.pin.fence { fail QueryFault.Source(.Superseded) }
+            if group_len > 1 {
+                block_peer_readers(state.loan_survivors, state.sites, mut state.batch)
+                try { prepare_group_ranks(mut cache, mut wave, state.loan_survivors, state.batch.view_of())? } catch { fault => fail QueryFault.Cache(fault) }
+            }
+            let deferred = move state.loan_blocked
+            state.loan_blocked = []
+            accept_blocked_members(mut cache, mut wave, fence, members.view_of(), move deferred)?
+            let survivors = move state.loan_survivors
+            state.loan_survivors = []
+            state.batch.reverse()
+            for m in survivors {
+                let answer = state.batch.pop() ?? fail QueryFault.Invalid
+                accept_task(mut cache, mut wave, m, move answer)?
+            }
+            return
+        }
+        if group_len > 1 {
             block_peer_readers(members, state.sites, mut state.batch)
             try { prepare_group_ranks(mut cache, mut wave, members, state.batch.view_of())? } catch { fault => fail QueryFault.Cache(fault) }
         }
@@ -813,12 +857,36 @@ priv fn access_ring_members(members: [blood_core.Product]) -> bool {
     true
 }
 
+/// Return the first packed refusal payload already settled for `product`, if any.
+priv fn refused_product_fault(wave: Wave, product: blood_core.Product) -> Option<Vec<u8>> {
+    let .Some(rows) = wave.computed.get_view(product) else { return .None }
+    for row in rows.view_of() {
+        if refused(row.answer) is .Some(bytes) { return .Some(bytes) }
+    }
+    .None
+}
+
 /// Collect an ordinary function ring using exactly the same recorder as
 /// singleton access. Solve the mutually recursive loan ceilings *before*
 /// verifying any escape, then seal each body with its own recorded reads.
-/// Materialize missing peer `.Check` products before deciding the pass so a
-/// `prior_ring` whose checks are still uncomputed or only cached on disk is
-/// not stuck in serial Gauss-Seidel iteration across `Descend`.
+/// Materialize every peer's `.Check` before deciding the pass so a `prior_ring`
+/// whose checks are still uncomputed or only cached on disk is not stuck in
+/// serial Gauss-Seidel iteration across `Descend`, and so independent `.Check`
+/// refusals still surface together.
+///
+/// Refused peer checks remain eligible for `.Loans`: `access_ring` records
+/// those members as blocked, validates every remaining member's required peer
+/// reads from its current typed body, propagates `Blocked` backwards via an
+/// `O(N + E)` reverse BFS without entering `.IterateLoans`, and solves only
+/// surviving components (iterating only those survivors if `solve_access`
+/// returns `.None`). Blocked-reader policy: secondary ownership errors on
+/// members that transitively read a refused peer or blocked external provider
+/// wait until that upstream refusal is fixed; every member's own `.Check` and
+/// every surviving unblocked component still runs and reports normally. A
+/// non-refused check missing a ready `.TypedCore`, a member emitting
+/// non-blocked pre-solve outputs (such as an `impl`, `layer`, `service`,
+/// header, or pre-solve refusal), or a survivor carrying an indexed
+/// `header.group` still falls back to `.IterateLoans` on the whole group.
 fn group_loans(mut cache: Cache, mut wave: Wave, members: Vec<blood_core.Product>, active: Set<blood_core.Product>, at: u64, mut pass: SolvePass) -> bool needs { std.sys.Fs } fails { QueryFault, RingDemand, Descend } {
     if at == 0 && !access_ring_members(members.view_of()) { return false }
     for i in at..members.len() {
@@ -836,32 +904,158 @@ fn group_loans(mut cache: Cache, mut wave: Wave, members: Vec<blood_core.Product
         open_facet(mut cache, mut wave, output_key(check, .TypedCore))?
         let .Some(rows) = wave.computed.get_view(check) else { return false }
         let ready = false
+        let has_refusal = false
         for row in rows.view_of() {
-            if row.answer is .Rejected | .Blocked | .Failed { return false }
+            if row.answer is .Rejected | .Blocked | .Failed { has_refusal = true; break }
             if row.facet is .TypedCore && row.answer is .Ready { ready = true }
         }
-        if !ready { return false }
+        if !ready && !has_refusal { return false }
     }
     true
 }
 
-fn access_ring<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, stage: S, members: Vec<blood_core.Product>, active: Set<blood_core.Product>, mut state: SolveState, width: u64) -> bool needs { std.sys.Fs } fails { QueryFault, RingDemand, Descend } {
-    while state.recorders.len() < members.len() {
-        let product = members[state.recorders.len()]
+priv enum AccessRingStep {
+    Done
+    Fallback
+    IterateSurvivors(Vec<(u64, Vec<u8>)>, Vec<blood_core.Product>)
+}
+
+priv fn collect_blocked_entries(cause_of: [Option<u64>], causes: [Vec<u8>]) -> Vec<(u64, Vec<u8>)> {
+    let out: Vec<(u64, Vec<u8>)> = []
+    for i in 0..cause_of.len() {
+        let .Some(ci) = cause_of[i] else { continue }
+        // hand: clone until `Answer.Blocked` shares interned fault bytes
+        out.push((i, causes[ci].clone()))
+    }
+    out
+}
+
+priv fn accept_blocked_members(mut cache: Cache, mut wave: Wave, fence: blood_core.PublishFence, members: [blood_core.Product], move entries: Vec<(u64, Vec<u8>)>) needs { std.sys.Fs } fails { QueryFault } {
+    for entry in move entries {
+        let (idx, bytes) = move entry
+        let output = blood_core.Output { facet: .Diagnostics, answer: .Blocked(move bytes) }
+        let proposal = blood_core.Proposal { fence, outputs: [output], evidence: .RunOnly(.UnknownReach) }
+        accept_task(mut cache, mut wave, members[idx], move proposal)?
+    }
+}
+
+/// Settle a `.Loans` group that observed at least one directly blocked member
+/// (refused own `.Check` or blocked non-ring provider). Builds the reverse
+/// peer graph exclusively from each unblocked member's freshly gathered
+/// `r.peers` (never from stale `prior_ring` links or scheduling hints), marks
+/// reachable readers `Blocked` deterministically, and solves surviving
+/// components through `solve_access`. If `solve_access` returns `.None` on the
+/// survivors, returns `.IterateSurvivors` so only those survivors iterate and
+/// nothing is accepted until they converge (preserving the blocked-reader
+/// policy and unwinding cleanly on `RingDemand`). Returns `.Fallback` without
+/// accepting any member if a survivor carries an indexed `header.group`.
+priv fn finish_blocked_access_ring(mut cache: Cache, owner: blood.store_v2.Session, mut wave: Wave, members: Vec<blood_core.Product>, move recorders: Vec<WaveRecorder>, move work: Vec<AccessWork>, move blocked: Vec<(u64, Vec<u8>)>, width: u64) -> AccessRingStep needs { std.sys.Fs } fails { QueryFault } {
+    let n = members.len()
+    let ready_count = recorders.len()
+    if work.len() != ready_count || ready_count + blocked.len() != n { return .Fallback }
+    let causes: Vec<Vec<u8>> = []
+    let cause_ids = Map.new<Vec<u8>, u64>()
+    let cause_of = Vec.filled<Option<u64>>(n, .None)
+    let seeds = Vec.with_capacity<(u64, u64)>(n)
+    for entry in move blocked {
+        let (idx, bytes) = move entry
+        if idx >= n || cause_of[idx] is .Some(_) { return .Fallback }
+        let ci = intern_fault_cause(mut causes, mut cause_ids, move bytes)
+        cause_of[idx] = .Some(ci)
+        seeds.push((idx, ci))
+    }
+    let surv_members: Vec<blood_core.Product> = []
+    let surv_recorders: Vec<WaveRecorder> = []
+    let surv_work: Vec<AccessWork> = []
+    if ready_count != 0 {
+        let ready_member = Vec.with_capacity<u64>(ready_count)
+        for i in 0..n {
+            if cause_of[i] is .None { ready_member.push(i) }
+        }
+        if ready_member.len() != ready_count { return .Fallback }
+        let pos = Map.with_capacity<blood_core.Product, u64>(n)
+        for i in 0..n { pos.insert(members[i], i) }
+        let rev: Vec<Vec<u64>> = [[] for _ in 0..n]
+        for rk in 0..ready_count {
+            let caller = ready_member[rk]
+            for key in recorders[rk].peers.view_of() {
+                let .Some(callee) = pos.get_cloned(key.provider) else { continue }
+                if callee != caller { rev[callee].push(caller) }
+            }
+        }
+        propagate_peer_blocks(n, rev.view_of(), causes.view_of(), mut seeds, mut cause_of)
+        // Reverse before popping so surviving members keep ascending `members` order
+        // while blocked recorders and CFGs drop before `solve_access` runs.
+        recorders.reverse()
+        work.reverse()
+        for rk in 0..ready_count {
+            let r = recorders.pop() ?? return .Fallback
+            let w = work.pop() ?? return .Fallback
+            let idx = ready_member[rk]
+            if cause_of[idx] is .Some(_) { continue }
+            if w.check.cfg.header.group is .Some(_) { return .Fallback }
+            surv_members.push(members[idx])
+            surv_recorders.push(move r)
+            surv_work.push(move w)
+        }
+    }
+    let fence = owner.view().fence()
+    let solved_opt: Option<LoanBatch> = if surv_members.len() != 0 {
+        let .Some(batch) = solve_access(surv_members, fence, wave.domains.access, move surv_recorders, move surv_work, width) else {
+            return .IterateSurvivors(collect_blocked_entries(cause_of.view_of(), causes.view_of()), move surv_members)
+        }
+        if batch.proposals.len() != surv_members.len() { fail QueryFault.Invalid }
+        .Some(move batch)
+    } else { .None }
+    if fence != cache.pin.fence { fail QueryFault.Source(.Superseded) }
+    // Accept blocked members before surviving tracked proposals so `wave.gap`
+    // and `wave.issues` reflect the refusal during `store_ticket`.
+    accept_blocked_members(mut cache, mut wave, fence, members.view_of(), collect_blocked_entries(cause_of.view_of(), causes.view_of()))?
+    match move solved_opt {
+        .Some(solved) => accept_access(mut cache, mut wave, surv_members, move solved)?
+        .None => ()
+    }
+    .Done
+}
+
+fn access_ring<S: blood_core.Stage<WaveRecorder>>(mut cache: Cache, mut owner: blood.store_v2.Session, mut wave: Wave, stage: S, members: Vec<blood_core.Product>, active: Set<blood_core.Product>, mut state: SolveState, width: u64) -> AccessRingStep needs { std.sys.Fs } fails { QueryFault, RingDemand, Descend } {
+    let n = members.len()
+    while state.recorders.len() + state.loan_blocked.len() < n {
+        let i = state.recorders.len() + state.loan_blocked.len()
+        let product = members[i]
+        let .Member(id) = product.subject else { return .Fallback }
+        if state.paused is .None && refused_product_fault(wave, member_product(id, .Check)) is .Some(bytes) {
+            state.loan_blocked.push((i, move bytes))
+            continue
+        }
         let probe = blood_core.Probe { domain: wave.domains.access, product }
+        let before_work = state.work.len()
         let (r, outputs) = attempt_task(mut cache, mut owner, mut wave, stage, probe, active, mut state)?
-        if outputs.len() != 0 { return false }
+        let blocked = move r.blocked
+        r.blocked = .None
+        if blocked is .Some(bytes) {
+            if state.work.len() != before_work { return .Fallback }
+            state.loan_blocked.push((i, move bytes))
+            continue
+        }
+        if outputs.len() != 0 || state.work.len() != before_work + 1 { return .Fallback }
         state.recorders.push(move r)
     }
-    if state.work.len() != members.len() { return false }
+    let ready_count = state.recorders.len()
+    if state.work.len() != ready_count || ready_count + state.loan_blocked.len() != n { return .Fallback }
     let recorders = move state.recorders
     state.recorders = []
     let work = move state.work
     state.work = []
+    let blocked = move state.loan_blocked
+    state.loan_blocked = []
+    if blocked.len() != 0 {
+        return finish_blocked_access_ring(mut cache, owner, mut wave, members, move recorders, move work, move blocked, width)?
+    }
     // Honor the caller's width so a one-worker request keeps the ring solve on one thread.
-    let .Some(solved) = solve_access(members, owner.view().fence(), wave.domains.access, move recorders, move work, width) else { return false }
+    let .Some(solved) = solve_access(members, owner.view().fence(), wave.domains.access, move recorders, move work, width) else { return .Fallback }
     accept_access(mut cache, mut wave, members, move solved)?
-    true
+    .Done
 }
 
 struct LoanBatch {
@@ -997,11 +1191,12 @@ fn solve_access_sccs(members: Vec<blood_core.Product>, fence: blood_core.Publish
     let slot_member: Vec<u64> = []
     let slots: Vec<AccessFinish> = []
     let solve_ns: u64 = 0
+    let local_pos = Vec.new<Option<u32>>()
     for comp in sccs {
         if comp.len() == 0 { return .None }
         let singleton = comp.len() == 1
-        let local_pos = if singleton { Vec.new<Option<u32>>() } else { Vec.filled<Option<u32>>(n, .None) }
         if !singleton {
+            if local_pos.len() == 0 { local_pos = Vec.filled<Option<u32>>(n, .None) }
             for k in 0..comp.len() { local_pos[comp[k]] = .Some(k.to_u32()) }
         }
         let sub_inputs: Vec<blood.own.SccMemberInput> = []
@@ -1038,6 +1233,9 @@ fn solve_access_sccs(members: Vec<blood_core.Product>, fence: blood_core.Publish
                 inp.slot_to_member = move sub_slots
             }
             sub_inputs.push(move inp)
+        }
+        if !singleton {
+            for idx in comp { local_pos[idx] = .None }
         }
         let step_begin = std.rt.monotonic_ns()
         let sub_solved = blood.own.solve_scc_sigs_with(sub_inputs, width) ?? return .None
@@ -1110,6 +1308,7 @@ fn solve_access(members: Vec<blood_core.Product>, fence: blood_core.PublishFence
         return solve_access_sccs(members, fence, domain, sccs, move recorders, move inputs, move tails, begin, width)
     }
     if sccs.len() != 1 { return .None }
+    if n == 1 && inputs[0].cfg.header.group is .None { inputs[0].slot_to_member = [] }
     let solve_begin = std.rt.monotonic_ns()
     let solved = blood.own.solve_scc_sigs_with(inputs, width) ?? return .None
     let solve_ns = std.rt.monotonic_ns() - solve_begin
@@ -1141,30 +1340,93 @@ fn accept_access(mut cache: Cache, mut wave: Wave, members: Vec<blood_core.Produ
     }
 }
 
+/// Intern a packed refusal payload so reverse propagation tracks integer ids
+/// instead of cloning full diagnostic payloads across queue steps.
+priv fn intern_fault_cause(mut causes: Vec<Vec<u8>>, mut ids: Map<Vec<u8>, u64>, move bytes: Vec<u8>) -> u64 {
+    if ids.get_cloned(bytes) is .Some(ci) { return ci }
+    let ci = causes.len()
+    // hand: clone until `Map<Vec<u8>, u64>` can borrow keys from `causes`
+    ids.insert(bytes.clone(), ci)
+    causes.push(move bytes)
+    ci
+}
+
+/// Propagate refused seed causes backwards across `rev` (callee -> callers) in
+/// `O(N + E)` time (plus `O(S log S)` when multiple distinct causes exist).
+/// Sorting seeds by ascending packed-fault bytes keeps every BFS layer
+/// non-decreasing in fault order, so each reachable member deterministically
+/// receives the lexicographically smallest fault among its shortest-path seeds
+/// regardless of `members` rotation or peer-edge order.
+priv fn propagate_peer_blocks(n: u64, rev: [Vec<u64>], causes: [Vec<u8>], mut seeds: Vec<(u64, u64)>, mut cause_of: Vec<Option<u64>>) {
+    if seeds.len() == 0 || seeds.len() >= n { return }
+    if seeds.len() > 1 && causes.len() > 1 {
+        seeds.sort_by(|a: (u64, u64), b: (u64, u64)| -> std.Ordering {
+            std.bytes.cmp(causes[a.1].view_of(), causes[b.1].view_of())
+        })
+    }
+    let head: u64 = 0
+    while head < seeds.len() {
+        let (u, ci) = seeds[head]
+        head += 1
+        for caller in rev[u].view_of() {
+            if cause_of[caller] is .Some(_) { continue }
+            cause_of[caller] = .Some(ci)
+            seeds.push((caller, ci))
+        }
+    }
+}
+
 /// During iteration an absent loan is the bottom approximation. Once a
 /// peer has refused it cannot be published as that approximation. Follow
 /// only the final peer sites: a ring may have split after an edit.
+/// Propagates in `O(N + E)` via reverse BFS with deterministic shortest-path
+/// and smallest-packed-fault selection, preserving each initially refused
+/// member's own proposal untouched.
 fn block_peer_readers(members: Vec<blood_core.Product>, sites: Map<blood_core.Product, Vec<blood_core.OutputKey>>, mut batch: Vec<blood_core.Proposal>) {
-    let faults = Map.new<blood_core.Product, Vec<u8>>()
-    for i in 0..members.len() {
+    let n = members.len()
+    assert batch.len() == n
+    if n == 0 { return }
+    let any_refused = for i in 0..n {
+        let hit = for row in batch[i].outputs {
+            if row.answer is .Rejected | .Blocked | .Failed { break true }
+        } else { false }
+        if hit { break true }
+    } else { false }
+    if !any_refused { return }
+    let causes: Vec<Vec<u8>> = []
+    let cause_ids = Map.new<Vec<u8>, u64>()
+    let cause_of = Vec.filled<Option<u64>>(n, .None)
+    let is_seed = Vec.filled<bool>(n, false)
+    let seeds = Vec.with_capacity<(u64, u64)>(n)
+    for i in 0..n {
         for row in batch[i].outputs {
-            if refused(row.answer) is .Some(bytes) { faults.insert(members[i], bytes); break }
-        }
-    }
-    if faults.len() == 0 { return }
-    loop {
-        let count = faults.len()
-        for i in 0..members.len() {
-            if faults.contains(members[i]) { continue }
-            let .Some(peers) = sites.get_view(members[i]) else { continue }
-            for key in peers.view_of() {
-                let .Some(bytes) = faults.get_cloned(key.provider) else { continue }
-                batch[i].outputs = [blood_core.Output { facet: .Diagnostics, answer: .Blocked(bytes.clone()) }]
-                batch[i].evidence = .RunOnly(.UnknownReach)
-                faults.insert(members[i], bytes)
+            if refused(row.answer) is .Some(bytes) {
+                let ci = intern_fault_cause(mut causes, mut cause_ids, move bytes)
+                cause_of[i] = .Some(ci)
+                is_seed[i] = true
+                seeds.push((i, ci))
                 break
             }
         }
-        if faults.len() == count { return }
+    }
+    if seeds.len() == 0 || seeds.len() >= n { return }
+    let pos = Map.with_capacity<blood_core.Product, u64>(n)
+    for i in 0..n { pos.insert(members[i], i) }
+    let rev: Vec<Vec<u64>> = [[] for _ in 0..n]
+    for i in 0..n {
+        if is_seed[i] { continue }
+        let .Some(peers) = sites.get_view(members[i]) else { continue }
+        for key in peers.view_of() {
+            let .Some(callee) = pos.get_cloned(key.provider) else { continue }
+            if callee != i { rev[callee].push(i) }
+        }
+    }
+    propagate_peer_blocks(n, rev.view_of(), causes.view_of(), mut seeds, mut cause_of)
+    for i in 0..n {
+        if is_seed[i] { continue }
+        let .Some(ci) = cause_of[i] else { continue }
+        // hand: clone until `Answer.Blocked` shares interned fault bytes
+        batch[i].outputs = [blood_core.Output { facet: .Diagnostics, answer: .Blocked(causes[ci].clone()) }]
+        batch[i].evidence = .RunOnly(.UnknownReach)
     }
 }
