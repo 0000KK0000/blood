@@ -2238,3 +2238,90 @@ test "mutation insert_value fast path matches value_expr for signed numbers, boo
         assert mt_fails(dir, "INSERT INTO t VALUES(1, 0, 0, X'abc');")? is .Sql
     }
 }
+
+test "mutation partial-key DELETE and UPDATE use composite WITHOUT ROWID PK and composite secondary index prefixes (#835)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("mt-partial-key-835")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        // 1. 3-column WITHOUT ROWID PK (a, b, c) with 1-col and 2-col partial prefix DELETE/UPDATE,
+        //    RETURNING, NULL non-PK values, residual predicates, and BEFORE/AFTER DELETE triggers.
+        let _ = mt_run(dir, """
+            CREATE TABLE log835(seq INTEGER PRIMARY KEY AUTOINCREMENT, msg TEXT);
+            CREATE TABLE wr3(
+                a INTEGER NOT NULL,
+                b TEXT COLLATE NOCASE NOT NULL,
+                c INTEGER NOT NULL,
+                val INT,
+                PRIMARY KEY (a, b, c)
+            ) WITHOUT ROWID;
+            CREATE TRIGGER tr_wr3_bd BEFORE DELETE ON wr3 BEGIN INSERT INTO log835(msg) VALUES('bd:' || OLD.a || ':' || OLD.c); END;
+            CREATE TRIGGER tr_wr3_ad AFTER DELETE ON wr3 BEGIN INSERT INTO log835(msg) VALUES('ad:' || OLD.a || ':' || OLD.c); END;
+            INSERT INTO wr3 VALUES
+                (1, 'Alpha', 10, 100),
+                (1, 'alpha', 20, NULL),
+                (1, 'Beta',  30, 300),
+                (2, 'Alpha', 10, 400),
+                (3, 'Gamma', 10, 500);
+        """)?
+        assert mt_run(dir, "UPDATE wr3 SET val = 999 WHERE a = 1 AND b = 'ALPHA' AND val IS NULL RETURNING a, b, c, val")? == "1\talpha\t20\t999\n"
+        assert mt_run(dir, "DELETE FROM wr3 WHERE a = 1 AND b = 'alpha' RETURNING c")? == "10\n20\n"
+        assert mt_run(dir, "DELETE FROM wr3 WHERE a = 1 RETURNING b, c")? == "Beta\t30\n"
+        assert mt_run(dir, "SELECT a, b, c, val FROM wr3 ORDER BY a, b, c")? == "2\tAlpha\t10\t400\n3\tGamma\t10\t500\n"
+        assert mt_run(dir, "SELECT msg FROM log835 ORDER BY seq")? == "bd:1:10\nad:1:10\nbd:1:20\nad:1:20\nbd:1:30\nad:1:30\n"
+        assert mt_run(dir, "PRAGMA integrity_check")? == "ok\n"
+
+        // 2. Page-request O(log N) proof on a 1000-row page_size=512 WITHOUT ROWID table vs unindexed twin,
+        //    plus rowid table with composite secondary index (a, b) and 14-bit class_bound bucket collision (1 vs 16385).
+        let tmp2 = std.r#test.TempDir.with_prefix("mt-pk-reqs-835")?
+        defer std.r#test.TempDir.close_quiet(move tmp2)
+        let dir2 = std.r#test.TempDir.path(tmp2)
+        let db = Database.open_rw("$dir2/p.db")?
+        defer Database.close(move db)
+        let _ = db.exec("""
+            PRAGMA page_size = 512;
+            CREATE TABLE wr_idx(parent_id INTEGER NOT NULL, pos INTEGER NOT NULL, pad TEXT NOT NULL, PRIMARY KEY(parent_id, pos)) STRICT, WITHOUT ROWID;
+            CREATE INDEX wr_idx_pid ON wr_idx(parent_id);
+            CREATE TABLE wr_unidx(id INTEGER PRIMARY KEY, parent_id INTEGER NOT NULL, pos INTEGER NOT NULL, pad TEXT NOT NULL) STRICT;
+            CREATE TABLE rw_comp(id INTEGER PRIMARY KEY, a INTEGER NOT NULL, b INTEGER NOT NULL, pad TEXT NOT NULL) STRICT;
+            CREATE INDEX rw_comp_ab ON rw_comp(a, b);
+            BEGIN;
+        """)?
+        let pad64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        for i in 1i64..1001i64 {
+            let key_a = if i == 1000 { 16385i64 } else { i }
+            let _ = db.exec_params("INSERT INTO wr_idx VALUES (?, 0, ?), (?, 1, ?)", [.Int(key_a), .Text(std.bytes.of_str(pad64)), .Int(key_a), .Text(std.bytes.of_str(pad64))])?
+            let _ = db.exec_params("INSERT INTO wr_unidx VALUES (?, ?, 0, ?)", [.Int(i), .Int(key_a), .Text(std.bytes.of_str(pad64))])?
+            let _ = db.exec_params("INSERT INTO rw_comp VALUES (?, ?, 0, ?), (?, ?, 1, ?)", [.Int(i * 2 - 1), .Int(key_a), .Text(std.bytes.of_str(pad64)), .Int(i * 2), .Int(key_a), .Text(std.bytes.of_str(pad64))])?
+        }
+        let _ = db.exec("COMMIT")?
+
+        let r0 = db.session.pager.requests
+        let _ = db.exec_params("DELETE FROM wr_idx WHERE parent_id = ?", [.Int(16385)])?
+        let wr_prefix_reqs = db.session.pager.requests - r0
+        assert db.changes() == 2
+
+        let r1 = db.session.pager.requests
+        let _ = db.exec_params("DELETE FROM wr_unidx WHERE parent_id = ?", [.Int(16385)])?
+        let unidx_scan_reqs = db.session.pager.requests - r1
+        assert db.changes() == 1
+        assert wr_prefix_reqs * 4 < unidx_scan_reqs
+
+        // 16385 & 16383 == 1 & 16383 (bucket collision in class_bound): first DELETE certifies rw_comp_ab once,
+        // and subsequent 1-col and 2-col composite prefix DELETEs execute in O(log N) page requests.
+        let _ = db.exec_params("DELETE FROM rw_comp WHERE a = ?", [.Int(16385)])?
+        assert db.changes() == 2
+        let r2 = db.session.pager.requests
+        let _ = db.exec_params("DELETE FROM rw_comp WHERE a = ?", [.Int(500)])?
+        let rw_1col_reqs = db.session.pager.requests - r2
+        assert db.changes() == 2
+        let r3 = db.session.pager.requests
+        let _ = db.exec_params("DELETE FROM rw_comp WHERE a = ? AND b = ?", [.Int(501), .Int(1)])?
+        let rw_2col_reqs = db.session.pager.requests - r3
+        assert db.changes() == 1
+        assert rw_1col_reqs * 4 < unidx_scan_reqs
+        assert rw_2col_reqs * 4 < unidx_scan_reqs
+        assert connection_int(mut db, "SELECT count(*) FROM rw_comp WHERE a = 501")? == 1
+    }
+}
