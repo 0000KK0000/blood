@@ -3166,3 +3166,213 @@ test "BatchLayout.from_parts and *_view validate spans, nulls, offsets, and UTF-
     } catch { e => Result.Err(e) }
     assert r_buf_ovf is .Err(.IntegerOverflow)
 }
+
+test "nullable binary and dirty-null dictionary deltas charge only valid payload bytes before decode" {
+    let opts_w: IpcWriteOptions = IpcWriteOptions {}
+    let opts_lz4: IpcWriteOptions = IpcWriteOptions { alignment: 8u64, compression: IpcCompression.Lz4Frame }
+    let scratch_w: IpcCompressScratch = IpcCompressScratch.new()
+    let utf8_dict_dt: DataType = DataType.Dictionary {
+        key_type: DictKeyType.Int32,
+        value_type: Box.new(DataType.Utf8),
+        ordered: false,
+    }
+
+    // 1. Nullable Utf8 dictionary: only the 100 valid payload bytes are charged before decode,
+    // so an exhausted merged budget or tight decode limit rejects a corrupted LZ4 delta first.
+    let g_schema: Schema = Schema.new([Field.new_dict("d", utf8_dict_dt.clone(), true, 0i64)])
+    let g_base_b: StringBuilder = StringBuilder.with_capacity(2u64, 100u64)
+    let g_long: str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    assert g_long.len() == 100u64
+    g_base_b.append(g_long)?
+    g_base_b.append_null()
+    let g_base_vals: Array = g_base_b.finish()
+    let g_delta_b: StringBuilder = StringBuilder.with_capacity(16u64, 64u64)
+    for _ in 0u64..16u64 { g_delta_b.append("yyyy")? }
+    let g_delta_vals: Array = g_delta_b.finish()
+    let g_base_tpl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2_048u64)
+    g_base_tpl.push_bytes(['A', 'R', 'R', 'O', 'W', '1', 0u8, 0u8])
+    let _ = write_schema_message(mut g_base_tpl, g_schema, opts_w)?
+    let g_base_off: u64 = g_base_tpl.len()
+    let (g_base_meta, g_base_body): (u64, u64) = write_dictionary_message(
+        mut g_base_tpl,
+        0i64,
+        g_base_vals,
+        false,
+        opts_w,
+        mut scratch_w,
+    )?
+    let g_delta_tpl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(g_base_tpl.len() + 512u64)
+    g_delta_tpl.push_bytes(g_base_tpl.view_of())
+    let g_delta_off: u64 = g_delta_tpl.len()
+    let (g_delta_meta, g_delta_body): (u64, u64) = write_dictionary_message(
+        mut g_delta_tpl,
+        0i64,
+        g_delta_vals,
+        true,
+        opts_lz4,
+        mut scratch_w,
+    )?
+    let g_body_start: u64 = g_delta_off + g_delta_meta
+    assert g_delta_body > 16u64
+    assert std.bytes.load_i64_le(g_delta_tpl.view_range(g_body_start, g_body_start + 8u64), 0u64) == -1i64
+    let g_tpl_bad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(g_delta_tpl.len())
+    g_tpl_bad.push_bytes(g_delta_tpl.view_of())
+    let g_lz4_count: u64 = 0u64
+    let g_data_lz4_pos: u64 = 0u64
+    for i in 0u64..(g_delta_body - 3u64) {
+        let pos: u64 = g_body_start + i
+        if g_tpl_bad.byte(pos) == 0x04u8 && g_tpl_bad.byte(pos + 1u64) == 0x22u8 && g_tpl_bad.byte(pos + 2u64) == 0x4du8 && g_tpl_bad.byte(pos + 3u64) == 0x18u8 {
+            g_lz4_count += 1u64
+            g_data_lz4_pos = pos
+        }
+    }
+    assert g_lz4_count == 1u64
+    assert g_data_lz4_pos >= g_body_start + 8u64
+    assert std.bytes.load_i64_le(g_tpl_bad.view_range(g_data_lz4_pos - 8u64, g_data_lz4_pos), 0u64) == 64i64
+    g_tpl_bad.set(g_data_lz4_pos, 0xffu8)
+    let g_base_blk: FileBlock = FileBlock { offset: g_base_off, meta_len: g_base_meta, body_len: g_base_body }
+    let g_delta_blk: FileBlock = FileBlock { offset: g_delta_off, meta_len: g_delta_meta, body_len: g_delta_body }
+    let g_bad_file: std.bytes.Bytes = mk_test_ipc_file_with_dict_blocks(
+        g_tpl_bad,
+        g_schema,
+        [g_base_blk, g_delta_blk],
+    )?
+    let r_g_merged_min: Result<FileReader, Error> = try {
+        Result.Ok(FileReader.with_options(
+            g_bad_file.view_of(),
+            IpcReadOptions {
+                max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+                max_decompressed_bytes: 120u64,
+            },
+        )?)
+    } catch { e => Result.Err(e) }
+    assert r_g_merged_min is .Err(.SizeLimit)
+    let r_g_decode_limit: Result<FileReader, Error> = try {
+        Result.Ok(FileReader.with_options(
+            g_bad_file.view_of(),
+            IpcReadOptions {
+                max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+                max_decompressed_bytes: 190u64,
+            },
+        )?)
+    } catch { e => Result.Err(e) }
+    assert r_g_decode_limit is .Err(.SizeLimit)
+    let r_g_corrupt: Result<FileReader, Error> = try {
+        Result.Ok(FileReader.with_options(
+            g_bad_file.view_of(),
+            IpcReadOptions {
+                max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+                max_decompressed_bytes: 250u64,
+            },
+        )?)
+    } catch { e => Result.Err(e) }
+    assert r_g_corrupt is .Err(.CompressionFailed)
+
+    // 2. Dirty-null Utf8 dictionary: 200 bytes hidden in a null slot are not charged as valid
+    // payload, so a valid delta succeeds within a 30-byte budget and merges to ["a", null, "b"].
+    let dirty_offs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    dirty_offs.push_u32_le(0u32)
+    dirty_offs.push_u32_le(1u32)
+    dirty_offs.push_u32_le(201u32)
+    let dirty_data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(201u64)
+    dirty_data.push_byte(0x61u8)
+    for _ in 0u64..200u64 { dirty_data.push_byte(0x7au8) }
+    let dirty_bits: [u8; 1] = [0x01u8]
+    let dirty_nulls: NullBuffer = NullBuffer.from_parts(Buffer.from_slice(dirty_bits), 0u64, 2u64, 1u64)?
+    let dirty_arr: Array = Array.Binary(BinaryArray.from_parts(
+        BinaryKind.Utf8,
+        Buffer.from_bytes(move dirty_offs),
+        Buffer.from_bytes(move dirty_data),
+        move dirty_nulls,
+        0u64,
+        2u64,
+    )?)
+    assert delta_existing_data_span(dirty_arr, 1000u64)? == 1u64
+    let r_dirty_lim: Result<u64, Error> = try { Result.Ok(delta_existing_data_span(dirty_arr, 0u64)?) } catch { e => Result.Err(e) }
+    assert r_dirty_lim is .Err(.SizeLimit)
+    let dr_tpl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_024u64)
+    let _ = write_dictionary_message(
+        mut dr_tpl,
+        0i64,
+        Array.from_strs(["b"])?,
+        true,
+        opts_w,
+        mut scratch_w,
+    )?
+    let .Some(dr_msg) = parse_encapsulated_message(dr_tpl.view_of(), 0u64, IpcReadOptions {})? else {
+        assert false
+        return
+    }
+    let dr_root: FbTable = FbTable.root(dr_tpl.view_range(dr_msg.fb_start, dr_msg.fb_start + dr_msg.fb_len))?
+    let .Some(dr_db) = dr_root.get_table(8u64)? else {
+        assert false
+        return
+    }
+    let dr_body: [u8] = dr_tpl.view_range(dr_msg.body_start, dr_msg.body_start + dr_msg.body_len)
+    let dr_schema: Schema = Schema.new([Field.new_dict("d", utf8_dict_dt.clone(), true, 0i64)])
+    let dr_dicts: Vec<DictEntry> = Vec.with_capacity(1u64)
+    dr_dicts.push(DictEntry { id: 0i64, values: move dirty_arr })
+    let dr_scratch: IpcDecompressScratch = IpcDecompressScratch.new()
+    apply_dictionary_batch_ipc(
+        dr_schema,
+        dr_db,
+        dr_body,
+        IpcReadOptions {
+            max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+            max_decompressed_bytes: 30u64,
+        },
+        mut dr_scratch,
+        mut dr_dicts,
+    )?
+    assert dr_dicts.len() == 1u64
+    assert dr_dicts[0u64].values.len() == 3u64
+    let dm_vals: Array = dr_dicts[0u64].values.slice(0u64, dr_dicts[0u64].values.len())?
+    if dm_vals is .Binary(dm) {
+        assert dm.null_count() == 1u64
+        assert dm.is_valid(0u64)
+        assert !dm.is_valid(1u64)
+        assert dm.is_valid(2u64)
+        assert dm.get_str(0u64)? == .Some("a")
+        assert dm.get_str(1u64)? == .None
+        assert dm.get_str(2u64)? == .Some("b")
+        assert dm.data_bytes().len() == 2u64
+    } else { assert false }
+
+    // 3. LargeUtf8 nullable dictionary counts only its valid 5-byte payload.
+    let lu_offs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    lu_offs.push_u64_le(0u64)
+    lu_offs.push_u64_le(5u64)
+    lu_offs.push_u64_le(5u64)
+    let lu_data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5u64)
+    lu_data.push_bytes(['h', 'e', 'l', 'l', 'o'])
+    let lu_bits: [u8; 1] = [0x01u8]
+    let lu_nulls: NullBuffer = NullBuffer.from_parts(Buffer.from_slice(lu_bits), 0u64, 2u64, 1u64)?
+    let lu_arr: Array = Array.Binary(BinaryArray.from_parts(
+        BinaryKind.LargeUtf8,
+        Buffer.from_bytes(move lu_offs),
+        Buffer.from_bytes(move lu_data),
+        move lu_nulls,
+        0u64,
+        2u64,
+    )?)
+    assert delta_existing_data_span(lu_arr, 1000u64)? == 5u64
+
+    // 4. All-null Utf8 dictionary with 200 dirty payload bytes takes the O(1) skip and returns 0.
+    let an_bits: [u8; 1] = [0x00u8]
+    let an_nulls: NullBuffer = NullBuffer.from_parts(Buffer.from_slice(an_bits), 0u64, 2u64, 2u64)?
+    let an_data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    for _ in 0u64..200u64 { an_data.push_byte(0x7au8) }
+    let an_offs: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12u64)
+    an_offs.push_u32_le(0u32)
+    an_offs.push_u32_le(200u32)
+    an_offs.push_u32_le(200u32)
+    let an_arr: Array = Array.Binary(BinaryArray.from_parts(
+        BinaryKind.Utf8,
+        Buffer.from_bytes(move an_offs),
+        Buffer.from_bytes(move an_data),
+        move an_nulls,
+        0u64,
+        2u64,
+    )?)
+    assert delta_existing_data_span(an_arr, 0u64)? == 0u64
+}

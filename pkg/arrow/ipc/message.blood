@@ -12,7 +12,11 @@ pub const DEFAULT_MAX_MESSAGE_BYTES: u64 = 67_108_864u64
 /// Default safety limit for a single decompressed IPC buffer (256 MiB).
 /// For dictionary batches, this also caps total retained dictionary bytes, cumulative
 /// delta-concatenation work, and cumulative materialized wire/decompressed buffer bytes
-/// during decode.
+/// during decode. Each batch's decode budget is drawn from the remaining dictionary/delta-work
+/// headroom after accounting for other retained dictionaries (and, for delta batches, the
+/// existing dictionary's minimum retained bytes minus merge slack), so explicit all-valid
+/// bitmaps, trailing `Buffer.length` padding, or null-slot payload bytes count against that
+/// remaining headroom.
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 268_435_456u64
 
 /// Optional Arrow IPC body buffer compression codec (`BodyCompression`).
@@ -38,7 +42,11 @@ pub struct IpcReadOptions {
     pub max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES
     /// Maximum decompressed buffer bytes; for dictionary batches also caps total retained
     /// dictionary bytes, cumulative delta-concatenation work, and cumulative materialized
-    /// wire/decompressed buffer bytes during decode.
+    /// wire/decompressed buffer bytes during decode. Each batch's decode budget is drawn from
+    /// the remaining dictionary/delta-work headroom after accounting for other retained
+    /// dictionaries (and, for delta batches, the existing dictionary's minimum retained bytes
+    /// minus merge slack), so explicit all-valid bitmaps, trailing `Buffer.length` padding, or
+    /// null-slot payload bytes count against that remaining headroom.
     pub max_decompressed_bytes: u64 = DEFAULT_MAX_DECOMPRESSED_BYTES
 }
 
@@ -1527,7 +1535,12 @@ priv fn array_dict_bytes_at(arr: Array, depth: u64) -> u64 fails { Error } {
 /// Decode a `DictionaryBatch` message and install/replace the dictionary in `dicts`.
 /// For dictionary batches, `options.max_decompressed_bytes` also caps total retained dictionary
 /// bytes, cumulative delta-concatenation work, and cumulative materialized wire/decompressed
-/// buffer bytes during decode.
+/// buffer bytes during decode. Each batch's decode budget is drawn from the remaining
+/// dictionary/delta-work headroom after accounting for other retained dictionaries (and, for
+/// delta batches, the existing dictionary's minimum retained bytes minus merge slack), so
+/// explicit all-valid bitmaps, trailing `Buffer.length` padding, or null-slot payload bytes
+/// count against that remaining headroom. Cumulative delta-concatenation work starts at `0`
+/// per direct call (whereas `StreamReader` and `FileReader` accumulate it across batches).
 pub fn apply_dictionary_batch_ipc(
     schema: Schema,
     db_tbl: FbTable,
@@ -1567,7 +1580,45 @@ priv fn bitmap_merge_slack(cur_len: u64, in_rows: u64, total_rows: u64) -> u64 {
     (bit_ceil_bytes(cur_len) + bit_ceil_bytes(in_rows)) - bit_ceil_bytes(total_rows)
 }
 
-priv fn delta_decode_bounds(arr: Array, in_rows: u64, concat_budget: u64) -> u64 fails { Error } {
+priv fn delta_existing_data_span(arr: Array, limit: u64) -> u64 fails { Error } {
+    let span: u64 = 0u64
+    match arr {
+        .Binary(b) => {
+            let cur_len: u64 = b.len()
+            if cur_len > 0u64 {
+                if b.null_count() == 0u64 {
+                    let ob: [u8] = b.offsets_bytes()
+                    let s: u64 = b.offset()
+                    let e: u64 = s + cur_len
+                    let lo: u64 = if b.is_large() {
+                        std.bytes.load_i64_le(ob, s * 8u64).to_u64()
+                    } else {
+                        std.bytes.load_i32_le(ob, s * 4u64).to_u64()
+                    }
+                    let hi: u64 = if b.is_large() {
+                        std.bytes.load_i64_le(ob, e * 8u64).to_u64()
+                    } else {
+                        std.bytes.load_i32_le(ob, e * 4u64).to_u64()
+                    }
+                    span = if hi >= lo { hi - lo } else { 0u64 }
+                } else if b.null_count() < cur_len {
+                    let valid_bytes: u64 = 0u64
+                    for i in 0u64..cur_len {
+                        if b.is_valid(i) {
+                            valid_bytes = checked_add_u64(valid_bytes, b.bytes_at(i).len())?
+                            if valid_bytes > limit { fail Error.SizeLimit }
+                        }
+                    }
+                    span = valid_bytes
+                }
+            }
+        }
+        _ => ()
+    }
+    span
+}
+
+priv fn delta_decode_bounds(arr: Array, in_rows: u64, concat_budget: u64, data_span: u64) -> u64 fails { Error } {
     let cur_len: u64 = arr.len()
     let total_rows: u64 = checked_add_u64(cur_len, in_rows)?
     let existing_min: u64 = 0u64
@@ -1581,24 +1632,6 @@ priv fn delta_decode_bounds(arr: Array, in_rows: u64, concat_budget: u64) -> u64
             let tot_off: u64 = checked_mul_u64(checked_add_u64(total_rows, 1u64)?, off_w)?
             let cur_null: u64 = if has_nulls { bit_ceil_bytes(cur_len) } else { 0u64 }
             let tot_null: u64 = if has_nulls { bit_ceil_bytes(total_rows) } else { 0u64 }
-            let data_span: u64 = if !has_nulls && cur_len > 0u64 {
-                let ob: [u8] = b.offsets_bytes()
-                let s: u64 = b.offset()
-                let e: u64 = s + cur_len
-                let lo: u64 = if b.is_large() {
-                    std.bytes.load_i64_le(ob, s * 8u64).to_u64()
-                } else {
-                    std.bytes.load_i32_le(ob, s * 4u64).to_u64()
-                }
-                let hi: u64 = if b.is_large() {
-                    std.bytes.load_i64_le(ob, e * 8u64).to_u64()
-                } else {
-                    std.bytes.load_i32_le(ob, e * 4u64).to_u64()
-                }
-                if hi >= lo { hi - lo } else { 0u64 }
-            } else {
-                0u64
-            }
             existing_min = checked_add_u64(checked_add_u64(cur_off, cur_null)?, data_span)?
             merged_min = checked_add_u64(checked_add_u64(tot_off, tot_null)?, data_span)?
             slack = off_w + (if has_nulls { bitmap_merge_slack(cur_len, in_rows, total_rows) } else { 0u64 })
@@ -1681,12 +1714,13 @@ priv fn apply_dictionary_batch_ipc_with(
             let cur_len: u64 = dicts[idx].values.len()
             let max_rows: u64 = max_dict_rows_for_bytes(concat_budget)
             if cur_len > max_rows { fail Error.SizeLimit }
-            let _ = delta_decode_bounds(dicts[idx].values, 0u64, concat_budget)?
+            let existing_span: u64 = delta_existing_data_span(dicts[idx].values, concat_budget)?
+            let _ = delta_decode_bounds(dicts[idx].values, 0u64, concat_budget, existing_span)?
             let in_rows_i: i64 = rb_tbl.get_i64(4u64, 0i64)?
             if in_rows_i < 0i64 { fail Error.InvalidBatch }
             let in_rows: u64 = in_rows_i.to_u64()
             if in_rows > max_rows - cur_len { fail Error.SizeLimit }
-            decode_limit = delta_decode_bounds(dicts[idx].values, in_rows, concat_budget)?
+            decode_limit = delta_decode_bounds(dicts[idx].values, in_rows, concat_budget, existing_span)?
         }
     }
 
