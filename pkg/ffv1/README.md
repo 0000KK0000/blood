@@ -24,9 +24,9 @@ destination; an invalid buffer length fails before writing.
 ## Pixel layouts
 
 All supported `PixelFormat` layouts are packed, row-major, with no row padding
-(widths and heights in `16..=4,096`). Grayscale and YUV formats are planar
+(widths and heights in `16..=4,096`). Grayscale and YUV formats are planar, and RGB/RGBA formats are interleaved
 (8-bit, plus 10-, 12-, and 16-bit little-endian `u16` in `0..(1 << bits)` with
-upper unused bits zero); `Rgb8` and `Rgba8` are interleaved 8-bit:
+upper unused bits zero):
 
 - `Gray8`: `Y` (`w * h`).
 - `Ya8p`: `Y`, then `A` (`2 * w * h`; planar, distinct from interleaved `ya8`).
@@ -46,6 +46,11 @@ upper unused bits zero); `Rgb8` and `Rgba8` are interleaved 8-bit:
   (`4 * w * h`), coded with JPEG 2000 RCT (`colorspace_type = 1`, RFC 9043
   §3.7.2). FFmpeg exposes 8-bit FFV1 RGB as little-endian `bgr0` and `bgra`
   (`B, G, R, 0/A` in memory).
+- `Rgb{10,12,16}le` / `Rgba{10,12,16}le`: interleaved `R, G, B` (`6 * w * h`)
+  or `R, G, B, A` (`8 * w * h`), 2 bytes per channel in little-endian `u16`
+  (`0..(1 << bits)`), coded with JPEG 2000 RCT. FFmpeg exposes 10-, 12-, and
+  16-bit FFV1 RGB as planar `gbrp{10,12,16}le` and `gbrap{10,12,16}le` (and
+  accepts packed `rgb48le` / `rgba64le` as 16-bit input).
 
 `size.frame_bytes(format)` validates dimensions and returns the exact buffer
 length (`size.byte_len()` is the `Yuv420p` shorthand).
@@ -54,15 +59,16 @@ length (`size.byte_len()` is the `Yuv420p` shorthand).
 
 For default 2 × 2 CRC-protected `Yuv420p` streams, write `ffv1.configuration()`
 once as the track configuration and call `ffv1.encode(size, pixels)` per frame.
-For other formats (including `Rgb8` and `Rgba8`), custom slice grids, optional
-CRC, or buffer reuse across frames, construct `ffv1.Encoder.new(size, options)`
-with `EncoderOptions`, write `encoder.configuration()`, and call
-`encoder.encode(pixels)` or `encoder.encode_into(pixels, mut packet)` (reusing
-quantization tables, range-coder state buffers, RCT line buffers, and `packet`
-capacity). Use a finer grid (such as 4 × 4) for incompressible 4K RGB, alpha,
-or high-bit-depth frames (e.g. 8 × 2 or 4 × 4) so each slice stays within the
-24-bit `slice_size` limit (16 MiB − 1). Encoding rejects 10- or 12-bit input
-samples with nonzero upper bits (`>= 1 << bits`) as `Error.InvalidBuffer`.
+For other formats (including RGB/RGBA and high-bit-depth layouts), custom slice
+grids, optional CRC, or buffer reuse across frames, construct
+`ffv1.Encoder.new(size, options)` with `EncoderOptions`, write
+`encoder.configuration()`, and call `encoder.encode(pixels)` or
+`encoder.encode_into(pixels, mut packet)` (reusing quantization tables,
+range-coder state buffers, RCT line buffers, the high-bit-depth line ring, and
+`packet` capacity). Use a finer grid (such as 4 × 4 or 8 × 2) for incompressible
+4K RGB, alpha, or high-bit-depth frames so each slice stays within the 24-bit
+`slice_size` limit (16 MiB − 1). Encoding rejects 10- or 12-bit input samples
+with nonzero upper bits (`>= 1 << bits`) as `Error.InvalidBuffer`.
 Packets mark the picture progressive with unspecified sample aspect ratio.
 
 ## Supported profile
@@ -74,10 +80,11 @@ frames, three gradients, and one slice per grid cell (`1 <= cols * rows <= 256`,
 at least 4 slices above 101,376 pixels per RFC 9043 §5).
 
 The decoder accepts compatible later version 3 micro-versions using any of the
-three RFC 9043 §4.2.3 entropy coders—Golomb-Rice (`coder_type = 0`, including
-zero-context run mode), the default range coder (`coder_type = 1`), and custom
-state-transition range coding (`coder_type = 2`, declared transitions in
-`0..=255` with all states reachable from `128` in `1..=255`)—with default
+three RFC 9043 §4.2.3 entropy coders at 8 bits—Golomb-Rice (`coder_type = 0`,
+including zero-context run mode), the default range coder (`coder_type = 1`),
+and custom state-transition range coding (`coder_type = 2`, declared transitions
+in `0..=255` with all states reachable from `128` in `1..=255`); streams above
+8 bits accept range coding (`coder_type = 1` or `2`) only—with default
 initial states, any slice raster up to 256 cells (including multi-cell slices),
 both CRC-protected (`ec = 1`, 8-byte footer) and unchecked (`ec = 0`, 3-byte
 footer) slice footers, and keyframes from either intra-only (`intra = 1`) or
@@ -100,26 +107,34 @@ When `chroma_planes = 0`, declared subsampling shifts in `0..=4` are ignored;
 shifts above `4`, unsupported chroma subsampling ratios (4:4:0, 4:1:1, 4:1:0),
 and `colorspace_type = 1` with `chroma_planes != 1` or nonzero subsampling
 return `Error.Unsupported`. Slice boundaries follow RFC 9043 §§4.7–4.8 (with
-overlapping edge chroma samples on odd luma splits). For 10-, 12-, and 16-bit planar streams, only range coding (`coder_type = 1` or
-`2`) is supported; Golomb-Rice (`coder_type = 0`) above 8 bits returns
-`Error.Unsupported` (RFC 9043 §4.2.3 marks it `SHOULD NOT`, and FFmpeg forces
-range coding for version 3 streams above 8 bits). Residuals outside
-`[-2^(bits-1), 2^(bits-1) - 1]` are rejected as `Error.Malformed`, and 16-bit
-streams apply the RFC 9043 §3.3.1 signed 16-bit median predictor exception. For `Rgb8` and `Rgba8`, planes are line-interleaved and coded
-at 9 bits; range-coded residuals outside `[-256, 255]` and reconstructed
-components outside `0..=255` are rejected as `Error.Malformed` (stricter than
-FFmpeg, which masks out-of-range RCT outputs).
+overlapping edge chroma samples on odd luma splits).
+
+For 10-, 12-, and 16-bit streams (both planar and RGB/RGBA), only range coding
+(`coder_type = 1` or `2`) is supported; Golomb-Rice (`coder_type = 0`) above
+8 bits returns `Error.Unsupported` (RFC 9043 §4.2.3 marks it `SHOULD NOT`, and
+FFmpeg forces range coding for version 3 streams above 8 bits). Planar
+high-bit-depth residuals outside `[-2^(bits-1), 2^(bits-1) - 1]` are rejected as
+`Error.Malformed`, and 16-bit planar YCbCr/grayscale streams (`colorspace_type
+= 0`) apply the RFC 9043 §3.3.1 signed 16-bit median predictor exception. For
+`Rgb*` and `Rgba*`, planes are line-interleaved and coded at `bits + 1` bits (9,
+11, 13, or 17 bits, using the standard unsigned median predictor, with the
+RFC 9043 §3.7.2.1 green/blue swap on opaque `Rgb10le` and `Rgb12le`);
+range-coded
+residuals outside `[-2^bits, 2^bits - 1]` and reconstructed components outside
+`0..(1 << bits)` are rejected as `Error.Malformed` (stricter than FFmpeg, which
+masks out-of-range RCT outputs).
 
 For a compatible reference stream, run FFmpeg with `-c:v ffv1 -level:v 3`,
-`-pix_fmt` set to one of `gray`, `ya8` (interleaved), `yuv420p`, `yuv422p`,
-`yuv444p`, `yuva420p`, `yuva422p`, `yuva444p`, `bgr0`, or `bgra`, `-coder` set
-to `rice`, `range_def`, or `range_tab`, `-g:v 1` for intra-only streams, any
-FFmpeg `-slices:v` count up to 256, and `-slicecrc:v 0` or `1` (an empty
-configuration record returns `Truncated`, and versions other than 3 return
-`Unsupported`).
+`-pix_fmt` set to one of the 8-bit formats (`gray`, `ya8`, `yuv420p`, `yuv422p`,
+`yuv444p`, `yuva420p`, `yuva422p`, `yuva444p`, `bgr0`, `bgra`) or high-bit-depth
+formats (`gray{10,12,16}le`, `yuv{420,422,444}p{10,12,16}le`,
+`yuva{420,422,444}p{10,16}le`, `yuva{422,444}p12le`, `gbrp{10,12,16}le`,
+`gbrap{10,12,16}le`, `rgb48le`, `rgba64le`), `-coder` set to `range_def` or
+`range_tab` (plus `rice` at 8 bits), `-g:v 1` for intra-only streams, any FFmpeg
+`-slices:v` count up to 256, and `-slicecrc:v 0` or `1` (an empty configuration
+record returns `Truncated`, and versions other than 3 return `Unsupported`).
 
-Other profiles, including custom initial states, inter-frame prediction, >8-bit
-RGB, and bit depths outside `{8, 10, 12, 16}` (such as 9- or 14-bit), need a
-different decoder. The package applies only the
-reversible RGB color transform for `Rgb8` and `Rgba8`, leaving YCbCr matrix
-conversion and display metadata to the caller.
+Other profiles, including custom initial states, inter-frame prediction, and bit
+depths outside `{8, 10, 12, 16}` (such as 9- or 14-bit), need a different
+decoder. The package applies only the reversible RGB color transform for `Rgb*`
+and `Rgba*`, leaving YCbCr matrix conversion and display metadata to the caller.
