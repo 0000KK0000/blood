@@ -86,6 +86,17 @@
 #define MOD_REPEAT  16u
 _Static_assert(MOD_REPEAT == UI_MOD_REPEAT, "MOD_REPEAT must match UI_MOD_REPEAT");
 
+// Events from blood_ui_post_event, apart from the shell's own inbox so that a producer on any
+// thread can never use up the room compositor events need. Guarded by LinuxShell.mu.
+typedef struct LinuxPosts {
+    HostEvent ring[INBOX_CAP];
+    uint32_t  head, tail;
+    uint32_t  lead; // posts to deliver before the shell's next event
+    bool      quit_pending;
+    uint32_t  quit_pending_mods;
+    uint64_t  quit_pending_ns;
+} LinuxPosts;
+
 typedef struct LinuxShell {
     UiSurfaceKind kind;
     UiGpu        *gpu;
@@ -233,6 +244,7 @@ typedef struct LinuxShell {
     bool      quit_pending;
     uint32_t  quit_pending_mods;
     uint64_t  quit_pending_ns;
+    LinuxPosts posts;
 #if UI_LINUX_HAS_ATSPI && UI_LINUX_A11Y_ENABLED
     UiLinuxA11y *a11y;
 #endif

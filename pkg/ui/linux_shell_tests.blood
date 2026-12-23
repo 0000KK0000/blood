@@ -464,7 +464,7 @@ test "W1-A: shell_linux.c eliminates raw pointer casts, gates off UI_CAP_A11Y, c
             assert pkg.contains(opt)
         }
         // Compile & execute real push_core_locked (EV_MOVE latest-pos coalescing) and snap_pt_for_buffer_scale!
-        let p_ix = c.find("static bool push_core_locked(") ?? 0
+        let p_ix = c.find("static bool push_ring_locked(") ?? 0
         let p_end = c.find("static bool push_locked(") ?? 0
         assert p_ix > 0 && p_end > p_ix
         let s_ix = c.find("static uint32_t gpu_px_for_pt(") ?? 0
@@ -810,7 +810,7 @@ int main(void) {
     }
 }
 
-test "a Linux Wayland poll hands over a nearly full inbox before reading, so no compositor event is dropped" {
+test "a Linux Wayland poll delivers a nearly full queue of posts before newer compositor events, and drops neither" {
     if std.os.target_os() != 0u8 { return }
     provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let probe: str = r##"#include "pkg/ui/linux/shell_linux.c"
@@ -867,6 +867,181 @@ int main(void) {
     assert(ui_host_table_release(&g_shells, h, NULL) == &s);
     wl_display_disconnect(s.wl_dpy);
     close(sv[1]);
+    close(s.wake_fds[0]);
+    close(s.wake_fds[1]);
+    pthread_mutex_destroy(&s.mu);
+    return 0;
+}
+"##
+        assert run_wayland_probe(probe)?
+    }
+}
+
+test "a producer that never stops posting can neither starve a Linux Wayland window nor crowd out its events" {
+    if std.os.target_os() != 0u8 { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let probe: str = r##"#define _POSIX_C_SOURCE 200809L
+#include <assert.h>
+#include <poll.h>
+#include <stdatomic.h>
+
+// Runs a producer to completion after a blocked poll wakes and before the shell dispatches.
+static void flood(void);
+static atomic_bool flood_next;
+static int probe_poll(struct pollfd *fds, nfds_t n, int timeout) {
+    int rc = poll(fds, n, timeout);
+    if (atomic_exchange(&flood_next, false)) flood();
+    return rc;
+}
+#define poll(fds, n, timeout) probe_poll(fds, n, timeout)
+#include "pkg/ui/linux/shell_linux.c"
+#include <sys/socket.h>
+
+void ui_gpu_resize(UiGpu *, uint32_t, uint32_t, float) {}
+bool ui_gpu_post_next(UiGpu *, UiLinuxPostPass, void *) { return true; }
+
+static LinuxShell s = { .kind = UI_SURFACE_WAYLAND, .mu = PTHREAD_MUTEX_INITIALIZER, .w_pt = 100, .h_pt = 100 };
+static uint64_t h;
+static int sv[2];
+static int32_t sent, seen;
+
+static void text_done(void *d, struct wl_callback *cb, uint32_t ch) {
+    (void)d;
+    wl_callback_destroy(cb);
+    push(&s, (HostEvent){ .kind = EV_TEXT, .b = (int32_t)ch, .t_ns = mono_ns() });
+}
+static const struct wl_callback_listener text_l = { .done = text_done };
+
+static void send_done(struct wl_callback *cb, uint32_t data) {
+    uint32_t msg[] = { wl_proxy_get_id((struct wl_proxy *)cb), 12u << 16, data };
+    assert(write(sv[1], msg, sizeof(msg)) == sizeof(msg));
+}
+
+static void send_text(uint32_t ch) {
+    struct wl_callback *cb = wl_display_sync(s.wl_dpy);
+    assert(cb && wl_callback_add_listener(cb, &text_l, NULL) == 0);
+    send_done(cb, ch);
+}
+
+// EV_UP may evict queued input to make room, so it is the hardest post on the compositor.
+static void refill(void) {
+    while (blood_ui_post_event(h, EV_UP, 0, sent, 0)) sent++;
+}
+
+static void *produce(void *arg) {
+    (void)arg;
+    refill();
+    return NULL;
+}
+
+static void flood(void) {
+    pthread_t thread;
+    assert(pthread_create(&thread, NULL, produce, NULL) == 0);
+    pthread_join(thread, NULL);
+}
+
+static void *type_two(void *arg) {
+    struct wl_callback **cb = arg;
+    struct timespec delay = { .tv_nsec = 25000000 };
+    nanosleep(&delay, NULL);
+    uint32_t batch[6];
+    for (uint32_t i = 0; i < 2; i++) {
+        batch[i * 3] = wl_proxy_get_id((struct wl_proxy *)cb[i]);
+        batch[i * 3 + 1] = 12u << 16;
+        batch[i * 3 + 2] = 'a' + i;
+    }
+    assert(write(sv[1], batch, sizeof(batch)) == sizeof(batch));
+    return NULL;
+}
+
+int main(void) {
+    int p[2];
+    HostEvent ev[256];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && pipe(p) == 0 && write(p[1], "a", 1) == 1);
+    s.wl_dpy = wl_display_connect_to_fd(sv[0]);
+    assert(s.wl_dpy && pipe(s.wake_fds) == 0 && fcntl(s.wake_fds[0], F_SETFL, O_NONBLOCK) == 0);
+    ui_shell_core_init(&s.core, true);
+    h = ui_host_table_alloc(&g_shells, &s);
+    assert(h);
+
+    // Every poll starts with a full post queue and a ready fd. Input and repaints still arrive.
+    const uint64_t caps[] = { 1, 2, 32, 256 };
+    for (unsigned c = 0; c < sizeof(caps) / sizeof(caps[0]); c++) {
+        uint64_t w = blood_ui_watch_fd(h, p[0], 91);
+        assert(w);
+        for (int round = 0; round < 6; round++) {
+            bool frame = round % 2 == 1;
+            if (frame) {
+                s.frame_cb = wl_display_sync(s.wl_dpy);
+                assert(s.frame_cb && wl_callback_add_listener(s.frame_cb, &frame_l, &s) == 0);
+                s.frame_skipped = true;
+                send_done(s.frame_cb, 0);
+            } else {
+                send_text('a');
+                send_text('b');
+            }
+            int got = 0, want = frame ? 1 : 2, turns = 0;
+            while (got < want) {
+                assert(++turns <= 2 * (int)INBOX_CAP + 8);
+                refill();
+                uint64_t n = blood_ui_poll(h, 0, ev, caps[c]);
+                assert(n > 0 && n <= caps[c]);
+                for (uint64_t i = 0; i < n; i++) {
+                    if (ev[i].kind == EV_UP) assert(ev[i].a == seen++);
+                    else if (ev[i].kind == 91) assert(blood_ui_rearm_fd(w));
+                    else if (frame) { assert(ev[i].kind == EV_RESIZE); got++; }
+                    else { assert(ev[i].kind == EV_TEXT && ev[i].b == 'a' + got); got++; }
+                }
+            }
+        }
+        assert(blood_ui_unwatch_fd(w));
+        while (seen < sent) {
+            uint64_t n = blood_ui_poll(h, 0, ev, caps[c]);
+            assert(n > 0);
+            for (uint64_t i = 0; i < n; i++) assert(ev[i].kind == EV_UP && ev[i].a == seen++);
+        }
+        assert(!blood_ui_poll(h, 0, ev, 256));
+
+        // A producer fills its queue while the poll is blocked, just before two texts dispatch.
+        struct wl_callback *cb[2];
+        for (int i = 0; i < 2; i++) {
+            cb[i] = wl_display_sync(s.wl_dpy);
+            assert(cb[i] && wl_callback_add_listener(cb[i], &text_l, NULL) == 0);
+        }
+        int32_t before = sent, text = 0;
+        atomic_store(&flood_next, true);
+        pthread_t thread;
+        assert(pthread_create(&thread, NULL, type_two, cb) == 0);
+        uint64_t n = blood_ui_poll(h, 2000, ev, caps[c]);
+        pthread_join(thread, NULL);
+        assert(n > 0 && sent - before == (int32_t)INBOX_CAP - 1);
+        for (; n > 0; n = blood_ui_poll(h, 0, ev, caps[c])) {
+            for (uint64_t i = 0; i < n; i++) {
+                if (ev[i].kind == EV_UP) assert(ev[i].a == seen++);
+                else assert(ev[i].kind == EV_TEXT && ev[i].b == 'a' + text++);
+            }
+        }
+        assert(text == 2 && seen == sent);
+    }
+
+    // A quit posted behind a full queue still precedes newer input.
+    refill();
+    assert(blood_ui_post_event(h, EV_QUIT, 0, 0, 0));
+    send_text('a');
+    assert(blood_ui_poll(h, 0, ev, 256) == 256 && ev[254].kind == EV_UP && ev[255].kind == EV_QUIT);
+    assert(blood_ui_poll(h, 0, ev, 256) == 1 && ev[0].kind == EV_TEXT);
+
+    // A quit posted behind a full queue survives adoption. The previous owner's posts do not.
+    refill();
+    assert(blood_ui_post_event(h, EV_QUIT, UI_QUIT_APP, 0, 0) && blood_ui_adopt(h) == h);
+    assert(blood_ui_poll(h, 0, ev, 256) == 3 && ev[0].kind == EV_QUIT && ev[0].mods == UI_QUIT_APP);
+    assert(ev[1].kind == EV_RESIZE && ev[2].kind == EV_BLUR && !blood_ui_poll(h, 0, ev, 256));
+
+    assert(ui_host_table_release(&g_shells, h, NULL) == &s);
+    wl_display_disconnect(s.wl_dpy);
+    close(sv[1]);
+    close(p[0]);
+    close(p[1]);
     close(s.wake_fds[0]);
     close(s.wake_fds[1]);
     pthread_mutex_destroy(&s.mu);
@@ -2274,6 +2449,9 @@ static bool push_locked(LinuxShell *s, HostEvent ev) {
     s->inbox[s->tail] = ev;
     s->tail = next;
     return true;
+}
+static void drop_posts_locked(LinuxShell *s) {
+    if (g_shell_locked == 0 || g_a11y_locked == 0 || s->head != s->tail || g_flush_calls != 0) g_bad_order = 1;
 }
 static bool flush_quit_locked(LinuxShell *s) {
     if (g_shell_locked == 0 || g_a11y_locked == 0) g_bad_order = 1;

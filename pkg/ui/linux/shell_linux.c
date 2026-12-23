@@ -155,17 +155,13 @@ UI_LINUX_INTERNAL uint64_t mono_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
 }
 
-static bool push_core_locked(LinuxShell *s, HostEvent ev) {
-    if (s->head != s->tail) {
-        uint32_t last = (s->tail + INBOX_CAP - 1u) % INBOX_CAP;
-        HostEvent *prev = &s->inbox[last];
+static bool push_ring_locked(HostEvent *ring, uint32_t head, uint32_t *tail, HostEvent ev) {
+    if (head != *tail) {
+        HostEvent *prev = &ring[(*tail + INBOX_CAP - 1u) % INBOX_CAP];
         if (ev.kind == EV_RESIZE && prev->kind == EV_RESIZE && prev->mods == ev.mods) {
             prev->a = ev.a;
             prev->b = ev.b;
             prev->t_ns = ev.t_ns;
-#if UI_LINUX_HAS_SHELL
-            if (ev.mods == 0u) linux_clear_resize_synthetic(s);
-#endif
             return true;
         }
         if (ev.kind == EV_MOVE && prev->kind == EV_MOVE && prev->mods == ev.mods) {
@@ -180,15 +176,20 @@ static bool push_core_locked(LinuxShell *s, HostEvent ev) {
             return true;
         }
     }
-    uint32_t next = (s->tail + 1u) % INBOX_CAP;
-    if (next == s->head) {
+    uint32_t next = (*tail + 1u) % INBOX_CAP;
+    if (next == head) {
         if (ev.kind == EV_QUIT) return false;
         if (!ui_inbox_is_never_drop(ev.kind)) return false;
-        if (!ui_inbox_evict_one(s->inbox, INBOX_CAP, s->head, &s->tail)) return false;
-        next = (s->tail + 1u) % INBOX_CAP;
+        if (!ui_inbox_evict_one(ring, INBOX_CAP, head, tail)) return false;
+        next = (*tail + 1u) % INBOX_CAP;
     }
-    s->inbox[s->tail] = ev;
-    s->tail = next;
+    ring[*tail] = ev;
+    *tail = next;
+    return true;
+}
+
+static bool push_core_locked(LinuxShell *s, HostEvent ev) {
+    if (!push_ring_locked(s->inbox, s->head, &s->tail, ev)) return false;
 #if UI_LINUX_HAS_SHELL
     if (ev.kind == EV_RESIZE && ev.mods == 0u) linux_clear_resize_synthetic(s);
 #endif
@@ -213,6 +214,57 @@ static bool flush_quit_locked(LinuxShell *s) {
         return true;
     }
     return false;
+}
+
+static bool repaint_ready_locked(const LinuxShell *s) {
+    return s->repaint_pending && !atomic_load_explicit(&s->dead, memory_order_acquire)
+        && ui_shell_core_is_visible(&s->core) && s->w_pt > 0u && s->h_pt > 0u;
+}
+
+// With no shell event waiting, every queued post is older than the next one to arrive.
+// Runs on posting threads too, so it reads only what s->mu guards.
+static void sync_post_lead_locked(LinuxShell *s) {
+    if (s->head != s->tail || s->repaint_pending) return;
+    LinuxPosts *p = &s->posts;
+    p->lead = (p->tail + INBOX_CAP - p->head) % INBOX_CAP + (p->quit_pending ? 1u : 0u);
+}
+
+// A quit latches only while the ring is full, so the next pop always has room to queue it.
+static bool post_locked(LinuxShell *s, HostEvent ev) {
+    LinuxPosts *p = &s->posts;
+    if ((ev.kind == EV_QUIT && p->quit_pending) || !push_ring_locked(p->ring, p->head, &p->tail, ev)) {
+        if (ev.kind != EV_QUIT) return false;
+        ui_inbox_latch_quit(&p->quit_pending, &p->quit_pending_mods, &p->quit_pending_ns, ev.mods, ev.t_ns);
+    } else if (ev.kind == EV_RESIZE && ev.mods == 0u) {
+        linux_clear_resize_synthetic(s);
+    }
+    sync_post_lead_locked(s);
+    return true;
+}
+
+static HostEvent pop_post_locked(LinuxShell *s) {
+    LinuxPosts *p = &s->posts;
+    HostEvent ev = p->ring[p->head];
+    p->head = (p->head + 1u) % INBOX_CAP;
+    if (p->lead > 0u) p->lead--;
+    if (p->quit_pending) {
+        (void)push_ring_locked(p->ring, p->head, &p->tail, (HostEvent){
+            .kind = EV_QUIT, .mods = p->quit_pending_mods, .t_ns = p->quit_pending_ns });
+        p->quit_pending = false;
+    }
+    return ev;
+}
+
+// Adoption drops the previous owner's posts, but never a quit.
+static void drop_posts_locked(LinuxShell *s) {
+    LinuxPosts *p = &s->posts;
+    while (p->head != p->tail) {
+        HostEvent ev = pop_post_locked(s);
+        if (ev.kind == EV_QUIT) {
+            ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, ev.mods, ev.t_ns);
+        }
+    }
+    p->lead = 0u;
 }
 
 static void push(LinuxShell *s, HostEvent ev) {
@@ -945,15 +997,27 @@ static inline uint64_t linux_finish_drain_repaint(
     return written;
 }
 
+// Posts older than the first waiting shell event (or repaint) go before it. After that the
+// two queues take turns, so neither a busy producer nor a busy compositor starves the other.
 static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
     uint64_t written = 0;
     pthread_mutex_lock(&s->mu);
     (void)flush_quit_locked(s);
-    while (s->head != s->tail && written < ev_cap) {
-        HostEvent popped = s->inbox[s->head];
+    while (written < ev_cap) {
+        bool shell_event = s->head != s->tail;
+        bool post = s->posts.head != s->posts.tail;
+        HostEvent popped;
+        if (post && (s->posts.lead > 0u || !(shell_event || repaint_ready_locked(s)))) {
+            popped = pop_post_locked(s);
+        } else if (shell_event) {
+            popped = s->inbox[s->head];
+            s->head = (s->head + 1u) % INBOX_CAP;
+            s->posts.lead = 1u;
+        } else {
+            break;
+        }
         if (popped.kind == EV_RESIZE && popped.mods == 0u) linux_clear_resize_synthetic(s);
         ev_buf[written++] = popped;
-        s->head = (s->head + 1u) % INBOX_CAP;
     }
     written = ui_inbox_finish_drain_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, s->head, s->tail, ev_buf, written, ev_cap);
     if (s->quit_pending) (void)flush_quit_locked(s);
@@ -966,6 +1030,7 @@ static uint64_t drain_inbox(LinuxShell *s, HostEvent *ev_buf, uint64_t ev_cap) {
             ev_buf, written, ev_cap, mono_ns()
         );
     }
+    sync_post_lead_locked(s);
     pthread_mutex_unlock(&s->mu);
     return written;
 }
@@ -987,7 +1052,7 @@ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int
     HostEvent ev = { .kind = (uint32_t)kind, .mods = (uint32_t)mods, .a = (int32_t)a, .b = (int32_t)b, .t_ns = mono_ns() };
     pthread_mutex_lock(&s->mu);
     s->custom_headless = true;
-    bool ok = push_locked(s, ev);
+    bool ok = post_locked(s, ev);
     pthread_mutex_unlock(&s->mu);
     if (ok) signal_wake(s);
     return ok ? 1u : 0u;
@@ -999,7 +1064,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     if (s->kind == UI_SURFACE_HEADLESS) {
         pthread_mutex_lock(&s->mu);
         bool custom = s->custom_headless;
-        bool empty = s->head == s->tail && !s->quit_pending;
+        bool empty = s->head == s->tail && !s->quit_pending && s->posts.head == s->posts.tail;
         pthread_mutex_unlock(&s->mu);
         if (!custom) return headless_next_event(s, ev_buf);
         if (ui_shell_core_is_closing(&s->core)) return 0;
@@ -1016,21 +1081,14 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     uint64_t now = mono_ns();
     pthread_mutex_lock(&s->mu);
     bool is_dead = atomic_load_explicit(&s->dead, memory_order_acquire);
-    bool repaint_ready = s->repaint_pending && !is_dead && ui_shell_core_is_visible(&s->core) && s->w_pt > 0u && s->h_pt > 0u;
-    bool empty = s->head == s->tail && !s->quit_pending && !repaint_ready;
+    bool inbox_empty = s->head == s->tail && !s->quit_pending;
+    bool empty = inbox_empty && s->posts.head == s->posts.tail && !repaint_ready_locked(s);
     bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead);
     pthread_mutex_unlock(&s->mu);
     if (drive_ticks && s->next_tick_ns == 0uLL) s->next_tick_ns = now;
-    // One compositor read can carry many events, and a full inbox drops them. Hand over
-    // queued input first, and leave the compositor alone until the inbox is empty.
-    uint64_t written = 0;
-    bool read_wayland = s->kind == UI_SURFACE_WAYLAND && empty;
-    if (s->kind == UI_SURFACE_WAYLAND && !empty) {
-        written = drain_events(s, host, ev_buf, ev_cap);
-        pthread_mutex_lock(&s->mu);
-        read_wayland = s->head == s->tail && !s->quit_pending;
-        pthread_mutex_unlock(&s->mu);
-    }
+    // One compositor read can carry many events, so read only into an empty inbox. Posts have
+    // their own queue: they can neither delay this read nor take the room its events need.
+    bool read_wayland = s->kind == UI_SURFACE_WAYLAND && inbox_empty;
     if ((empty || read_wayland) && !ui_shell_core_is_closing(&s->core)) {
         int timeout = !empty ? 0 : (wait_ms > 2000u ? 2000 : (int)wait_ms);
         if (drive_ticks) {
@@ -1061,7 +1119,8 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         }
     }
     now = mono_ns();
-    if (s->rep_active && now >= s->rep_next_ns) {
+    // A repeat queued behind waiting input could keep the inbox from emptying, hiding the key's release.
+    if (s->rep_active && inbox_empty && now >= s->rep_next_ns) {
         if (s->rep_rate <= 0) {
             s->rep_active = false;
         } else {
@@ -1073,8 +1132,7 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
         push(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
         s->next_tick_ns = now + TICK_NS;
     }
-    if (written < ev_cap) written += drain_events(s, host, ev_buf + written, ev_cap - written);
-    return written;
+    return drain_events(s, host, ev_buf, ev_cap);
 }
 
 // Lower `IconRun` entries into centered `TextRun`s (face 0) reusing per-shell scratch buffers.
@@ -1912,6 +1970,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
         ui_inbox_latch_quit(&s->quit_pending, &s->quit_pending_mods, &s->quit_pending_ns, saved_mods, saved_ns);
     }
     s->tail = s->head;
+    drop_posts_locked(s);
     linux_set_resize_synthetic(host, s, false);
     (void)flush_quit_locked(s);
     uint64_t ts = mono_ns();
