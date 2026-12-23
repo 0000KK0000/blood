@@ -16,6 +16,6 @@ It prints `mean 5.0, with 1 of 3 above it`.
 | `main.blood` | An `extern service` that declares them, a slice passed as a pointer and a length, and a callback with its own context |
 | `stats.c` | The two C functions |
 
-**To use an installed library,** list its functions in `symbols` and write `libs` instead of `c_sources`, such as `libs: ["z"]` for zlib. If the linker can't find the library, set `LIBRARY_PATH` to its folder when you build (`LIB` on Windows). For a library inside your package, add its folder to `lib_dirs`.
+**To use an installed library,** list its functions in `symbols` and write `libs` instead of `c_sources`, such as `libs: ["z"]` for zlib. If the linker can't find the library on macOS or Linux, set `LIBRARY_PATH` to its folder when you build. For a library inside your package, add its folder to `lib_dirs`. A shared library also has to be found when the program runs, for example through `LD_LIBRARY_PATH` (`DYLD_LIBRARY_PATH` on macOS).
 
 `blood guide ffi` covers the rest: strings, `errno`, functions that C can call by name, and building a library for C.
