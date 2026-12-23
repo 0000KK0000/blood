@@ -2,6 +2,9 @@
 
 Task code `needs { std.tasks.Tasks }`. `main` or a test provides `std.tasks.PoolTasks` (threads) or `std.tasks.Tasks.Deterministic` (fibers; add `std.tasks.SimClock` for virtual time), and `main` leaves `Tasks` out of its `needs`.
 
+- **`Tasks.Deterministic` is for `blood test`.** A built program runs its tasks one after another, so `race` returns the first one in the list, not the fastest.
+- **WebAssembly has no threads.** Code that uses `std.tasks`, `Mutex`, `Channel` or `WaitFlag` doesn't build for it.
+
 ## Scoped tasks
 - `scope { ... }` / `scope(max_concurrency = N) { ... }` bounds children, joins on exit. A `fork` waiting for a slot may run a queued child itself.
 - `fork { expr }` -> linear `Task<T,E>`; `Task.join(move t) -> Result<T,E>`, `Task.join_ok(move t) -> T` (tasks that can't fail), `Task.cancel(move t)` (scope joins).

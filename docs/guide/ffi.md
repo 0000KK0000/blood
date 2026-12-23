@@ -2,7 +2,7 @@
 
 Declare FFI in the manifest: `extern service`, `@export`/`@c_fn` and `std.os.Libc` need `ffi: Ffi { symbols: [...] }` (exact names, or a trailing `*`). `symbols` also lists Objective-C selectors and classes (`"count"`, `"NSString"`), `"_Block_copy"` for `@objc_block`, and `"@indirect"`, which no `*` covers. With no C symbols of your own, `Ffi {}` is enough for `std.os.Libc`. An external package that uses FFI, or wraps one that does (`ui.app`), needs `Dep { allow_ffi: true }` or a root `Grant { via, allow_ffi: true }`; its callbacks go in `allow_callbacks`. With that flag on a direct dependency, `main` or a test can `provide` its service (`ui.WindowHost`) without an `ffi` field.
 
-C code to build and link goes in the `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link { ... }` with `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks` or `ld_flags`.
+C code to build and link goes in the `Ffi` fields `common`, `macos`, `linux` and `windows`, each a `Link { ... }` with `c_sources`, `include_dirs`, `c_flags`, `libs`, `lib_dirs`, `frameworks` or `ld_flags`. `ld_flags` takes `-pthread`, `-L<dir>` and `-Wl,-rpath,<dir>`, and for WebAssembly `--allow-undefined` and `--export-memory`.
 
 ## Imports: `extern service`
 
@@ -10,6 +10,7 @@ C code to build and link goes in the `Ffi` fields `common`, `macos`, `linux` and
 
 - `[T]`/`mut [T]`: `(ptr, size_t)`; `@ptr`: one pointer (flat `T`; `NULL` for `Option<[T]>`).
 - Flat `@repr(C)` structs/tagged enums: `s: S` is `const S *`, `mut s: S` `S *`, `move s: S` `S` by value (`NSRange`); `@repr(transparent)` by value unless `mut`; returns by value (also `@export`).
+- A buffer is freed after its last use, even if C still holds its address. To keep it until the block ends, write `defer keep(v)`, where `fn keep(_v: Vec<u8>) {}`.
 - `std.ffi.CStr`: NUL-terminated `const char *`; `c"..."` static; `from_str`/`from_bytes` need `std.mem.Arena`, fail `std.Malformed` on NUL.
 - `fails { std.os.Errno }`: negative result fails with errno.
 - `std.ffi.{Ptr, MutPtr}`: `from_raw`/`read`/`write`/arithmetic need `std.Unsafe` (local `ffi` only); `raw`/`null`/`is_null` don't. `CSize.from_u64`/`to_u64`.
@@ -50,8 +51,9 @@ pub struct Quad {
 
 ## WebAssembly
 
-`blood build app.main --target wasm32-wasip1 -o app.wasm` (or `wasm32-unknown-unknown --emit cdylib`, adding `--export-memory`). WASI supports `std.sys.Stdio`; other syscalls may fail. SIMD128 on (`BLOOD_CPU=-mno-simd128` off). `ld_flags`: `-pthread`, `--allow-undefined`, `--export-memory`, attached `-L<dir>`, `-Wl,-rpath,<dir>`. Other: `BLOOD_WASM_LD` script (`exec .../wasm-ld "$@"`); edit script to relink.
+`blood build app.main --target wasm32-wasip1 -o app.wasm` (or `wasm32-unknown-unknown --emit cdylib`, adding `--export-memory`). WASI supports `std.sys.Stdio`; other syscalls may fail. SIMD128 on (`BLOOD_CPU=-mno-simd128` off). For other linker flags, use a `BLOOD_WASM_LD` script (`exec .../wasm-ld "$@"`); edit the script to relink.
 
+- No threads: code that uses `std.tasks`, `Mutex`, `Channel` or `WaitFlag` doesn't build (the error names `pthread_self`), and `wasm-ld` refuses `-pthread`.
 - Imports: `extern service` + `ffi.symbols`; Wasm `common: Link { ld_flags: ["--allow-undefined"] }` needs its own package.
 - Buffers: `[T]`/`mut [T]` or `Option<Ptr<T>>`/`MutPtr` + `CSize`. JS: `u32` signed (`x >>> 0`), `u64` `BigInt`; rebuild views on `memory.grow`.
 - Scratch: `e.blood_alloc(n, 16) >>> 0` (0 fails), `e.blood_free(p, n)`; call `__wasm_call_ctors()` once if exported.

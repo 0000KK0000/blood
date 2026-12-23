@@ -38,6 +38,7 @@ The compiler reads every target from `TARGET_PROFILES` in
 
 ## Notes
 
+- WebAssembly has no threads. Code that uses `std.tasks`, or `Mutex`, `Channel` or `WaitFlag` from `std.sync`, doesn't build for it.
 - `staticlib` is supported only for arm64 Apple slices and Linux ELF (glibc and musl) targets; Windows, WebAssembly and Android do not build static archives.
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS and watchOS) build static archives only when linking (`--emit staticlib`); `--emit ir` also works.
 - `dylib` is a hot-reload image paired with a native host built with `--export-rt`.

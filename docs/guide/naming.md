@@ -1,6 +1,7 @@
 # Naming (The Blood Lexicon)
 
-One meaning, one word. One word, one promise.
+Each word in a name means the same thing everywhere in Blood, so the name tells you
+what a call does.
 
 Start with `["Ada", "Bo", "Cam", "Dee"]` and remove Bo at `i = 1`. This keeps the
 rest in order:
@@ -19,10 +20,12 @@ Now you have Ada, Dee, Cam. Both calls return Bo. `remove` shifts every later
 name up one place, and `swap_remove` fills the gap with the last name. The longer
 name tells a reviewer you gave up ordering to avoid the shift.
 
-## Core laws and casing
+## What goes in a name
 
-The path is the first word. Write `csv.parse_row`, `sql.Error`, and `noise.Basis`.
-The verb predicts ownership. Put failures in `fails` and services in `needs`.
+You always write a name with its package in front, like `csv.parse_row`, `sql.Error` or
+`noise.Basis`, so don't repeat the package in the name itself (`csv.parse_csv_row`).
+The verb says who owns the value afterwards, as the next section explains. Leave out how
+a function can fail and what it uses, because its `fails` and `needs` say so already.
 
 Use snake_case for files, functions, and fields, UpperCamel for types and
 variants, kebab-case for app folders and app package names, and `*_tests.blood`

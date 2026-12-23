@@ -12,7 +12,7 @@ What Blood picks when you don't say, what each choice costs, and how to change i
 | [CPU](#cpu) | AVX2 on x86-64, Apple M1 on a Mac | The program won't start on older CPUs | `BLOOD_CPU=generic` |
 | [macOS version](#macos-version) | 15.0 or newer | The program won't start on older systems | `MACOSX_DEPLOYMENT_TARGET=14.0` |
 | [Budgets](#budgets) | Compile-time code stops at 50 million steps or 1 million allocations | A long computation is refused | `@budget` |
-| [What a package may do](#what-a-package-may-do) | A package you fetch gets no access and can't call C | You grant access by hand | `Dep { caps, allow_ffi }`, `Grant` |
+| [What a package may do](#what-a-package-may-do) | A fetched package that needs more than you grant is refused | You grant access by hand | `Dep { caps, allow_ffi }`, `Grant` |
 | [TLS](#tls) | TLS 1.3 only | No check for revoked certificates | Don't use it in production |
 | [Standard library](#the-prebuilt-standard-library) | A compiled copy ships with `blood` | None: it saves building `std` in each project | `BLOOD_STD_STORE` |
 
@@ -100,12 +100,14 @@ not on the function.
 
 ## What a package may do
 
-Your own package may do what its `needs {}` say. `caps` in `package.blood` narrows that (`caps: []`
-allows nothing), and `test_caps` adds access for tests. Other packages in your workspace work the same way.
+Your own package may do what its `needs {}` say. `caps` in `package.blood` limits what its code can
+`provide` and what its `main` can need, and `test_caps` adds access for tests. Other packages in your
+workspace work the same way, but callers can pass in more: a function with `needs { std.sys.Env }`
+works even with `caps: []`.
 
-A package you fetch gets nothing until you grant it:
+Blood refuses a fetched package that needs more than you grant:
 
-- **Direct dependency:** `Dep { caps: [...] }` is all it gets. Its own manifest can only ask for less.
+- **Direct dependency:** `Dep { caps: [...] }` lists what it may need. Its own manifest can only ask for less.
 - **Dependency of a dependency:** if it asks for access, the root manifest needs a `Grant` that names the
   chain, such as `Grant { via: ["http", "tls"], caps: [.Fs] }`. Only the root's grants count. A new chain or a wider
   request needs a new grant.
