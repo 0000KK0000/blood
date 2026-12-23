@@ -29,7 +29,7 @@ blood pkg add sql
 blood pkg add sql.sqlite
 ```
 
-Use `sql.pg` instead of `sql.sqlite` for PostgreSQL. These packages ask for capabilities such as the clock and file access, so each command changes nothing at first and prints the `Dep` and `Grant` lines they need. Paste those lines into `package.blood`, then run `blood pkg lock`. [Packages](../../docs/guide/packages.md) explains capabilities and grants.
+Use `sql.pg` instead of `sql.sqlite` for PostgreSQL. These packages ask for capabilities such as the clock and file access, so each command changes nothing at first and prints the `Dep` and `Grant` lines they need. Paste the first command's lines into `package.blood` (in a workspace, `grants` go in `workspace.blood`), run the second and paste its lines too, then run `blood pkg lock`. [Packages](../../docs/guide/packages.md) explains capabilities and grants.
 
 ## Pick a database
 
