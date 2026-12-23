@@ -1,0 +1,586 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// HTTP adapter helpers for `pkg/auth` signed double-submit CSRF tokens and `Sec-Fetch-Site`
+/// Fetch Metadata checks over `http.Request` and `http.Cookie`. Zero `unsafe`, zero FFI, and no
+/// `http.internal.*` imports.
+///
+/// Tests: `csrf_tests.blood`.
+namespace auth.http;
+
+/// Maximum `application/x-www-form-urlencoded` request body size (64 KiB) scanned by
+/// [[verify_csrf_request]] when extracting `form_field`.
+priv const CSRF_MAX_FORM_BODY_BYTES: u64 = 65_536u64
+
+/// Configuration for [[verify_csrf_request]].
+@derive(std.Eq, std.Show)
+pub struct CsrfRequestOptions {
+    /// Cookie name carrying the signed CSRF token (default: `"__Host-csrf"`).
+    /// Must be a non-empty RFC 6265 token.
+    pub cookie_name: str = "__Host-csrf"
+    /// Request header name carrying the submitted CSRF token (default: `"X-CSRF-Token"`).
+    /// Must be a non-empty RFC 9110 header-name token.
+    pub header_name: str = "X-CSRF-Token"
+    /// Optional `application/x-www-form-urlencoded` form field name carrying the submitted CSRF
+    /// token (default: `.Some("_csrf")`). When `Some`, must be non-empty.
+    pub form_field: Option<str> = .Some("_csrf")
+    /// Optional `Sec-Fetch-Site` Fetch Metadata defense-in-depth policy run before checking the
+    /// double-submit token (default: `.Some(auth.FetchMetadataPolicy {})`).
+    pub fetch_metadata: Option<auth.FetchMetadataPolicy> = .Some(auth.FetchMetadataPolicy {})
+}
+
+/// Formats `token` as a `Set-Cookie` header value named `name` with `options`.
+///
+/// Validates that `name` is a non-empty RFC 6265 token, enforces RFC 6265bis case-insensitive
+/// cookie-prefix rules (`__Host-` requires `options.secure && options.path == "/"`; `__Secure-`
+/// requires `options.secure`; `http.CookieOptions` never emits a `Domain` attribute), rejects
+/// `SameSite.None` without `secure`, and delegates serialization to `http.Cookie.format`.
+/// Fails [[auth.CsrfError.InvalidToken]] on any violation.
+pub fn csrf_cookie(
+    name: str,
+    token: auth.CsrfToken,
+    options: http.CookieOptions = http.CookieOptions {},
+) -> str fails { auth.CsrfError } {
+    let nb: [u8] = name
+    if !csrf_is_valid_token_name(nb) {
+        fail .InvalidToken
+    }
+    if csrf_starts_with_ci(nb, "__Host-") {
+        if !options.secure || options.path != "/" {
+            fail .InvalidToken
+        }
+    } else if csrf_starts_with_ci(nb, "__Secure-") {
+        if !options.secure {
+            fail .InvalidToken
+        }
+    }
+    if options.same_site is http.SameSite.None && !options.secure {
+        fail .InvalidToken
+    }
+    let tok_view: view str = token.expose()
+    if tok_view.len() != auth.CSRF_TOKEN_LEN {
+        fail .InvalidToken
+    }
+    match http.Cookie.format(name, tok_view, options) {
+        .Some(formatted) => formatted,
+        .None => fail .InvalidToken,
+    }
+}
+
+/// Validates `req`'s Fetch Metadata headers against `policy`.
+///
+/// Safe HTTP methods (`GET`, `HEAD`, `OPTIONS`, `TRACE` per RFC 9110 §9.2.1) pass immediately.
+/// Unsafe methods scan all header lines in `req.head.headers`, fail closed with
+/// [[auth.CsrfError.CrossSiteForbidden]] if the header span is out of bounds or malformed, if any
+/// of `Sec-Fetch-Site`, `Sec-Fetch-Mode`, or `Sec-Fetch-Dest` appears more than once, or if
+/// `Sec-Fetch-Site` is not valid UTF-8, and otherwise delegate to `auth.check_fetch_metadata`.
+pub fn check_request_fetch_metadata(
+    req: http.Request,
+    policy: auth.FetchMetadataPolicy = auth.FetchMetadataPolicy {},
+) fails { auth.CsrfError } {
+    let method: str = http.method_name(req.method())
+    if auth.is_safe_method(method) {
+        return
+    }
+    let raw: [u8] = req.rx.view_of()
+    let (start, end): (u64, u64) = match csrf_span_bounds(raw, req.head.headers) {
+        .Some(bounds) => bounds,
+        .None => fail .CrossSiteForbidden,
+    }
+    let site_count: u64 = 0u64
+    let mode_count: u64 = 0u64
+    let dest_count: u64 = 0u64
+    let site_val: Option<str> = .None
+    let pos: u64 = start
+    while pos < end {
+        let .Some(line) = csrf_next_header_line(raw, pos, end) else {
+            fail .CrossSiteForbidden
+        }
+        let name: [u8] = raw[line.name_start..line.name_end]
+        let val: [u8] = raw[line.val_start..line.val_end]
+        if csrf_eq_ci(name, "Sec-Fetch-Site") {
+            site_count += 1u64
+            if site_count > 1u64 { fail .CrossSiteForbidden }
+            let .Ok(decoded) = try std.text.from_utf8_slice(val) else {
+                fail .CrossSiteForbidden
+            }
+            site_val = .Some(move decoded)
+        } else if csrf_eq_ci(name, "Sec-Fetch-Mode") {
+            mode_count += 1u64
+            if mode_count > 1u64 { fail .CrossSiteForbidden }
+        } else if csrf_eq_ci(name, "Sec-Fetch-Dest") {
+            dest_count += 1u64
+            if dest_count > 1u64 { fail .CrossSiteForbidden }
+        }
+        pos = line.next_pos
+    }
+    auth.check_fetch_metadata(method, site_val, policy)?
+}
+
+/// Verifies `req`'s CSRF token using `keys` and optional `session_id` binding.
+///
+/// Always enforces token verification when called (fail-closed); invoke only on state-changing
+/// routes or skip safe methods via `auth.is_safe_method(http.method_name(req.method()))`.
+///
+/// 1. Validates `options.cookie_name`, `options.header_name`, and non-empty `options.form_field`.
+/// 2. If `options.fetch_metadata` is `Some(policy)`, runs [[check_request_fetch_metadata]].
+/// 3. Scans **all** `Cookie` header lines; fails [[auth.CsrfError.InvalidToken]] if
+///    `options.cookie_name` appears more than once (within one header or across headers), and
+///    [[auth.CsrfError.MissingCookie]] if absent.
+/// 4. Extracts the submitted token from `options.header_name` (failing `InvalidToken` if
+///    duplicated or empty) and, when `options.form_field` is `Some(field)` and `Content-Type` is
+///    `application/x-www-form-urlencoded` (omitted or UTF-8/US-ASCII `charset`, single
+///    `Content-Type` header, body at most 64 KiB, strict percent-decoding, no duplicate `field`),
+///    from the form body. When **both** header and form field are present, they must match in
+///    constant time or verification fails with [[auth.CsrfError.TokenMismatch]].
+/// 5. Verifies the pair via `auth.csrf_verify` (propagating [[auth.CsrfError.KeyWiped]]).
+pub fn verify_csrf_request(
+    keys: auth.CsrfKeyRing,
+    req: http.Request,
+    session_id: Option<str> = .None,
+    options: CsrfRequestOptions = CsrfRequestOptions {},
+) fails { auth.CsrfError } {
+    let cookie_name_b: [u8] = options.cookie_name
+    let header_name_b: [u8] = options.header_name
+    if !csrf_is_valid_token_name(cookie_name_b)
+        || !csrf_is_valid_token_name(header_name_b)
+        || csrf_is_reserved_header_name(header_name_b)
+    {
+        fail .InvalidToken
+    }
+    if options.form_field is .Some(ff) {
+        if ff.is_empty() {
+            fail .InvalidToken
+        }
+    }
+    if options.fetch_metadata is .Some(policy) {
+        check_request_fetch_metadata(req, policy)?
+    }
+
+    let raw: [u8] = req.rx.view_of()
+    let (h_start, h_end): (u64, u64) = match csrf_span_bounds(raw, req.head.headers) {
+        .Some(bounds) => bounds,
+        .None => fail .InvalidToken,
+    }
+    let (b_start, b_end): (u64, u64) = match csrf_span_bounds(raw, req.body_span) {
+        .Some(bounds) => bounds,
+        .None => fail .InvalidToken,
+    }
+
+    let cookie_val: str = ""
+    let saw_cookie: bool = false
+    defer std.text.zeroize(mut cookie_val)
+
+    let header_val: str = ""
+    let saw_header: bool = false
+    defer std.text.zeroize(mut header_val)
+
+    let ct_count: u64 = 0u64
+    let ct_start: u64 = 0u64
+    let ct_end: u64 = 0u64
+
+    let pos: u64 = h_start
+    while pos < h_end {
+        let .Some(line) = csrf_next_header_line(raw, pos, h_end) else {
+            fail .InvalidToken
+        }
+        let name: [u8] = raw[line.name_start..line.name_end]
+        let val: [u8] = raw[line.val_start..line.val_end]
+        if csrf_eq_ci_bytes(name, "Cookie") {
+            csrf_scan_cookie_header(val, cookie_name_b, mut saw_cookie, mut cookie_val)?
+        } else if csrf_eq_ci_bytes(name, header_name_b) {
+            if saw_header || val.is_empty() {
+                fail .InvalidToken
+            }
+            let .Ok(decoded) = try std.text.from_utf8_slice(val) else {
+                fail .InvalidToken
+            }
+            header_val = move decoded
+            saw_header = true
+        } else if csrf_eq_ci_bytes(name, "Content-Type") {
+            ct_count += 1u64
+            ct_start = line.val_start
+            ct_end = line.val_end
+        }
+        pos = line.next_pos
+    }
+
+    if !saw_cookie {
+        fail .MissingCookie
+    }
+
+    let form_val: str = ""
+    let saw_form: bool = false
+    defer std.text.zeroize(mut form_val)
+
+    if options.form_field is .Some(field) {
+        if ct_count > 1u64 {
+            fail .InvalidToken
+        }
+        if ct_count == 1u64 && csrf_is_form_content_type(raw[ct_start..ct_end])? {
+            let body: [u8] = raw[b_start..b_end]
+            if body.len() > CSRF_MAX_FORM_BODY_BYTES {
+                fail .InvalidToken
+            }
+            csrf_extract_form_field(body, field, mut saw_form, mut form_val)?
+        }
+    }
+
+    if saw_header && saw_form {
+        if header_val.len() != form_val.len() || !std.crypto.ct_eq_fixed(header_val, form_val) {
+            fail .TokenMismatch
+        }
+    }
+
+    if !saw_header && !saw_form {
+        fail .MissingToken
+    }
+
+    let submitted: str = if saw_header { header_val.clone() } else { form_val.clone() }
+    defer std.text.zeroize(mut submitted)
+
+    let ok: bool = auth.csrf_verify(keys, cookie_val, submitted, session_id)?
+    if !ok {
+        if cookie_val.len() != auth.CSRF_TOKEN_LEN || submitted.len() != auth.CSRF_TOKEN_LEN {
+            fail .InvalidToken
+        }
+        if !std.crypto.ct_eq_fixed(cookie_val, submitted) {
+            fail .TokenMismatch
+        }
+        fail .InvalidToken
+    }
+}
+
+@derive(Copy)
+priv struct CsrfHeaderLine {
+    priv name_start: u64
+    priv name_end: u64
+    priv val_start: u64
+    priv val_end: u64
+    priv next_pos: u64
+}
+
+priv fn csrf_span_bounds(raw: [u8], span: std.bytes.Span) -> Option<(u64, u64)> {
+    let start: u64 = span.off.to_u64()
+    let len: u64 = span.len.to_u64()
+    if start > raw.len() || len > raw.len() - start {
+        return .None
+    }
+    .Some((start, start + len))
+}
+
+priv fn csrf_is_valid_token_name(bytes: [u8]) -> bool {
+    !bytes.is_empty() && http.token_end(bytes, 0u64, bytes.len()) == bytes.len()
+}
+
+priv fn csrf_is_reserved_header_name(bytes: [u8]) -> bool {
+    csrf_eq_ci(bytes, "Cookie")
+        || csrf_eq_ci(bytes, "Set-Cookie")
+        || csrf_eq_ci(bytes, "Content-Type")
+        || csrf_eq_ci(bytes, "Sec-Fetch-Site")
+        || csrf_eq_ci(bytes, "Sec-Fetch-Mode")
+        || csrf_eq_ci(bytes, "Sec-Fetch-Dest")
+}
+
+priv fn csrf_is_ows(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn csrf_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn csrf_eq_ci_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if csrf_ascii_lower(a[i]) != csrf_ascii_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn csrf_eq_ci(a: [u8], lit: str) -> bool {
+    csrf_eq_ci_bytes(a, lit)
+}
+
+priv fn csrf_starts_with_ci(bytes: [u8], prefix: str) -> bool {
+    let pb: [u8] = prefix
+    if bytes.len() < pb.len() { return false }
+    for i in 0u64..pb.len() {
+        if csrf_ascii_lower(bytes[i]) != csrf_ascii_lower(pb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses one CRLF-terminated header line from `raw[pos..end]`, failing closed on missing CRLF,
+/// bare LF/CR/NUL, missing colon, or invalid header-name token bytes.
+priv fn csrf_next_header_line(raw: [u8], pos: u64, end: u64) -> Option<CsrfHeaderLine> {
+    let i: u64 = pos
+    let colon: u64 = end
+    let cr: u64 = end
+    while i < end {
+        let b: u8 = raw[i]
+        if b == 13u8 {
+            if i + 1u64 >= end || raw[i + 1u64] != 10u8 {
+                return .None
+            }
+            cr = i
+            break
+        }
+        if (b < 32u8 && b != 9u8) || b == 127u8 {
+            return .None
+        }
+        if b == 58u8 && colon == end {
+            colon = i
+        }
+        i += 1u64
+    }
+    if cr == end || colon == end || colon == pos {
+        return .None
+    }
+    if http.token_end(raw, pos, colon) != colon {
+        return .None
+    }
+    let v0: u64 = colon + 1u64
+    let v1: u64 = cr
+    while v0 < v1 && csrf_is_ows(raw[v0]) { v0 += 1u64 }
+    while v1 > v0 && csrf_is_ows(raw[v1 - 1u64]) { v1 -= 1u64 }
+    .Some(CsrfHeaderLine {
+        name_start: pos,
+        name_end: colon,
+        val_start: v0,
+        val_end: v1,
+        next_pos: cr + 2u64,
+    })
+}
+
+/// Scans one `Cookie` header value (`;` delimited) for exact case-sensitive `cookie_name`.
+/// Fails `InvalidToken` if `cookie_name` is encountered more than once (including across earlier
+/// headers tracked by `saw_cookie`) or has an invalid UTF-8 value.
+priv fn csrf_scan_cookie_header(
+    val: [u8],
+    cookie_name: [u8],
+    mut saw_cookie: bool,
+    mut cookie_val: str,
+) fails { auth.CsrfError } {
+    let n: u64 = val.len()
+    let at: u64 = 0u64
+    while at < n {
+        let semi: u64 = at
+        while semi < n && val[semi] != 59u8 { semi += 1u64 }
+        let eq: u64 = at
+        while eq < semi && val[eq] != 61u8 { eq += 1u64 }
+        if eq < semi {
+            let k0: u64 = at
+            let k1: u64 = eq
+            while k0 < k1 && csrf_is_ows(val[k0]) { k0 += 1u64 }
+            while k1 > k0 && csrf_is_ows(val[k1 - 1u64]) { k1 -= 1u64 }
+            if k1 - k0 == cookie_name.len() && std.bytes.eq(val[k0..k1], cookie_name) {
+                if saw_cookie {
+                    fail .InvalidToken
+                }
+                let v0: u64 = eq + 1u64
+                let v1: u64 = semi
+                while v0 < v1 && csrf_is_ows(val[v0]) { v0 += 1u64 }
+                while v1 > v0 && csrf_is_ows(val[v1 - 1u64]) { v1 -= 1u64 }
+                if v1 - v0 >= 2u64 && val[v0] == 34u8 && val[v1 - 1u64] == 34u8 {
+                    v0 += 1u64
+                    v1 -= 1u64
+                }
+                let .Ok(decoded) = try std.text.from_utf8_slice(val[v0..v1]) else {
+                    fail .InvalidToken
+                }
+                cookie_val = move decoded
+                saw_cookie = true
+            }
+        }
+        if semi >= n { break }
+        at = semi + 1u64
+    }
+}
+
+priv fn csrf_eq_ci_unescaped(raw: [u8], is_quoted: bool, lit: str) -> bool {
+    let lb: [u8] = lit
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if is_quoted && b == 92u8 {
+            if i + 1u64 >= raw.len() { return false }
+            b = raw[i + 1u64]
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+        if j >= lb.len() || csrf_ascii_lower(b) != csrf_ascii_lower(lb[j]) {
+            return false
+        }
+        j += 1u64
+    }
+    j == lb.len()
+}
+
+/// Returns `true` if `raw` has media type `application/x-www-form-urlencoded` (ASCII
+/// case-insensitive). Strictly enforces RFC 9110 §5.6.6 parameter syntax on a matching media type
+/// (rejecting bare/empty parameters, whitespace around `=`, trailing garbage after quoted or token
+/// values, unterminated quoted strings, and duplicate `charset` parameters). If a `charset`
+/// parameter is present, it must decode (including quoted-pair escapes) to `utf-8` or `us-ascii`,
+/// otherwise fails `InvalidToken` to prevent charset-confusion smuggling.
+priv fn csrf_is_form_content_type(raw: [u8]) -> bool fails { auth.CsrfError } {
+    let n: u64 = raw.len()
+    let semi: u64 = 0u64
+    while semi < n && raw[semi] != 59u8 { semi += 1u64 }
+    let m0: u64 = 0u64
+    let m1: u64 = semi
+    while m0 < m1 && csrf_is_ows(raw[m0]) { m0 += 1u64 }
+    while m1 > m0 && csrf_is_ows(raw[m1 - 1u64]) { m1 -= 1u64 }
+    if !csrf_eq_ci(raw[m0..m1], "application/x-www-form-urlencoded") {
+        return false
+    }
+    let saw_charset: bool = false
+    let at: u64 = semi
+    while at < n {
+        // Consume ';'.
+        at += 1u64
+        while at < n && csrf_is_ows(raw[at]) { at += 1u64 }
+        if at >= n { fail .InvalidToken }
+        let p_start: u64 = at
+        let p_name_end: u64 = http.token_end(raw, p_start, n)
+        if p_name_end == p_start || p_name_end >= n || raw[p_name_end] != 61u8 {
+            fail .InvalidToken
+        }
+        let v_at: u64 = p_name_end + 1u64
+        let v_start: u64 = v_at
+        let v_end: u64 = v_at
+        let is_quoted: bool = false
+        if v_at < n && raw[v_at] == 34u8 {
+            is_quoted = true
+            v_at += 1u64
+            v_start = v_at
+            while v_at < n && raw[v_at] != 34u8 {
+                if raw[v_at] == 92u8 {
+                    if v_at + 1u64 >= n { fail .InvalidToken }
+                    v_at += 2u64
+                } else {
+                    v_at += 1u64
+                }
+            }
+            if v_at >= n { fail .InvalidToken }
+            v_end = v_at
+            v_at += 1u64
+        } else {
+            v_end = http.token_end(raw, v_at, n)
+            if v_end == v_at { fail .InvalidToken }
+            v_at = v_end
+        }
+        while v_at < n && csrf_is_ows(raw[v_at]) { v_at += 1u64 }
+        if v_at < n && raw[v_at] != 59u8 { fail .InvalidToken }
+        if csrf_eq_ci(raw[p_start..p_name_end], "charset") {
+            if saw_charset { fail .InvalidToken }
+            saw_charset = true
+            let cs: [u8] = raw[v_start..v_end]
+            if !csrf_eq_ci_unescaped(cs, is_quoted, "utf-8")
+                && !csrf_eq_ci_unescaped(cs, is_quoted, "us-ascii")
+            {
+                fail .InvalidToken
+            }
+        }
+        at = v_at
+    }
+    true
+}
+
+priv fn csrf_hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+/// Strictly decodes an `application/x-www-form-urlencoded` component (`+` -> space, `%XX` -> byte)
+/// and verifies the result is valid UTF-8. Preallocates exact `src.len()` capacity (decoding never
+/// expands length, so no growth reallocation can occur) and wipes the buffer in `defer`. Rejects
+/// malformed `%` escapes and invalid UTF-8 sequences.
+priv fn csrf_form_decode_strict(src: [u8]) -> Option<str> {
+    let n: u64 = src.len()
+    let scratch: Vec<u8> = Vec.with_capacity_u8(n)
+    defer std.crypto.Wipe.wipe_in_place(mut scratch)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        if b == 43u8 {
+            scratch.push(32u8)
+            i += 1u64
+        } else if b == 37u8 {
+            if i + 2u64 >= n { return .None }
+            let .Some(hi) = csrf_hex_val(src[i + 1u64]) else { return .None }
+            let .Some(lo) = csrf_hex_val(src[i + 2u64]) else { return .None }
+            scratch.push((hi << 4u8) | lo)
+            i += 3u64
+        } else {
+            scratch.push(b)
+            i += 1u64
+        }
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(scratch.view_of()) else {
+        return .None
+    }
+    .Some(move text)
+}
+
+/// Extracts `field` from a bounded `application/x-www-form-urlencoded` body.
+/// Strictly decodes every key (so percent-encoded duplicates like `%5Fcsrf` cannot hide beside
+/// `_csrf`) and fails `InvalidToken` on malformed escapes, duplicate `field`, or an empty value.
+priv fn csrf_extract_form_field(
+    body: [u8],
+    field: str,
+    mut saw_form: bool,
+    mut form_val: str,
+) fails { auth.CsrfError } {
+    let field_b: [u8] = field
+    let n: u64 = body.len()
+    let at: u64 = 0u64
+    while at < n {
+        let amp: u64 = at
+        while amp < n && body[amp] != 38u8 { amp += 1u64 }
+        if amp > at {
+            let eq: u64 = at
+            while eq < amp && body[eq] != 61u8 { eq += 1u64 }
+            let raw_key: [u8] = body[at..eq]
+            let key_matched: bool = false
+            if raw_key.find_byte_opt(37u8) is .None && raw_key.find_byte_opt(43u8) is .None {
+                if (try std.bytes.validate_utf8(raw_key)) is .Err(_) {
+                    fail .InvalidToken
+                }
+                key_matched = raw_key.len() == field_b.len() && std.bytes.eq(raw_key, field_b)
+            } else {
+                let .Some(decoded_key) = csrf_form_decode_strict(raw_key) else {
+                    fail .InvalidToken
+                }
+                defer std.text.zeroize(mut decoded_key)
+                let dk_b: [u8] = decoded_key
+                key_matched = dk_b.len() == field_b.len() && std.bytes.eq(dk_b, field_b)
+            }
+            if key_matched {
+                if saw_form || eq >= amp {
+                    fail .InvalidToken
+                }
+                let raw_val: [u8] = body[eq + 1u64..amp]
+                let .Some(decoded_val) = csrf_form_decode_strict(raw_val) else {
+                    fail .InvalidToken
+                }
+                if decoded_val.is_empty() {
+                    std.text.zeroize(mut decoded_val)
+                    fail .InvalidToken
+                }
+                form_val = move decoded_val
+                saw_form = true
+            }
+        }
+        if amp >= n { break }
+        at = amp + 1u64
+    }
+}

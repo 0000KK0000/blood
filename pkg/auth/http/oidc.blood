@@ -1,0 +1,1142 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Single-hop `http.Client` shell for OIDC Discovery 1.0, JWKS fetching with `Cache-Control` and
+/// `Age` parsing, concrete asymmetric ID-token verification (`EdDSA`, `RS256`/`RS384`/`RS512`,
+/// `PS256`/`PS384`/`PS512`, `ES256`/`ES384` via `std.crypto` and `pkg/tls`), and thread-safe
+/// [[SharedJwksCache]] + [[verify_id_token_cached]].
+/// Zero `unsafe`, zero FFI, and no `http.internal.*` imports.
+///
+/// Provide a non-redirecting `http.Client` (such as `http.Client.Live`, `http.Client.Reactor`, or
+/// `http.ClientFetch`); do not wrap it in `http.Client.Redirects`.
+///
+/// Tests: `oidc_tests.blood`.
+namespace auth.http;
+
+/// Fetches and strictly validates the OIDC Discovery 1.0 metadata document for `issuer`
+/// (`<issuer>/.well-known/openid-configuration`).
+///
+/// Rejects `3xx` redirects with [[auth.OidcError.UnexpectedRedirect]] and any other non-`200`
+/// status with [[auth.OidcError.HttpStatus]] without reading the body, bounds response reads to
+/// `options.max_bytes`, and validates exact issuer match and endpoint URLs via
+/// `auth.parse_discovery`.
+pub fn discover(
+    issuer: str,
+    options: auth.DiscoveryOptions = auth.DiscoveryOptions {},
+) -> auth.OidcDiscovery needs { http.Client } fails { auth.OidcError } {
+    if options.max_bytes == 0u64 {
+        fail .InvalidConfig
+    }
+    let url: str = auth.discovery_url(issuer, options.allow_insecure_http)?
+    let (body, _headers): (Vec<u8>, http.ClientHeaders) =
+        oidc_get_bounded(url, "application/json", options.max_bytes) catch {
+            OidcFetchError.Cancelled => fail .Transport,
+            OidcFetchError.Transient { err } => fail err,
+            OidcFetchError.Permanent { err } => fail err,
+        }
+    auth.parse_discovery(issuer, body.view_of(), options)?
+}
+
+/// Fetches and structurally validates a JWKS document (RFC 7517) from `jwks_uri`.
+///
+/// Sends `Accept: application/jwk-set+json, application/json`, requires `https://` unless
+/// `allow_insecure_http` is `true`, rejects `3xx` redirects and non-`200` responses without
+/// reading the body, bounds response reads to `options.max_bytes`, parses via `auth.parse_jwks`,
+/// and returns `(jwks, max_age_secs)` parsed from all `Cache-Control` and `Age` response headers.
+///
+/// `Cache-Control` `no-store` and `no-cache` map to `.Some(0)` in the returned tuple;
+/// `must-revalidate` leaves the freshness lifetime intact while prohibiting stale reuse after
+/// expiry inside [[verify_id_token_cached]]. Repeated valid `max-age` directives take the minimum,
+/// values overflowing `u64` saturate to `std.u64.MAX`, and any valid `Age` header (taking the
+/// maximum if repeated) is subtracted via saturating arithmetic (RFC 9111 §5.1). Internally,
+/// [[verify_id_token_cached]] preserves `no-store` (refusing to store the snapshot at all),
+/// `no-cache` / `max-age=0` (refusing un-revalidated reuse), and `must-revalidate` (refusing stale
+/// fallback after expiry) distinctly.
+pub fn fetch_jwks(
+    jwks_uri: str,
+    options: auth.JwksOptions = auth.JwksOptions {},
+    allow_insecure_http: bool = false,
+) -> (auth.Jwks, Option<u64>) needs { http.Client } fails { auth.OidcError } {
+    let (jwks, directive): (auth.Jwks, CacheDirective) =
+        fetch_jwks_inner(jwks_uri, options, allow_insecure_http) catch {
+            OidcFetchError.Cancelled => fail .Transport,
+            OidcFetchError.Transient { err } => fail err,
+            OidcFetchError.Permanent { err } => fail err,
+        }
+    let max_age: Option<u64> = match directive {
+        .Default { .. } => .None,
+        .MaxAge { secs, age_secs, .. } => .Some(secs.saturating_sub(age_secs)),
+        .NoCache | .NoStore => .Some(0u64),
+    }
+    (move jwks, max_age)
+}
+
+/// Verifies an OIDC ID token against `jwks` and `validation` using concrete asymmetric
+/// cryptography:
+/// - `EdDSA`: `std.crypto.ed25519_verify_bytes` (strict canonical RFC 8032, prime-order key check).
+/// - `RS256` / `RS384` / `RS512`: `tls.rsa_key_ok` and `tls.rsa_pkcs1_verify` over the SHA-256 /
+///   SHA-384 / SHA-512 digest of the JWS signing input.
+/// - `PS256` / `PS384` / `PS512`: `tls.rsa_key_ok` and `tls.rsa_pss_verify` over the SHA-256 /
+///   SHA-384 / SHA-512 digest (MGF1 and `salt_len == hash_len` per RFC 7518 §3.5).
+/// - `ES256` / `ES384`: `tls.ec_point_valid`, minimal canonical IEEE P1363 `r || s` to ASN.1 DER
+///   encoding, and `tls.ecdsa_verify` over the SHA-256 / SHA-384 digest.
+pub fn verify_id_token(
+    token: str,
+    jwks: auth.Jwks,
+    validation: auth.IdTokenValidation,
+) -> auth.IdToken fails { auth.OidcError } {
+    auth.verify_id_token_with(token, jwks, validation) { jwk, alg, signing_input, sig =>
+        verify_jws_signature(jwk, alg, signing_input, sig)
+    }?
+}
+
+priv const OIDC_NS_PER_MS: u64 = 1_000_000u64
+priv const OIDC_NS_PER_SEC: u64 = 1_000_000_000u64
+priv const OIDC_MS_PER_SEC: u64 = 1_000u64
+
+priv struct SharedJwksState {
+    priv cache: auth.JwksCache
+    priv options: auth.JwksCacheOptions
+    priv bound_issuer: Option<str>
+    priv bound_uri: Option<str>
+    priv stored_at_ns: u64
+    priv expires_ns: u64
+    priv stale_deadline_ns: u64
+    priv last_refresh_ns: Option<u64>
+    /// High-water mark of monotonic timestamps observed under the mutex so a caller suspended
+    /// between reading `Clock.now()` and locking can never evaluate an older timestamp against
+    /// newer cache state.
+    priv last_seen_ns: Option<u64>
+    priv generation: u64
+    /// Whether the stored snapshot's HTTP cache directives permit stale reuse after expiry
+    /// (false for `no-store`, `no-cache`, `must-revalidate`, zero TTL, or after a permanent error).
+    priv stale_eligible: bool
+    /// Whether the most recent completed refresh attempt was a transient failure (reset on any
+    /// successful refresh or permanent failure). Cooldown stale reuse requires both
+    /// `stale_eligible` and `last_refresh_transient_failed`.
+    priv last_refresh_transient_failed: bool
+}
+
+/// Thread-safe, reference-counted wrapper around `auth.JwksCache`.
+///
+/// Binds to the first validated `(validation.issuer, jwks_uri)` pair passed to
+/// [[verify_id_token_cached]]; create a separate `SharedJwksCache` per issuer/JWKS URI, because
+/// reusing one across distinct issuers or URIs fails [[auth.OidcError.InvalidConfig]].
+///
+/// Releases its state mutex before any network I/O so slow upstream fetches never block fresh
+/// cache hits, and serializes concurrent refreshes behind a single-permit `std.sync.Semaphore`
+/// with double-checked lookup (plus a monotonic generation guard) so at most one refresh is ever
+/// in flight at a time and concurrent refreshes cannot reorder responses or discard key
+/// revocation. Must be explicitly released via [[SharedJwksCache.close]].
+pub linear struct SharedJwksCache {
+    priv inner: std.sync.Shared<std.sync.Mutex<SharedJwksState>>
+    priv refresh_gate: std.sync.Shared<std.sync.Semaphore>
+    priv jwks_options: auth.JwksOptions
+}
+
+priv fn jwks_state_new(options: auth.JwksCacheOptions) -> SharedJwksState {
+    SharedJwksState {
+        cache: auth.JwksCache.new(options),
+        options,
+        bound_issuer: .None,
+        bound_uri: .None,
+        stored_at_ns: 0u64,
+        expires_ns: 0u64,
+        stale_deadline_ns: 0u64,
+        last_refresh_ns: .None,
+        last_seen_ns: .None,
+        generation: 0u64,
+        stale_eligible: false,
+        last_refresh_transient_failed: false,
+    }
+}
+
+/// Creates a new empty [[SharedJwksCache]] configured with `options`.
+pub fn SharedJwksCache.new(
+    options: auth.JwksCacheOptions = auth.JwksCacheOptions {},
+) -> SharedJwksCache {
+    let state: SharedJwksState = jwks_state_new(options)
+    SharedJwksCache {
+        inner: std.sync.Shared.new_mutex<SharedJwksState>(move state),
+        refresh_gate: std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(1u64)),
+        jwks_options: options.jwks,
+    }
+}
+
+/// Returns a new handle sharing the same underlying cache state and refresh gate.
+pub fn SharedJwksCache.share(c: SharedJwksCache) -> SharedJwksCache {
+    SharedJwksCache {
+        inner: std.sync.Shared.share<std.sync.Mutex<SharedJwksState>>(c.inner),
+        refresh_gate: std.sync.Shared.share<std.sync.Semaphore>(c.refresh_gate),
+        jwks_options: c.jwks_options,
+    }
+}
+
+/// Consumes this handle and drops the underlying cache state once the last handle closes.
+pub fn SharedJwksCache.close(move c: SharedJwksCache) {
+    let SharedJwksCache { inner, refresh_gate, jwks_options: _ } = move c
+    std.sync.Shared.release_mutex<SharedJwksState>(move inner)
+    std.sync.Shared.release<std.sync.Semaphore>(move refresh_gate)
+}
+
+priv enum CachedLookup {
+    BindingMismatch,
+    Hit { jwks: auth.Jwks, expires_ns: u64 },
+    RefreshRequired { stale: Option<auth.Jwks>, generation: u64 },
+    Cooldown { retry_after_ms: u64, stale: Option<auth.Jwks>, stale_deadline_ns: u64 },
+}
+
+priv enum CommitOutcome {
+    UseFresh,
+    /// Only populated when the winning cache entry is strictly fresh (`Hit`), never stale.
+    SupersededFresh { latest: auth.Jwks },
+    SupersededCooldown { retry_after_ms: u64 },
+    SupersededEmpty,
+}
+
+priv fn advance_mono_opt(prev: Option<u64>, now_ns: u64) -> u64 {
+    match prev {
+        .Some(p) => if now_ns >= p { now_ns } else { p },
+        .None => now_ns,
+    }
+}
+
+priv fn advance_state_clock(mut st: SharedJwksState, now_ns: u64) -> u64 {
+    let eff: u64 = advance_mono_opt(st.last_seen_ns, advance_mono_opt(st.last_refresh_ns, now_ns))
+    st.last_seen_ns = .Some(eff)
+    eff
+}
+
+priv fn jwks_state_stale_within_window(st: SharedJwksState, now_ns: u64) -> bool {
+    st.stale_eligible && now_ns >= st.stored_at_ns && now_ns < st.stale_deadline_ns
+}
+
+priv fn jwks_state_lookup(
+    mut st: SharedJwksState,
+    issuer: str,
+    jwks_uri: str,
+    kid: Option<str>,
+    now_ns: u64,
+) -> CachedLookup {
+    match st.bound_issuer {
+        .Some(bi) => {
+            if bi != issuer { return .BindingMismatch }
+            match st.bound_uri {
+                .Some(bu) => if bu != jwks_uri { return .BindingMismatch },
+                .None => return .BindingMismatch,
+            }
+        }
+        .None => {
+            if st.bound_uri is .Some(_) { return .BindingMismatch }
+            st.bound_issuer = .Some(issuer.clone())
+            st.bound_uri = .Some(jwks_uri.clone())
+        }
+    }
+    let eff_ns: u64 = advance_state_clock(mut st, now_ns)
+    match st.cache.lookup(kid, eff_ns) {
+        .Hit { jwks } => .Hit { jwks, expires_ns: st.expires_ns },
+        .RefreshRequired { stale } => {
+            let kept_stale: Option<auth.Jwks> = if jwks_state_stale_within_window(st, eff_ns) {
+                move stale
+            } else {
+                .None
+            }
+            .RefreshRequired { stale: move kept_stale, generation: st.generation }
+        }
+        .Cooldown { retry_after_ms, stale } => {
+            // Cooldown stale reuse is strictly gated on a prior transient failure plus
+            // directive eligibility and bounded stale window (never on non-transient expiry).
+            let can_stale: bool =
+                st.last_refresh_transient_failed && jwks_state_stale_within_window(st, eff_ns)
+            let kept_stale: Option<auth.Jwks> = if can_stale { move stale } else { .None }
+            .Cooldown { retry_after_ms, stale: move kept_stale, stale_deadline_ns: st.stale_deadline_ns }
+        }
+    }
+}
+
+/// Computes remaining freshness seconds for a `MaxAge` directive using RFC 9111 §4.2.3:
+/// `apparent_age = max(0, wall_secs - date_secs)`,
+/// `corrected_age_value = age_secs + ceil(response_delay_ns / 1e9)`,
+/// `corrected_initial_age = max(apparent_age, corrected_age_value)`.
+priv fn rfc9111_remaining_secs(
+    max_age_secs: u64,
+    age_secs: u64,
+    date_secs: Option<i64>,
+    rtt_ns: u64,
+    wall_secs: i64,
+) -> u64 {
+    let rtt_secs: u64 = if rtt_ns == 0u64 {
+        0u64
+    } else {
+        1u64 + (rtt_ns - 1u64) / OIDC_NS_PER_SEC
+    }
+    let apparent_age: u64 = match date_secs {
+        .Some(d) => if wall_secs > d { wall_secs.wrapping_sub(d).to_u64() } else { 0u64 },
+        .None => 0u64,
+    }
+    let corrected_age: u64 = age_secs.saturating_add(rtt_secs)
+    let initial_age: u64 = if apparent_age > corrected_age { apparent_age } else { corrected_age }
+    max_age_secs.saturating_sub(initial_age)
+}
+
+priv fn jwks_state_commit_success(
+    mut st: SharedJwksState,
+    lookup_gen: u64,
+    move to_store: Option<auth.Jwks>,
+    directive: CacheDirective,
+    kid: Option<str>,
+    req_ns: u64,
+    post_ns: u64,
+    wall_secs: i64,
+) -> CommitOutcome {
+    if st.generation != lookup_gen {
+        let check_ns: u64 = advance_mono_opt(st.last_seen_ns, advance_mono_opt(st.last_refresh_ns, post_ns))
+        let cur: auth.JwksLookup = st.cache.lookup(kid, check_ns)
+        return match move cur {
+            .Hit { jwks } => .SupersededFresh { latest: move jwks },
+            .Cooldown { retry_after_ms, .. } => .SupersededCooldown { retry_after_ms },
+            .RefreshRequired { .. } => .SupersededEmpty,
+        }
+    }
+
+    let eff_ns: u64 = advance_state_clock(mut st, post_ns)
+    st.last_refresh_ns = .Some(eff_ns)
+    st.last_refresh_transient_failed = false
+    let max_ttl_ns: u64 = st.options.max_ttl_ms.saturating_mul(OIDC_NS_PER_MS)
+    match directive {
+        .NoStore => {
+            // Never retain a `no-store` snapshot (and evict any prior snapshot); preserve cooldown.
+            st.cache = auth.JwksCache.new(st.options)
+            st.cache.record_failure(eff_ns)
+            st.stored_at_ns = eff_ns
+            st.expires_ns = eff_ns
+            st.stale_deadline_ns = eff_ns
+            st.stale_eligible = false
+        }
+        .NoCache => {
+            if move to_store is .Some(jwks) {
+                st.cache.store(move jwks, eff_ns, .Some(0u64))
+            }
+            st.stored_at_ns = eff_ns
+            st.expires_ns = eff_ns
+            st.stale_deadline_ns = eff_ns
+            st.stale_eligible = false
+        }
+        .MaxAge { secs, age_secs, date_secs, must_revalidate } => {
+            let rtt_ns: u64 = post_ns.saturating_sub(req_ns)
+            let rem_at_receipt: u64 = rfc9111_remaining_secs(secs, age_secs, date_secs, rtt_ns, wall_secs)
+            let resident_ns: u64 = eff_ns.saturating_sub(post_ns)
+            let resident_secs: u64 = if resident_ns == 0u64 {
+                0u64
+            } else {
+                1u64 + (resident_ns - 1u64) / OIDC_NS_PER_SEC
+            }
+            let rem_secs: u64 = rem_at_receipt.saturating_sub(resident_secs)
+            if move to_store is .Some(jwks) {
+                st.cache.store(move jwks, eff_ns, .Some(rem_secs))
+            }
+            let raw_ms: u64 = rem_secs.saturating_mul(OIDC_MS_PER_SEC)
+            let ttl_ms: u64 = if raw_ms > st.options.max_ttl_ms { st.options.max_ttl_ms } else { raw_ms }
+            let expires_ns: u64 = eff_ns.saturating_add(ttl_ms.saturating_mul(OIDC_NS_PER_MS))
+            st.stored_at_ns = eff_ns
+            st.expires_ns = expires_ns
+            st.stale_deadline_ns = expires_ns.saturating_add(max_ttl_ns)
+            st.stale_eligible = !must_revalidate && rem_secs > 0u64 && st.options.max_ttl_ms > 0u64
+        }
+        .Default { must_revalidate } => {
+            if move to_store is .Some(jwks) {
+                st.cache.store(move jwks, eff_ns, .None)
+            }
+            let ttl_ms: u64 = if st.options.default_ttl_ms > st.options.max_ttl_ms {
+                st.options.max_ttl_ms
+            } else {
+                st.options.default_ttl_ms
+            }
+            let expires_ns: u64 = eff_ns.saturating_add(ttl_ms.saturating_mul(OIDC_NS_PER_MS))
+            st.stored_at_ns = eff_ns
+            st.expires_ns = expires_ns
+            st.stale_deadline_ns = expires_ns.saturating_add(max_ttl_ns)
+            st.stale_eligible = !must_revalidate && ttl_ms > 0u64
+        }
+    }
+    st.generation = st.generation.wrapping_add(1u64)
+    .UseFresh
+}
+
+priv fn jwks_state_record_transient(
+    mut st: SharedJwksState,
+    lookup_gen: u64,
+    post_ns: u64,
+) -> Option<u64> {
+    if st.generation != lookup_gen {
+        return .None
+    }
+    let eff_ns: u64 = advance_state_clock(mut st, post_ns)
+    st.last_refresh_ns = .Some(eff_ns)
+    st.cache.record_failure(eff_ns)
+    if jwks_state_stale_within_window(st, eff_ns) {
+        st.last_refresh_transient_failed = true
+        .Some(st.stale_deadline_ns)
+    } else {
+        st.stale_eligible = false
+        st.last_refresh_transient_failed = false
+        .None
+    }
+}
+
+priv fn jwks_state_record_permanent(
+    mut st: SharedJwksState,
+    lookup_gen: u64,
+    post_ns: u64,
+) {
+    if st.generation != lookup_gen {
+        return
+    }
+    let eff_ns: u64 = advance_state_clock(mut st, post_ns)
+    st.last_refresh_ns = .Some(eff_ns)
+    st.cache.record_failure(eff_ns)
+    st.stale_eligible = false
+    st.last_refresh_transient_failed = false
+    st.generation = st.generation.wrapping_add(1u64)
+}
+
+/// Verifies an OIDC ID token using `cache`, fetching and refreshing JWKS from `jwks_uri` only when
+/// empty, expired, or missing `header.kid` and outside the refresh cooldown.
+///
+/// Validates `jwks_uri`, `validation.allowed_algorithms`, `validation.issuer`,
+/// `validation.client_id`, and peeks/pre-checks the unverified JWS protected header (`alg` allowed,
+/// no `cty`, `typ` matches `validation.required_typ` or defaults to `JWT`/`application/jwt`)
+/// before touching the cache so invalid/disallowed tokens cannot bind the cache, trigger
+/// refreshes, or consume cooldown.
+///
+/// Enforces single-`(issuer, jwks_uri)` cache provenance (failing [[auth.OidcError.InvalidConfig]]
+/// on mismatch), never holds the state mutex across network I/O, serializes concurrent refreshes
+/// behind a single-permit semaphore with double-checked lookup (plus a monotonic generation guard),
+/// and honors `Cache-Control` `no-store` (not stored; evicts prior snapshot), `no-cache` /
+/// `max-age=0` (not reused without revalidation), and `must-revalidate` (no stale fallback after
+/// expiry).
+///
+/// After a successful HTTP `200` refresh, never falls back to stale keys. Stale fallback (both on
+/// refresh error and during the resulting cooldown) is allowed **only** when the latest refresh
+/// failed transiently (network/DNS/TLS/timeout/body-read or HTTP
+/// `408`/`425`/`429`/`500`/`502`/`503`/`504`), the snapshot's cache directives allow stale
+/// reuse, the generation is unchanged, and the monotonic clock is within `max_ttl_ms` past the
+/// snapshot's expiry. Permanent failures (`3xx`, non-retryable `4xx`/`5xx`, oversized bodies,
+/// malformed JWKS) disable stale reuse during the resulting cooldown. On cancellation, skips
+/// `record_failure` so one cancelled caller cannot poison cooldown for others, and fails
+/// [[auth.OidcError.Transport]].
+pub fn verify_id_token_cached(
+    cache: SharedJwksCache,
+    jwks_uri: str,
+    token: str,
+    validation: auth.IdTokenValidation,
+    allow_insecure_http: bool = false,
+) -> auth.IdToken needs { http.Client, std.sys.Clock } fails { auth.OidcError } {
+    if !auth_http_validate_url(jwks_uri, allow_insecure_http, true, false) {
+        fail .InvalidUrl
+    }
+    if validation.allowed_algorithms.is_empty() {
+        fail .EmptyAlgorithmPolicy
+    }
+    if !auth_http_validate_url(validation.issuer, true, false, false) {
+        fail .InvalidIssuer
+    }
+    if validation.client_id.is_empty() {
+        fail .InvalidConfig
+    }
+    let header: jwt.RawHeader = try {
+        jwt.peek_raw_header_with(token, validation.limits)?
+    } catch {
+        err => fail map_jwt_error(err)
+    }
+    if header.cty is .Some(_) {
+        fail .UnsupportedHeader
+    }
+    match validation.required_typ {
+        .Some(req_typ) => {
+            let .Some(actual_typ) = header.typ else { fail .UnsupportedHeader }
+            if !oidc_media_type_eq(actual_typ, req_typ) { fail .UnsupportedHeader }
+        }
+        .None => {
+            if header.typ is .Some(actual_typ) {
+                if !oidc_media_type_eq(actual_typ, "JWT") { fail .UnsupportedHeader }
+            }
+        }
+    }
+    let .Some(alg) = auth.JwsAlg.parse(header.alg) else {
+        fail .UnsupportedAlgorithm
+    }
+    if !validation.allowed_algorithms.contains(alg) {
+        fail .UnsupportedAlgorithm
+    }
+
+    let kid: Option<str> = header.kid
+    let now_ns: u64 = std.sys.Clock.now()
+    let lookup: CachedLookup =
+        std.sync.Shared.with_mutex<SharedJwksState, CachedLookup>(
+            cache.inner,
+            |mut st: SharedJwksState| -> CachedLookup {
+                jwks_state_lookup(mut st, validation.issuer, jwks_uri, kid.clone(), now_ns)
+            },
+        )
+
+    match move lookup {
+        .BindingMismatch => fail .InvalidConfig,
+        .Hit { jwks, expires_ns } => {
+            if std.sys.Clock.now() < expires_ns {
+                return verify_id_token(token, jwks, validation)?
+            }
+            // Expired between sampling `Clock.now()` and releasing the mutex: fall through to refresh.
+        }
+        .Cooldown { retry_after_ms, stale, stale_deadline_ns } => {
+            return verify_cooldown_stale(token, move stale, validation, retry_after_ms, stale_deadline_ns)?
+        }
+        .RefreshRequired { .. } => {}
+    }
+
+    // Serialize refreshes without blocking fast-path cache hits, then double-check state.
+    std.sync.Shared.with<std.sync.Semaphore, ()>(
+        cache.refresh_gate,
+        |sem: std.sync.Semaphore| -> () { sem.acquire(1u64) },
+    )
+    defer std.sync.Shared.with<std.sync.Semaphore, ()>(
+        cache.refresh_gate,
+        |sem: std.sync.Semaphore| -> () { sem.release(1u64) },
+    )
+    let now_ns2: u64 = std.sys.Clock.now()
+    let recheck: CachedLookup =
+        std.sync.Shared.with_mutex<SharedJwksState, CachedLookup>(
+            cache.inner,
+            |mut st: SharedJwksState| -> CachedLookup {
+                jwks_state_lookup(mut st, validation.issuer, jwks_uri, kid.clone(), now_ns2)
+            },
+        )
+    if recheck is .Hit { jwks, expires_ns } {
+        if std.sys.Clock.now() < expires_ns {
+            return verify_id_token(token, jwks, validation)?
+        }
+        now_ns2 = std.sys.Clock.now()
+        recheck = std.sync.Shared.with_mutex<SharedJwksState, CachedLookup>(
+            cache.inner,
+            |mut st: SharedJwksState| -> CachedLookup {
+                jwks_state_lookup(mut st, validation.issuer, jwks_uri, kid.clone(), now_ns2)
+            },
+        )
+    }
+    match move recheck {
+        .BindingMismatch => fail .InvalidConfig,
+        .Hit { jwks, .. } => verify_id_token(token, jwks, validation)?,
+        .Cooldown { retry_after_ms, stale, stale_deadline_ns } => {
+            verify_cooldown_stale(token, move stale, validation, retry_after_ms, stale_deadline_ns)?
+        }
+        .RefreshRequired { stale, generation } => {
+            let req_ns: u64 = std.sys.Clock.now()
+            let fetched: Result<(auth.Jwks, CacheDirective), OidcFetchError> =
+                try fetch_jwks_inner(jwks_uri, cache.jwks_options, allow_insecure_http)
+            match move fetched {
+                .Ok((fresh, directive)) => {
+                    let post_ns: u64 = std.sys.Clock.now()
+                    let wall_secs: i64 = std.i64.div_floor(std.sys.Clock.wall().ns, OIDC_NS_PER_SEC.to_i64())
+                    let to_store: Option<auth.Jwks> = match directive {
+                        .NoStore => .None,
+                        _ => .Some(fresh.clone()),
+                    }
+                    let outcome: CommitOutcome =
+                        std.sync.Shared.with_mutex<SharedJwksState, CommitOutcome>(
+                            cache.inner,
+                            |mut st: SharedJwksState| -> CommitOutcome {
+                                let moved_store: Option<auth.Jwks> =
+                                    std.mem.replace<Option<auth.Jwks>>(mut to_store, .None)
+                                jwks_state_commit_success(
+                                    mut st,
+                                    generation,
+                                    move moved_store,
+                                    directive,
+                                    kid.clone(),
+                                    req_ns,
+                                    post_ns,
+                                    wall_secs,
+                                )
+                            },
+                        )
+                    match move outcome {
+                        .UseFresh => verify_id_token(token, fresh, validation)?,
+                        .SupersededFresh { latest } =>
+                            verify_id_token(token, latest, validation)?,
+                        .SupersededCooldown { retry_after_ms } =>
+                            fail .CooldownActive { retry_after_ms },
+                        .SupersededEmpty => fail .KeyNotFound,
+                    }
+                }
+                .Err(.Cancelled) => fail .Transport,
+                .Err(.Transient { err }) => {
+                    let post_ns: u64 = std.sys.Clock.now()
+                    let stale_deadline: Option<u64> =
+                        std.sync.Shared.with_mutex<SharedJwksState, Option<u64>>(
+                            cache.inner,
+                            |mut st: SharedJwksState| -> Option<u64> {
+                                jwks_state_record_transient(mut st, generation, post_ns)
+                            },
+                        )
+                    if stale_deadline is .Some(deadline) && std.sys.Clock.now() < deadline {
+                        if stale is .Some(stale_jwks) {
+                            if (try verify_id_token(token, stale_jwks, validation)) is .Ok(id_tok) {
+                                return id_tok
+                            }
+                        }
+                    }
+                    fail err
+                }
+                .Err(.Permanent { err }) => {
+                    let post_ns: u64 = std.sys.Clock.now()
+                    std.sync.Shared.with_mutex<SharedJwksState, ()>(
+                        cache.inner,
+                        |mut st: SharedJwksState| -> () {
+                            jwks_state_record_permanent(mut st, generation, post_ns)
+                        },
+                    )
+                    fail err
+                }
+            }
+        }
+    }
+}
+
+priv fn verify_cooldown_stale(
+    token: str,
+    move stale: Option<auth.Jwks>,
+    validation: auth.IdTokenValidation,
+    retry_after_ms: u64,
+    stale_deadline_ns: u64,
+) -> auth.IdToken needs { std.sys.Clock } fails { auth.OidcError } {
+    if std.sys.Clock.now() >= stale_deadline_ns {
+        fail .CooldownActive { retry_after_ms }
+    }
+    if move stale is .Some(stale_jwks) {
+        let stale_res = try verify_id_token(token, stale_jwks, validation)
+        match stale_res {
+            .Ok(id_tok) => return id_tok,
+            .Err(stale_err) => {
+                if stale_err is .KeyNotFound {
+                    fail .CooldownActive { retry_after_ms }
+                }
+                fail stale_err
+            }
+        }
+    }
+    fail .CooldownActive { retry_after_ms }
+}
+
+@derive(std.Eq, Copy)
+priv enum CacheDirective {
+    Default { must_revalidate: bool },
+    MaxAge { secs: u64, age_secs: u64, date_secs: Option<i64>, must_revalidate: bool },
+    NoCache,
+    NoStore,
+}
+
+@derive(std.Eq, Copy)
+priv enum OidcFetchError {
+    Cancelled,
+    Transient { err: auth.OidcError },
+    Permanent { err: auth.OidcError },
+}
+
+priv fn is_transient_http_status(status: u16) -> bool {
+    status == 408u16
+        || status == 425u16
+        || status == 429u16
+        || status == 500u16
+        || status == 502u16
+        || status == 503u16
+        || status == 504u16
+}
+
+priv fn fetch_jwks_inner(
+    jwks_uri: str,
+    options: auth.JwksOptions,
+    allow_insecure_http: bool,
+) -> (auth.Jwks, CacheDirective) needs { http.Client } fails { OidcFetchError } {
+    if options.max_bytes == 0u64 {
+        fail .Permanent { err: .InvalidConfig }
+    }
+    if !auth_http_validate_url(jwks_uri, allow_insecure_http, true, false) {
+        fail .Permanent { err: .InvalidUrl }
+    }
+    let (body, headers): (Vec<u8>, http.ClientHeaders) =
+        oidc_get_bounded(jwks_uri, "application/jwk-set+json, application/json", options.max_bytes)?
+    let directive: CacheDirective = parse_cache_directive(headers)
+    let jwks: auth.Jwks = try {
+        auth.parse_jwks(body.view_of(), options)?
+    } catch {
+        err => fail .Permanent { err }
+    }
+    (move jwks, directive)
+}
+
+priv fn oidc_get_bounded(
+    url: str,
+    accept: str,
+    max_bytes: u64,
+) -> (Vec<u8>, http.ClientHeaders) needs { http.Client } fails { OidcFetchError } {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    if (try headers.set("Accept", accept)) is .Err(_) {
+        fail .Permanent { err: .InvalidConfig }
+    }
+    let req: http.ClientRequest = http.ClientRequest {
+        method: http.Method.Get,
+        url: url.clone(),
+        headers,
+        body: http.ClientBody.Empty,
+        timeout: http.ClientTimeout.default(),
+        max_response_bytes: max_bytes,
+    }
+    defer std.text.zeroize(mut req.url)
+
+    let opened: http.OpenedResponse = try {
+        http.Client.open(req)?
+    } catch {
+        err => fail map_oidc_client_error(move err)
+    }
+    let (status, resp_headers, handle): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move handle)
+
+    if status >= 300u16 && status <= 399u16 {
+        fail .Permanent { err: .UnexpectedRedirect { status } }
+    }
+    if status != 200u16 {
+        if is_transient_http_status(status) {
+            fail .Transient { err: .HttpStatus { status } }
+        }
+        fail .Permanent { err: .HttpStatus { status } }
+    }
+
+    let out: Vec<u8> = Vec.new<u8>()
+    let empty_chunks: u64 = 0u64
+    loop {
+        let have: u64 = out.len()
+        let rem: u64 = max_bytes - have
+        let probe: u64 = if rem == std.u64.MAX { std.u64.MAX } else { rem + 1u64 }
+        let ask: u64 = if probe < http.CLIENT_READ_CHUNK_BYTES {
+            probe
+        } else {
+            http.CLIENT_READ_CHUNK_BYTES
+        }
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut handle, ask)?
+        } catch {
+            err => fail map_oidc_client_error(move err)
+        }
+        let http.ClientBodyChunk { data, done } = move chunk
+        let n: u64 = data.len()
+        if n > rem {
+            let actual: u64 = have.saturating_add(n)
+            fail .Permanent { err: .ResponseTooLarge { max: max_bytes, actual } }
+        }
+        if n > 0u64 {
+            empty_chunks = 0u64
+            out.push_bytes(data.view_of())
+        } else if !done {
+            empty_chunks += 1u64
+            if empty_chunks > AUTH_HTTP_MAX_EMPTY_CHUNKS {
+                fail .Transient { err: .Transport }
+            }
+        }
+        if done {
+            break
+        }
+    }
+    (move out, move resp_headers)
+}
+
+priv fn map_oidc_client_error(move err: http.ClientError) -> OidcFetchError {
+    match move err {
+        http.ClientError.Request { url, kind, .. } => {
+            std.text.zeroize(mut url)
+            match move kind {
+                http.RequestError.Cancelled => .Cancelled,
+                http.RequestError.InvalidUrl { .. } | http.RequestError.Insecure =>
+                    .Permanent { err: .InvalidUrl },
+                http.RequestError.InvalidHeader { .. } =>
+                    .Permanent { err: .InvalidConfig },
+                http.RequestError.Downgrade { target } => {
+                    std.text.zeroize(mut target)
+                    .Permanent { err: .Transport }
+                }
+                http.RequestError.BadRedirect { .. }
+                    | http.RequestError.TooManyRedirects { .. } =>
+                    .Permanent { err: .Transport },
+                http.RequestError.Connect { .. }
+                    | http.RequestError.Dns { .. }
+                    | http.RequestError.Tls { .. }
+                    | http.RequestError.Timeout { .. }
+                    | http.RequestError.Transport { .. }
+                    | http.RequestError.BodyRead { .. } =>
+                    .Transient { err: .Transport },
+            }
+        }
+        http.ClientError.Response { url, status, headers, body, kind, .. } => {
+            std.text.zeroize(mut url)
+            wipe_sensitive_headers(mut headers)
+            std.crypto.Wipe.wipe_in_place(mut body)
+            match kind {
+                http.ResponseError.BodyTooLarge { seen, max } =>
+                    .Permanent { err: .ResponseTooLarge { max, actual: seen } },
+                http.ResponseError.Status => {
+                    if status >= 300u16 && status <= 399u16 {
+                        .Permanent { err: .UnexpectedRedirect { status } }
+                    } else if is_transient_http_status(status) {
+                        .Transient { err: .HttpStatus { status } }
+                    } else {
+                        .Permanent { err: .HttpStatus { status } }
+                    }
+                }
+                http.ResponseError.Decode { .. } | http.ResponseError.Malformed { .. } =>
+                    .Permanent { err: .Transport },
+            }
+        }
+    }
+}
+
+priv fn map_jwt_error(err: jwt.Error) -> auth.OidcError {
+    match err {
+        .EmptyAlgorithmPolicy => .EmptyAlgorithmPolicy,
+        .UnsupportedAlgorithm | .AlgorithmNotAllowed { .. } => .UnsupportedAlgorithm,
+        .KeyAlgorithmMismatch { .. } => .KeyAlgorithmMismatch,
+        .UnsupportedHeaderParam | .InvalidType => .UnsupportedHeader,
+        .InvalidSignature => .InvalidSignature,
+        .DuplicateKey { .. } => .DuplicateKey,
+        .TokenTooLarge { max, actual } => .ResponseTooLarge { max, actual },
+        .MissingClaim { .. } => .MissingClaim,
+        .InvalidClaimType { .. } => .InvalidClaim,
+        .InvalidIssuer => .IssuerMismatch,
+        .InvalidAudience => .InvalidAudience,
+        .Expired { exp, now } => .Expired { exp, now },
+        .NotYetValid { nbf, now } => .NotYetValid { nbf, now },
+        .IssuedInFuture { iat, now } => .IssuedInFuture { iat, now },
+        .MalformedToken | .InvalidBase64 { .. } | .InvalidJson { .. }
+            | .InvalidHeader | .InvalidKeyLength { .. } | .KeyWiped
+            | .InvalidSubject | .PayloadNotObject => .InvalidToken,
+    }
+}
+
+/// RFC 7519 §5.1 media-type normalization matching `pkg/jwt.verify_with`.
+priv fn oidc_normalize_media_type(s: [u8]) -> [u8] {
+    if s.len() > 12u64 && csrf_starts_with_ci(s, "application/") {
+        let rest: [u8] = s[12u64..s.len()]
+        if rest.find_byte_opt(47u8) is .None {
+            return rest
+        }
+    }
+    s
+}
+
+priv fn oidc_media_type_eq(actual: str, want: str) -> bool {
+    csrf_eq_ci_bytes(oidc_normalize_media_type(actual), oidc_normalize_media_type(want))
+}
+
+/// Parses `Cache-Control` and `Age` across all response header entries (RFC 9111 §5.1, §5.2.2).
+///
+/// Inspects raw octets so non-UTF-8 `obs-text` in another directive cannot hide `no-store` or
+/// `no-cache`. Precedence: `NoStore` > `NoCache` > `MaxAge { min_secs - max_age_header }` >
+/// `Default`.
+priv fn parse_cache_directive(headers: http.ClientHeaders) -> CacheDirective {
+    let entries: [http.ClientHeader] = headers.entries()
+    let saw_no_store: bool = false
+    let saw_no_cache: bool = false
+    let saw_must_revalidate: bool = false
+    let min_age: Option<u64> = .None
+    let resp_age: u64 = 0u64
+    let date_secs: Option<i64> = .None
+    for i in 0u64..entries.len() {
+        if std.text.eq_ignore_ascii_case(entries[i].name, "Cache-Control") {
+            parse_cache_control_line(
+                entries[i].value.view_of(),
+                mut saw_no_store,
+                mut saw_no_cache,
+                mut saw_must_revalidate,
+                mut min_age,
+            )
+            if saw_no_store {
+                return .NoStore
+            }
+        } else if std.text.eq_ignore_ascii_case(entries[i].name, "Age") {
+            let v: [u8] = entries[i].value.view_of()
+            let a0: u64 = 0u64
+            let a1: u64 = v.len()
+            while a0 < a1 && csrf_is_ows(v[a0]) { a0 += 1u64 }
+            while a1 > a0 && csrf_is_ows(v[a1 - 1u64]) { a1 -= 1u64 }
+            if parse_delta_seconds(v[a0..a1], false) is .Some(secs) {
+                if secs > resp_age { resp_age = secs }
+            }
+        } else if std.text.eq_ignore_ascii_case(entries[i].name, "Date") {
+            if (try std.text.from_utf8_slice(entries[i].value.view_of())) is .Ok(ds) {
+                if http.parse_date(ds) is .Some(ts) {
+                    let s: i64 = std.i64.div_floor(ts.ns, OIDC_NS_PER_SEC.to_i64())
+                    date_secs = match date_secs {
+                        .Some(prev) => if s < prev { .Some(s) } else { .Some(prev) },
+                        .None => .Some(s),
+                    }
+                }
+            }
+        }
+    }
+    if saw_no_cache {
+        return .NoCache
+    }
+    match min_age {
+        .Some(secs) => .MaxAge {
+            secs,
+            age_secs: resp_age,
+            date_secs,
+            must_revalidate: saw_must_revalidate,
+        },
+        .None => .Default { must_revalidate: saw_must_revalidate },
+    }
+}
+
+/// Scans one `Cache-Control` header line, tracking `no-store`, `no-cache`, `must-revalidate`, and
+/// the minimum valid `max-age` directive.
+priv fn parse_cache_control_line(
+    raw: [u8],
+    mut saw_no_store: bool,
+    mut saw_no_cache: bool,
+    mut saw_must_revalidate: bool,
+    mut min_age: Option<u64>,
+) {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (csrf_is_ows(raw[i]) || raw[i] == 44u8) { i += 1u64 }
+        if i >= n { break }
+        let name_start: u64 = i
+        while i < n && raw[i] != 61u8 && raw[i] != 44u8 && !csrf_is_ows(raw[i]) { i += 1u64 }
+        let name_end: u64 = i
+        let name: [u8] = raw[name_start..name_end]
+
+        while i < n && csrf_is_ows(raw[i]) { i += 1u64 }
+        let has_val: bool = false
+        let val_quoted: bool = false
+        let val_start: u64 = i
+        let val_end: u64 = i
+        if i < n && raw[i] == 61u8 {
+            has_val = true
+            i += 1u64
+            while i < n && csrf_is_ows(raw[i]) { i += 1u64 }
+            if i < n && raw[i] == 34u8 {
+                val_quoted = true
+                i += 1u64
+                val_start = i
+                while i < n && raw[i] != 34u8 {
+                    if raw[i] == 92u8 && i + 1u64 < n {
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                    }
+                }
+                val_end = i
+                if i < n && raw[i] == 34u8 {
+                    i += 1u64
+                } else {
+                    if csrf_eq_ci(name, "no-store") {
+                        saw_no_store = true
+                    } else if csrf_eq_ci(name, "no-cache") {
+                        saw_no_cache = true
+                    } else if csrf_eq_ci(name, "must-revalidate") {
+                        saw_must_revalidate = true
+                    }
+                    break
+                }
+            } else {
+                val_start = i
+                while i < n && raw[i] != 44u8 && !csrf_is_ows(raw[i]) { i += 1u64 }
+                val_end = i
+            }
+        }
+
+        while i < n && csrf_is_ows(raw[i]) { i += 1u64 }
+        let clean_end: bool = i >= n || raw[i] == 44u8
+        while i < n && raw[i] != 44u8 { i += 1u64 }
+
+        if csrf_eq_ci(name, "no-store") {
+            saw_no_store = true
+            return
+        }
+        if csrf_eq_ci(name, "no-cache") {
+            saw_no_cache = true
+        } else if csrf_eq_ci(name, "must-revalidate") {
+            saw_must_revalidate = true
+        } else if clean_end && has_val && csrf_eq_ci(name, "max-age") {
+            if parse_delta_seconds(raw[val_start..val_end], val_quoted) is .Some(secs) {
+                min_age = match min_age {
+                    .Some(prev) => if secs < prev { .Some(secs) } else { .Some(prev) },
+                    .None => .Some(secs),
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_delta_seconds(raw: [u8], allow_quoted_pair: bool) -> Option<u64> {
+    if raw.is_empty() { return .None }
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if allow_quoted_pair && b == 92u8 {
+            if i + 1u64 >= raw.len() { return .None }
+            b = raw[i + 1u64]
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc.saturating_mul(10u64).saturating_add((b - 48u8).to_u64())
+        digits += 1u64
+    }
+    if digits == 0u64 { .None } else { .Some(acc) }
+}
+
+/// Encodes a raw IEEE P1363 ECDSA signature (`r || s`, `2 * coord_len` bytes, for `coord_len` in
+/// `{32, 48}`) as minimal canonical ASN.1 DER `SEQUENCE { INTEGER r, INTEGER s }` into `out`.
+///
+/// For P-384 (`coord_len == 48`), each encoded integer is at most `1 + 48 = 49` bytes, so the
+/// `SEQUENCE` content length is at most `2 + 49 + 2 + 49 = 102 < 128` (always single-byte
+/// short-form DER length, fitting in 104 bytes). Returns `.None` if `coord_len` is unsupported,
+/// `sig.len() != 2 * coord_len`, or either `r` or `s` is zero.
+priv fn p1363_to_der(sig: [u8], coord_len: u64, mut out: [u8; 104]) -> Option<u64> {
+    if (coord_len != 32u64 && coord_len != 48u64) || sig.len() != coord_len * 2u64 {
+        return .None
+    }
+    let r_start: u64 = 0u64
+    while r_start < coord_len && sig[r_start] == 0u8 { r_start += 1u64 }
+    if r_start == coord_len { return .None }
+    let r_len: u64 = coord_len - r_start
+    let r_pad: u64 = if (sig[r_start] & 0x80u8) != 0u8 { 1u64 } else { 0u64 }
+    let r_der_len: u64 = r_len + r_pad
+
+    let s_end: u64 = coord_len * 2u64
+    let s_start: u64 = coord_len
+    while s_start < s_end && sig[s_start] == 0u8 { s_start += 1u64 }
+    if s_start == s_end { return .None }
+    let s_len: u64 = s_end - s_start
+    let s_pad: u64 = if (sig[s_start] & 0x80u8) != 0u8 { 1u64 } else { 0u64 }
+    let s_der_len: u64 = s_len + s_pad
+
+    let seq_len: u64 = 2u64 + r_der_len + 2u64 + s_der_len
+    out[0] = 0x30u8
+    out[1] = seq_len.to_u8()
+    out[2] = 0x02u8
+    out[3] = r_der_len.to_u8()
+    let pos: u64 = 4u64
+    if r_pad == 1u64 {
+        out[pos] = 0x00u8
+        pos += 1u64
+    }
+    for i in r_start..coord_len {
+        out[pos] = sig[i]
+        pos += 1u64
+    }
+    out[pos] = 0x02u8
+    pos += 1u64
+    out[pos] = s_der_len.to_u8()
+    pos += 1u64
+    if s_pad == 1u64 {
+        out[pos] = 0x00u8
+        pos += 1u64
+    }
+    for i in s_start..s_end {
+        out[pos] = sig[i]
+        pos += 1u64
+    }
+    .Some(pos)
+}
+
+priv fn verify_rsa_sig(
+    jwk: auth.Jwk,
+    hash: tls.HashAlg,
+    pss: bool,
+    signing_input: [u8],
+    sig: [u8],
+) -> bool {
+    let .Rsa { n, e } = jwk.key else { return false }
+    let nb: [u8] = n.view_of()
+    let eb: [u8] = e.view_of()
+    if !tls.rsa_key_ok(nb, eb) { return false }
+    let digest: [u8; 64] = [0u8; 64]
+    let dlen: u64 = match hash {
+        tls.HashAlg.Sha256 => {
+            std.crypto.sha256_into(signing_input, mut digest[0..32])
+            32u64
+        }
+        tls.HashAlg.Sha384 => {
+            std.crypto.sha384_into(signing_input, mut digest[0..48])
+            48u64
+        }
+        tls.HashAlg.Sha512 => {
+            std.crypto.sha512_into(signing_input, mut digest[0..64])
+            64u64
+        }
+    }
+    try {
+        if pss {
+            tls.rsa_pss_verify(nb, eb, hash, digest[0..dlen], sig)?
+        } else {
+            tls.rsa_pkcs1_verify(nb, eb, hash, digest[0..dlen], sig)?
+        }
+        true
+    } catch {
+        tls.BadSignature { .. } => false
+    }
+}
+
+priv fn verify_jws_signature(
+    jwk: auth.Jwk,
+    alg: auth.JwsAlg,
+    signing_input: [u8],
+    sig: [u8],
+) -> bool {
+    match alg {
+        .EdDSA => {
+            let .Ed25519 { public_key } = jwk.key else { return false }
+            if sig.len() != 64u64 { return false }
+            std.crypto.ed25519_verify_bytes(public_key, signing_input, sig) is .Valid
+        }
+        .RS256 => verify_rsa_sig(jwk, tls.HashAlg.Sha256, false, signing_input, sig),
+        .RS384 => verify_rsa_sig(jwk, tls.HashAlg.Sha384, false, signing_input, sig),
+        .RS512 => verify_rsa_sig(jwk, tls.HashAlg.Sha512, false, signing_input, sig),
+        .PS256 => verify_rsa_sig(jwk, tls.HashAlg.Sha256, true, signing_input, sig),
+        .PS384 => verify_rsa_sig(jwk, tls.HashAlg.Sha384, true, signing_input, sig),
+        .PS512 => verify_rsa_sig(jwk, tls.HashAlg.Sha512, true, signing_input, sig),
+        .ES256 => {
+            let .EcP256 { point } = jwk.key else { return false }
+            if !tls.ec_point_valid(tls.Curve.P256, point) { return false }
+            let der: [u8; 104] = [0u8; 104]
+            let .Some(der_len) = p1363_to_der(sig, 32u64, mut der) else { return false }
+            let digest: [u8; 32] = [0u8; 32]
+            std.crypto.sha256_into(signing_input, mut digest)
+            try {
+                tls.ecdsa_verify(tls.Curve.P256, point, digest, der[0..der_len])?
+                true
+            } catch {
+                tls.BadSignature { .. } => false
+            }
+        }
+        .ES384 => {
+            let .EcP384 { point } = jwk.key else { return false }
+            if !tls.ec_point_valid(tls.Curve.P384, point) { return false }
+            let der: [u8; 104] = [0u8; 104]
+            let .Some(der_len) = p1363_to_der(sig, 48u64, mut der) else { return false }
+            let digest: [u8; 48] = [0u8; 48]
+            std.crypto.sha384_into(signing_input, mut digest)
+            try {
+                tls.ecdsa_verify(tls.Curve.P384, point, digest, der[0..der_len])?
+                true
+            } catch {
+                tls.BadSignature { .. } => false
+            }
+        }
+    }
+}

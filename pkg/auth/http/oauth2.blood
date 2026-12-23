@@ -1,0 +1,340 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Single-hop `http.Client` shell for OAuth 2.0 `authorization_code` + PKCE and `refresh_token`
+/// token-endpoint exchanges (RFC 6749 §4.1.3, §6; RFC 7636 §4.5).
+/// Zero `unsafe`, zero FFI, and no `http.internal.*` imports.
+///
+/// Provide a non-redirecting `http.Client` (such as `http.Client.Live`, `http.Client.Reactor`, or
+/// `http.ClientFetch`); do not wrap it in `http.Client.Redirects` or `http.Client.Retry` with
+/// `retry_non_idempotent`.
+///
+/// Tests: `oauth2_tests.blood`.
+namespace auth.http;
+
+/// Guard against a misbehaving `http.Client` yielding unbounded empty non-final chunks.
+priv const AUTH_HTTP_MAX_EMPTY_CHUNKS: u64 = 64u64
+
+/// Maximum URL byte length accepted by `auth.http` URL validation (matches `pkg/auth`).
+priv const AUTH_HTTP_MAX_URL_BYTES: u64 = 8_192u64
+
+/// Transport options for [[exchange_code]] and [[refresh_token]].
+///
+/// `max_response_bytes` must be non-zero and is effectively capped at
+/// `auth.OAUTH_TOKEN_MAX_BYTES` (256 KiB), matching `auth.parse_token_response`.
+@derive(std.Eq, std.Show, Copy)
+pub struct ClientOptions {
+    /// Per-phase request timeouts forwarded on `http.ClientRequest.timeout`.
+    pub timeout: http.ClientTimeout = http.ClientTimeout.default()
+    /// Maximum response body size in bytes (default: 256 KiB; capped at `auth.OAUTH_TOKEN_MAX_BYTES`).
+    pub max_response_bytes: u64 = auth.OAUTH_TOKEN_MAX_BYTES
+}
+
+/// Exchanges an OAuth 2.0 authorization `code` and PKCE `pkce_verifier` at
+/// `config.token_endpoint` using a single-hop `POST` with `Content-Type:
+/// application/x-www-form-urlencoded`, `Accept: application/json`, and `Cache-Control: no-store`.
+///
+/// Validates `config`, `code`, and `pkce_verifier` via `auth.code_exchange_body` (which omits
+/// `client_id`/`client_secret` from the body when `config.auth` is `ClientAuth.Basic`, in which
+/// case `Authorization: Basic ...` is attached via `auth.encode_basic_auth`). Rejects `3xx`
+/// redirects without reading their body, bounds response reads to `min(options.max_response_bytes,
+/// auth.OAUTH_TOKEN_MAX_BYTES)`, wipes local secret request/response byte buffers in `defer`, and
+/// maps `http.ClientError` without echoing URLs, headers, secrets, or response bodies.
+pub fn exchange_code(
+    config: auth.OAuthConfig,
+    code: std.Redacted<str>,
+    pkce_verifier: std.Redacted<str>,
+    options: ClientOptions = ClientOptions {},
+) -> auth.TokenResponse needs { http.Client } fails { auth.OAuthError } {
+    if options.max_response_bytes == 0u64 {
+        fail .InvalidConfig { detail: "max_response_bytes must be greater than zero" }
+    }
+    let body_redacted: std.Redacted<str> = auth.code_exchange_body(config, code, pkce_verifier)?
+    let body_str: str = std.Redacted.into_inner<str>(move body_redacted)
+    defer std.text.zeroize(mut body_str)
+    post_token_endpoint(config, body_str, options)?
+}
+
+/// Exchanges an OAuth 2.0 `refresh_token` (with optional narrowing `scopes`) at
+/// `config.token_endpoint` using a single-hop `POST`.
+///
+/// Enforces the same validation, `ClientAuth.Basic` header encoding, redirect rejection, bounded
+/// read, buffer wiping, and error redaction guarantees as [[exchange_code]].
+pub fn refresh_token(
+    config: auth.OAuthConfig,
+    refresh_token: std.Redacted<str>,
+    scopes: Vec<str> = [],
+    options: ClientOptions = ClientOptions {},
+) -> auth.TokenResponse needs { http.Client } fails { auth.OAuthError } {
+    if options.max_response_bytes == 0u64 {
+        fail .InvalidConfig { detail: "max_response_bytes must be greater than zero" }
+    }
+    let body_redacted: std.Redacted<str> = auth.refresh_token_body(config, refresh_token, scopes)?
+    let body_str: str = std.Redacted.into_inner<str>(move body_redacted)
+    defer std.text.zeroize(mut body_str)
+    post_token_endpoint(config, body_str, options)?
+}
+
+priv fn post_token_endpoint(
+    config: auth.OAuthConfig,
+    body_str: str,
+    options: ClientOptions,
+) -> auth.TokenResponse needs { http.Client } fails { auth.OAuthError } {
+    let limit: u64 = if options.max_response_bytes > auth.OAUTH_TOKEN_MAX_BYTES {
+        auth.OAUTH_TOKEN_MAX_BYTES
+    } else {
+        options.max_response_bytes
+    }
+
+    let body_view: [u8] = body_str
+    let body_bytes: Vec<u8> = Vec.with_capacity_u8(body_view.len())
+    if !body_view.is_empty() {
+        body_bytes.push_bytes(body_view)
+    }
+
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    let set_base_res: Result<(), http.InvalidHeader> = try {
+        headers.set("Content-Type", "application/x-www-form-urlencoded")?
+        headers.set("Accept", "application/json")?
+        headers.set("Cache-Control", "no-store")?
+    }
+    if set_base_res is .Err(_) {
+        std.crypto.Wipe.wipe_in_place(mut body_bytes)
+        fail .InvalidConfig { detail: "invalid request header" }
+    }
+
+    if config.auth is .Basic { secret } {
+        let auth_res: Result<std.Redacted<str>, auth.OAuthError> =
+            try auth.encode_basic_auth(config.client_id, secret)
+        match move auth_res {
+            .Ok(auth_redacted) => {
+                let auth_str: str = std.Redacted.into_inner<str>(move auth_redacted)
+                defer std.text.zeroize(mut auth_str)
+                let hdr_res: Result<(), http.InvalidHeader> =
+                    try headers.set("Authorization", auth_str)
+                if hdr_res is .Err(_) {
+                    std.crypto.Wipe.wipe_in_place(mut body_bytes)
+                    headers.remove("Authorization")
+                    fail .InvalidConfig { detail: "invalid authorization header" }
+                }
+            }
+            .Err(err) => {
+                std.crypto.Wipe.wipe_in_place(mut body_bytes)
+                fail err
+            }
+        }
+    }
+
+    let req: http.ClientRequest = http.ClientRequest {
+        method: http.Method.Post,
+        url: config.token_endpoint.clone(),
+        headers,
+        body: http.ClientBody.Bytes { data: move body_bytes },
+        timeout: options.timeout,
+        max_response_bytes: limit,
+    }
+    defer wipe_client_request(mut req)
+
+    let opened: http.OpenedResponse = try {
+        http.Client.open(req)?
+    } catch {
+        err => fail map_oauth_client_error(move err)
+    }
+    let (status, resp_headers, handle): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move handle)
+    defer wipe_sensitive_headers(mut resp_headers)
+
+    if status >= 300u16 && status <= 399u16 {
+        fail .UnexpectedRedirect { status }
+    }
+    if status != 200u16 && status < 400u16 {
+        fail .HttpStatus { status }
+    }
+
+    let init_cap: u64 = if limit < 4_096u64 { limit } else { 4_096u64 }
+    let resp_cap: u64 = init_cap
+    let resp_body: Vec<u8> = Vec.with_capacity_u8(init_cap)
+    defer std.crypto.Wipe.wipe_in_place(mut resp_body)
+    let empty_chunks: u64 = 0u64
+    loop {
+        let have: u64 = resp_body.len()
+        let rem: u64 = limit - have
+        let probe: u64 = if rem == std.u64.MAX { std.u64.MAX } else { rem + 1u64 }
+        let ask: u64 = if probe < http.CLIENT_READ_CHUNK_BYTES {
+            probe
+        } else {
+            http.CLIENT_READ_CHUNK_BYTES
+        }
+        let chunk: http.ClientBodyChunk = try {
+            http.Client.read_body(mut handle, ask)?
+        } catch {
+            err => fail map_oauth_client_error(move err)
+        }
+        let http.ClientBodyChunk { data, done } = move chunk
+        defer std.crypto.Wipe.wipe_in_place(mut data)
+        let n: u64 = data.len()
+        if n > rem {
+            fail .InvalidTokenResponse
+        }
+        if n > 0u64 {
+            empty_chunks = 0u64
+            wipe_grow_append(mut resp_body, mut resp_cap, data.view_of(), limit)
+        } else if !done {
+            empty_chunks += 1u64
+            if empty_chunks > AUTH_HTTP_MAX_EMPTY_CHUNKS {
+                fail .Transport { detail: "response stream stalled" }
+            }
+        }
+        if done {
+            break
+        }
+    }
+
+    auth.parse_token_response(status, resp_body.view_of())?
+}
+
+/// Appends `src` to `dst` (whose tracked capacity is `cap`, bounded by `max_cap`), explicitly
+/// wiping the previous heap allocation via `std.crypto.Wipe.wipe_in_place` whenever growing so
+/// token-response bytes are not left behind in discarded buffers.
+priv fn wipe_grow_append(mut dst: Vec<u8>, mut cap: u64, src: [u8], max_cap: u64) {
+    if src.is_empty() { return }
+    let need: u64 = dst.len() + src.len()
+    if need > cap {
+        let next_cap: u64 = if cap == 0u64 { 4_096u64 } else { cap.saturating_mul(2u64) }
+        if next_cap < need { next_cap = need }
+        if next_cap > max_cap { next_cap = max_cap }
+        let grown: Vec<u8> = Vec.with_capacity_u8(next_cap)
+        if !dst.is_empty() {
+            grown.push_bytes(dst.view_of())
+        }
+        grown.push_bytes(src)
+        let old: Vec<u8> = std.mem.replace<Vec<u8>>(mut dst, move grown)
+        std.crypto.Wipe.wipe_in_place(mut old)
+        cap = next_cap
+        return
+    }
+    dst.push_bytes(src)
+}
+
+/// Wipes owned request URL, `Authorization` header (via `ClientHeaders.remove`, which wipes the
+/// stored byte buffer in place), and request body bytes using only public `http` APIs.
+priv fn wipe_client_request(mut req: http.ClientRequest) {
+    std.text.zeroize(mut req.url)
+    req.headers.remove("Authorization")
+    let body: http.ClientBody = std.mem.replace<http.ClientBody>(mut req.body, http.ClientBody.Empty)
+    match move body {
+        http.ClientBody.Empty => (),
+        http.ClientBody.Bytes { data } => std.crypto.Wipe.wipe_in_place(mut data),
+        http.ClientBody.Text { data } => std.text.zeroize(mut data),
+        http.ClientBody.Json { data } => std.text.zeroize(mut data),
+    }
+}
+
+priv fn wipe_sensitive_headers(mut headers: http.ClientHeaders) {
+    headers.remove("Authorization")
+    headers.remove("Set-Cookie")
+}
+
+/// Classifies and wipes an owned `http.ClientError` without echoing URLs, redirect targets,
+/// hostnames, provider detail strings, headers, or response bodies.
+priv fn map_oauth_client_error(move err: http.ClientError) -> auth.OAuthError {
+    match move err {
+        http.ClientError.Request { url, kind, .. } => {
+            std.text.zeroize(mut url)
+            match move kind {
+                http.RequestError.InvalidUrl { .. } =>
+                    .InvalidConfig { detail: "invalid token endpoint url" },
+                http.RequestError.InvalidHeader { .. } =>
+                    .InvalidConfig { detail: "invalid request header" },
+                http.RequestError.Insecure =>
+                    .InvalidConfig { detail: "insecure http rejected by client" },
+                http.RequestError.Downgrade { target } => {
+                    std.text.zeroize(mut target)
+                    .Transport { detail: "redirect rejected" }
+                }
+                http.RequestError.BadRedirect { .. }
+                    | http.RequestError.TooManyRedirects { .. } =>
+                    .Transport { detail: "redirect rejected" },
+                http.RequestError.Timeout { .. } =>
+                    .Transport { detail: "request timed out" },
+                http.RequestError.Cancelled =>
+                    .Transport { detail: "request cancelled" },
+                http.RequestError.Dns { .. } =>
+                    .Transport { detail: "dns lookup failed" },
+                http.RequestError.Connect { .. } =>
+                    .Transport { detail: "connection failed" },
+                http.RequestError.Tls { .. } =>
+                    .Transport { detail: "tls error" },
+                http.RequestError.Transport { .. } =>
+                    .Transport { detail: "transport error" },
+                http.RequestError.BodyRead { .. } =>
+                    .Transport { detail: "response body read failed" },
+            }
+        }
+        http.ClientError.Response { url, status, headers, body, kind, .. } => {
+            std.text.zeroize(mut url)
+            wipe_sensitive_headers(mut headers)
+            std.crypto.Wipe.wipe_in_place(mut body)
+            match kind {
+                http.ResponseError.Status => {
+                    if status >= 300u16 && status <= 399u16 {
+                        .UnexpectedRedirect { status }
+                    } else {
+                        .HttpStatus { status }
+                    }
+                }
+                http.ResponseError.BodyTooLarge { .. }
+                    | http.ResponseError.Decode { .. }
+                    | http.ResponseError.Malformed { .. } => .InvalidTokenResponse,
+            }
+        }
+    }
+}
+
+/// Validates an HTTP(S) URL strictly via both `std.url.parse_view` and `std.url.parse` (matching
+/// `pkg/auth`'s URL validation rules). Rejects empty or oversized URLs, ASCII controls/whitespace,
+/// backslashes, userinfo (including bare `@`), empty hosts, trailing `:`, port `0`, fragments
+/// (unless `allow_fragment`), queries (unless `allow_query`), and `http://` unless
+/// `allow_insecure_http` is `true`.
+priv fn auth_http_validate_url(
+    raw: str,
+    allow_insecure_http: bool,
+    allow_query: bool,
+    allow_fragment: bool,
+) -> bool {
+    let rb: [u8] = raw
+    if rb.is_empty() || rb.len() > AUTH_HTTP_MAX_URL_BYTES { return false }
+    for i in 0u64..rb.len() {
+        let b: u8 = rb[i]
+        if b <= 32u8 || b == 127u8 || b == 92u8 { return false }
+    }
+    if !allow_fragment && rb.find_byte_opt(35u8) is .Some(_) { return false }
+    if !allow_query && rb.find_byte_opt(63u8) is .Some(_) { return false }
+    let .Ok(view_url) = try std.url.parse_view(raw) else { return false }
+    let is_https: bool = std.text.eq_ignore_ascii_case(view_url.scheme, "https")
+    let is_http: bool = std.text.eq_ignore_ascii_case(view_url.scheme, "http")
+    if !is_https && !(allow_insecure_http && is_http) { return false }
+    let slen: u64 = view_url.scheme.len()
+    if rb.len() <= slen + 3u64 || rb[slen] != 58u8 || rb[slen + 1u64] != 47u8 || rb[slen + 2u64] != 47u8 {
+        return false
+    }
+    let auth_start: u64 = slen + 3u64
+    let auth_end: u64 = auth_start
+    while auth_end < rb.len() {
+        let c: u8 = rb[auth_end]
+        if c == 47u8 || c == 63u8 || c == 35u8 { break }
+        if c == 64u8 { return false }
+        auth_end += 1u64
+    }
+    if auth_end == auth_start || view_url.host.is_empty() { return false }
+    if rb[auth_end - 1u64] == 58u8 { return false }
+    if !view_url.userinfo.is_empty() { return false }
+    if !allow_fragment && view_url.fragment is .Some(_) { return false }
+    if !allow_query && view_url.query is .Some(_) { return false }
+    let .Ok(parsed) = try std.url.parse(raw) else { return false }
+    if parsed.scheme != "https" && !(allow_insecure_http && parsed.scheme == "http") { return false }
+    if !parsed.userinfo.is_empty() || parsed.host.is_empty() { return false }
+    if parsed.port is .Some(0u16) { return false }
+    true
+}
