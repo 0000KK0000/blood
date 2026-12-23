@@ -118,9 +118,10 @@ gh workflow run compiler-release.yml --ref dev -f publish=true -f tag=v<version>
 - `tools/build-linux-compiler-release.sh` documents the Linux build. It links against glibc 2.28,
   so `blood` needs no symbol newer than 2.27.
 
-On Linux with glibc 2.28, Blood can't start a process in another directory, so native tests that
-need their own directory fail with `ENOSYS`; use 2.29 or newer for those. The archive doesn't run
-on musl systems such as Alpine. Programs you build link against your own machine's C library.
+On Linux with glibc 2.28 (or earlier), `posix_spawn_file_actions_addchdir_np` is absent, so
+starting a child process in another directory falls back to `fork`, `chdir`, and `execve`. The
+archive doesn't run on musl systems such as Alpine. Programs you build link against your own
+machine's C library.
 
 ## Security
 
