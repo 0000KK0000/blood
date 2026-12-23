@@ -88,6 +88,33 @@ pub fn for_range(env: Env, mut s: State, r: Request, written: Option<blood.TyId>
     ForWalk { item: Option.Some(scalar_read(mut s, cursor, r.expr)?), step: ForStep.Count { counter: t, cursor, init, limit: last, inclusive } }
 }
 
+/// The slot type a read-only `for` loop holds a borrowed source under: a `view ... [T]` collapses
+/// to `[T]` (already a non-owning `{ ptr, len }` slice), while a `view ... Vec<T>` or
+/// `view ... [T; N]` keeps its innermost `view` layer so the loop holds the thin pointer rather
+/// than spilling a dereferenced copy of an affine container or array.
+priv fn for_hold_view_ty(types: blood.Types, raw: blood.TyId, source: blood.TyId) -> blood.TyId {
+    if types.nodes[blood.Ordinal.index(source)] is blood.TyNode.Slice { return source }
+    let cur = raw
+    for _ in 0..types.nodes.len() {
+        let i = blood.Ordinal.index(cur)
+        if i >= types.nodes.len() { break }
+        let blood.TyNode.View { elem } = types.nodes[i] else { break }
+        let ei = blood.Ordinal.index(elem)
+        if ei >= types.nodes.len() || !(types.nodes[ei] is blood.TyNode.View) { break }
+        cur = elem
+    }
+    cur
+}
+
+priv fn for_bad_seq(types: blood.Types, raw: blood.TyId, access: std.meta.Convention, at: blood.Site) -> blood.Rejected {
+    let text = if access is std.meta.Convention.Move && types.nodes[blood.Ordinal.index(raw)] is blood.TyNode.View {
+        "`for x in move xs` takes ownership of `xs`, and a `view` only borrows it: drop `move` to borrow each element"
+    } else {
+        "a `for` walks an array, a slice, a `Vec` or an `Iter`"
+    }
+    reject(at, blood.Code.TypeMismatch, [blood.DiagArg.Word { text }, scalar_arg(types, raw)])
+}
+
 /// Snapshot a plain-bits read-only `Vec<T>` as a local `[T]` slice once before a `for` loop.
 /// Keeping `{ ptr, len }` in a non-escaping slice local instead of re-reading the `Vec` header
 /// through `vec_get` on every turn stops LLVM from reloading `ptr`/`len` across aliased stores or
@@ -99,18 +126,20 @@ pub fn for_range(env: Env, mut s: State, r: Request, written: Option<blood.TyId>
 /// in the body, whereas non-copy `Op.Read` on a slice index can pick `Release.Take` when the binder
 /// is moved and fail `BorrowedWrite`, and reference-bearing values keep `check_element_origin`
 /// lender attribution on `vec_get`.
-priv fn for_vec_slice(env: Env, mut s: State, n: u32, source: blood.TyId, elem: blood.TyId, word: blood.TyId, move pure_place: Option<(u32, Vec<VStep>)>, seq: std.meta.Expr, origin: std.meta.Expr) -> (u32, u32) fails { blood.Rejected, blood.Unsupported } {
-    let slice_ty = ty(mut s, blood.TyNode.Slice { elem }, site(seq))?
+priv fn for_vec_slice(env: Env, mut s: State, n: u32, hold_ty: blood.TyId, elem: blood.TyId, word: blood.TyId, move pure_place: Option<(u32, Vec<VStep>)>, seq: std.meta.Expr, origin: std.meta.Expr) -> (u32, u32) fails { blood.Rejected, blood.Unsupported } {
+    let at = site(seq)
+    let slice_ty = ty(mut s, blood.TyNode.Slice { elem }, at)?
     let (local, path): (u32, Vec<VStep>) = match move pure_place {
         Option.Some(pair) => pair
-        Option.None => (for_save(env, mut s, n, source)?, Vec.new<VStep>())
+        Option.None => (for_save(env, mut s, n, hold_ty)?, Vec.new<VStep>())
     }
-    let base_len = v_local_use(mut s, local, path.clone(), source, seq)
-    let length = vec_len(env, mut s, base_len, origin)?
-    let base_slice = v_local_use(mut s, local, move path, source, seq)
-    let items = vec_items(env, mut s, base_slice, origin)?
+    let buf_ty = ty(mut s, blood.TyNode.Buf { elem }, site(origin))?
+    path.push(VStep.Field { index: 0, ty: buf_ty })
+    let base_len = v_local_use(mut s, local, path.clone(), buf_ty, origin)
+    let length = v_intrinsic_vals(env, mut s, "buf_len", [base_len], [], word, origin)?
+    let base_slice = v_local_use(mut s, local, move path, buf_ty, origin)
     let zero = v_lit(mut s, 0, word, seq)?
-    let handle = v_intrinsic_vals(env, mut s, "buf_slice", [items.buffer, zero, length], [], slice_ty, origin)?
+    let handle = v_intrinsic_vals(env, mut s, "buf_slice", [base_slice, zero, length], [], slice_ty, origin)?
     let elems = for_save(env, mut s, handle, slice_ty)?
     s.b.mark_loop_source(blood.Ordinal.of(elems.to_u64()))?
     (elems, length)
@@ -118,39 +147,44 @@ priv fn for_vec_slice(env: Env, mut s: State, n: u32, source: blood.TyId, elem: 
 
 pub fn for_seq(env: Env, mut s: State, r: Request, declared: Option<blood.TyId>, access: std.meta.Convention, seq: std.meta.Expr) -> ForWalk fails { blood.Rejected, blood.Unsupported } {
     if access is std.meta.Convention.Inout { return for_mut_seq(env, mut s, r, declared, seq)? }
+    let at = site(seq)
     let n = expr(env, mut s, child(r, seq, Option.None))?
     if access is std.meta.Convention.Move { pat_consume(env, mut s, r, seq, n)? }
-    let source = known_ty(mut s, n, site(seq))?
-    if s.b.g.types.nodes[blood.Ordinal.index(source)] is blood.TyNode.Named && std_vec(env, s, source, site(seq))? is .None { return for_iter(env, mut s, n, seq)? }
-    let word = index_ty(mut s, site(seq))?
+    let raw = known_ty(mut s, n, at)?
+    // A `view Vec<T>` (or `view [T]`, `view [T; N]`) is walked like the container it lends.
+    let lent = !(access is std.meta.Convention.Move) && s.b.g.types.nodes[blood.Ordinal.index(raw)] is blood.TyNode.View
+    let source = if lent { scalar_peel_view_ty(s.b.g.types, raw) } else { raw }
+    if !lent && s.b.g.types.nodes[blood.Ordinal.index(source)] is blood.TyNode.Named && std_vec(env, s, source, at)? is .None { return for_iter(env, mut s, n, seq)? }
+    let word = index_ty(mut s, at)?
     let (elem, named, arr_len): (blood.TyId, bool, Option<u64>) = match s.b.g.types.nodes[blood.Ordinal.index(source)] {
         blood.TyNode.Array { elem, len } => (elem, false, Option<u64>.Some(len.to_u64()))
         blood.TyNode.Slice { elem } => (elem, false, Option<u64>.None)
-        blood.TyNode.Named => (std_vec(env, s, source, site(seq))? ?? fail missing(site(seq), blood.Construct.Malformed), true, Option<u64>.None)
-        blood.TyNode.Param => fail gap(site(seq), blood.Feature.TraitCall)
-        _ => fail reject(site(seq), blood.Code.TypeMismatch, [blood.DiagArg.Word { text: "a `for` walks an array, a slice, a `Vec` or an `Iter`" }, scalar_arg(s.b.g.types, source)])
+        blood.TyNode.Named => (std_vec(env, s, source, at)? ?? fail for_bad_seq(s.b.g.types, raw, access, at), true, Option<u64>.None)
+        blood.TyNode.Param => fail gap(at, blood.Feature.TraitCall)
+        _ => fail for_bad_seq(s.b.g.types, raw, access, at)
     }
     if declared is .Some(t) { expect_same(env, s.b.g.types, t, elem, Rel.Read, site(r.expr))? }
-    let at = site(seq)
+    let hold_ty = if lent { for_hold_view_ty(s.b.g.types, raw, source) } else { source }
     // `PlainBits` leaves scope-bound `@derive(Copy)` origins (`CancelToken`, `BorrowedFd`) to
     // `NoReferences`; requiring both guarantees `implicit_copy && !holds_ref` in `blood.own`.
     let slice_vec = named && !(access is std.meta.Convention.Move) && call_type_ok(env, mut s, elem, CallTypeRule.PlainBits, at)? && call_type_ok(env, mut s, elem, CallTypeRule.NoReferences, at)?
-    let pure_place: Option<(u32, Vec<VStep>)> = if slice_vec { coerce_pure_place(s, n) } else { Option<(u32, Vec<VStep>)>.None }
+    let pure_place: Option<(u32, Vec<VStep>)> = if slice_vec && blood.Ordinal.index(raw) == blood.Ordinal.index(hold_ty) { coerce_pure_place(s, n) } else { Option<(u32, Vec<VStep>)>.None }
     let (saved, cursor, i, length): (u32, u32, u32, u32) = if slice_vec {
-        let (elems, len) = for_vec_slice(env, mut s, n, source, elem, word, move pure_place, seq, r.expr)?
+        let (elems, len) = for_vec_slice(env, mut s, n, hold_ty, elem, word, move pure_place, seq, r.expr)?
         let c = new_view_local(mut s, word)
         let idx = scalar_read(mut s, c, r.expr)?
         (elems, c, idx, len)
     } else {
-        let held = for_save(env, mut s, n, source)?
+        let held = for_save(env, mut s, n, hold_ty)?
         s.b.mark_loop_source(blood.Ordinal.of(held.to_u64()))?
         let c = new_view_local(mut s, word)
         let idx = scalar_read(mut s, c, r.expr)?
         let len = match arr_len {
             Option.Some(n_elems) => v_lit(mut s, n_elems, word, seq)?
             Option.None if named => {
-                let base = scalar_read(mut s, held, seq)?
-                vec_len(env, mut s, base, r.expr)?
+                let buf_ty = ty(mut s, blood.TyNode.Buf { elem }, site(r.expr))?
+                let buf_use = v_local_use(mut s, held, [VStep.Field { index: 0, ty: buf_ty }], buf_ty, r.expr)
+                v_intrinsic_vals(env, mut s, "buf_len", [buf_use], [], word, r.expr)?
             }
             Option.None => {
                 let base = scalar_read(mut s, held, seq)?
@@ -167,10 +201,11 @@ pub fn for_seq(env: Env, mut s: State, r: Request, declared: Option<blood.TyId>,
     }
     // The item is a read of the source at the position, made each turn.
     let item = if named && !slice_vec {
-        let base = scalar_read(mut s, saved, seq)?
-        vec_get(env, mut s, base, i, r.expr)?
+        let buf_ty = ty(mut s, blood.TyNode.Buf { elem }, site(r.expr))?
+        let buf_use = v_local_use(mut s, saved, [VStep.Field { index: 0, ty: buf_ty }], buf_ty, r.expr)
+        vec_get_items(mut s, VecItems { buffer: buf_use, elem }, i, r.expr)?
     } else {
-        let owned = access is std.meta.Convention.Move && !ref_linear(env, mut s, elem, site(seq))?
+        let owned = access is std.meta.Convention.Move && !ref_linear(env, mut s, elem, at)?
         let place = v_new(mut s, VShape.Place { local: saved, path: [VStep.Index { at: i, ty: elem }] }, elem, seq)
         v_new(mut s, VShape.Use { place, access: blood.Binder.View, copy: owned }, elem, seq)
     }
@@ -184,6 +219,15 @@ priv fn for_mut_elem(env: Env, s: State, source: blood.TyId, at: blood.Site) -> 
     match s.b.g.types.nodes[blood.Ordinal.index(source)] {
         blood.TyNode.Array { elem, .. } | blood.TyNode.Slice { elem } => elem
         blood.TyNode.Named => std_vec(env, s, source, at)? ?? fail reject(at, blood.Code.TypeMismatch, [blood.DiagArg.Word { text: "`for x in mut xs` walks a `Vec`, an array or a slice" }, scalar_arg(s.b.g.types, source)])
+        blood.TyNode.View => {
+            let inner = scalar_peel_view_ty(s.b.g.types, source)
+            let node = s.b.g.types.nodes[blood.Ordinal.index(inner)]
+            let walkable = node is blood.TyNode.Array | blood.TyNode.Slice || (node is blood.TyNode.Named && std_vec(env, s, inner, at)? is Option.Some)
+            if walkable {
+                fail reject(at, blood.Code.CannotMutateImmutableBorrow, [blood.DiagArg.Word { text: "this source is behind a read-only `view`, so `for x in mut` cannot write through it" }])
+            }
+            fail reject(at, blood.Code.TypeMismatch, [blood.DiagArg.Word { text: "`for x in mut xs` walks a `Vec`, an array or a slice" }, scalar_arg(s.b.g.types, source)])
+        }
         blood.TyNode.Param => fail gap(at, blood.Feature.TraitCall)
         _ => fail reject(at, blood.Code.TypeMismatch, [blood.DiagArg.Word { text: "`for x in mut xs` walks a `Vec`, an array or a slice" }, scalar_arg(s.b.g.types, source)])
     }
