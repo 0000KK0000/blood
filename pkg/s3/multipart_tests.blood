@@ -1,0 +1,976 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// Offline tests for `Client.delete_objects`, multipart upload primitives, `MultipartWriter`,
+/// `Client.put_multipart` (sequential and batched `http.Client.execute_all`), XML-1.0 emission
+/// guards, HTTP-200 `<Error>` classification on `CompleteMultipartUpload`, 1-byte-at-a-time
+/// streaming XML parsing, wire-head formatting, and zero `BodyHandle` leaks.
+namespace s3;
+
+priv const MP_KEY: str = "AKIAIOSFODNN7EXAMPLE"
+priv const MP_SECRET: str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+priv const MP_TOKEN: str = "AQoDYXdzEJr//////////wExtraSessionTokenValue"
+priv const MP_TS_NS: i64 = 1_797_940_800_000_000_000i64
+priv const MIB: u64 = 1_048_576u64
+
+priv layer MpFixedClock(ts: std.time.Timestamp): std.sys.Clock {
+    fn now() -> u64 { 0u64 }
+    fn wall() -> std.time.Timestamp { ts }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv service BatchSpyCtrl {
+    fn calls() -> Vec<(u64, u64)>;
+}
+
+/// Forwarding layer that records `(batch_len, max_in_flight)` on every `http.Client.execute_all`.
+priv layer BatchSpy(): http.Client, BatchSpyCtrl needs { http.Client } {
+    let recorded: std.sync.Shared<std.sync.Mutex<Vec<(u64, u64)>>> =
+        std.sync.Shared.new<std.sync.Mutex<Vec<(u64, u64)>>>(std.sync.Mutex.new<Vec<(u64, u64)>>([]))
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        std.sync.Shared.with_mutex<Vec<(u64, u64)>, ()>(recorded, |mut items: Vec<(u64, u64)>| {
+            items.push((reqs.len, max_in_flight))
+        })
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+    fn calls() -> Vec<(u64, u64)> {
+        let out: Vec<(u64, u64)> = []
+        std.sync.Shared.with_mutex<Vec<(u64, u64)>, ()>(recorded, |mut items: Vec<(u64, u64)>| {
+            for i in 0u64..items.len() {
+                out.push(items[i])
+            }
+        })
+        out
+    }
+}
+
+priv fn mp_aws_client() -> Client fails { Error, s3.sigv4.Error } {
+    Client.new(Config {
+        endpoint: "https://s3.us-east-1.amazonaws.com",
+        r#region: "us-east-1",
+        credentials: s3.sigv4.Credentials.new(MP_KEY, MP_SECRET)?,
+    })?
+}
+
+priv fn mp_session_client() -> Client fails { Error, s3.sigv4.Error } {
+    Client.new(Config {
+        endpoint: "https://s3.us-east-1.amazonaws.com",
+        r#region: "us-east-1",
+        credentials: s3.sigv4.Credentials.session(MP_KEY, MP_SECRET, MP_TOKEN)?,
+    })?
+}
+
+priv fn mp_path_client() -> Client fails { Error, s3.sigv4.Error } {
+    Client.new(Config {
+        endpoint: "http://127.0.0.1:9000/s3",
+        r#region: "us-east-1",
+        credentials: s3.sigv4.Credentials.new(MP_KEY, MP_SECRET)?,
+    })?
+}
+
+priv fn mp_assert_wire_head_ok(req: http.ClientRequest, expected_host: str) fails { http.BadUrl, std.Malformed } {
+    assert !req.headers.contains("Host")
+    assert !req.headers.contains("Content-Length")
+    assert !req.headers.contains("Transfer-Encoding")
+    assert !req.headers.contains("User-Agent")
+    let parsed: http.Url = http.parse_url(req.url)?
+    let wire_hdrs: str = ""
+    let entries: [http.ClientHeader] = req.headers.entries()
+    for i in 0u64..entries.len {
+        wire_hdrs.push(entries[i].name)
+        wire_hdrs.push(": ")
+        wire_hdrs.push(std.text.from_utf8_slice(entries[i].value.view_of())?)
+        wire_hdrs.push("\r\n")
+    }
+    let head: str = http.format_request_head(req.method, parsed, "*/*", wire_hdrs, req.body.len(), true)?
+    assert head.contains("\r\nHost: $expected_host\r\n")
+}
+
+priv fn mp_body_str(req: http.ClientRequest) -> str fails { std.Malformed } {
+    match req.body {
+        .Empty => "",
+        .Bytes { data } => std.text.from_utf8_slice(data.view_of())?,
+        .Text { data } => data.clone(),
+        .Json { data } => data.clone(),
+    }
+}
+
+priv fn mp_fill_pattern(seed: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(count)
+    let block: [u8; 4096] = [0u8; 4096]
+    for i in 0u64..4096u64 {
+        block[i] = ((seed.to_u64() + i * 31u64) & 0xFFu64).to_u8()
+    }
+    let rem: u64 = count
+    while rem >= 4096u64 {
+        out.push_bytes(block)
+        rem -= 4096u64
+    }
+    if rem > 0u64 {
+        out.push_bytes(block[0u64..rem])
+    }
+    out
+}
+
+priv fn mp_str_from_bytes(bs: [u8]) -> str fails { std.Malformed } {
+    std.text.from_utf8_slice(bs)?
+}
+
+priv fn mp_etag_headers(etag: str) -> http.ClientHeaders fails { http.InvalidHeader } {
+    let h: http.ClientHeaders = http.ClientHeaders.new()
+    h.set("ETag", etag)?
+    h
+}
+
+priv fn mp_add_standard_upload_routes(upload_id: str, part_count: u32, final_etag: str) needs { http.ClientStubCtrl } fails { http.InvalidHeader } {
+    let init_xml: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Bucket>acme</Bucket><Key>big.bin</Key><UploadId>$upload_id</UploadId></InitiateMultipartUploadResult>"
+    http.ClientStubCtrl.add_route(http.StubRoute.text(.Post, .Target { target: "/big.bin?uploads=" }, 200u16, init_xml))
+    for n in 1u32..=part_count {
+        let h: http.ClientHeaders = mp_etag_headers("\"etag-$n\"")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Put,
+            .Target { target: "/big.bin?partNumber=$n&uploadId=$upload_id" },
+            200u16,
+            move h,
+            [],
+        ))
+    }
+    let comp_xml: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><ETag>$final_etag</ETag></CompleteMultipartUploadResult>"
+    http.ClientStubCtrl.add_route(http.StubRoute.text(
+        .Post,
+        .Target { target: "/big.bin?uploadId=$upload_id" },
+        200u16,
+        comp_xml,
+    ))
+    http.ClientStubCtrl.add_route(http.StubRoute.text(
+        .Delete,
+        .Target { target: "/big.bin?uploadId=$upload_id" },
+        204u16,
+        "",
+    ))
+}
+
+priv fn parse_initiate_1byte(raw: [u8]) -> str fails { Error } {
+    let parser: InitiateXmlParser = initiate_xml_parser_new()
+    for i in 0u64..raw.len {
+        initiate_xml_push(mut parser, raw[i..i + 1u64])?
+    }
+    initiate_xml_finish(move parser)?
+}
+
+priv fn parse_complete_1byte(raw: [u8]) -> CompleteXmlOutcome fails { Error } {
+    let parser: CompleteXmlParser = complete_xml_parser_new()
+    for i in 0u64..raw.len {
+        complete_xml_push(mut parser, raw[i..i + 1u64])?
+    }
+    complete_xml_finish(move parser)?
+}
+
+priv fn parse_delete_result_1byte(raw: [u8], max_entries: u64) -> DeleteObjectsResult fails { Error } {
+    let parser: DeleteResultXmlParser = delete_result_xml_parser_new(max_entries)
+    for i in 0u64..raw.len {
+        delete_result_xml_push(mut parser, raw[i..i + 1u64])?
+    }
+    delete_result_xml_finish(move parser)?
+}
+
+// ---------------------------------------------------------------------------
+// delete_objects tests
+// ---------------------------------------------------------------------------
+
+test "Client.delete_objects handles empty keys, exact Content-MD5, quiet mode, escaping, and SigV4 parity" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: MP_TS_NS }
+    let stub_config: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { MpFixedClock(ts), http.Client.Stub(move stub_config) } {
+        let client: Client = mp_aws_client()?
+        let empty_keys: Vec<str> = []
+        let empty_res: DeleteObjectsResult = client.delete_objects("acme", empty_keys.view_of())?
+        assert empty_res.deleted.is_empty() && empty_res.errors.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // Invalid bucket still fails even when keys is empty.
+        assert (try client.delete_objects("", empty_keys.view_of())) is .Err(.Config { .. })
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // Single key — verify exact Content-MD5 & SHA-256 against independent RFC 1321 vector.
+        let single_resp: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Deleted><Key>a.txt</Key></Deleted></DeleteResult>"
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Post, .Target { target: "/?delete=" }, 200u16, single_resp))
+        let k1: Vec<str> = ["a.txt"]
+        let r1: DeleteObjectsResult = client.delete_objects("acme", k1.view_of())?
+        assert r1.deleted == ["a.txt"]
+        assert r1.errors.is_empty()
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        let req: http.ClientRequest = reqs[0u64]
+        assert req.url == "https://acme.s3.us-east-1.amazonaws.com/?delete="
+        assert req.headers.get("Content-Type") == .Some("application/xml")
+        assert req.headers.get("Content-MD5") == .Some("+utrTfjqHcc37osb3PK/qA==")
+        assert req.headers.get("x-amz-content-sha256") == .Some("b5a1166105d45699ab77be629bc774a57f9df9723a40ef774efbeed4e7c64fdf")
+        assert mp_body_str(req)? == "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Object><Key>a.txt</Key></Object></Delete>"
+        mp_assert_wire_head_ok(req, "acme.s3.us-east-1.amazonaws.com")?
+
+        let creds: s3.sigv4.Credentials = s3.sigv4.Credentials.new(MP_KEY, MP_SECRET)?
+        let expected: s3.sigv4.Signed = s3.sigv4.sign(
+            creds,
+            s3.sigv4.Request {
+                method: "POST",
+                host: "acme.s3.us-east-1.amazonaws.com",
+                path: "/",
+                query: [("delete", "")],
+                headers: [("Content-Type", "application/xml"), ("Content-MD5", "+utrTfjqHcc37osb3PK/qA==")],
+                payload: s3.sigv4.PayloadHash.from_bytes(mp_body_str(req)?),
+            },
+            s3.sigv4.SignOptions.s3("us-east-1", ts),
+        )?
+        assert req.headers.get("Authorization") == .Some(expected.authorization)
+
+        // Quiet mode with empty <DeleteResult/>.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Post, .Target { target: "/?delete=" }, 200u16, "<DeleteResult/>"))
+        let rq: DeleteObjectsResult = client.delete_objects("acme", k1.view_of(), DeleteObjectsOptions { quiet: true })?
+        assert rq.deleted.is_empty() && rq.errors.is_empty()
+        let req_q: http.ClientRequest = http.ClientStubCtrl.requests()[1u64]
+        assert req_q.headers.get("Content-MD5") == .Some("b89WKGM5urfc/drj01Tuyw==")
+        assert mp_body_str(req_q)? == "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Quiet>true</Quiet><Object><Key>a.txt</Key></Object></Delete>"
+
+        // XML escaping and allowed tab/LF/CR whitespace.
+        http.ClientStubCtrl.clear_routes()
+        let esc_key: str = "a&b<c>d\"e\tf\ng\rh"
+        let esc_resp: str = "<DeleteResult><Deleted><Key>a&amp;b&lt;c&gt;d\"e\tf\ng&#13;h</Key></Deleted></DeleteResult>"
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Post, .Target { target: "/?delete=" }, 200u16, esc_resp))
+        let ke: Vec<str> = [esc_key.clone()]
+        let re: DeleteObjectsResult = client.delete_objects("acme", ke.view_of())?
+        assert re.deleted == [esc_key]
+        let req_e: http.ClientRequest = http.ClientStubCtrl.requests()[2u64]
+        assert req_e.headers.get("Content-MD5") == .Some("yh4RazECCrFaNtQdtiPWjg==")
+        assert mp_body_str(req_e)? == "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Object><Key>a&amp;b&lt;c&gt;d\"e\tf\ng&#13;h</Key></Object></Delete>"
+
+        // Path-style endpoint with base path + partial failure + sanitized DeleteError.Show.
+        let pclient: Client = mp_path_client()?
+        let partial_resp: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Deleted><Key>a.txt</Key></Deleted>
+  <Error><Key>dir/b c.txt</Key><Code>AccessDenied</Code><Message>SECRET-MSG\nLINE2</Message></Error>
+</DeleteResult>
+"""
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Post, .Target { target: "/s3/bucket?delete=" }, 200u16, partial_resp))
+        let km: Vec<str> = ["a.txt", "dir/b c.txt"]
+        let rm: DeleteObjectsResult = pclient.delete_objects("bucket", km.view_of())?
+        assert rm.deleted == ["a.txt"]
+        assert rm.errors.len() == 1u64
+        assert rm.errors[0u64].key == "dir/b c.txt"
+        assert rm.errors[0u64].code == "AccessDenied"
+        assert rm.errors[0u64].message == "SECRET-MSG\nLINE2"
+        let shown: str = std.text.show(rm.errors[0u64])
+        assert shown.contains("AccessDenied")
+        assert !shown.contains("SECRET-MSG")
+        assert !shown.contains("\n")
+
+        let unknown_err: DeleteError = DeleteError { key: "bad\nkey", code: "VendorLeak", message: "PRIVATE" }
+        let shown_u: str = std.text.show(unknown_err)
+        assert shown_u.contains("<other>")
+        assert shown_u.contains("bad?key")
+        assert !shown_u.contains("VendorLeak")
+        assert !shown_u.contains("PRIVATE")
+
+        let req_m: http.ClientRequest = http.ClientStubCtrl.requests()[3u64]
+        assert req_m.headers.get("Content-MD5") == .Some("0MKfwOApwx3qF8Qh6ctRkw==")
+        mp_assert_wire_head_ok(req_m, "127.0.0.1:9000")?
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "Client.delete_objects rejects >1000 keys, bad lengths, XML-1.0 controls, and excess response entries" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: MP_TS_NS }
+    let stub_config: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { MpFixedClock(ts), http.Client.Stub(move stub_config) } {
+        let client: Client = mp_aws_client()?
+        let too_many: Vec<str> = Vec.with_capacity<str>(1_001u64)
+        for i in 0u64..1_001u64 {
+            too_many.push("k$i")
+        }
+        assert (try client.delete_objects("acme", too_many.view_of())) is .Err(.Config { .. })
+
+        let empty_key: Vec<str> = [""]
+        assert (try client.delete_objects("acme", empty_key.view_of())) is .Err(.Config { .. })
+
+        let big_key: str = std.text.with_capacity(1_025u64)
+        for _ in 0u64..1_025u64 { big_key.push("a") }
+        let long_keys: Vec<str> = [move big_key]
+        assert (try client.delete_objects("acme", long_keys.view_of())) is .Err(.LimitExceeded { seen: 1_025u64, max: 1_024u64 })
+
+        // Disallowed XML 1.0 scalars: NUL, 0x01, 0x0B, 0x0C, 0x1F, U+FFFE, U+FFFF.
+        let bad_cases: Vec<str> = [
+            mp_str_from_bytes([97u8, 0u8, 98u8])?,
+            mp_str_from_bytes([97u8, 1u8, 98u8])?,
+            mp_str_from_bytes([97u8, 11u8, 98u8])?,
+            mp_str_from_bytes([97u8, 12u8, 98u8])?,
+            mp_str_from_bytes([97u8, 31u8, 98u8])?,
+            mp_str_from_bytes([97u8, 0xEFu8, 0xBFu8, 0xBEu8, 98u8])?,
+            mp_str_from_bytes([97u8, 0xEFu8, 0xBFu8, 0xBFu8, 98u8])?,
+        ]
+        for i in 0u64..bad_cases.len() {
+            let ks: Vec<str> = [bad_cases[i].clone()]
+            assert (try client.delete_objects("acme", ks.view_of())) is .Err(.Config { .. })
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // Response exceeding requested key count fails Error.Xml.
+        let overflow_resp: str = "<DeleteResult><Deleted><Key>a</Key></Deleted><Deleted><Key>b</Key></Deleted></DeleteResult>"
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Post, .Target { target: "/?delete=" }, 200u16, overflow_resp))
+        let one: Vec<str> = ["a"]
+        assert (try client.delete_objects("acme", one.view_of())) is .Err(.Xml { .. })
+
+        // Unexpected 204 fails Error.Service without parsing body.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Post, .Target { target: "/?delete=" }, 204u16, ""))
+        assert (try client.delete_objects("acme", one.view_of())) is .Err(.Service { service: ServiceError { status: 204u16, .. } })
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-level multipart primitives
+// ---------------------------------------------------------------------------
+
+test "create_multipart_upload, upload_part, complete_multipart_upload, and abort_multipart_upload work end-to-end" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: MP_TS_NS }
+    let stub_config: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { MpFixedClock(ts), http.Client.Stub(move stub_config) } {
+        let client: Client = mp_session_client()?
+        let raw_uid: str = "up+1/2=3~ok"
+        let enc_uid: str = "up%2B1%2F2%3D3~ok"
+
+        let init_xml: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult><Bucket>acme</Bucket><Key>dir/file.bin</Key><UploadId>$raw_uid</UploadId></InitiateMultipartUploadResult>"
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Post, .Target { target: "/dir/file.bin?uploads=" }, 200u16, init_xml))
+
+        let upload: MultipartUpload = client.create_multipart_upload("acme", "dir/file.bin", MultipartOptions {
+            content_type: .Some("application/octet-stream"),
+            cache_control: .Some("no-cache"),
+            metadata: [("Owner", "team-a")],
+            checksum: .Sha256,
+        })?
+        assert upload.bucket == "acme"
+        assert upload.key == "dir/file.bin"
+        assert upload.upload_id == raw_uid
+
+        let req_init: http.ClientRequest = http.ClientStubCtrl.requests()[0u64]
+        assert req_init.body.is_empty()
+        assert req_init.headers.get("x-amz-checksum-algorithm") == .Some("SHA256")
+        assert req_init.headers.get("x-amz-meta-owner") == .Some("team-a")
+        assert req_init.headers.get("x-amz-security-token") == .Some(MP_TOKEN)
+        mp_assert_wire_head_ok(req_init, "acme.s3.us-east-1.amazonaws.com")?
+
+        // Upload part 1 (signed + Checksum.Sha256), part 2 (unsigned), part 3 (empty body).
+        let p1_data: Vec<u8> = std.bytes.of_str("hello-part-1")
+        let p1_digest: [u8; 32] = std.crypto.sha256(p1_data.view_of())
+        let p1_b64: str = std.enc.base64_str(p1_digest, .Standard)
+        let p1_h: http.ClientHeaders = mp_etag_headers("\"e1\"")?
+        p1_h.set("x-amz-checksum-sha256", p1_b64)?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Put,
+            .Target { target: "/dir/file.bin?partNumber=1&uploadId=$enc_uid" },
+            200u16,
+            move p1_h,
+            [],
+        ))
+        let p1: CompletedPart = client.upload_part(upload, 1u32, move p1_data, UploadPartOptions { checksum: .Sha256 })?
+        assert p1 == CompletedPart { part_number: 1u32, etag: "\"e1\"", checksum_sha256: .Some(p1_b64.clone()) }
+        let req_p1: http.ClientRequest = http.ClientStubCtrl.requests()[1u64]
+        assert req_p1.headers.get("Content-Type") == .Some("application/octet-stream")
+        assert req_p1.headers.get("x-amz-checksum-sha256") == .Some(p1_b64.clone())
+        assert req_p1.headers.get("x-amz-content-sha256") == .Some(std.enc.hex_32(p1_digest))
+        mp_assert_wire_head_ok(req_p1, "acme.s3.us-east-1.amazonaws.com")?
+
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Put,
+            .Target { target: "/dir/file.bin?partNumber=2&uploadId=$enc_uid" },
+            200u16,
+            mp_etag_headers("\"e2\"")?,
+            [],
+        ))
+        let p2: CompletedPart = client.upload_part(
+            upload,
+            2u32,
+            std.bytes.of_str("part-2"),
+            UploadPartOptions { payload_signing: .Unsigned },
+        )?
+        assert p2.part_number == 2u32 && p2.etag == "\"e2\""
+        let req_p2: http.ClientRequest = http.ClientStubCtrl.requests()[2u64]
+        assert req_p2.headers.get("x-amz-content-sha256") == .Some(s3.sigv4.UNSIGNED_PAYLOAD)
+
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Put,
+            .Target { target: "/dir/file.bin?partNumber=3&uploadId=$enc_uid" },
+            200u16,
+            mp_etag_headers("\"e3\"")?,
+            [],
+        ))
+        let p3: CompletedPart = client.upload_part(upload, 3u32, [])?
+        assert p3.part_number == 3u32
+        let req_p3: http.ClientRequest = http.ClientStubCtrl.requests()[3u64]
+        assert req_p3.body.is_empty()
+        assert !req_p3.headers.contains("Content-Type")
+
+        // Precomputed Sha256Digest with unsigned payload.
+        let p4_h: http.ClientHeaders = mp_etag_headers("\"e4\"")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Put,
+            .Target { target: "/dir/file.bin?partNumber=4&uploadId=$enc_uid" },
+            200u16,
+            move p4_h,
+            [],
+        ))
+        let p4: CompletedPart = client.upload_part(
+            upload,
+            4u32,
+            std.bytes.of_str("hello-part-1"),
+            UploadPartOptions { payload_signing: .Unsigned, checksum: .Sha256Digest { digest: p1_digest } },
+        )?
+        assert p4.part_number == 4u32
+        let req_p4: http.ClientRequest = http.ClientStubCtrl.requests()[4u64]
+        assert req_p4.headers.get("x-amz-checksum-sha256") == .Some(p1_b64.clone())
+        assert req_p4.headers.get("x-amz-content-sha256") == .Some(s3.sigv4.UNSIGNED_PAYLOAD)
+
+        // Complete multipart with If-Match/If-None-Match and version-id header + XML ChecksumSHA256.
+        let ch: http.ClientHeaders = http.ClientHeaders.new()
+        ch.set("x-amz-version-id", "ver-9")?
+        ch.set("x-amz-checksum-sha256", "hdr-ignored")?
+        let comp_xml: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>   \n  <CompleteMultipartUploadResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Location>https://acme.s3.us-east-1.amazonaws.com/dir/file.bin</Location><Bucket>acme</Bucket><Key>dir/file.bin</Key><ETag>\"final-3\"</ETag><ChecksumSHA256>xml-cs-3</ChecksumSHA256></CompleteMultipartUploadResult>"
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Post,
+            .Target { target: "/dir/file.bin?uploadId=$enc_uid" },
+            200u16,
+            move ch,
+            std.bytes.of_str(comp_xml),
+        ))
+        let parts: Vec<CompletedPart> = [move p1, move p2, move p3]
+        let done: PutResult = client.complete_multipart_upload(upload, parts.view_of(), CompleteMultipartOptions {
+            if_match: .Some("\"prev\""),
+            if_none_match: .Some("*"),
+        })?
+        assert done == PutResult { etag: "\"final-3\"", version_id: .Some("ver-9"), checksum_sha256: .Some("xml-cs-3") }
+        let req_c: http.ClientRequest = http.ClientStubCtrl.requests()[5u64]
+        assert req_c.headers.get("Content-Type") == .Some("application/xml")
+        assert req_c.headers.get("If-Match") == .Some("\"prev\"")
+        assert req_c.headers.get("If-None-Match") == .Some("*")
+        assert mp_body_str(req_c)?.contains("<ChecksumSHA256>$p1_b64</ChecksumSHA256>")
+        mp_assert_wire_head_ok(req_c, "acme.s3.us-east-1.amazonaws.com")?
+
+        // Abort accepts 204 and 200.
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Delete, .Target { target: "/dir/file.bin?uploadId=$enc_uid" }, 204u16, ""))
+        client.abort_multipart_upload(upload)?
+        mp_assert_wire_head_ok(http.ClientStubCtrl.requests()[6u64], "acme.s3.us-east-1.amazonaws.com")?
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Delete, .Target { target: "/dir/file.bin?uploadId=$enc_uid" }, 200u16, ""))
+        client.abort_multipart_upload(upload)?
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "multipart primitives validate part_number, upload_id, parts order, etag, checksum, and HTTP-200 Error" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: MP_TS_NS }
+    let stub_config: http.ClientStubConfig = http.ClientStubConfig.empty().with_chunk_size(1u64)
+    provide { MpFixedClock(ts), http.Client.Stub(move stub_config) } {
+        let client: Client = mp_aws_client()?
+        let upload: MultipartUpload = MultipartUpload { bucket: "acme", key: "k", upload_id: "uid-1" }
+
+        // Bad part_number.
+        assert (try client.upload_part(upload, 0u32, [])) is .Err(.Config { .. })
+        assert (try client.upload_part(upload, 10_001u32, [])) is .Err(.Config { .. })
+
+        // Bad upload_id.
+        let bad_uids: Vec<str> = ["", "a b", "a\nb", "a\rb", mp_str_from_bytes([97u8, 0u8])?, mp_str_from_bytes([127u8])?]
+        for i in 0u64..bad_uids.len() {
+            let bu: MultipartUpload = MultipartUpload { bucket: "acme", key: "k", upload_id: bad_uids[i].clone() }
+            assert (try client.upload_part(bu, 1u32, [])) is .Err(.Config { .. })
+            assert (try client.abort_multipart_upload(bu)) is .Err(.Config { .. })
+        }
+        let long_uid: str = std.text.with_capacity(1_025u64)
+        for _ in 0u64..1_025u64 { long_uid.push("x") }
+        let bu_long: MultipartUpload = MultipartUpload { bucket: "acme", key: "k", upload_id: move long_uid }
+        assert (try client.abort_multipart_upload(bu_long)) is .Err(.LimitExceeded { seen: 1_025u64, max: 1_024u64 })
+
+        // Bad complete parts lists.
+        let empty_parts: Vec<CompletedPart> = []
+        assert (try client.complete_multipart_upload(upload, empty_parts.view_of())) is .Err(.Config { .. })
+        let dup_parts: Vec<CompletedPart> = [CompletedPart { part_number: 1u32, etag: "\"a\"" }, CompletedPart { part_number: 1u32, etag: "\"b\"" }]
+        assert (try client.complete_multipart_upload(upload, dup_parts.view_of())) is .Err(.Config { .. })
+        let unsorted: Vec<CompletedPart> = [CompletedPart { part_number: 2u32, etag: "\"b\"" }, CompletedPart { part_number: 1u32, etag: "\"a\"" }]
+        assert (try client.complete_multipart_upload(upload, unsorted.view_of())) is .Err(.Config { .. })
+        let bad_etag_empty: Vec<CompletedPart> = [CompletedPart { part_number: 1u32, etag: "   " }]
+        assert (try client.complete_multipart_upload(upload, bad_etag_empty.view_of())) is .Err(.Config { .. })
+        let bad_etag_crlf: Vec<CompletedPart> = [CompletedPart { part_number: 1u32, etag: "a\r\nb" }]
+        assert (try client.complete_multipart_upload(upload, bad_etag_crlf.view_of())) is .Err(.Config { .. })
+        let bad_etag_nonchar: Vec<CompletedPart> = [CompletedPart { part_number: 1u32, etag: mp_str_from_bytes([97u8, 0xEFu8, 0xBFu8, 0xBEu8])? }]
+        assert (try client.complete_multipart_upload(upload, bad_etag_nonchar.view_of())) is .Err(.Config { .. })
+
+        // Bad checksum_sha256 (wrong length, non-base64, non-zero trailing bits).
+        let bad_cs1: Vec<CompletedPart> = [CompletedPart { part_number: 1u32, etag: "\"a\"", checksum_sha256: .Some("short") }]
+        assert (try client.complete_multipart_upload(upload, bad_cs1.view_of())) is .Err(.Config { .. })
+        let bad_cs2: Vec<CompletedPart> = [CompletedPart { part_number: 1u32, etag: "\"a\"", checksum_sha256: .Some("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU!") }]
+        assert (try client.complete_multipart_upload(upload, bad_cs2.view_of())) is .Err(.Config { .. })
+        let bad_cs3: Vec<CompletedPart> = [CompletedPart { part_number: 1u32, etag: "\"a\"", checksum_sha256: .Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB") }]
+        assert (try client.complete_multipart_upload(upload, bad_cs3.view_of())) is .Err(.Config { .. })
+        // Non-zero trailing padding bits: 43rd char 'B' (index 1, low 2 bits != 0) + '='.
+        let bad_cs4: Vec<CompletedPart> = [CompletedPart { part_number: 1u32, etag: "\"a\"", checksum_sha256: .Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB=") }]
+        assert (try client.complete_multipart_upload(upload, bad_cs4.view_of())) is .Err(.Config { .. })
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // Part body length upper-bound check (P1-01): 0, 1, MAX_PART_SIZE ok; MAX_PART_SIZE + 1 rejected.
+        validate_upload_part_len(0u64)?
+        validate_upload_part_len(1u64)?
+        validate_upload_part_len(MAX_PART_SIZE)?
+        assert (try validate_upload_part_len(MAX_PART_SIZE + 1u64)) is .Err(.Config { .. })
+
+        // upload_part missing ETag.
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Put, .Target { target: "/k?partNumber=1&uploadId=uid-1" }, 200u16, ""))
+        assert (try client.upload_part(upload, 1u32, [])) is .Err(.Service { service: ServiceError { status: 200u16, .. } })
+
+        // upload_part malformed echoed x-amz-checksum-sha256 header rejected immediately.
+        http.ClientStubCtrl.clear_routes()
+        let bad_part_h: http.ClientHeaders = mp_etag_headers("\"e1\"")?
+        bad_part_h.set("x-amz-checksum-sha256", "not-a-valid-sha256")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Put, .Target { target: "/k?partNumber=1&uploadId=uid-1" }, 200u16, move bad_part_h, []))
+        assert (try client.upload_part(upload, 1u32, [])) is .Err(.Service { service: ServiceError { status: 200u16, .. } })
+
+        // HTTP-200 <Error> on complete_multipart_upload: InternalError -> Error.Service (retryable).
+        let ok_parts: Vec<CompletedPart> = [CompletedPart { part_number: 1u32, etag: "\"a\"" }]
+        let err_xml_1: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>   <Error><Code>InternalError</Code><Message>We encountered an internal error.</Message><RequestId>REQ-200</RequestId></Error>"
+        http.ClientStubCtrl.add_route(http.StubRoute.text(.Post, .Target { target: "/k?uploadId=uid-1" }, 200u16, err_xml_1))
+        match (try client.complete_multipart_upload(upload, ok_parts.view_of())) {
+            .Err(err) => {
+                assert err.is_retryable()
+                match err {
+                    .Service { service } => assert service.status == 200u16 && service.code == "InternalError" && service.request_id == "REQ-200",
+                    _ => assert false,
+                }
+            },
+            .Ok(_) => assert false,
+        }
+
+        // HTTP-200 <Error> SlowDown with Retry-After -> Error.Throttled.
+        http.ClientStubCtrl.clear_routes()
+        let th: http.ClientHeaders = http.ClientHeaders.new()
+        th.set("Retry-After", "7")?
+        th.set("x-amz-request-id", "REQ-HDR")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Post,
+            .Target { target: "/k?uploadId=uid-1" },
+            200u16,
+            move th,
+            std.bytes.of_str("   <Error><Code>SlowDown</Code><Message>slow</Message></Error>"),
+        ))
+        match (try client.complete_multipart_upload(upload, ok_parts.view_of())) {
+            .Err(.Throttled { service, retry_after_secs }) => {
+                assert service.status == 200u16
+                assert service.code == "SlowDown"
+                assert service.request_id == "REQ-HDR"
+                assert retry_after_secs == .Some(7u64)
+            },
+            _ => assert false,
+        }
+
+        // Fallback x-amz-checksum-sha256 header when XML omits <ChecksumSHA256>.
+        http.ClientStubCtrl.clear_routes()
+        let fh: http.ClientHeaders = http.ClientHeaders.new()
+        fh.set("x-amz-checksum-sha256", "hdr-cs")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Post,
+            .Target { target: "/k?uploadId=uid-1" },
+            200u16,
+            move fh,
+            std.bytes.of_str("<CompleteMultipartUploadResult><ETag>\"ok\"</ETag></CompleteMultipartUploadResult>"),
+        ))
+        let res_hdr: PutResult = client.complete_multipart_upload(upload, ok_parts.view_of())?
+        assert res_hdr.checksum_sha256 == .Some("hdr-cs")
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MultipartWriter tests
+// ---------------------------------------------------------------------------
+
+test "MultipartWriter splits writes across part boundaries, handles 0-byte, and enforces exact multiples" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: MP_TS_NS }
+    let stub_config: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { MpFixedClock(ts), http.Client.Stub(move stub_config) } {
+        let client: Client = mp_aws_client()?
+        mp_add_standard_upload_routes("mw-1", 3u32, "\"mw-final\"")?
+
+        let writer: MultipartWriter = client.open_multipart("acme", "big.bin", PutMultipartOptions {
+            part_size: MIN_PART_SIZE,
+            if_match: .Some("\"from-open\""),
+        })?
+        let c1: Vec<u8> = mp_fill_pattern(1u8, 3u64 * MIB)
+        let c2: Vec<u8> = mp_fill_pattern(2u8, 4u64 * MIB)
+        let c3: Vec<u8> = mp_fill_pattern(3u8, 4u64 * MIB)
+        let write_ok: Result<(), Error> = try {
+            writer.write(client, [])?
+            writer.write(client, c1.view_of())?
+            assert http.ClientStubCtrl.request_count() == 1u64
+            writer.write(client, c2.view_of())?
+            assert http.ClientStubCtrl.request_count() == 2u64
+            writer.write(client, c3.view_of())?
+            assert http.ClientStubCtrl.request_count() == 3u64
+        }
+        let done: PutResult = match move write_ok {
+            .Ok(_) => writer.complete(client)?,
+            .Err(err) => {
+                writer.abort_quiet(client)
+                fail move err
+            },
+        }
+        assert done.etag == "\"mw-final\""
+
+        let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs.len() == 5u64
+        assert reqs[1u64].body.len() == 5u64 * MIB
+        assert reqs[2u64].body.len() == 5u64 * MIB
+        assert reqs[3u64].body.len() == 1u64 * MIB
+        assert reqs[4u64].headers.get("If-Match") == .Some("\"from-open\"")
+
+        // 0-byte open_multipart + complete uploads 1 empty part and completes.
+        http.ClientStubCtrl.clear_routes()
+        mp_add_standard_upload_routes("mw-0", 1u32, "\"mw-empty\"")?
+        let base_n: u64 = http.ClientStubCtrl.request_count()
+        let w0: MultipartWriter = client.open_multipart("acme", "big.bin", PutMultipartOptions {
+            part_size: MIN_PART_SIZE,
+        })?
+        let d0: PutResult = w0.complete(client)?
+        assert d0.etag == "\"mw-empty\""
+        let reqs0: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs0.len() == base_n + 3u64
+        assert reqs0[base_n + 1u64].body.is_empty()
+
+        // Exact 2 * part_size with max_parts = 2 does not upload a 3rd part.
+        http.ClientStubCtrl.clear_routes()
+        mp_add_standard_upload_routes("mw-exact", 2u32, "\"mw-ex\"")?
+        let base_e: u64 = http.ClientStubCtrl.request_count()
+        let we: MultipartWriter = client.open_multipart("acme", "big.bin", PutMultipartOptions {
+            part_size: MIN_PART_SIZE,
+            max_parts: 2u32,
+        })?
+        let ten: Vec<u8> = mp_fill_pattern(9u8, 10u64 * MIB)
+        let we_res: Result<(), Error> = try we.write(client, ten.view_of())
+        let de: PutResult = match move we_res {
+            .Ok(_) => we.complete(client)?,
+            .Err(err) => {
+                we.abort_quiet(client)
+                fail move err
+            },
+        }
+        assert de.etag == "\"mw-ex\""
+        assert http.ClientStubCtrl.request_count() == base_e + 4u64
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+test "MultipartWriter handles max_parts, write errors, abort, abort_quiet, and complete abort_on_error" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: MP_TS_NS }
+    let stub_config: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { MpFixedClock(ts), http.Client.Stub(move stub_config) } {
+        let client: Client = mp_aws_client()?
+        mp_add_standard_upload_routes("mw-lim", 2u32, "\"x\"")?
+
+        // Exceeding max_parts fails upfront before uploading part 1.
+        let wl: MultipartWriter = client.open_multipart("acme", "big.bin", PutMultipartOptions {
+            part_size: MIN_PART_SIZE,
+            max_parts: 1u32,
+        })?
+        let six: Vec<u8> = mp_fill_pattern(4u8, 6u64 * MIB)
+        assert (try wl.write(client, six.view_of())) is .Err(.Config { .. })
+        assert http.ClientStubCtrl.request_count() == 1u64
+        // Subsequent write also rejected.
+        let one_b: Vec<u8> = [1u8]
+        assert (try wl.write(client, one_b.view_of())) is .Err(.Config { .. })
+        wl.abort(client)?
+        assert http.ClientStubCtrl.request_count() == 2u64
+
+        // write upload error + abort_quiet (even when abort returns 500).
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            .Post,
+            .Target { target: "/big.bin?uploads=" },
+            200u16,
+            "<InitiateMultipartUploadResult><UploadId>mw-err</UploadId></InitiateMultipartUploadResult>",
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            .Put,
+            .Target { target: "/big.bin?partNumber=1&uploadId=mw-err" },
+            500u16,
+            "<Error><Code>InternalError</Code><Message>boom</Message></Error>",
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            .Delete,
+            .Target { target: "/big.bin?uploadId=mw-err" },
+            500u16,
+            "",
+        ))
+        let we: MultipartWriter = client.open_multipart("acme", "big.bin", PutMultipartOptions { part_size: MIN_PART_SIZE })?
+        let five: Vec<u8> = mp_fill_pattern(7u8, 5u64 * MIB)
+        assert (try we.write(client, five.view_of())) is .Err(.Service { service: ServiceError { status: 500u16, code: "InternalError", .. } })
+        we.abort_quiet(client)
+
+        // abort propagates 500.
+        let wa: MultipartWriter = client.open_multipart("acme", "big.bin", PutMultipartOptions { part_size: MIN_PART_SIZE })?
+        assert (try wa.abort(client)) is .Err(.Service { service: ServiceError { status: 500u16, .. } })
+
+        // complete failure triggers abort_on_error without masking original error.
+        let wc: MultipartWriter = client.open_multipart("acme", "big.bin", PutMultipartOptions {
+            part_size: MIN_PART_SIZE,
+            abort_on_error: true,
+        })?
+        let tiny: Vec<u8> = std.bytes.of_str("hi")
+        let wc_write: Result<(), Error> = try wc.write(client, tiny.view_of())
+        assert wc_write.is_ok()
+        let before_c: u64 = http.ClientStubCtrl.request_count()
+        assert (try wc.complete(client)) is .Err(.Service { service: ServiceError { status: 500u16, code: "InternalError", .. } })
+        let reqs_c: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs_c.len() == before_c + 2u64
+        assert reqs_c[before_c + 1u64].method is .Delete
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// put_multipart tests (sequential + batched execute_all concurrency)
+// ---------------------------------------------------------------------------
+
+test "Client.put_multipart handles 0-byte, 1-part, sequential, concurrent batches, and checksums" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: MP_TS_NS }
+    let stub_config: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { MpFixedClock(ts), http.Client.Stub(move stub_config) } {
+        provide { BatchSpy() } {
+            let client: Client = mp_aws_client()?
+            mp_add_standard_upload_routes("pm-1", 3u32, "\"pm-done\"")?
+
+            // 0-byte runs full 3-call multipart protocol (never switches to single-shot put).
+            let empty_data: Vec<u8> = []
+            let r0: PutResult = client.put_multipart("acme", "big.bin", empty_data.view_of(), PutMultipartOptions {
+                part_size: MIN_PART_SIZE,
+            })?
+            assert r0.etag == "\"pm-done\""
+            assert http.ClientStubCtrl.request_count() == 3u64
+            assert http.ClientStubCtrl.requests()[1u64].body.is_empty()
+
+            // 1-part small payload.
+            let base1: u64 = http.ClientStubCtrl.request_count()
+            let r1: PutResult = client.put_multipart("acme", "big.bin", std.bytes.of_str("small").view_of(), PutMultipartOptions {
+                part_size: MIN_PART_SIZE,
+            })?
+            assert r1.etag == "\"pm-done\""
+            assert http.ClientStubCtrl.request_count() == base1 + 3u64
+
+            // 3-part sequential (concurrency = 1) does not call execute_all.
+            let eleven: Vec<u8> = mp_fill_pattern(5u8, 11u64 * MIB)
+            let rs: PutResult = client.put_multipart("acme", "big.bin", eleven.view_of(), PutMultipartOptions {
+                part_size: MIN_PART_SIZE,
+                concurrency: 1u32,
+            })?
+            assert rs.etag == "\"pm-done\""
+            assert BatchSpyCtrl.calls().is_empty()
+
+            // 3-part concurrent (concurrency = 2) calls execute_all once with (2, 2), then 1 single upload_part.
+            let base_c: u64 = http.ClientStubCtrl.request_count()
+            let rc: PutResult = client.put_multipart("acme", "big.bin", eleven.view_of(), PutMultipartOptions {
+                part_size: MIN_PART_SIZE,
+                concurrency: 2u32,
+                checksum: .Sha256,
+            })?
+            assert rc.etag == "\"pm-done\""
+            assert BatchSpyCtrl.calls() == [(2u64, 2u64)]
+            let reqs_c: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+            assert reqs_c.len() == base_c + 5u64
+            assert reqs_c[base_c].headers.get("x-amz-checksum-algorithm") == .Some("SHA256")
+            assert reqs_c[base_c + 1u64].body.len() == 5u64 * MIB
+            assert reqs_c[base_c + 2u64].body.len() == 5u64 * MIB
+            assert reqs_c[base_c + 3u64].body.len() == 1u64 * MIB
+            assert reqs_c[base_c + 1u64].headers.contains("x-amz-checksum-sha256")
+            assert reqs_c[base_c + 2u64].headers.contains("x-amz-checksum-sha256")
+            assert reqs_c[base_c + 3u64].headers.contains("x-amz-checksum-sha256")
+            mp_assert_wire_head_ok(reqs_c[base_c + 1u64], "acme.s3.us-east-1.amazonaws.com")?
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+        }
+    }
+}
+
+test "Client.put_multipart validates options upfront and handles abort_on_error on part and HTTP-200 complete failures" {
+    let ts: std.time.Timestamp = std.time.Timestamp { ns: MP_TS_NS }
+    let stub_config: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide { MpFixedClock(ts), http.Client.Stub(move stub_config) } {
+        let client: Client = mp_aws_client()?
+        let small: Vec<u8> = [1u8, 2u8, 3u8]
+
+        assert (try client.put_multipart("acme", "big.bin", small.view_of(), PutMultipartOptions { concurrency: 0u32 })) is .Err(.Config { .. })
+        assert (try client.put_multipart("acme", "big.bin", small.view_of(), PutMultipartOptions { concurrency: 65u32 })) is .Err(.Config { .. })
+        assert (try client.put_multipart("acme", "big.bin", small.view_of(), PutMultipartOptions { part_size: MIN_PART_SIZE - 1u64 })) is .Err(.Config { .. })
+        assert (try client.put_multipart("acme", "big.bin", small.view_of(), PutMultipartOptions { part_size: MAX_PART_SIZE + 1u64 })) is .Err(.Config { .. })
+        assert (try client.put_multipart("acme", "big.bin", small.view_of(), PutMultipartOptions { max_parts: 0u32 })) is .Err(.Config { .. })
+        assert (try client.put_multipart("acme", "big.bin", small.view_of(), PutMultipartOptions { max_parts: 10_001u32 })) is .Err(.Config { .. })
+        assert (try client.put_multipart("acme", "big.bin", small.view_of(), PutMultipartOptions { if_match: .Some("") })) is .Err(.Config { .. })
+        assert (try client.put_multipart("acme", "big.bin", small.view_of(), PutMultipartOptions { if_none_match: .Some("a\nb") })) is .Err(.Config { .. })
+
+        let eleven: Vec<u8> = mp_fill_pattern(6u8, 11u64 * MIB)
+        assert (try client.put_multipart("acme", "big.bin", eleven.view_of(), PutMultipartOptions {
+            part_size: MIN_PART_SIZE,
+            max_parts: 2u32,
+        })) is .Err(.Config { .. })
+        assert http.ClientStubCtrl.request_count() == 0u64
+
+        // Batch 1 part 1 fails (403), abort returns 500 -> batch 2 (part 3) NOT sent, original 403 preserved!
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            .Post,
+            .Target { target: "/big.bin?uploads=" },
+            200u16,
+            "<InitiateMultipartUploadResult><UploadId>pm-fail</UploadId></InitiateMultipartUploadResult>",
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            .Put,
+            .Target { target: "/big.bin?partNumber=1&uploadId=pm-fail" },
+            403u16,
+            "<Error><Code>AccessDenied</Code><Message>denied</Message></Error>",
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Put,
+            .Target { target: "/big.bin?partNumber=2&uploadId=pm-fail" },
+            200u16,
+            mp_etag_headers("\"e2\"")?,
+            [],
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            .Delete,
+            .Target { target: "/big.bin?uploadId=pm-fail" },
+            500u16,
+            "",
+        ))
+        match (try client.put_multipart("acme", "big.bin", eleven.view_of(), PutMultipartOptions {
+            part_size: MIN_PART_SIZE,
+            concurrency: 2u32,
+            abort_on_error: true,
+        })) {
+            .Err(.AccessDenied { service }) => assert service.status == 403u16 && service.code == "AccessDenied",
+            _ => assert false,
+        }
+        let reqs_f: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        // create + part 1 + part 2 (batch 1) + abort = 4 (part 3 never sent).
+        assert reqs_f.len() == 4u64
+        assert reqs_f[3u64].method is .Delete
+
+        // abort_on_error: false sends NO DELETE.
+        let base_no: u64 = http.ClientStubCtrl.request_count()
+        assert (try client.put_multipart("acme", "big.bin", small.view_of(), PutMultipartOptions {
+            part_size: MIN_PART_SIZE,
+            abort_on_error: false,
+        })) is .Err(.AccessDenied { .. })
+        assert http.ClientStubCtrl.request_count() == base_no + 2u64
+
+        // complete returns HTTP-200 <Error> SlowDown -> abort IS sent, Throttled preserved!
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            .Post,
+            .Target { target: "/big.bin?uploads=" },
+            200u16,
+            "<InitiateMultipartUploadResult><UploadId>pm-200</UploadId></InitiateMultipartUploadResult>",
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Put,
+            .Target { target: "/big.bin?partNumber=1&uploadId=pm-200" },
+            200u16,
+            mp_etag_headers("\"e1\"")?,
+            [],
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            .Post,
+            .Target { target: "/big.bin?uploadId=pm-200" },
+            200u16,
+            "<Error><Code>SlowDown</Code></Error>",
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            .Delete,
+            .Target { target: "/big.bin?uploadId=pm-200" },
+            204u16,
+            "",
+        ))
+        let base_200: u64 = http.ClientStubCtrl.request_count()
+        assert (try client.put_multipart("acme", "big.bin", small.view_of(), PutMultipartOptions {
+            part_size: MIN_PART_SIZE,
+            abort_on_error: true,
+        })) is .Err(.Throttled { service: ServiceError { status: 200u16, code: "SlowDown", .. }, .. })
+        let reqs_200: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
+        assert reqs_200.len() == base_200 + 4u64
+        assert reqs_200[base_200 + 3u64].method is .Delete
+        assert http.ClientStubCtrl.open_body_count() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1-byte-at-a-time streaming XML parser tests
+// ---------------------------------------------------------------------------
+
+test "multipart and delete XML parsers handle 1-byte chunks, coalescing, DOCTYPE, and duplicates" {
+    let init_doc: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key><UploadId>ab<!--c--><![CDATA[cd]]></UploadId><Extra><UploadId>ignored</UploadId></Extra></InitiateMultipartUploadResult>"
+    assert parse_initiate_1byte(init_doc)? == "abcd"
+    assert (try parse_initiate_multipart_xml("<!DOCTYPE x><InitiateMultipartUploadResult><UploadId>a</UploadId></InitiateMultipartUploadResult>")) is .Err(.Xml { .. })
+    assert (try parse_initiate_multipart_xml("<InitiateMultipartUploadResult><UploadId>a</UploadId><UploadId>b</UploadId></InitiateMultipartUploadResult>")) is .Err(.Xml { .. })
+    assert (try parse_initiate_multipart_xml("<InitiateMultipartUploadResult><UploadId/></InitiateMultipartUploadResult>")) is .Err(.Xml { .. })
+    assert (try parse_initiate_multipart_xml("<InitiateMultipartUploadResult><UploadId>bad id</UploadId></InitiateMultipartUploadResult>")) is .Err(.Xml { .. })
+    assert (try parse_initiate_multipart_xml("<InitiateMultipartUploadResult/>")) is .Err(.Xml { .. })
+    assert (try parse_initiate_multipart_xml("<WrongRoot><UploadId>a</UploadId></WrongRoot>")) is .Err(.Xml { .. })
+    assert (try parse_initiate_multipart_xml("<InitiateMultipartUploadResult><Bucket>a</Bucket><Bucket>b</Bucket><UploadId>x</UploadId></InitiateMultipartUploadResult>")) is .Err(.Xml { .. })
+
+    let comp_ok: str = "<?xml version=\"1.0\"?><CompleteMultipartUploadResult><ETag>&quot;ab<![CDATA[cd]]>&quot;</ETag><ChecksumSHA256>cs-1</ChecksumSHA256><Extra><ETag>ignored</ETag></Extra></CompleteMultipartUploadResult>"
+    match parse_complete_1byte(comp_ok)? {
+        .Completed { etag, checksum_sha256 } => assert etag == "\"abcd\"" && checksum_sha256 == .Some("cs-1"),
+        _ => assert false,
+    }
+    let comp_err: str = "<?xml version=\"1.0\"?><Error><Code>Throttling<!--x-->Exception</Code><Message>m &amp; &xxe;</Message><RequestId>R1</RequestId><HostId>H1</HostId></Error>"
+    match parse_complete_1byte(comp_err)? {
+        .Error { service } => assert service.status == 200u16 && service.code == "ThrottlingException" && service.message == "m & &xxe;" && service.request_id == "R1" && service.host_id == "H1",
+        _ => assert false,
+    }
+    match parse_complete_multipart_xml("<Error/>")? {
+        .Error { service } => assert service.status == 200u16 && service.code == "",
+        _ => assert false,
+    }
+    assert (try parse_complete_multipart_xml("<!DOCTYPE x><CompleteMultipartUploadResult><ETag>\"a\"</ETag></CompleteMultipartUploadResult>")) is .Err(.Xml { .. })
+    assert (try parse_complete_multipart_xml("<CompleteMultipartUploadResult><ETag>\"a\"</ETag><ETag>\"b\"</ETag></CompleteMultipartUploadResult>")) is .Err(.Xml { .. })
+    assert (try parse_complete_multipart_xml("<CompleteMultipartUploadResult><ETag/></CompleteMultipartUploadResult>")) is .Err(.Xml { .. })
+    assert (try parse_complete_multipart_xml("<CompleteMultipartUploadResult/>")) is .Err(.Xml { .. })
+    assert (try parse_complete_multipart_xml("<CompleteMultipartUploadResult><ETag>\"a\"</ETag><Location>1</Location><Location>2</Location></CompleteMultipartUploadResult>")) is .Err(.Xml { .. })
+    assert (try parse_complete_multipart_xml("<Error><Code>A</Code><Code>B</Code></Error>")) is .Err(.Xml { .. })
+    assert (try parse_complete_multipart_xml("<Other/>")) is .Err(.Xml { .. })
+
+    let del_doc: str = "<?xml version=\"1.0\"?><DeleteResult><Deleted><Key>a&amp;<![CDATA[b]]></Key></Deleted><Error><Key>c</Key><Code>NoSuchKey</Code><Message/></Error></DeleteResult>"
+    let del_res: DeleteObjectsResult = parse_delete_result_1byte(del_doc, 2u64)?
+    assert del_res.deleted == ["a&b"]
+    assert del_res.errors == [DeleteError { key: "c", code: "NoSuchKey", message: "" }]
+    let del_empty: DeleteObjectsResult = parse_delete_result_1byte("<DeleteResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"/>", 5u64)?
+    assert del_empty.deleted.is_empty() && del_empty.errors.is_empty()
+    assert (try parse_delete_result_xml("<!DOCTYPE x><DeleteResult/>", 1u64)) is .Err(.Xml { .. })
+    assert (try parse_delete_result_xml("<DeleteResult><Deleted/></DeleteResult>", 1u64)) is .Err(.Xml { .. })
+    assert (try parse_delete_result_xml("<DeleteResult><Error/></DeleteResult>", 1u64)) is .Err(.Xml { .. })
+    assert (try parse_delete_result_xml("<DeleteResult><Deleted><Key>a</Key><Key>b</Key></Deleted></DeleteResult>", 2u64)) is .Err(.Xml { .. })
+    assert (try parse_delete_result_xml("<DeleteResult><Deleted><Key/></Deleted></DeleteResult>", 1u64)) is .Err(.Xml { .. })
+    assert (try parse_delete_result_xml("<DeleteResult><Error><Key>a</Key></Error></DeleteResult>", 1u64)) is .Err(.Xml { .. })
+    assert (try parse_delete_result_xml("<DeleteResult><Error><Key>a</Key><Code/></Error></DeleteResult>", 1u64)) is .Err(.Xml { .. })
+    assert (try parse_delete_result_xml("<DeleteResult><Error><Key>a</Key><Code>X</Code><Code>Y</Code></Error></DeleteResult>", 1u64)) is .Err(.Xml { .. })
+    assert (try parse_delete_result_xml("<DeleteResult><Error><Key>a</Key><Code>X</Code><Message>1</Message><Message>2</Message></Error></DeleteResult>", 1u64)) is .Err(.Xml { .. })
+    assert (try parse_delete_result_xml("<Wrong/>", 1u64)) is .Err(.Xml { .. })
+}

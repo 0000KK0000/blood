@@ -4,10 +4,12 @@
 /// TLS 1.2; see #177). `s3` and `s3.sigv4` are not covered by BINSEC/Rel or `ctgrind`; runtime
 /// traps skip `defer` wipes, and `--dev` builds skip constant-time guarantees.
 ///
-/// Bounded incremental `xml.Scanner` parsers for S3 `<Error>` and `<ListBucketResult>` responses.
-/// Rejects XML declarations (`<!DOCTYPE>`), verifies matching end tags, coalesces adjacent text
-/// and CDATA sections, and URL-decodes `ListObjectsV2` fields (never `NextContinuationToken`)
-/// only when `<EncodingType>url</EncodingType>` is present.
+/// Bounded incremental `xml.Scanner` parsers for S3 `<Error>`, `<ListBucketResult>`,
+/// `<InitiateMultipartUploadResult>`, `<CompleteMultipartUploadResult>`, and `<DeleteResult>`
+/// responses, plus XML encoders for `DeleteObjects` and `CompleteMultipartUpload` with an explicit
+/// XML 1.0 emission guard. Rejects XML declarations (`<!DOCTYPE>`), verifies matching end tags,
+/// coalesces adjacent text and CDATA sections, and URL-decodes `ListObjectsV2` fields (never
+/// `NextContinuationToken`) only when `<EncodingType>url</EncodingType>` is present.
 namespace s3;
 
 priv const XML_MAX_DEPTH: u64 = 64u64
@@ -806,4 +808,991 @@ priv fn parse_list_xml_bounded(data: [u8], max_entries: u64) -> ListPage fails {
 
 priv fn parse_list_xml(data: [u8]) -> ListPage fails { Error } {
     parse_list_xml_bounded(data, MAX_LIST_KEYS.to_u64())?
+}
+
+// ---------------------------------------------------------------------------
+// XML 1.0 emission validation and request encoders
+// ---------------------------------------------------------------------------
+
+priv const S3_XML_NS: str = "http://s3.amazonaws.com/doc/2006-03-01/"
+priv const MAX_ETAG_BYTES: u64 = 1_024u64
+priv const MAX_UPLOAD_ID_BYTES: u64 = 1_024u64
+
+priv fn has_disallowed_xml10_bytes(bs: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b: u8 = bs[i]
+        if b < 0x20u8 && b != '\t' && b != '\n' && b != '\r' {
+            return true
+        }
+        if b == 0xEFu8 && i + 2u64 < bs.len && bs[i + 1u64] == 0xBFu8
+            && (bs[i + 2u64] == 0xBEu8 || bs[i + 2u64] == 0xBFu8)
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Rejects invalid UTF-8 and any XML 1.0 disallowed scalar (`< 0x20` except `\t`/`\n`/`\r`,
+/// `U+FFFE`, `U+FFFF`, and UTF-8 surrogates) before calling `xml.escape_text`, which would
+/// otherwise silently drop those characters and mutate the emitted key or value.
+priv fn validate_xml10_text(s: str, label: str) fails { Error } {
+    let bs: [u8] = s
+    if (try std.bytes.validate_utf8(bs)).is_err() {
+        fail .Config { detail: "$label is not valid UTF-8" }
+    }
+    if has_disallowed_xml10_bytes(bs) {
+        fail .Config { detail: "$label contains a disallowed XML 1.0 character" }
+    }
+}
+
+priv fn is_valid_etag_value(etag: str) -> bool {
+    if etag.is_empty() || etag.len() > MAX_ETAG_BYTES || etag.trim().is_empty() {
+        return false
+    }
+    let bs: [u8] = etag
+    if (try std.bytes.validate_utf8(bs)).is_err() {
+        return false
+    }
+    for i in 0u64..bs.len {
+        let b: u8 = bs[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+    }
+    !has_disallowed_xml10_bytes(bs)
+}
+
+priv fn is_valid_upload_id_value(upload_id: str) -> bool {
+    if upload_id.is_empty() || upload_id.len() > MAX_UPLOAD_ID_BYTES {
+        return false
+    }
+    let bs: [u8] = upload_id
+    if (try std.bytes.validate_utf8(bs)).is_err() {
+        return false
+    }
+    for i in 0u64..bs.len {
+        let b: u8 = bs[i]
+        if b <= 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn validate_upload_id(upload_id: str) fails { Error } {
+    if upload_id.is_empty() {
+        fail .Config { detail: "upload_id must not be empty" }
+    }
+    if upload_id.len() > MAX_UPLOAD_ID_BYTES {
+        fail .LimitExceeded { seen: upload_id.len(), max: MAX_UPLOAD_ID_BYTES }
+    }
+    if !is_valid_upload_id_value(upload_id) {
+        fail .Config { detail: "upload_id contains a disallowed control, whitespace, or UTF-8 byte" }
+    }
+}
+
+priv fn is_valid_checksum_sha256_b64(checksum: str) -> bool {
+    if checksum.len() != 44u64 {
+        return false
+    }
+    let decoded_buf: [u8; 32] = [0u8; 32]
+    match (try std.enc.base64_decode_into(checksum, .Standard, mut decoded_buf)) {
+        .Ok(decoded) => decoded == 32u64,
+        .Err(_) => false,
+    }
+}
+
+priv fn validate_checksum_sha256_b64(checksum: str) fails { Error } {
+    if !is_valid_checksum_sha256_b64(checksum) {
+        fail .Config { detail: "checksum_sha256 must be a 44-character standard base64 SHA-256 digest" }
+    }
+}
+
+priv fn encode_delete_objects_xml(keys: [str], quiet: bool) -> Vec<u8> fails { Error } {
+    let count: u64 = keys.len
+    if count == 0u64 {
+        fail .Config { detail: "delete_objects XML requires at least one key" }
+    }
+    if count > MAX_DELETE_KEYS {
+        fail .Config { detail: "delete_objects accepts at most $MAX_DELETE_KEYS keys" }
+    }
+    let est: u64 = 128u64 + count * 40u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(est)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><Delete xmlns=\"")
+    out.push_str(S3_XML_NS)
+    out.push_str("\">")
+    if quiet {
+        out.push_str("<Quiet>true</Quiet>")
+    }
+    for i in 0u64..count {
+        let key: str = keys[i]
+        validate_key(key)?
+        validate_xml10_text(key, "object key")?
+        out.push_str("<Object><Key>")
+        xml.escape_text(mut out, key)
+        out.push_str("</Key></Object>")
+    }
+    out.push_str("</Delete>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn encode_complete_multipart_xml(parts: [CompletedPart]) -> Vec<u8> fails { Error } {
+    let count: u64 = parts.len
+    if count == 0u64 {
+        fail .Config { detail: "complete_multipart_upload requires at least one part" }
+    }
+    if count > MAX_PARTS.to_u64() {
+        fail .Config { detail: "complete_multipart_upload accepts at most $MAX_PARTS parts" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64 + count * 80u64)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?><CompleteMultipartUpload xmlns=\"")
+    out.push_str(S3_XML_NS)
+    out.push_str("\">")
+    let prev_part: u32 = 0u32
+    for i in 0u64..count {
+        let part: CompletedPart = parts[i]
+        if part.part_number == 0u32 || part.part_number > MAX_PARTS {
+            fail .Config { detail: "part_number must be between 1 and $MAX_PARTS" }
+        }
+        if part.part_number <= prev_part {
+            fail .Config { detail: "completed parts must have strictly ascending part_number values" }
+        }
+        prev_part = part.part_number
+        if !is_valid_etag_value(part.etag) {
+            fail .Config { detail: "completed part etag must be non-empty and free of control bytes" }
+        }
+        if part.checksum_sha256 is .Some(cs) {
+            validate_checksum_sha256_b64(cs)?
+        }
+        out.push_str("<Part><PartNumber>")
+        out.push_u64(part.part_number.to_u64())
+        out.push_str("</PartNumber><ETag>")
+        xml.escape_text(mut out, part.etag)
+        out.push_str("</ETag>")
+        if part.checksum_sha256 is .Some(cs) {
+            out.push_str("<ChecksumSHA256>")
+            out.push_str(cs)
+            out.push_str("</ChecksumSHA256>")
+        }
+        out.push_str("</Part>")
+    }
+    out.push_str("</CompleteMultipartUpload>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// <InitiateMultipartUploadResult> parser
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum InitiateField {
+    None,
+    Bucket,
+    Key,
+    UploadId,
+}
+
+priv struct InitiateXmlParser {
+    priv scanner: xml.Scanner,
+    priv stack: Vec<str>,
+    priv root_seen: bool,
+    priv root_closed: bool,
+    priv field: InitiateField,
+    priv text_buf: std.bytes.Bytes,
+    priv has_bucket: bool,
+    priv has_key: bool,
+    priv has_upload_id: bool,
+    priv upload_id: str,
+}
+
+priv fn initiate_xml_parser_new() -> InitiateXmlParser {
+    InitiateXmlParser {
+        scanner: xml.Scanner.with_options(xml_scanner_options()),
+        stack: [],
+        root_seen: false,
+        root_closed: false,
+        field: .None,
+        text_buf: std.bytes.Bytes.new(),
+        has_bucket: false,
+        has_key: false,
+        has_upload_id: false,
+        upload_id: "",
+    }
+}
+
+priv fn match_initiate_field(tok: xml.Token, buf: [u8]) -> InitiateField {
+    if tok.named(buf, "Bucket") {
+        .Bucket
+    } else if tok.named(buf, "Key") {
+        .Key
+    } else if tok.named(buf, "UploadId") {
+        .UploadId
+    } else {
+        .None
+    }
+}
+
+priv fn commit_initiate_field(mut p: InitiateXmlParser, field: InitiateField, move val: str) fails { Error } {
+    match field {
+        .None => (),
+        .Bucket => {
+            if p.has_bucket { fail .Xml { detail: "duplicate <Bucket> in <InitiateMultipartUploadResult>" } }
+            p.has_bucket = true
+        },
+        .Key => {
+            if p.has_key { fail .Xml { detail: "duplicate <Key> in <InitiateMultipartUploadResult>" } }
+            p.has_key = true
+        },
+        .UploadId => {
+            if p.has_upload_id { fail .Xml { detail: "duplicate <UploadId> in <InitiateMultipartUploadResult>" } }
+            if !is_valid_upload_id_value(val) {
+                fail .Xml { detail: "<InitiateMultipartUploadResult> <UploadId> is empty, too long, or invalid" }
+            }
+            p.has_upload_id = true
+            p.upload_id = move val
+        },
+    }
+}
+
+priv fn InitiateXmlParser.handle_token(mut p: InitiateXmlParser, tok: xml.Token) fails { Error } {
+    let buf: [u8] = p.scanner.buffer()
+    match tok.kind {
+        .Declaration => fail .Xml { detail: "XML declarations are not allowed" },
+        .Pi | .Comment => (),
+        .Text => {
+            let content: [u8] = tok.content(buf)
+            if !p.root_seen || p.root_closed {
+                if !is_all_xml_ws(content) {
+                    fail .Xml { detail: "unexpected text outside XML root element" }
+                }
+            } else if !(p.field is .None) {
+                append_text_bounded(mut p.text_buf, content, true)?
+            }
+        },
+        .Cdata => {
+            let content: [u8] = tok.content(buf)
+            if !p.root_seen || p.root_closed {
+                fail .Xml { detail: "unexpected CDATA outside XML root element" }
+            }
+            if !(p.field is .None) {
+                append_text_bounded(mut p.text_buf, content, false)?
+            }
+        },
+        .StartTag => {
+            if p.root_closed {
+                fail .Xml { detail: "multiple XML root elements" }
+            }
+            let depth: u64 = p.stack.len()
+            if depth == 0u64 {
+                if !tok.named(buf, "InitiateMultipartUploadResult") {
+                    fail .Xml { detail: "expected <InitiateMultipartUploadResult> root element" }
+                }
+                p.root_seen = true
+            } else if depth == 1u64 {
+                p.field = match_initiate_field(tok, buf)
+                p.text_buf.clear()
+            } else if !(p.field is .None) {
+                fail .Xml { detail: "unexpected nested element inside <InitiateMultipartUploadResult> field" }
+            }
+            push_stack_tag(mut p.stack, tok.qualified(buf))?
+        },
+        .EmptyTag => {
+            if p.root_closed {
+                fail .Xml { detail: "multiple XML root elements" }
+            }
+            let depth: u64 = p.stack.len()
+            if depth >= XML_MAX_DEPTH {
+                fail .Xml { detail: "XML nesting depth exceeds limit" }
+            }
+            if depth == 0u64 {
+                if !tok.named(buf, "InitiateMultipartUploadResult") {
+                    fail .Xml { detail: "expected <InitiateMultipartUploadResult> root element" }
+                }
+                p.root_seen = true
+                p.root_closed = true
+            } else if depth == 1u64 {
+                let f: InitiateField = match_initiate_field(tok, buf)
+                commit_initiate_field(mut p, f, "")?
+            } else if !(p.field is .None) {
+                fail .Xml { detail: "unexpected nested element inside <InitiateMultipartUploadResult> field" }
+            }
+        },
+        .EndTag => {
+            let depth: u64 = p.stack.len()
+            pop_stack_tag(mut p.stack, tok.qualified(buf))?
+            if depth == 2u64 && !(p.field is .None) {
+                let val: str = take_text_str(mut p.text_buf)?
+                commit_initiate_field(mut p, p.field, move val)?
+                p.field = .None
+            } else if depth == 1u64 {
+                p.root_closed = true
+            }
+        },
+    }
+}
+
+priv fn InitiateXmlParser.drain(mut p: InitiateXmlParser) fails { Error } {
+    loop {
+        let step: xml.Step = try {
+            p.scanner.next()?
+        } catch {
+            err => fail map_xml_error(err),
+        }
+        match step {
+            .Token { token } => p.handle_token(token)?,
+            .NeedMore | .Eof => break,
+        }
+    }
+}
+
+priv fn initiate_xml_push(mut p: InitiateXmlParser, chunk: [u8]) fails { Error } {
+    let at: u64 = 0u64
+    while at < chunk.len {
+        let end: u64 = if chunk.len - at > XML_FEED_SLICE_BYTES { at + XML_FEED_SLICE_BYTES } else { chunk.len }
+        try {
+            p.scanner.try_push(chunk[at..end])?
+        } catch {
+            err => fail map_xml_error(err),
+        }
+        p.drain()?
+        at = end
+    }
+}
+
+priv fn initiate_xml_finish(move p: InitiateXmlParser) -> str fails { Error } {
+    p.scanner.finish()
+    p.drain()?
+    if !p.root_seen || !p.root_closed || !p.stack.is_empty() {
+        fail .Xml { detail: "unexpected end of <InitiateMultipartUploadResult> XML" }
+    }
+    if !p.has_upload_id {
+        fail .Xml { detail: "<InitiateMultipartUploadResult> missing required <UploadId>" }
+    }
+    move p.upload_id
+}
+
+priv fn parse_initiate_multipart_xml(data: [u8]) -> str fails { Error } {
+    let parser: InitiateXmlParser = initiate_xml_parser_new()
+    initiate_xml_push(mut parser, data)?
+    initiate_xml_finish(move parser)?
+}
+
+// ---------------------------------------------------------------------------
+// <CompleteMultipartUploadResult> (and HTTP-200 <Error>) parser
+// ---------------------------------------------------------------------------
+
+priv enum CompleteXmlOutcome {
+    Completed { etag: str, checksum_sha256: Option<str> },
+    Error { service: ServiceError },
+}
+
+@derive(Copy)
+priv enum CompleteRoot {
+    Unknown,
+    Result,
+    Error,
+}
+
+@derive(Copy)
+priv enum CompleteField {
+    None,
+    Location,
+    Bucket,
+    Key,
+    ETag,
+    ChecksumSha256,
+}
+
+priv struct CompleteXmlParser {
+    priv scanner: xml.Scanner,
+    priv stack: Vec<str>,
+    priv root: CompleteRoot,
+    priv root_closed: bool,
+    priv result_field: CompleteField,
+    priv err_field: ErrorField,
+    priv text_buf: std.bytes.Bytes,
+    priv has_location: bool,
+    priv has_bucket: bool,
+    priv has_key: bool,
+    priv has_etag: bool,
+    priv has_checksum_sha256: bool,
+    priv etag: str,
+    priv checksum_sha256: Option<str>,
+    priv has_err_code: bool,
+    priv has_err_message: bool,
+    priv has_err_request_id: bool,
+    priv has_err_host_id: bool,
+    priv service: ServiceError,
+}
+
+priv fn complete_xml_parser_new() -> CompleteXmlParser {
+    CompleteXmlParser {
+        scanner: xml.Scanner.with_options(xml_scanner_options()),
+        stack: [],
+        root: .Unknown,
+        root_closed: false,
+        result_field: .None,
+        err_field: .None,
+        text_buf: std.bytes.Bytes.new(),
+        has_location: false,
+        has_bucket: false,
+        has_key: false,
+        has_etag: false,
+        has_checksum_sha256: false,
+        etag: "",
+        checksum_sha256: .None,
+        has_err_code: false,
+        has_err_message: false,
+        has_err_request_id: false,
+        has_err_host_id: false,
+        service: ServiceError { status: 200u16 },
+    }
+}
+
+priv fn match_complete_field(tok: xml.Token, buf: [u8]) -> CompleteField {
+    if tok.named(buf, "Location") {
+        .Location
+    } else if tok.named(buf, "Bucket") {
+        .Bucket
+    } else if tok.named(buf, "Key") {
+        .Key
+    } else if tok.named(buf, "ETag") {
+        .ETag
+    } else if tok.named(buf, "ChecksumSHA256") {
+        .ChecksumSha256
+    } else {
+        .None
+    }
+}
+
+priv fn commit_complete_result_field(mut p: CompleteXmlParser, field: CompleteField, move val: str) fails { Error } {
+    match field {
+        .None => (),
+        .Location => {
+            if p.has_location { fail .Xml { detail: "duplicate <Location> in <CompleteMultipartUploadResult>" } }
+            p.has_location = true
+        },
+        .Bucket => {
+            if p.has_bucket { fail .Xml { detail: "duplicate <Bucket> in <CompleteMultipartUploadResult>" } }
+            p.has_bucket = true
+        },
+        .Key => {
+            if p.has_key { fail .Xml { detail: "duplicate <Key> in <CompleteMultipartUploadResult>" } }
+            p.has_key = true
+        },
+        .ETag => {
+            if p.has_etag { fail .Xml { detail: "duplicate <ETag> in <CompleteMultipartUploadResult>" } }
+            if !is_valid_etag_value(val) {
+                fail .Xml { detail: "<CompleteMultipartUploadResult> <ETag> is empty, too long, or invalid" }
+            }
+            p.has_etag = true
+            p.etag = move val
+        },
+        .ChecksumSha256 => {
+            if p.has_checksum_sha256 { fail .Xml { detail: "duplicate <ChecksumSHA256> in <CompleteMultipartUploadResult>" } }
+            p.has_checksum_sha256 = true
+            p.checksum_sha256 = if val.is_empty() { .None } else { .Some(move val) }
+        },
+    }
+}
+
+priv fn commit_complete_err_field(mut p: CompleteXmlParser, field: ErrorField, move val: str) fails { Error } {
+    match field {
+        .None => (),
+        .Code => {
+            if p.has_err_code { fail .Xml { detail: "duplicate <Code> in <Error>" } }
+            p.has_err_code = true
+            p.service.code = move val
+        },
+        .Message => {
+            if p.has_err_message { fail .Xml { detail: "duplicate <Message> in <Error>" } }
+            p.has_err_message = true
+            p.service.message = move val
+        },
+        .RequestId => {
+            if p.has_err_request_id { fail .Xml { detail: "duplicate <RequestId> in <Error>" } }
+            p.has_err_request_id = true
+            p.service.request_id = move val
+        },
+        .HostId => {
+            if p.has_err_host_id { fail .Xml { detail: "duplicate <HostId> in <Error>" } }
+            p.has_err_host_id = true
+            p.service.host_id = move val
+        },
+    }
+}
+
+priv fn CompleteXmlParser.in_leaf(p: CompleteXmlParser) -> bool {
+    !(p.result_field is .None) || !(p.err_field is .None)
+}
+
+priv fn CompleteXmlParser.handle_token(mut p: CompleteXmlParser, tok: xml.Token) fails { Error } {
+    let buf: [u8] = p.scanner.buffer()
+    let root_seen: bool = !(p.root is .Unknown)
+    match tok.kind {
+        .Declaration => fail .Xml { detail: "XML declarations are not allowed" },
+        .Pi | .Comment => (),
+        .Text => {
+            let content: [u8] = tok.content(buf)
+            if !root_seen || p.root_closed {
+                if !is_all_xml_ws(content) {
+                    fail .Xml { detail: "unexpected text outside XML root element" }
+                }
+            } else if p.in_leaf() {
+                append_text_bounded(mut p.text_buf, content, true)?
+            }
+        },
+        .Cdata => {
+            let content: [u8] = tok.content(buf)
+            if !root_seen || p.root_closed {
+                fail .Xml { detail: "unexpected CDATA outside XML root element" }
+            }
+            if p.in_leaf() {
+                append_text_bounded(mut p.text_buf, content, false)?
+            }
+        },
+        .StartTag => {
+            if p.root_closed {
+                fail .Xml { detail: "multiple XML root elements" }
+            }
+            let depth: u64 = p.stack.len()
+            if depth == 0u64 {
+                if tok.named(buf, "CompleteMultipartUploadResult") {
+                    p.root = .Result
+                } else if tok.named(buf, "Error") {
+                    p.root = .Error
+                } else {
+                    fail .Xml { detail: "expected <CompleteMultipartUploadResult> or <Error> root element" }
+                }
+            } else if depth == 1u64 {
+                p.text_buf.clear()
+                match p.root {
+                    .Result => p.result_field = match_complete_field(tok, buf),
+                    .Error => p.err_field = match_error_field(tok, buf),
+                    .Unknown => (),
+                }
+            } else if p.in_leaf() {
+                fail .Xml { detail: "unexpected nested element inside complete multipart XML field" }
+            }
+            push_stack_tag(mut p.stack, tok.qualified(buf))?
+        },
+        .EmptyTag => {
+            if p.root_closed {
+                fail .Xml { detail: "multiple XML root elements" }
+            }
+            let depth: u64 = p.stack.len()
+            if depth >= XML_MAX_DEPTH {
+                fail .Xml { detail: "XML nesting depth exceeds limit" }
+            }
+            if depth == 0u64 {
+                if tok.named(buf, "CompleteMultipartUploadResult") {
+                    p.root = .Result
+                } else if tok.named(buf, "Error") {
+                    p.root = .Error
+                } else {
+                    fail .Xml { detail: "expected <CompleteMultipartUploadResult> or <Error> root element" }
+                }
+                p.root_closed = true
+            } else if depth == 1u64 {
+                match p.root {
+                    .Result => {
+                        let f: CompleteField = match_complete_field(tok, buf)
+                        commit_complete_result_field(mut p, f, "")?
+                    },
+                    .Error => {
+                        let f: ErrorField = match_error_field(tok, buf)
+                        commit_complete_err_field(mut p, f, "")?
+                    },
+                    .Unknown => (),
+                }
+            } else if p.in_leaf() {
+                fail .Xml { detail: "unexpected nested element inside complete multipart XML field" }
+            }
+        },
+        .EndTag => {
+            let depth: u64 = p.stack.len()
+            pop_stack_tag(mut p.stack, tok.qualified(buf))?
+            if depth == 2u64 {
+                if !(p.result_field is .None) {
+                    let val: str = take_text_str(mut p.text_buf)?
+                    commit_complete_result_field(mut p, p.result_field, move val)?
+                    p.result_field = .None
+                } else if !(p.err_field is .None) {
+                    let val: str = take_text_str(mut p.text_buf)?
+                    commit_complete_err_field(mut p, p.err_field, move val)?
+                    p.err_field = .None
+                }
+            } else if depth == 1u64 {
+                p.root_closed = true
+            }
+        },
+    }
+}
+
+priv fn CompleteXmlParser.drain(mut p: CompleteXmlParser) fails { Error } {
+    loop {
+        let step: xml.Step = try {
+            p.scanner.next()?
+        } catch {
+            err => fail map_xml_error(err),
+        }
+        match step {
+            .Token { token } => p.handle_token(token)?,
+            .NeedMore | .Eof => break,
+        }
+    }
+}
+
+priv fn complete_xml_push(mut p: CompleteXmlParser, chunk: [u8]) fails { Error } {
+    let at: u64 = 0u64
+    while at < chunk.len {
+        let end: u64 = if chunk.len - at > XML_FEED_SLICE_BYTES { at + XML_FEED_SLICE_BYTES } else { chunk.len }
+        try {
+            p.scanner.try_push(chunk[at..end])?
+        } catch {
+            err => fail map_xml_error(err),
+        }
+        p.drain()?
+        at = end
+    }
+}
+
+priv fn complete_xml_finish(move p: CompleteXmlParser) -> CompleteXmlOutcome fails { Error } {
+    p.scanner.finish()
+    p.drain()?
+    if (p.root is .Unknown) || !p.root_closed || !p.stack.is_empty() {
+        fail .Xml { detail: "unexpected end of complete multipart XML" }
+    }
+    match p.root {
+        .Result => {
+            if !p.has_etag {
+                fail .Xml { detail: "<CompleteMultipartUploadResult> missing required <ETag>" }
+            }
+            .Completed { etag: move p.etag, checksum_sha256: move p.checksum_sha256 }
+        },
+        .Error => .Error { service: move p.service },
+        .Unknown => fail .Xml { detail: "unexpected end of complete multipart XML" },
+    }
+}
+
+priv fn parse_complete_multipart_xml(data: [u8]) -> CompleteXmlOutcome fails { Error } {
+    let parser: CompleteXmlParser = complete_xml_parser_new()
+    complete_xml_push(mut parser, data)?
+    complete_xml_finish(move parser)?
+}
+
+// ---------------------------------------------------------------------------
+// <DeleteResult> parser
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv enum DeleteSection {
+    Root,
+    Deleted,
+    Error,
+}
+
+@derive(Copy)
+priv enum DeleteField {
+    None,
+    DeletedKey,
+    ErrorKey,
+    ErrorCode,
+    ErrorMessage,
+}
+
+priv struct DeleteResultXmlParser {
+    priv scanner: xml.Scanner,
+    priv stack: Vec<str>,
+    priv max_entries: u64,
+    priv root_seen: bool,
+    priv root_closed: bool,
+    priv section: DeleteSection,
+    priv field: DeleteField,
+    priv text_buf: std.bytes.Bytes,
+    priv has_key: bool,
+    priv cur_key: str,
+    priv has_code: bool,
+    priv cur_code: str,
+    priv has_message: bool,
+    priv cur_message: str,
+    priv result: DeleteObjectsResult,
+}
+
+priv fn delete_result_xml_parser_new(max_entries: u64) -> DeleteResultXmlParser {
+    DeleteResultXmlParser {
+        scanner: xml.Scanner.with_options(xml_scanner_options()),
+        stack: [],
+        max_entries: max_entries,
+        root_seen: false,
+        root_closed: false,
+        section: .Root,
+        field: .None,
+        text_buf: std.bytes.Bytes.new(),
+        has_key: false,
+        cur_key: "",
+        has_code: false,
+        cur_code: "",
+        has_message: false,
+        cur_message: "",
+        result: DeleteObjectsResult {},
+    }
+}
+
+priv fn DeleteResultXmlParser.reset_item(mut p: DeleteResultXmlParser) {
+    p.has_key = false
+    p.cur_key = ""
+    p.has_code = false
+    p.cur_code = ""
+    p.has_message = false
+    p.cur_message = ""
+}
+
+priv fn check_delete_cardinality(p: DeleteResultXmlParser) fails { Error } {
+    let count: u64 = p.result.deleted.len() + p.result.errors.len()
+    if count >= p.max_entries {
+        fail .Xml { detail: "<DeleteResult> entry count exceeds requested key count" }
+    }
+}
+
+priv fn commit_delete_field(mut p: DeleteResultXmlParser, field: DeleteField, move val: str) fails { Error } {
+    match field {
+        .None => (),
+        .DeletedKey => {
+            if p.has_key { fail .Xml { detail: "duplicate <Key> in <Deleted>" } }
+            if val.is_empty() || val.len() > MAX_KEY_BYTES || val.contains("\0") {
+                fail .Xml { detail: "<Deleted> <Key> is empty, too long, or contains NUL" }
+            }
+            p.has_key = true
+            p.cur_key = move val
+        },
+        .ErrorKey => {
+            if p.has_key { fail .Xml { detail: "duplicate <Key> in <DeleteResult> <Error>" } }
+            if val.is_empty() || val.len() > MAX_KEY_BYTES || val.contains("\0") {
+                fail .Xml { detail: "<DeleteResult> <Error> <Key> is empty, too long, or contains NUL" }
+            }
+            p.has_key = true
+            p.cur_key = move val
+        },
+        .ErrorCode => {
+            if p.has_code { fail .Xml { detail: "duplicate <Code> in <DeleteResult> <Error>" } }
+            if val.is_empty() {
+                fail .Xml { detail: "<DeleteResult> <Error> <Code> must not be empty" }
+            }
+            p.has_code = true
+            p.cur_code = move val
+        },
+        .ErrorMessage => {
+            if p.has_message { fail .Xml { detail: "duplicate <Message> in <DeleteResult> <Error>" } }
+            p.has_message = true
+            p.cur_message = move val
+        },
+    }
+}
+
+priv fn match_delete_error_field(tok: xml.Token, buf: [u8]) -> DeleteField {
+    if tok.named(buf, "Key") {
+        .ErrorKey
+    } else if tok.named(buf, "Code") {
+        .ErrorCode
+    } else if tok.named(buf, "Message") {
+        .ErrorMessage
+    } else {
+        .None
+    }
+}
+
+priv fn DeleteResultXmlParser.handle_token(mut p: DeleteResultXmlParser, tok: xml.Token) fails { Error } {
+    let buf: [u8] = p.scanner.buffer()
+    match tok.kind {
+        .Declaration => fail .Xml { detail: "XML declarations are not allowed" },
+        .Pi | .Comment => (),
+        .Text => {
+            let content: [u8] = tok.content(buf)
+            if !p.root_seen || p.root_closed {
+                if !is_all_xml_ws(content) {
+                    fail .Xml { detail: "unexpected text outside XML root element" }
+                }
+            } else if !(p.field is .None) {
+                append_text_bounded(mut p.text_buf, content, true)?
+            }
+        },
+        .Cdata => {
+            let content: [u8] = tok.content(buf)
+            if !p.root_seen || p.root_closed {
+                fail .Xml { detail: "unexpected CDATA outside XML root element" }
+            }
+            if !(p.field is .None) {
+                append_text_bounded(mut p.text_buf, content, false)?
+            }
+        },
+        .StartTag => {
+            if p.root_closed {
+                fail .Xml { detail: "multiple XML root elements" }
+            }
+            let depth: u64 = p.stack.len()
+            if !(p.field is .None) {
+                fail .Xml { detail: "unexpected nested element inside <DeleteResult> leaf field" }
+            }
+            if depth == 0u64 {
+                if !tok.named(buf, "DeleteResult") {
+                    fail .Xml { detail: "expected <DeleteResult> root element" }
+                }
+                p.root_seen = true
+            } else if depth == 1u64 {
+                if tok.named(buf, "Deleted") {
+                    p.section = .Deleted
+                    p.reset_item()
+                } else if tok.named(buf, "Error") {
+                    p.section = .Error
+                    p.reset_item()
+                } else {
+                    p.section = .Root
+                }
+            } else if depth == 2u64 {
+                match p.section {
+                    .Root => (),
+                    .Deleted => {
+                        if tok.named(buf, "Key") {
+                            p.field = .DeletedKey
+                            p.text_buf.clear()
+                        }
+                    },
+                    .Error => {
+                        p.field = match_delete_error_field(tok, buf)
+                        p.text_buf.clear()
+                    },
+                }
+            }
+            push_stack_tag(mut p.stack, tok.qualified(buf))?
+        },
+        .EmptyTag => {
+            if p.root_closed {
+                fail .Xml { detail: "multiple XML root elements" }
+            }
+            let depth: u64 = p.stack.len()
+            if depth >= XML_MAX_DEPTH {
+                fail .Xml { detail: "XML nesting depth exceeds limit" }
+            }
+            if !(p.field is .None) {
+                fail .Xml { detail: "unexpected nested element inside <DeleteResult> leaf field" }
+            }
+            if depth == 0u64 {
+                if !tok.named(buf, "DeleteResult") {
+                    fail .Xml { detail: "expected <DeleteResult> root element" }
+                }
+                p.root_seen = true
+                p.root_closed = true
+            } else if depth == 1u64 {
+                if tok.named(buf, "Deleted") {
+                    fail .Xml { detail: "empty <Deleted/> element missing <Key>" }
+                } else if tok.named(buf, "Error") {
+                    fail .Xml { detail: "empty <Error/> element missing <Key> and <Code>" }
+                }
+            } else if depth == 2u64 {
+                match p.section {
+                    .Root => (),
+                    .Deleted => {
+                        if tok.named(buf, "Key") {
+                            commit_delete_field(mut p, .DeletedKey, "")?
+                        }
+                    },
+                    .Error => {
+                        let f: DeleteField = match_delete_error_field(tok, buf)
+                        commit_delete_field(mut p, f, "")?
+                    },
+                }
+            }
+        },
+        .EndTag => {
+            let depth: u64 = p.stack.len()
+            pop_stack_tag(mut p.stack, tok.qualified(buf))?
+            if depth == 3u64 && !(p.field is .None) {
+                let val: str = take_text_str(mut p.text_buf)?
+                commit_delete_field(mut p, p.field, move val)?
+                p.field = .None
+            } else if depth == 2u64 {
+                match p.section {
+                    .Root => (),
+                    .Deleted => {
+                        if !p.has_key {
+                            fail .Xml { detail: "<Deleted> entry missing <Key>" }
+                        }
+                        check_delete_cardinality(p)?
+                        let key: str = std.mem.replace<str>(mut p.cur_key, "")
+                        p.result.deleted.push(move key)
+                        p.reset_item()
+                        p.section = .Root
+                    },
+                    .Error => {
+                        if !p.has_key {
+                            fail .Xml { detail: "<DeleteResult> <Error> entry missing <Key>" }
+                        }
+                        if !p.has_code {
+                            fail .Xml { detail: "<DeleteResult> <Error> entry missing <Code>" }
+                        }
+                        check_delete_cardinality(p)?
+                        let key: str = std.mem.replace<str>(mut p.cur_key, "")
+                        let code: str = std.mem.replace<str>(mut p.cur_code, "")
+                        let message: str = std.mem.replace<str>(mut p.cur_message, "")
+                        p.result.errors.push(DeleteError {
+                            key: move key,
+                            code: move code,
+                            message: move message,
+                        })
+                        p.reset_item()
+                        p.section = .Root
+                    },
+                }
+            } else if depth == 1u64 {
+                p.root_closed = true
+            }
+        },
+    }
+}
+
+priv fn DeleteResultXmlParser.drain(mut p: DeleteResultXmlParser) fails { Error } {
+    loop {
+        let step: xml.Step = try {
+            p.scanner.next()?
+        } catch {
+            err => fail map_xml_error(err),
+        }
+        match step {
+            .Token { token } => p.handle_token(token)?,
+            .NeedMore | .Eof => break,
+        }
+    }
+}
+
+priv fn delete_result_xml_push(mut p: DeleteResultXmlParser, chunk: [u8]) fails { Error } {
+    let at: u64 = 0u64
+    while at < chunk.len {
+        let end: u64 = if chunk.len - at > XML_FEED_SLICE_BYTES { at + XML_FEED_SLICE_BYTES } else { chunk.len }
+        try {
+            p.scanner.try_push(chunk[at..end])?
+        } catch {
+            err => fail map_xml_error(err),
+        }
+        p.drain()?
+        at = end
+    }
+}
+
+priv fn delete_result_xml_finish(move p: DeleteResultXmlParser) -> DeleteObjectsResult fails { Error } {
+    p.scanner.finish()
+    p.drain()?
+    if !p.root_seen || !p.root_closed || !p.stack.is_empty() {
+        fail .Xml { detail: "unexpected end of <DeleteResult> XML" }
+    }
+    move p.result
+}
+
+priv fn parse_delete_result_xml(data: [u8], max_entries: u64) -> DeleteObjectsResult fails { Error } {
+    let parser: DeleteResultXmlParser = delete_result_xml_parser_new(max_entries)
+    delete_result_xml_push(mut parser, data)?
+    delete_result_xml_finish(move parser)?
 }

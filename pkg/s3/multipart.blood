@@ -1,0 +1,837 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change. Uses `std.crypto` (SHA-256 directly and via `s3.sigv4`, HMAC-SHA-256 and
+/// `Wipe` via `s3.sigv4`, plus `md5` solely for the `DeleteObjects` wire-protocol `Content-MD5`
+/// header — not for security), and inherits TLS 1.3 from the caller-provided `http.Client` (no
+/// TLS 1.2; see #177). `s3` and `s3.sigv4` are not covered by BINSEC/Rel or `ctgrind`; runtime
+/// traps skip `defer` wipes, and `--dev` builds skip constant-time guarantees.
+///
+/// Batch `delete_objects`, multipart upload primitives (`create_multipart_upload`, `upload_part`,
+/// `complete_multipart_upload`, `abort_multipart_upload`), batched `put_multipart`, and the
+/// sequential streaming `linear struct MultipartWriter`.
+namespace s3;
+
+priv fn clone_opt_str(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+priv fn checksum_algorithm_to_part(algo: ChecksumAlgorithm) -> Checksum {
+    match algo {
+        .None => .None,
+        .Sha256 => .Sha256,
+    }
+}
+
+priv fn validate_upload_part_len(len: u64) fails { Error } {
+    if len > MAX_PART_SIZE {
+        fail .Config { detail: "upload_part body exceeds $MAX_PART_SIZE bytes" }
+    }
+}
+
+priv fn validate_multipart_options(part_size: u64, max_parts: u32, concurrency: u32) fails { Error } {
+    if part_size < MIN_PART_SIZE || part_size > MAX_PART_SIZE {
+        fail .Config { detail: "part_size must be between $MIN_PART_SIZE and $MAX_PART_SIZE bytes" }
+    }
+    if max_parts == 0u32 || max_parts > MAX_PARTS {
+        fail .Config { detail: "max_parts must be between 1 and $MAX_PARTS" }
+    }
+    if concurrency == 0u32 || concurrency > MAX_MULTIPART_CONCURRENCY {
+        fail .Config { detail: "concurrency must be between 1 and $MAX_MULTIPART_CONCURRENCY" }
+    }
+}
+
+priv fn build_upload_part_params(
+    c: Client,
+    upload: MultipartUpload,
+    part_number: u32,
+    move body: Vec<u8>,
+    options: UploadPartOptions,
+) -> DispatchParams fails { Error } {
+    let target: ResolvedTarget = resolve_object_target(c, upload.bucket, upload.key)?
+    validate_upload_id(upload.upload_id)?
+    if part_number == 0u32 || part_number > MAX_PARTS {
+        fail .Config { detail: "part_number must be between 1 and $MAX_PARTS" }
+    }
+    validate_upload_part_len(body.len())?
+    let part_num_str: str = ""
+    std.text.push_u64(mut part_num_str, part_number.to_u64())
+    let query: Vec<(str, str)> = [("partNumber", move part_num_str), ("uploadId", upload.upload_id.clone())]
+    let headers: Vec<(str, str)> = []
+    if !body.is_empty() {
+        headers.push(("Content-Type", "application/octet-stream"))
+    }
+    let payload: s3.sigv4.PayloadHash = prepare_upload_payload(
+        body.view_of(),
+        options.payload_signing,
+        options.checksum,
+        mut headers,
+    )
+    DispatchParams {
+        method: .Put,
+        target: move target,
+        query: move query,
+        headers: move headers,
+        body: move body,
+        payload: payload,
+        timeout: options.timeout ?? c.timeout,
+        max_response_bytes: c.max_error_bytes,
+        success_max_bytes: .None,
+    }
+}
+
+priv fn parse_upload_part_response(
+    part_number: u32,
+    status: u16,
+    headers: http.ClientHeaders,
+) -> CompletedPart fails { Error } {
+    let .Some(etag) = headers.get("etag") else {
+        fail .Service { service: ServiceError { status: status, message: "upload_part response missing ETag header" } }
+    }
+    if !is_valid_etag_value(etag) {
+        fail .Service { service: ServiceError { status: status, message: "upload_part response returned empty or invalid ETag header" } }
+    }
+    let checksum_sha256: Option<str> = headers.get("x-amz-checksum-sha256")
+    if checksum_sha256 is .Some(cs) {
+        if !is_valid_checksum_sha256_b64(cs) {
+            fail .Service { service: ServiceError { status: status, message: "upload_part response returned invalid x-amz-checksum-sha256 header" } }
+        }
+    }
+    CompletedPart {
+        part_number: part_number,
+        etag: move etag,
+        checksum_sha256: move checksum_sha256,
+    }
+}
+
+priv fn zeroize_client_requests(mut reqs: Vec<http.ClientRequest>) {
+    for req in mut reqs {
+        http.internal.zeroize_client_request(mut req)
+    }
+}
+
+priv fn build_buffered_error_response(
+    status: u16,
+    headers: http.ClientHeaders,
+    body: [u8],
+    max_error_bytes: u64,
+    unexpected_2xx_detail: str,
+) -> Error {
+    if status >= 200u16 && status < 300u16 {
+        return .Service {
+            service: ServiceError {
+                status: status,
+                message: unexpected_2xx_detail.clone(),
+            },
+        }
+    }
+    if status == 304u16 {
+        return .NotModified { etag: headers.get("etag") }
+    }
+    let service: ServiceError = ServiceError { status: status }
+    if body.len > 0u64 && body.len <= max_error_bytes {
+        if (try parse_error_xml(body, status)) is .Ok(parsed) {
+            service = move parsed
+        }
+    }
+    classify_service_error(status, headers, move service)
+}
+
+priv fn copy_slice_to_vec(src: [u8]) -> Vec<u8> {
+    if src.len == 0u64 {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity_u8(src.len)
+    out.push_bytes(src)
+    out
+}
+
+priv fn abort_best_effort(c: Client, upload: MultipartUpload, timeout: Option<http.ClientTimeout>)
+    needs { http.Client, std.sys.Clock }
+{
+    try {
+        c.abort_multipart_upload(upload, AbortMultipartOptions { timeout: timeout })?
+    } catch {
+        err => {
+            let _ = err
+        },
+    }
+}
+
+priv fn check_xml_content_length(headers: http.ClientHeaders, status: u16, max_bytes: u64) -> Option<u64> fails { Error } {
+    let cl: Option<u64> = parse_single_content_length(headers, status)?
+    if cl is .Some(len) {
+        if len > max_bytes {
+            fail .LimitExceeded { seen: len, max: max_bytes }
+        }
+    }
+    cl
+}
+
+priv fn read_xml_chunk(mut body: http.BodyHandle, max_bytes: u64, seen: u64) -> http.ClientBodyChunk
+    needs { http.Client }
+    fails { Error }
+{
+    let rem: u64 = max_bytes - seen
+    let ask: u64 = if rem == 0u64 { 1u64 } else { min_u64(http.CLIENT_READ_CHUNK_BYTES, rem) }
+    let chunk: http.ClientBodyChunk = try {
+        http.Client.read_body(mut body, ask)?
+    } catch {
+        err => fail .Http { error: err },
+    }
+    let n: u64 = chunk.data.len()
+    if n > max_bytes - seen {
+        let total: u64 = if n > std.u64.MAX - seen { std.u64.MAX } else { seen + n }
+        fail .LimitExceeded { seen: total, max: max_bytes }
+    }
+    chunk
+}
+
+/// Deletes up to [[MAX_DELETE_KEYS]] (1,000) objects from `bucket` in a single `POST ?delete=`
+/// request (supported by AWS S3, Cloudflare R2, MinIO, RustFS, and LocalStack; GCS XML API does
+/// not implement `DeleteObjects`).
+///
+/// Validates `bucket` and returns an empty [[DeleteObjectsResult]] without issuing an HTTP
+/// request when `keys` is empty. Rejects any key containing a disallowed XML 1.0 character
+/// (`< 0x20` except `\t`/`\n`/`\r`, `U+FFFE`, or `U+FFFF`) before encoding so keys are never
+/// silently mutated. Sends `Content-MD5` strictly for S3 wire-protocol framing (not cryptographic
+/// integrity); the exact same XML body is also signed with SigV4 SHA-256.
+pub fn Client.delete_objects(
+    c: Client,
+    bucket: str,
+    keys: [str],
+    options: DeleteObjectsOptions = DeleteObjectsOptions {},
+) -> DeleteObjectsResult needs { http.Client, std.sys.Clock } fails { Error } {
+    let target: ResolvedTarget = resolve_bucket_target(c, bucket)?
+    let key_count: u64 = keys.len
+    if key_count == 0u64 {
+        return DeleteObjectsResult {}
+    }
+    if key_count > MAX_DELETE_KEYS {
+        fail .Config { detail: "delete_objects accepts at most $MAX_DELETE_KEYS keys" }
+    }
+    let xml_body: Vec<u8> = encode_delete_objects_xml(keys, options.quiet)?
+    // S3's DeleteObjects wire protocol (AWS S3, Cloudflare R2, MinIO, RustFS, LocalStack)
+    // requires `Content-MD5` (RFC 1864 / RFC 1321) as a wire-protocol framing header. This is
+    // NOT used for cryptographic integrity or security; SigV4 `x-amz-content-sha256` (SHA-256)
+    // also signs the exact same XML body bytes.
+    let md5_digest: [u8; 16] = std.crypto.md5(xml_body.view_of())
+    let content_md5: str = std.enc.base64_str(md5_digest, .Standard)
+    let payload: s3.sigv4.PayloadHash = s3.sigv4.PayloadHash.from_bytes(xml_body.view_of())
+    let headers: Vec<(str, str)> = [
+        ("Content-Type", "application/xml"),
+        ("Content-MD5", move content_md5),
+    ]
+
+    let max_bytes: u64 = DEFAULT_MAX_XML_BYTES
+    let opened: http.OpenedResponse = open_signed(c, DispatchParams {
+        method: .Post,
+        target: move target,
+        query: [("delete", "")],
+        headers: move headers,
+        body: move xml_body,
+        payload: payload,
+        timeout: options.timeout ?? c.timeout,
+        max_response_bytes: max_u64(max_bytes, c.max_error_bytes),
+        success_max_bytes: .Some(max_bytes),
+    })?
+    let (status, resp_headers, body): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+
+    if status != 200u16 {
+        fail build_unexpected_status_error(status, resp_headers, mut body, c.max_error_bytes, false, "unexpected successful HTTP status for delete_objects")
+    }
+    let cl: Option<u64> = check_xml_content_length(resp_headers, status, max_bytes)?
+    let parser: DeleteResultXmlParser = delete_result_xml_parser_new(key_count)
+    let seen: u64 = 0u64
+    loop {
+        let http.ClientBodyChunk { data, done } = read_xml_chunk(mut body, max_bytes, seen)?
+        if !data.is_empty() {
+            seen += data.len()
+            delete_result_xml_push(mut parser, data.view_of())?
+        }
+        if done {
+            break
+        }
+    }
+    if cl is .Some(len) {
+        if seen != len {
+            fail .Service { service: ServiceError { status: status, message: "response body length does not match Content-Length" } }
+        }
+    }
+    delete_result_xml_finish(move parser)?
+}
+
+/// Initiates a multipart upload for `bucket`/`key` (`POST ?uploads=`).
+pub fn Client.create_multipart_upload(
+    c: Client,
+    bucket: str,
+    key: str,
+    options: MultipartOptions = MultipartOptions {},
+) -> MultipartUpload needs { http.Client, std.sys.Clock } fails { Error } {
+    let target: ResolvedTarget = resolve_object_target(c, bucket, key)?
+    let headers: Vec<(str, str)> = []
+    append_object_headers(
+        mut headers,
+        options.content_type,
+        false,
+        options.cache_control,
+        options.content_disposition,
+        options.content_encoding,
+        options.metadata.view_of(),
+    )?
+    if options.checksum is .Sha256 {
+        headers.push(("x-amz-checksum-algorithm", "SHA256"))
+    }
+
+    let max_bytes: u64 = DEFAULT_MAX_XML_BYTES
+    let opened: http.OpenedResponse = open_signed(c, DispatchParams {
+        method: .Post,
+        target: move target,
+        query: [("uploads", "")],
+        headers: move headers,
+        body: [],
+        payload: s3.sigv4.PayloadHash.empty(),
+        timeout: options.timeout ?? c.timeout,
+        max_response_bytes: max_u64(max_bytes, c.max_error_bytes),
+        success_max_bytes: .Some(max_bytes),
+    })?
+    let (status, resp_headers, body): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+
+    if status != 200u16 {
+        fail build_unexpected_status_error(status, resp_headers, mut body, c.max_error_bytes, false, "unexpected successful HTTP status for create_multipart_upload")
+    }
+    let cl: Option<u64> = check_xml_content_length(resp_headers, status, max_bytes)?
+    let parser: InitiateXmlParser = initiate_xml_parser_new()
+    let seen: u64 = 0u64
+    loop {
+        let http.ClientBodyChunk { data, done } = read_xml_chunk(mut body, max_bytes, seen)?
+        if !data.is_empty() {
+            seen += data.len()
+            initiate_xml_push(mut parser, data.view_of())?
+        }
+        if done {
+            break
+        }
+    }
+    if cl is .Some(len) {
+        if seen != len {
+            fail .Service { service: ServiceError { status: status, message: "response body length does not match Content-Length" } }
+        }
+    }
+    let upload_id: str = initiate_xml_finish(move parser)?
+    MultipartUpload {
+        bucket: bucket.clone(),
+        key: key.clone(),
+        upload_id: move upload_id,
+    }
+}
+
+/// Uploads one part (`part_number` in `1..=MAX_PARTS`) of `upload` (`PUT ?partNumber=N&uploadId=ID`).
+///
+/// Sends `http.ClientBody.Empty` when `body` is empty and sets an explicit
+/// `Content-Type: application/octet-stream` when non-empty so signed and wire headers always
+/// match. Computes SHA-256 once when both `PayloadSigning.Signed` and `Checksum.Sha256` are set.
+pub fn Client.upload_part(
+    c: Client,
+    upload: MultipartUpload,
+    part_number: u32,
+    move body: Vec<u8>,
+    options: UploadPartOptions = UploadPartOptions {},
+) -> CompletedPart needs { http.Client, std.sys.Clock } fails { Error } {
+    let params: DispatchParams = build_upload_part_params(c, upload, part_number, move body, options)?
+    let opened: http.OpenedResponse = open_signed(c, move params)?
+    let (status, resp_headers, resp_body): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move resp_body)
+
+    if status != 200u16 {
+        fail build_unexpected_status_error(status, resp_headers, mut resp_body, c.max_error_bytes, false, "unexpected successful HTTP status for upload_part")
+    }
+    parse_upload_part_response(part_number, status, resp_headers)?
+}
+
+/// Completes a multipart upload (`POST ?uploadId=ID`) with `parts` in strictly ascending
+/// `part_number` order.
+///
+/// Inspects the response XML root element even on HTTP `200`: per S3's protocol, an HTTP `200`
+/// body containing `<Error>` is classified into the matching [[Error]] variant (for example
+/// `Error.Throttled` for `SlowDown` or `Error.Service` for `InternalError`).
+pub fn Client.complete_multipart_upload(
+    c: Client,
+    upload: MultipartUpload,
+    parts: [CompletedPart],
+    options: CompleteMultipartOptions = CompleteMultipartOptions {},
+) -> PutResult needs { http.Client, std.sys.Clock } fails { Error } {
+    let target: ResolvedTarget = resolve_object_target(c, upload.bucket, upload.key)?
+    validate_upload_id(upload.upload_id)?
+    let headers: Vec<(str, str)> = [("Content-Type", "application/xml")]
+    append_optional_header(mut headers, "If-Match", options.if_match)?
+    append_optional_header(mut headers, "If-None-Match", options.if_none_match)?
+    let xml_body: Vec<u8> = encode_complete_multipart_xml(parts)?
+    let payload: s3.sigv4.PayloadHash = s3.sigv4.PayloadHash.from_bytes(xml_body.view_of())
+
+    let max_bytes: u64 = DEFAULT_MAX_XML_BYTES
+    let opened: http.OpenedResponse = open_signed(c, DispatchParams {
+        method: .Post,
+        target: move target,
+        query: [("uploadId", upload.upload_id.clone())],
+        headers: move headers,
+        body: move xml_body,
+        payload: payload,
+        timeout: options.timeout ?? c.timeout,
+        max_response_bytes: max_u64(max_bytes, c.max_error_bytes),
+        success_max_bytes: .Some(max_bytes),
+    })?
+    let (status, resp_headers, body): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+
+    if status != 200u16 {
+        fail build_unexpected_status_error(status, resp_headers, mut body, c.max_error_bytes, false, "unexpected successful HTTP status for complete_multipart_upload")
+    }
+    let cl: Option<u64> = check_xml_content_length(resp_headers, status, max_bytes)?
+    let parser: CompleteXmlParser = complete_xml_parser_new()
+    let seen: u64 = 0u64
+    loop {
+        let http.ClientBodyChunk { data, done } = read_xml_chunk(mut body, max_bytes, seen)?
+        if !data.is_empty() {
+            seen += data.len()
+            complete_xml_push(mut parser, data.view_of())?
+        }
+        if done {
+            break
+        }
+    }
+    if cl is .Some(len) {
+        if seen != len {
+            fail .Service { service: ServiceError { status: status, message: "response body length does not match Content-Length" } }
+        }
+    }
+    match complete_xml_finish(move parser)? {
+        .Completed { etag, checksum_sha256 } => PutResult {
+            etag: move etag,
+            version_id: resp_headers.get("x-amz-version-id"),
+            checksum_sha256: match checksum_sha256 {
+                .Some(cs) => .Some(move cs),
+                .None => resp_headers.get("x-amz-checksum-sha256"),
+            },
+        },
+        .Error { service } => fail classify_service_error(200u16, resp_headers, move service),
+    }
+}
+
+/// Aborts an in-progress multipart upload (`DELETE ?uploadId=ID`), accepting HTTP `204` or `200`.
+pub fn Client.abort_multipart_upload(
+    c: Client,
+    upload: MultipartUpload,
+    options: AbortMultipartOptions = AbortMultipartOptions {},
+) needs { http.Client, std.sys.Clock } fails { Error } {
+    let target: ResolvedTarget = resolve_object_target(c, upload.bucket, upload.key)?
+    validate_upload_id(upload.upload_id)?
+
+    let opened: http.OpenedResponse = open_signed(c, DispatchParams {
+        method: .Delete,
+        target: move target,
+        query: [("uploadId", upload.upload_id.clone())],
+        headers: [],
+        body: [],
+        payload: s3.sigv4.PayloadHash.empty(),
+        timeout: options.timeout ?? c.timeout,
+        max_response_bytes: c.max_error_bytes,
+        success_max_bytes: .None,
+    })?
+    let (status, resp_headers, body): (u16, http.ClientHeaders, http.BodyHandle) =
+        http.OpenedResponse.into_parts(move opened)
+    defer http.Client.close_body_quiet(move body)
+
+    if status != 204u16 && status != 200u16 {
+        fail build_unexpected_status_error(status, resp_headers, mut body, c.max_error_bytes, false, "unexpected successful HTTP status for abort_multipart_upload")
+    }
+}
+
+/// Initiates a multipart upload and returns a must-consume sequential [[MultipartWriter]].
+///
+/// Validates `options.part_size`, `options.max_parts`, and `options.concurrency` before issuing
+/// `create_multipart_upload`. [[MultipartWriter]] always uploads parts sequentially as bytes arrive
+/// (ignoring `concurrency > 1`). Any `if_match` / `if_none_match` provided here are validated up
+/// front and forwarded to [[MultipartWriter.complete]] unless overridden by
+/// `CompleteMultipartOptions`.
+pub fn Client.open_multipart(
+    c: Client,
+    bucket: str,
+    key: str,
+    options: PutMultipartOptions = PutMultipartOptions {},
+) -> MultipartWriter needs { http.Client, std.sys.Clock } fails { Error } {
+    validate_multipart_options(options.part_size, options.max_parts, options.concurrency)?
+    if options.if_match is .Some(v) {
+        validate_non_empty_header("If-Match", v)?
+    }
+    if options.if_none_match is .Some(v) {
+        validate_non_empty_header("If-None-Match", v)?
+    }
+    let upload: MultipartUpload = c.create_multipart_upload(bucket, key, MultipartOptions {
+        content_type: clone_opt_str(options.content_type),
+        cache_control: clone_opt_str(options.cache_control),
+        content_disposition: clone_opt_str(options.content_disposition),
+        content_encoding: clone_opt_str(options.content_encoding),
+        metadata: clone_pairs(options.metadata.view_of()),
+        checksum: options.checksum,
+        timeout: options.timeout,
+    })?
+    MultipartWriter {
+        upload: move upload,
+        buf: [],
+        part_size: options.part_size,
+        max_parts: options.max_parts,
+        parts: [],
+        payload_signing: options.payload_signing,
+        checksum: options.checksum,
+        abort_on_error: options.abort_on_error,
+        if_match: clone_opt_str(options.if_match),
+        if_none_match: clone_opt_str(options.if_none_match),
+        timeout: options.timeout,
+        failed: false,
+    }
+}
+
+priv fn MultipartWriter.flush_chunk(mut w: MultipartWriter, c: Client, move chunk: Vec<u8>)
+    needs { http.Client, std.sys.Clock }
+    fails { Error }
+{
+    let part_number: u32 = w.parts.len().to_u32() + 1u32
+    let part: CompletedPart = try {
+        c.upload_part(w.upload, part_number, move chunk, UploadPartOptions {
+            payload_signing: w.payload_signing,
+            checksum: checksum_algorithm_to_part(w.checksum),
+            timeout: w.timeout,
+        })?
+    } catch {
+        err => {
+            w.failed = true
+            fail move err
+        },
+    }
+    w.parts.push(move part)
+}
+
+/// Appends `data` to `w`, uploading exact `part_size` parts whenever enough bytes accumulate so
+/// `w` buffers at most `part_size` bytes at any point.
+///
+/// Even after an error, the caller must still consume `w` with [[MultipartWriter.abort]],
+/// [[MultipartWriter.abort_quiet]], or [[MultipartWriter.complete]].
+pub fn MultipartWriter.write(mut w: MultipartWriter, c: Client, data: [u8])
+    needs { http.Client, std.sys.Clock }
+    fails { Error }
+{
+    if w.failed {
+        fail .Config { detail: "multipart writer cannot be written after a prior error" }
+    }
+    if data.len == 0u64 {
+        return
+    }
+    if w.parts.len() >= w.max_parts.to_u64() {
+        w.failed = true
+        fail .Config { detail: "multipart upload exceeds max_parts limit" }
+    }
+    // Overflow-safe check that buffered bytes plus incoming `data` fit in `max_parts * part_size`.
+    let rem_parts: u64 = w.max_parts.to_u64() - w.parts.len()
+    let max_bytes_left: u64 = if rem_parts > std.u64.MAX / w.part_size {
+        std.u64.MAX
+    } else {
+        rem_parts * w.part_size
+    }
+    if data.len > max_bytes_left - w.buf.len() {
+        w.failed = true
+        fail .Config { detail: "multipart upload exceeds max_parts limit" }
+    }
+
+    let offset: u64 = 0u64
+    while offset < data.len {
+        let avail: u64 = data.len - offset
+        if !w.buf.is_empty() {
+            let need: u64 = w.part_size - w.buf.len()
+            let take: u64 = min_u64(need, avail)
+            w.buf.push_bytes(data[offset..offset + take])
+            offset += take
+            if w.buf.len() == w.part_size {
+                let chunk: Vec<u8> = std.mem.replace<Vec<u8>>(mut w.buf, [])
+                w.flush_chunk(c, move chunk)?
+            }
+        } else if avail >= w.part_size {
+            let chunk: Vec<u8> = copy_slice_to_vec(data[offset..offset + w.part_size])
+            offset += w.part_size
+            w.flush_chunk(c, move chunk)?
+        } else {
+            w.buf = copy_slice_to_vec(data[offset..data.len])
+            offset = data.len
+        }
+    }
+}
+
+/// Flushes any trailing buffered bytes (or a single empty part for a 0-byte upload), completes the
+/// multipart upload, and consumes `w`.
+///
+/// When `abort_on_error` was enabled on [[Client.open_multipart]], any failure attempts a
+/// best-effort abort without masking the original error.
+pub fn MultipartWriter.complete(
+    move w: MultipartWriter,
+    c: Client,
+    options: CompleteMultipartOptions = CompleteMultipartOptions {},
+) -> PutResult needs { http.Client, std.sys.Clock } fails { Error } {
+    let MultipartWriter {
+        upload,
+        buf,
+        part_size: _,
+        max_parts,
+        parts,
+        payload_signing,
+        checksum,
+        abort_on_error,
+        if_match: default_if_match,
+        if_none_match: default_if_none_match,
+        timeout,
+        failed,
+    } = move w
+    let complete_timeout: Option<http.ClientTimeout> = match options.timeout {
+        .Some(t) => .Some(t),
+        .None => timeout,
+    }
+    let final_if_match: Option<str> = match options.if_match {
+        .Some(v) => .Some(v.clone()),
+        .None => move default_if_match,
+    }
+    let final_if_none_match: Option<str> = match options.if_none_match {
+        .Some(v) => .Some(v.clone()),
+        .None => move default_if_none_match,
+    }
+    if failed {
+        if abort_on_error {
+            abort_best_effort(c, upload, complete_timeout)
+        }
+        fail .Config { detail: "multipart writer cannot be completed after a prior error" }
+    }
+    let finish_res: Result<PutResult, Error> = try {
+        if !buf.is_empty() || parts.is_empty() {
+            if parts.len() >= max_parts.to_u64() {
+                fail .Config { detail: "multipart upload exceeds max_parts limit" }
+            }
+            let part_number: u32 = parts.len().to_u32() + 1u32
+            let last_part: CompletedPart = c.upload_part(upload, part_number, move buf, UploadPartOptions {
+                payload_signing: payload_signing,
+                checksum: checksum_algorithm_to_part(checksum),
+                timeout: timeout,
+            })?
+            parts.push(move last_part)
+        }
+        c.complete_multipart_upload(upload, parts.view_of(), CompleteMultipartOptions {
+            if_match: move final_if_match,
+            if_none_match: move final_if_none_match,
+            timeout: complete_timeout,
+        })?
+    }
+    match move finish_res {
+        .Ok(done) => move done,
+        .Err(err) => {
+            if abort_on_error {
+                abort_best_effort(c, upload, complete_timeout)
+            }
+            fail move err
+        },
+    }
+}
+
+/// Aborts `w`'s underlying multipart upload and consumes `w`, propagating any abort error.
+pub fn MultipartWriter.abort(move w: MultipartWriter, c: Client)
+    needs { http.Client, std.sys.Clock }
+    fails { Error }
+{
+    let MultipartWriter {
+        upload,
+        buf: _,
+        part_size: _,
+        max_parts: _,
+        parts: _,
+        payload_signing: _,
+        checksum: _,
+        abort_on_error: _,
+        if_match: _,
+        if_none_match: _,
+        timeout,
+        failed: _,
+    } = move w
+    c.abort_multipart_upload(upload, AbortMultipartOptions { timeout: timeout })?
+}
+
+/// Aborts `w`'s underlying multipart upload and consumes `w`, discarding any abort error.
+pub fn MultipartWriter.abort_quiet(move w: MultipartWriter, c: Client)
+    needs { http.Client, std.sys.Clock }
+{
+    let MultipartWriter {
+        upload,
+        buf: _,
+        part_size: _,
+        max_parts: _,
+        parts: _,
+        payload_signing: _,
+        checksum: _,
+        abort_on_error: _,
+        if_match: _,
+        if_none_match: _,
+        timeout,
+        failed: _,
+    } = move w
+    abort_best_effort(c, upload, timeout)
+}
+
+priv fn upload_part_batch(
+    c: Client,
+    upload: MultipartUpload,
+    data: [u8],
+    part_size: u64,
+    start_idx: u64,
+    batch_len: u64,
+    concurrency: u32,
+    part_options: UploadPartOptions,
+    mut parts: Vec<CompletedPart>,
+) needs { http.Client, std.sys.Clock } fails { Error } {
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let reqs: Vec<http.ClientRequest> = Vec.with_capacity<http.ClientRequest>(batch_len)
+    defer zeroize_client_requests(mut reqs)
+
+    for i in 0u64..batch_len {
+        let idx: u64 = start_idx + i
+        let from: u64 = idx * part_size
+        let rem: u64 = data.len - from
+        let len: u64 = min_u64(part_size, rem)
+        let chunk: Vec<u8> = copy_slice_to_vec(data[from..from + len])
+        let part_number: u32 = (idx + 1u64).to_u32()
+        let params: DispatchParams = build_upload_part_params(c, upload, part_number, move chunk, part_options)?
+        let (req, _): (http.ClientRequest, Option<u64>) = build_signed_request(c, move params, now)?
+        reqs.push(move req)
+    }
+
+    let responses: Vec<Result<http.ClientResponse, http.ClientError>> =
+        http.Client.execute_all(reqs.view_of(), concurrency.to_u64())
+    if responses.len() != batch_len {
+        fail .Service { service: ServiceError { status: 0u16, message: "http client batch returned mismatched response count" } }
+    }
+    for i in 0u64..batch_len {
+        let part_number: u32 = (start_idx + i + 1u64).to_u32()
+        let item: Result<http.ClientResponse, http.ClientError> = std.mem.replace<Result<http.ClientResponse, http.ClientError>>(
+            mut responses[i],
+            .Ok(http.ClientResponse { status: 0u16 }),
+        )
+        match move item {
+            .Ok(resp) => {
+                if resp.status != 200u16 {
+                    fail build_buffered_error_response(
+                        resp.status,
+                        resp.headers,
+                        resp.body.view_of(),
+                        c.max_error_bytes,
+                        "unexpected successful HTTP status for upload_part",
+                    )
+                }
+                parts.push(parse_upload_part_response(part_number, resp.status, resp.headers)?)
+            },
+            .Err(err) => fail map_client_error(move err, .None),
+        }
+    }
+}
+
+/// Uploads `data` to `bucket`/`key` using the S3 multipart upload protocol.
+///
+/// Always executes `create_multipart_upload`, one or more `upload_part` calls (including a single
+/// empty part when `data` is empty), and `complete_multipart_upload` without silently switching to
+/// single-shot [[Client.put]]. Validates `part_size`, `max_parts`, `concurrency`, `if_match`,
+/// `if_none_match`, and the required part count before initiating the upload. When
+/// `options.concurrency > 1`, uploads parts in batches of up to `concurrency` via
+/// `http.Client.execute_all` (keeping the capability set to `{ http.Client, std.sys.Clock }`).
+/// When `options.abort_on_error` is `true`, any part or completion failure (including an HTTP-200
+/// `<Error>` on completion) triggers a best-effort abort without masking the original error.
+pub fn Client.put_multipart(
+    c: Client,
+    bucket: str,
+    key: str,
+    data: [u8],
+    options: PutMultipartOptions = PutMultipartOptions {},
+) -> PutResult needs { http.Client, std.sys.Clock } fails { Error } {
+    validate_multipart_options(options.part_size, options.max_parts, options.concurrency)?
+    if options.if_match is .Some(v) {
+        validate_non_empty_header("If-Match", v)?
+    }
+    if options.if_none_match is .Some(v) {
+        validate_non_empty_header("If-None-Match", v)?
+    }
+    let total_parts: u64 = if data.len == 0u64 {
+        1u64
+    } else {
+        ((data.len - 1u64) / options.part_size) + 1u64
+    }
+    if total_parts > options.max_parts.to_u64() {
+        fail .Config { detail: "multipart payload exceeds part_size * max_parts" }
+    }
+
+    let part_size: u64 = options.part_size
+    let concurrency: u32 = options.concurrency
+    let abort_on_error: bool = options.abort_on_error
+    let timeout: Option<http.ClientTimeout> = options.timeout
+    let upload: MultipartUpload = c.create_multipart_upload(bucket, key, MultipartOptions {
+        content_type: clone_opt_str(options.content_type),
+        cache_control: clone_opt_str(options.cache_control),
+        content_disposition: clone_opt_str(options.content_disposition),
+        content_encoding: clone_opt_str(options.content_encoding),
+        metadata: clone_pairs(options.metadata.view_of()),
+        checksum: options.checksum,
+        timeout: timeout,
+    })?
+
+    let part_options: UploadPartOptions = UploadPartOptions {
+        payload_signing: options.payload_signing,
+        checksum: checksum_algorithm_to_part(options.checksum),
+        timeout: timeout,
+    }
+    let run_res: Result<PutResult, Error> = try {
+        let parts: Vec<CompletedPart> = Vec.with_capacity<CompletedPart>(total_parts)
+        let idx: u64 = 0u64
+        while idx < total_parts {
+            let remaining: u64 = total_parts - idx
+            if concurrency > 1u32 && remaining > 1u64 {
+                let batch_len: u64 = min_u64(concurrency.to_u64(), remaining)
+                upload_part_batch(c, upload, data, part_size, idx, batch_len, concurrency, part_options, mut parts)?
+                idx += batch_len
+            } else {
+                let chunk: Vec<u8> = if data.len == 0u64 {
+                    []
+                } else {
+                    let from: u64 = idx * part_size
+                    let len: u64 = min_u64(part_size, data.len - from)
+                    copy_slice_to_vec(data[from..from + len])
+                }
+                let part_number: u32 = (idx + 1u64).to_u32()
+                let done_part: CompletedPart = c.upload_part(upload, part_number, move chunk, part_options)?
+                parts.push(move done_part)
+                idx += 1u64
+            }
+        }
+        c.complete_multipart_upload(upload, parts.view_of(), CompleteMultipartOptions {
+            if_match: clone_opt_str(options.if_match),
+            if_none_match: clone_opt_str(options.if_none_match),
+            timeout: timeout,
+        })?
+    }
+    match move run_res {
+        .Ok(done) => move done,
+        .Err(err) => {
+            if abort_on_error {
+                abort_best_effort(c, upload, timeout)
+            }
+            fail move err
+        },
+    }
+}
