@@ -1,10 +1,11 @@
 # kmeans
 
-k-means clustering over row-major `f32` or `f64` samples, in pure Blood: no capabilities, no FFI,
-no `unsafe`. It covers what the Rust [`kmeans`](https://docs.rs/kmeans/2.0.2/kmeans/) crate
-(v2.0.2) does — Lloyd and mini-batch, k-means++ / random sample / random partition / given
-initial centroids, squared Euclidean and histogram distance, the crate's two stop rules — with
-validated input and results that do not depend on the thread count.
+k-means clustering over row-major `f32` or `f64` samples, in pure Blood: no FFI, no `unsafe`. The
+work is spread over `std.tasks.Tasks`, so the package declares `caps: [.Scheduler]`. It covers what
+the Rust [`kmeans`](https://docs.rs/kmeans/2.0.2/kmeans/) crate (v2.0.2) does — Lloyd and
+mini-batch, k-means++ / random sample / random partition / given initial centroids, squared
+Euclidean and histogram distance, the crate's two stop rules — with validated input and results
+that do not depend on the thread count.
 
 ```blood
 let m = provide { std.tasks.PoolTasks } {

@@ -135,8 +135,9 @@ machine's C library.
 ## Use a release in another repository
 
 Pin a compiler with `toolchain: "X.Y.Z"` in the root `workspace.blood` or `package.blood`, and manage
-installed versions with `blood toolchain install|list|default|use`. `install` works on Linux x86-64 and
-macOS arm64. On Windows, install that version into its own folder instead:
+installed versions with `blood toolchain install|list|default|use`. `install` works on macOS arm64 and
+Linux x86-64, and on Linux arm64 if the release has that archive. On Windows, install that version into
+its own folder instead:
 
 ```powershell
 pwsh -File tools/install/install.ps1 -Version X.Y.Z `
