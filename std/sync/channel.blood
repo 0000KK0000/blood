@@ -8,6 +8,9 @@
 /// Receive waiters (`wait_any`) register intrusive [[ChanWait]] nodes; a send or close hands off to
 /// one under the lock (claim-before-move) and wakes it after unlocking.
 ///
+/// Once the calling task's scope is cancelled, a `recv` or `send` that would have to wait answers as if
+/// the channel were closed; the channel itself stays open ([[std.rt.park_cancel]]).
+///
 /// A trap inside a critical section that an `@export` boundary catches poisons the channel for good
 /// (see [[chan_unwind_node]]): every later operation on it, and every peer parked in `send` or `recv`,
 /// traps instead of blocking. The queue the trapped section had moved out of its slot is abandoned,
@@ -1136,7 +1139,9 @@ priv fn chan_send_full<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, move r
             std.Result.Ok { .. } => break std.Result<(), SendError<T>>.Ok { value: () },
             std.Result.Err { error } => match error {
                 SendError.Full { item: back } => {
-                    std.rt.park_point(a.nf, seq, .None);
+                    if !std.rt.park_cancel(a.nf, seq, .None) {
+                        break std.Result<(), SendError<T>>.Err { error: SendError<T>.Closed { item: back } }
+                    }
                     continue(back, chan_can_spin())
                 }
                 SendError.Closed { item: back } => break std.Result<(), SendError<T>>.Err { error: SendError<T>.Closed { item: back } },
@@ -1546,7 +1551,7 @@ priv fn chan_recv_empty<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> T 
             std.Result.Err { error } => match error {
                 TryRecvError.Closed => fail ChannelClosed {},
                 TryRecvError.Empty => {
-                    std.rt.park_point(a.ne, seq, .None);
+                    if !std.rt.park_cancel(a.ne, seq, .None) { fail ChannelClosed {} }
                     continue(true)
                 }
             },
@@ -1593,7 +1598,7 @@ priv fn chan_recv_slow<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> T f
             std.Result.Err { error } => match error {
                 TryRecvError.Closed => fail ChannelClosed {},
                 TryRecvError.Empty => {
-                    std.rt.park_point(a.ne, seq, .None);
+                    if !std.rt.park_cancel(a.ne, seq, .None) { fail ChannelClosed {} }
                     continue(chan_can_spin(), 0, false)
                 }
             },
@@ -1604,6 +1609,15 @@ priv fn chan_recv_slow<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64) -> T f
 /// Delegates to [[std.rt.fibers_active]] for sibling files in `std.sync`.
 @inline
 priv fn chan_fibers_on() -> bool { std.rt.fibers_active() }
+
+/// Parks a VM fiber on `not_empty` until `timer` fires (`Timeout`) or its scope is cancelled (`Closed`).
+priv fn chan_park_fiber(a: ChanAddrs, seq: u32, timer: u64) -> std.Result<(), RecvTimeoutError> {
+    let node = std.rt.cancel_wait_futex_node(a.ne);
+    if !std.rt.cancel_poll_arm(node) { return std.Result<(), RecvTimeoutError>.Err { error: RecvTimeoutError.Closed } }
+    defer std.rt.cancel_wait_unregister(node);
+    if std.rt.vm_wait_park(timer, a.ne, seq) { return std.Result<(), RecvTimeoutError>.Ok { value: () } }
+    std.Result<(), RecvTimeoutError>.Err { error: RecvTimeoutError.Timeout }
+}
 
 /// Like [[chan_recv_ptr]], but returns `RecvTimeoutError.Timeout` once `timeout_ns` nanoseconds pass
 /// without an item or close. Reuses `wake_pending` / `not_empty` so sends and closes racing the
@@ -1633,6 +1647,10 @@ priv fn chan_recv_timeout<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, tim
                 TryRecvError.Empty => (),
             },
         }
+        // An already cancelled scope answers here, before a timer fiber starts.
+        let probe = std.rt.cancel_wait_futex_node(a.ne);
+        if !std.rt.cancel_poll_arm(probe) { return std.Result<T, RecvTimeoutError>.Err { error: RecvTimeoutError.Closed } }
+        std.rt.cancel_wait_unregister(probe);
         let timer: u64 = std.rt.vm_wait_arm(a.ne, timeout_ns);
         defer std.rt.vm_wait_disarm(timer);
         return loop {
@@ -1642,19 +1660,18 @@ priv fn chan_recv_timeout<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, tim
                 std.Result.Ok { value } => break std.Result<T, RecvTimeoutError>.Ok { value },
                 std.Result.Err { error } => match error {
                     TryRecvError.Closed => break std.Result<T, RecvTimeoutError>.Err { error: RecvTimeoutError.Closed },
-                    TryRecvError.Empty => {
-                        if !std.rt.vm_wait_park(timer, a.ne, seq) {
-                            // Recheck once after timer expiry so an item sent or close published
-                            // concurrently with `VM_TIMER_FIRING`/`VM_TIMER_FIRED` is not dropped
-                            // (matching `WaitFlag.wait_timeout` and `Semaphore.acquire_timeout`).
-                            break match chan_try_recv<T>(a, rp) {
-                                std.Result.Ok { value } => std.Result<T, RecvTimeoutError>.Ok { value },
-                                std.Result.Err { error: e2 } => match e2 {
-                                    TryRecvError.Closed => std.Result<T, RecvTimeoutError>.Err { error: RecvTimeoutError.Closed },
-                                    TryRecvError.Empty => std.Result<T, RecvTimeoutError>.Err { error: RecvTimeoutError.Timeout },
-                                },
-                            }
-                        }
+                    TryRecvError.Empty => match chan_park_fiber(a, seq, timer) {
+                        std.Result.Ok { .. } => (),
+                        // Recheck once after timer expiry so an item sent or close published
+                        // concurrently with `VM_TIMER_FIRING`/`VM_TIMER_FIRED` is not dropped
+                        // (matching `WaitFlag.wait_timeout` and `Semaphore.acquire_timeout`).
+                        std.Result.Err { error: ended } => break match chan_try_recv<T>(a, rp) {
+                            std.Result.Ok { value } => std.Result<T, RecvTimeoutError>.Ok { value },
+                            std.Result.Err { error: e2 } => match e2 {
+                                TryRecvError.Closed => std.Result<T, RecvTimeoutError>.Err { error: RecvTimeoutError.Closed },
+                                TryRecvError.Empty => std.Result<T, RecvTimeoutError>.Err { error: ended },
+                            },
+                        },
                     }
                 },
             }
@@ -1673,11 +1690,14 @@ priv fn chan_recv_timeout<T: ?Discard + std.Portable>(a: ChanAddrs, rp: u64, tim
             std.Result.Ok { value } => match value {
                 std.Option.Some { value: item } => break std.Result<T, RecvTimeoutError>.Ok { value: item },
                 std.Option.None => {
+                    if std.rt.cancel_scope_state() == std.rt.CANCEL_SCOPE_CANCELLED {
+                        break std.Result<T, RecvTimeoutError>.Err { error: RecvTimeoutError.Closed }
+                    }
                     let now: u64 = std.rt.monotonic_ns();
                     if now >= wait_deadline {
                         break std.Result<T, RecvTimeoutError>.Err { error: RecvTimeoutError.Timeout }
                     }
-                    std.rt.park_point(a.ne, seq, .Some(wait_deadline - now));
+                    let _ = std.rt.park_cancel(a.ne, seq, .Some(wait_deadline - now));
                     continue
                 }
             },
@@ -1855,13 +1875,17 @@ priv fn chan_try_recv_at<T: ?Discard + std.Portable>(s: Sink<T>) -> std.Result<T
 priv fn chan_drain_at<T: ?Discard + std.Portable>(s: Sink<T>, mut out: std.Vec<T>) -> u64 { chan_drain<T>(s.ptr, mut out) }
 
 @inline pub fn Channel.try_send<T: ?Discard + std.Portable>(ch: Channel<T>, move item: T) -> std.Result<(), SendError<T>> { chan_try_send_ptr<T>(ch.ptr, move item) }
-/// Waits for room, then queues `item`. If `ch` is closed, returns the item in `SendError.Closed`.
+/// Waits for room, then queues `item`. Returns the item in `SendError.Closed` if `ch` is closed, or if
+/// there is no room and the calling task's scope is or gets cancelled.
 @inline pub fn Channel.send<T: ?Discard + std.Portable>(ch: Channel<T>, move item: T) -> std.Result<(), SendError<T>> { chan_send_ptr<T>(ch.ptr, move item) }
 pub fn Channel.close<T: ?Discard + std.Portable>(ch: Channel<T>) { let _ = chan_close_edge<T>(ch.ptr); }
 @inline pub fn Channel.try_recv<T: ?Discard + std.Portable>(ch: Channel<T>) -> std.Result<T, TryRecvError> { chan_try_recv_ptr<T>(ch.ptr) }
+/// Takes the next item, waiting for one. Fails `ChannelClosed` once `ch` is empty and closed, or empty
+/// while the calling task's scope is or gets cancelled ([[Channel.is_closed]] then still answers `false`).
+/// Inside a `defer` a native `recv` or `send` waits on, whatever the scope says.
 @inline pub fn Channel.recv<T: ?Discard + std.Portable>(ch: Channel<T>) -> T fails { ChannelClosed } { chan_recv_ptr<T>(ch.ptr)? }
 /// Waits up to `timeout_ns` nanoseconds for the next item, returning `RecvTimeoutError.Closed`
-/// once the queue is empty and closed or `RecvTimeoutError.Timeout` when the deadline passes.
+/// where [[Channel.recv]] fails or `RecvTimeoutError.Timeout` when the deadline passes.
 pub fn Channel.recv_timeout<T: ?Discard + std.Portable>(ch: Channel<T>, timeout_ns: u64) -> std.Result<T, RecvTimeoutError> { chan_recv_timeout<T>(chan_addrs<T>(ch.ptr), chan_ring_ptr<T>(ch.ptr), timeout_ns) }
 /// Moves every queued item to the end of `out`, oldest first, and returns how many it moved.
 pub fn Channel.drain<T: ?Discard + std.Portable>(ch: Channel<T>, mut out: std.Vec<T>) -> u64 { chan_drain<T>(ch.ptr, mut out) }

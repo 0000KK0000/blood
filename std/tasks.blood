@@ -126,6 +126,7 @@ priv struct CancelHub {
     recovery: ScopeNode,
     saved_cell: ScopeCell,
     saved_hub: ScopeCell,
+    saved_mask: ScopeCell,
     meta: ScopeMeta,
     _pin: std.Pinned,
 }
@@ -219,6 +220,7 @@ priv fn cancel_hub_new(parent_hub_addr: u64) -> CancelHub {
         recovery: ScopeNode { prev: ScopeCell { cell: SCOPE_UNLINKED }, cancel_at: 0, live_at: 0 },
         saved_cell: ScopeCell { cell: 0 },
         saved_hub: ScopeCell { cell: 0 },
+        saved_mask: ScopeCell { cell: 0 },
         meta: ScopeMeta {
             next: ScopeCell { cell: 0u64 },
             live: ScopeCell { cell: 0u64 },
@@ -244,6 +246,9 @@ enum std.rt.ScopeExit {
 
 pub struct ScopeFrame {
     priv on_exit: std.rt.ScopeExit = .Cancel
+    /// The mask word it was opened under in a native `defer`, else `0`. The shield begins once `hub` is
+    /// on the unwind list and ends before `hub` leaves it, so a trap that skips the exit still ends it.
+    priv outer_mask: u64 = 0u64
     priv parent_cancel_addr: u64, max_concurrency: std.Option<u64>
     /// `live` counts every child not yet reaped: at most max_concurrency of the owner's forks run at
     /// once, an owner fork past it parks until one ends, and a scope's exit waits for them all
@@ -481,6 +486,7 @@ pub service Tasks {
 }
 /// This thread's (in the VM, this fiber's) dynamic cancellation chain. Never a provider
 /// or a frame: a helper can inherit cancellation but cannot close or fork on its caller.
+@inline
 pub fn std.rt.exchange_scope(next: Option<CancelToken>) -> CancelToken {
     let previous = make_cancel_token(std.rt.task_tls_read(std.rt.TLS_CANCEL_CELL), std.rt.task_tls_read(std.rt.TLS_CANCEL_HUB))
     if next is .Some(tok) {
@@ -507,10 +513,16 @@ priv fn det_next_rng(seed: u64) -> (u64, u64) {
 /// lives inline in `ScopeFrame.cancel_cell` (zero heap allocation, zero leak).
 @inline
 priv fn det_scope_enter(parent: CancelToken, max_concurrency: std.Option<u64>, seed: u64) -> ScopeFrame {
-    let parent_hub = cancel_token_hub(parent)
-    let parent_cancel = cancel_token_cell(parent)
+    // A native `defer` ignores a cancel from outside, and so must a scope opened there, or its owner
+    // would wait for a task that already left. It gets no parent and starts a shield
+    // ([[scope_shield_begin]]), so a cancel from inside still reaches the owner's waits and the
+    // scopes nested in it.
+    let masked = std.perf.steps() == 0u64 && std.rt.interrupt_masked()
+    let outer_mask = if masked { std.rt.interrupt_mask_word() } else { 0u64 }
+    let parent_hub = if outer_mask != 0u64 { 0u64 } else { cancel_token_hub(parent) }
+    let parent_cancel = if outer_mask != 0u64 { 0u64 } else { cancel_token_cell(parent) }
     ScopeFrame {
-        parent_cancel_addr: parent_cancel, max_concurrency,
+        outer_mask, parent_cancel_addr: parent_cancel, max_concurrency,
         cancel_cell: ScopeCell { cell: parent_cancel },
         task_seq: ScopeCell { cell: 0u64 }, rng_cell: ScopeCell { cell: seed }, live: ScopeCell { cell: 0u64 }, owner: task_tid(),
         node: ScopeNode { prev: ScopeCell { cell: SCOPE_UNLINKED }, cancel_at: 0u64, live_at: 0u64 },
@@ -537,7 +549,14 @@ priv fn scope_hub_deferred(f: ScopeFrame) -> u64 {
     if cell32_load(f.hub.inner.linked, std.sync.Ordering.Acquire) != HUB_UNINIT { return hub_a }
     cell_store(f.hub.inner.cancel_at, cell_addr(f.cancel_cell), std.sync.Ordering.Release)
     cell32_store(f.hub.inner.linked, HUB_DEFERRED, std.sync.Ordering.Release)
+    scope_shield_begin(f)
     hub_a
+}
+
+/// Lifts the mask `f` was opened under for its owner, until the exit.
+@inline
+priv fn scope_shield_begin(f: ScopeFrame) {
+    if f.outer_mask != 0u64 && task_tid() == f.owner { std.rt.interrupt_shield_enter(f.outer_mask) }
 }
 
 /// Prepares `f.hub` once `f` sits at its final stack slot (`linked`: `0` uninit/retired, `1`
@@ -556,6 +575,7 @@ priv fn scope_hub_ready(f: ScopeFrame) -> u64 {
         let depth = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH)
         cell_store(f.hub.inner.saved_cell, std.rt.task_tls_read(std.rt.TLS_CANCEL_CELL), std.sync.Ordering.Relaxed)
         cell_store(f.hub.inner.saved_hub, std.rt.task_tls_read(std.rt.TLS_CANCEL_HUB), std.sync.Ordering.Relaxed)
+        if std.perf.steps() == 0u64 { cell_store(f.hub.inner.saved_mask, std.rt.interrupt_mask_word(), std.sync.Ordering.Relaxed) }
         cell_store(f.hub.inner.meta.live, cell_addr(f.live), std.sync.Ordering.Relaxed)
         cell_store(f.hub.inner.meta.depth, depth, std.sync.Ordering.Relaxed)
         std.rt.pool_scope_link(node_addr(f.hub.inner.recovery), ca, hub_a | std.rt.SCOPE_HUB_BIT)
@@ -563,6 +583,7 @@ priv fn scope_hub_ready(f: ScopeFrame) -> u64 {
     cell_store(f.hub.inner.cancel_at, ca, std.sync.Ordering.Release)
     let want = if f.hub.inner.parent_hub_addr == 0u64 { 2u32 } else { 1u32 }
     let _ = cell32_cas(f.hub.inner.linked, 0u32, want, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+    scope_shield_begin(f)
     hub_a
 }
 
@@ -878,6 +899,7 @@ fn std.rt.recover_hub_slot(hs: CancelHubSlot) {
     std.rt.fire_native_tree(self_a, tid)
     std.rt.tls_set(std.rt.TLS_CANCEL_CELL, cell_load(hs.inner.saved_cell, std.sync.Ordering.Relaxed))
     std.rt.tls_set(std.rt.TLS_CANCEL_HUB, cell_load(hs.inner.saved_hub, std.sync.Ordering.Relaxed))
+    if std.perf.steps() == 0u64 { std.rt.interrupt_shield_leave(cell_load(hs.inner.saved_mask, std.sync.Ordering.Relaxed)) }
     cancel_hub_unlink_parent_with(hs, true, tid)
     cancel_hub_unlock_ancestors(self_a, tid)
     cancel_hub_retire_lockdep(hs)
@@ -1303,6 +1325,33 @@ pub fn std.rt.cancel_poll_arm(node: CancelWaitNode) -> bool {
     cancel_wait_link(std.rt.exchange_scope(.None), node) != CANCEL_LINK_CANCELLED
 }
 
+/// How long [[std.rt.park_cancel]] parks at a time inside an `@export` frame (20 ms, like [[std.sys.Poll.Live]]).
+priv const PARK_CANCEL_SLICE_NS: u64 = 20_000_000u64
+
+/// [[std.rt.park_point]] for a wait that a cancel may end. Returns `false`, without parking, once the
+/// calling thread's scope (or an enclosing one) is cancelled. A cancel that comes during the park adds
+/// one to the word at `addr` and wakes everyone parked there, so callers look again after each return.
+pub fn std.rt.park_cancel(addr: u64, expect: u32, timeout_ns: std.Option<u64>) -> bool {
+    if std.perf.steps() == 0u64 {
+        let state = std.rt.cancel_scope_state()
+        if state == std.rt.CANCEL_SCOPE_CANCELLED { return false }
+        if state == std.rt.CANCEL_SCOPE_NONE {
+            std.rt.park_point(addr, expect, timeout_ns)
+            return true
+        }
+        if !std.rt.cancel_poll_trackable() {
+            let left = timeout_ns ?? PARK_CANCEL_SLICE_NS
+            std.rt.park_point(addr, expect, .Some(if left < PARK_CANCEL_SLICE_NS { left } else { PARK_CANCEL_SLICE_NS }))
+            return true
+        }
+    }
+    let node = std.rt.cancel_wait_futex_node(addr)
+    if !std.rt.cancel_poll_arm(node) { return false }
+    defer std.rt.cancel_wait_unregister(node)
+    std.rt.park_point(addr, expect, timeout_ns)
+    true
+}
+
 /// Parks without spinning until `tok` (or an enclosing parent scope) is cancelled. Zero heap allocation.
 pub fn CancelToken.wait(tok: CancelToken) needs { Tasks } {
     if Tasks.is_cancelled(tok) { return }
@@ -1488,6 +1537,7 @@ pub fn CancelSource.close(move s: CancelSource) {
 /// from another fiber. Natively `live` is already 0.
 priv fn det_scope_exit(frame: ScopeFrame) {
     det_owner_check(task_tid() == frame.owner)
+    if frame.outer_mask != 0u64 { std.rt.interrupt_shield_leave(frame.outer_mask) }
     if frame.on_exit is .Cancel {
         cell_store(frame.cancel_cell, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
         det_cancel_hub_fire_at(cancel_hub_slot_addr(frame.hub))
@@ -1555,9 +1605,9 @@ priv fn det_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
     // blocks cleared on recycle, so keep the parent's interrupt state intact across the yielding
     // spawn (and avoid `fibers_active()`'s probe spawn). Natively, `fiber_spawn` runs `job`
     // inline: push a stack-pinned `ParCleanupNode` when `tracked` before clearing so recoverable
-    // `@export` traps (`_longjmp`) restore `TLS_MASK_DEPTH`'s upper bits (including bit 63,
-    // which export-frame unwind alone does not restore) and `TLS_CONT_STATE` while preserving the
-    // low 32 mask bits already restored for the target export frame. Restore straight-line
+    // `@export` traps (`_longjmp`) restore bit 63 of `TLS_MASK_DEPTH` (which export-frame unwind
+    // alone does not restore) and `TLS_CONT_STATE` while preserving the depth already restored for
+    // the target export frame and the shield the unwound scopes put back. Restore straight-line
     // (not inside `defer`, because `UnwindBegin`/`UnwindEnd` around a `defer` restores the
     // pre-defer low 32 bits of `TLS_MASK_DEPTH` and would clobber `prev_mask`), matching
     // `pool_run_on_exec` and `pool_run_inline`. `TLS_JOB_ID` (the caller's id and
@@ -1572,9 +1622,8 @@ priv fn det_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
         let cleanup_pushed = false
         if tracked {
             let (ccode, cenv, cpay) = job_parts(|| -> () {
-                let cur_lo = std.rt.tls_get(std.rt.TLS_MASK_DEPTH) & std.rt.TLS_MASK_DEPTH_MASK
-                let want_hi = prev_mask & (std.rt.TLS_MASK_DEPTH_MASK ^ 0xFFFF_FFFF_FFFF_FFFFu64)
-                std.rt.interrupt_restore(want_hi | cur_lo, prev_cont)
+                let kept = std.rt.tls_get(std.rt.TLS_MASK_DEPTH) & (std.rt.TLS_MASK_PENDING_BIT ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+                std.rt.interrupt_restore(kept | (prev_mask & std.rt.TLS_MASK_PENDING_BIT), prev_cont)
                 std.rt.job_id_restore(prev_job_id)
             })
             if ccode != 0u64 {
@@ -1990,6 +2039,7 @@ priv fn pool_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
 /// [[det_scope_exit]] for the pool: cancel, run jobs until no child is live, then unlink the node.
 priv fn pool_scope_exit(frame: ScopeFrame) {
     det_owner_check(task_tid() == frame.owner)
+    if frame.outer_mask != 0u64 { std.rt.interrupt_shield_leave(frame.outer_mask) }
     let tracked = std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64
     let live_addr = cell_addr(frame.live)
     let live_v = cell_load(frame.live, std.sync.Ordering.Acquire)
@@ -2159,6 +2209,7 @@ priv fn blocking_fork_id(frame: ScopeFrame, job: || -> ()) -> u64 {
 
 priv fn blocking_scope_exit(frame: ScopeFrame) {
     det_owner_check(task_tid() == frame.owner)
+    if frame.outer_mask != 0u64 { std.rt.interrupt_shield_leave(frame.outer_mask) }
     if frame.on_exit is .Cancel {
         cell_store(frame.cancel_cell, SCOPE_CANCELLED, std.sync.Ordering.SeqCst)
         native_cancel_hub_fire_at(cancel_hub_slot_addr(frame.hub))
