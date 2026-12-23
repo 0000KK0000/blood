@@ -10,7 +10,7 @@ Checked at the start of every run (and standalone via `--check-sizes`; exits `3`
 
 | Type | Size (bytes) | Align (bytes) |
 | --- | ---: | ---: |
-| `ui.Box` | 44 | 4 |
+| `ui.Box` | 64 | 4 |
 | `ui.StyleId` | 4 | 4 |
 | `ui.Insets` | 20 | 4 |
 | `ui.Rect` | 16 | 4 |
